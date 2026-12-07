@@ -116,6 +116,9 @@ pub struct Frame {
     pub option: u8,
     pub network: u8,
     pub target: Option<Target>,
+    /// `xray.xudp` 的 full-cone 标识：只有客户端发出的 UDP `New` 帧在地址后
+    /// 追加 8 字节（官方 `FrameMetadata.WriteTo` 里 `b.UDP != nil` 的分支）。
+    pub global_id: Option<[u8; 8]>,
     pub data: Option<Vec<u8>>,
 }
 
@@ -182,12 +185,26 @@ impl FrameParser {
         let option = meta[3];
         let mut target = None;
         let mut network = NETWORK_TCP;
+        let mut global_id = None;
         if status == STATUS_NEW && meta.len() > 4 {
             network = meta[4];
             if network == NETWORK_TCP || network == NETWORK_UDP {
-                if let Some((t, _)) = read_port_addr(&meta[5..]) {
+                if let Some((t, used)) = read_port_addr(&meta[5..]) {
                     target = Some(t);
+                    // 官方 UDP `New`：地址之后紧跟 8 字节 GlobalID（可能全 0）。
+                    let tail = &meta[5 + used..];
+                    if network == NETWORK_UDP && tail.len() >= 8 {
+                        let mut g = [0u8; 8];
+                        g.copy_from_slice(&tail[..8]);
+                        global_id = Some(g);
+                    }
                 }
+            }
+        } else if status == STATUS_KEEP && meta.len() > 5 && meta[4] == NETWORK_UDP {
+            // 官方 xudp 的 Keep 帧也会带一次目标地址（`b.UDP != nil` 分支）。
+            if let Some((t, _)) = read_port_addr(&meta[5..]) {
+                target = Some(t);
+                network = NETWORK_UDP;
             }
         }
         let has_data = option & OPTION_DATA != 0;
@@ -211,6 +228,7 @@ impl FrameParser {
             option,
             network,
             target,
+            global_id,
             data,
         })
     }
@@ -362,7 +380,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for MuxClient<S> {
 // ---------------------------------------------------------------------------
 
 struct Session {
-    up: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    up: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// full-cone（xudp）会话：共用的 UDP 套接字 + 本会话的目标。
+    cone: Option<(Arc<Cone>, std::net::SocketAddr)>,
+}
+
+/// 一个 GlobalID 对应一个「不 connect」的 UDP 套接字（官方 `common/mux` 的
+/// `XUDP` 复用语义）：同一客户端源地址发往不同目标的报文共用一个本地端口，
+/// 回包按对端地址找回对应 mux 会话。
+struct Cone {
+    sock: Arc<tokio::net::UdpSocket>,
+    peers: std::sync::Mutex<HashMap<std::net::SocketAddr, u16>>,
 }
 
 async fn resolve(target: &Target) -> Option<std::net::SocketAddr> {
@@ -416,6 +444,7 @@ where
     let (mut rd, wr) = tokio::io::split(stream);
     let writer: Arc<Mutex<tokio::io::WriteHalf<S>>> = Arc::new(Mutex::new(wr));
     let mut sessions: std::collections::HashMap<u16, Session> = std::collections::HashMap::new();
+    let mut cones: std::collections::HashMap<[u8; 8], Arc<Cone>> = std::collections::HashMap::new();
     let sid = access.as_ref().map(|a| a.sid).unwrap_or(0);
     let mut parser = FrameParser::default();
     let mut buf = [0u8; 4096];
@@ -552,13 +581,86 @@ where
                                     }
                                 }
                             });
-                            sessions.insert(frame.session, Session { up: up_tx.clone() });
+                            sessions.insert(
+                                frame.session,
+                                Session {
+                                    up: Some(up_tx.clone()),
+                                    cone: None,
+                                },
+                            );
                             if let Some(data) = frame.data {
                                 let _ = up_tx.send(data);
                             }
                             continue;
                         }
                         crate::trojan_server::UdpVerdict::Direct => {}
+                    }
+                    // full-cone（官方 `common/mux` 的 XUDP 复用）：同一 GlobalID 的
+                    // 所有目标共用一个不 connect 的 UDP 套接字，本地源端口因此稳定。
+                    if let Some(gid) = frame.global_id.filter(|g| *g != [0u8; 8]) {
+                        let addr = match resolve(&target).await {
+                            Some(a) => a,
+                            None => continue,
+                        };
+                        if crate::finalrule::server_gate("udp", addr.port(), addr.ip()).is_some() {
+                            continue;
+                        }
+                        let cone = match cones.get(&gid) {
+                            Some(c) => c.clone(),
+                            None => {
+                                let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                                    Ok(s) => s,
+                                    Err(_) => continue,
+                                };
+                                let cone = Arc::new(Cone {
+                                    sock: Arc::new(sock),
+                                    peers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                                });
+                                let c2 = cone.clone();
+                                let w_down = writer.clone();
+                                tokio::spawn(async move {
+                                    let mut b = [0u8; 65536];
+                                    loop {
+                                        let recv = tokio::time::timeout(
+                                            std::time::Duration::from_secs(300),
+                                            c2.sock.recv_from(&mut b),
+                                        )
+                                        .await;
+                                        let (n, peer) = match recv {
+                                            Ok(Ok(v)) if v.0 > 0 => v,
+                                            _ => break,
+                                        };
+                                        let sess = c2
+                                            .peers
+                                            .lock()
+                                            .ok()
+                                            .and_then(|m| m.get(&peer).copied());
+                                        let Some(sess) = sess else { continue };
+                                        let f =
+                                            encode_frame(sess, STATUS_KEEP, 0, None, Some(&b[..n]));
+                                        if w_down.lock().await.write_all(&f).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                cones.insert(gid, cone.clone());
+                                cone
+                            }
+                        };
+                        if let Ok(mut m) = cone.peers.lock() {
+                            m.insert(addr, frame.session);
+                        }
+                        if let Some(data) = frame.data {
+                            let _ = cone.sock.send_to(&data, addr).await;
+                        }
+                        sessions.insert(
+                            frame.session,
+                            Session {
+                                up: None,
+                                cone: Some((cone, addr)),
+                            },
+                        );
+                        continue;
                     }
                     let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
                         Ok(s) => s,
@@ -602,7 +704,13 @@ where
                             }
                         }
                     });
-                    sessions.insert(frame.session, Session { up: up_tx.clone() });
+                    sessions.insert(
+                        frame.session,
+                        Session {
+                            up: Some(up_tx.clone()),
+                            cone: None,
+                        },
+                    );
                     if let Some(data) = frame.data {
                         let _ = up_tx.send(data);
                     }
@@ -639,7 +747,13 @@ where
                                 }
                             }
                         });
-                        sessions.insert(frame.session, Session { up: up_tx.clone() });
+                        sessions.insert(
+                            frame.session,
+                            Session {
+                                up: Some(up_tx.clone()),
+                                cone: None,
+                            },
+                        );
                         if let Some(data) = frame.data {
                             let _ = up_tx.send(data);
                         }
@@ -732,7 +846,13 @@ where
                                 }
                             }
                         });
-                        sessions.insert(frame.session, Session { up: up_tx.clone() });
+                        sessions.insert(
+                            frame.session,
+                            Session {
+                                up: Some(up_tx.clone()),
+                                cone: None,
+                            },
+                        );
                         if let Some(data) = frame.data {
                             let _ = up_tx.send(data);
                         }
@@ -865,15 +985,37 @@ where
                         let f = encode_frame(sess, STATUS_END, 0, None, None);
                         let _ = w_down.lock().await.write_all(&f).await;
                     });
-                    sessions.insert(frame.session, Session { up: up_tx.clone() });
+                    sessions.insert(
+                        frame.session,
+                        Session {
+                            up: Some(up_tx.clone()),
+                            cone: None,
+                        },
+                    );
                     if let Some(data) = frame.data {
                         let _ = up_tx.send(data);
                     }
                 }
                 STATUS_KEEP => {
                     if let Some(data) = frame.data {
-                        if let Some(s) = sessions.get(&frame.session) {
-                            let _ = s.up.send(data);
+                        if let Some(s) = sessions.get_mut(&frame.session) {
+                            if let Some(up) = &s.up {
+                                let _ = up.send(data);
+                            } else if let Some((cone, addr)) = &mut s.cone {
+                                // xudp 的 Keep 帧若带新目标（官方写地址），先换目标再发。
+                                if let Some(t) = frame.target.as_ref() {
+                                    if let Some(new_addr) = resolve(t).await {
+                                        if new_addr != *addr {
+                                            if let Ok(mut m) = cone.peers.lock() {
+                                                m.remove(addr);
+                                                m.insert(new_addr, frame.session);
+                                            }
+                                            *addr = new_addr;
+                                        }
+                                    }
+                                }
+                                let _ = cone.sock.send_to(&data, *addr).await;
+                            }
                         }
                     }
                 }
