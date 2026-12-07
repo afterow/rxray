@@ -402,6 +402,40 @@ fn read_response(conn: &mut Stream) -> Result<Response, String> {
     })
 }
 
+/// 给 xdrive 的 template 后端用的一次性 HTTP 调用（阻塞，`Connection: close`）。
+/// 返回 `(状态码, body)`；连接/读失败统一成 `request failed > <原因>`。
+pub(crate) fn http_call(
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
+    let url = Url::parse(target).map_err(|e| format!("request failed > {e}"))?;
+    let mut conn = open_stream(&url, "").map_err(|e| format!("request failed > {e}"))?;
+    let mut head = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        url.path,
+        url.host_header()
+    );
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        head.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    head.push_str("\r\n");
+    conn.write_all(head.as_bytes())
+        .map_err(|e| format!("request failed > {}", io_err_text(&e)))?;
+    if let Some(b) = body {
+        conn.write_all(b)
+            .map_err(|e| format!("request failed > {}", io_err_text(&e)))?;
+    }
+    conn.flush()
+        .map_err(|e| format!("request failed > {}", io_err_text(&e)))?;
+    let resp = read_response(&mut conn).map_err(|e| format!("request failed > {e}"))?;
+    Ok((resp.status, resp.body))
+}
+
 /// 尝试解 chunked：`Some((解码内容, 是否已遇到终止块))`；数据不够时为 `None`。
 fn decode_chunked(buf: &[u8]) -> Option<(Vec<u8>, bool)> {
     let mut out = Vec::new();
