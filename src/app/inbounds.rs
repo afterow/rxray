@@ -141,6 +141,29 @@ pub(crate) async fn run_trojan_server(
     } else {
         None
     };
+    // packet-up/stream-up（及 auto 非 REALITY）需要跨 TCP 连接共享的 XhttpHub 会话表：
+    // 上行 POST 与下行 GET 是不同连接，必须落在同一个 hub 上（对齐 runserver.rs 的 xhttp_hub）。
+    // 显式 stream-one 不建 hub，继续走下面的 accept_cfg_with_xff 单连接直连路径。
+    let xhttp_hub = if matches!(network.as_str(), "xhttp" | "splithttp") {
+        if let Some(cfg) = &xhttp_cfg {
+            let mode = cfg.mode.as_str();
+            let auto_needs_hub = match mode {
+                "stream-one" | "packet-up" | "stream-up" => false,
+                _ => security != "reality" || cfg.download.is_some(),
+            };
+            if matches!(mode, "packet-up" | "stream-up") || auto_needs_hub {
+                Some(std::sync::Arc::new(
+                    crate::transport::xhttp::XhttpHub::new(cfg.clone()),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let params = if tls_mode || reality_mode {
         let rs = ss.reality_settings.as_ref();
@@ -282,6 +305,7 @@ pub(crate) async fn run_trojan_server(
         let passwords = passwords.clone();
         let trojan_fallbacks = trojan_fallbacks.clone();
         let params = params.clone();
+        let xhttp_h2 = params.as_ref().map(|p| p.xhttp_h2).unwrap_or(false);
         let router = router.clone();
         let served_tag = served_tag.clone();
         let ctx_conn = ctx.clone();
@@ -290,6 +314,7 @@ pub(crate) async fn run_trojan_server(
         let up_path_conn = up_path.clone();
         let grpc_service_conn = grpc_service.clone();
         let xhttp_cfg_conn = xhttp_cfg.clone();
+        let xhttp_hub_conn = xhttp_hub.clone();
         tokio::spawn(async move {
             // 入站连接的本地侧地址：`localIP`/`localPort` 规则与 `sendThrough: origin` 都要它。
             let conn_local = socket.local_addr().ok();
@@ -318,6 +343,8 @@ pub(crate) async fn run_trojan_server(
                         up_path_conn.as_deref(),
                         grpc_service_conn.as_deref(),
                         xhttp_cfg_conn.as_ref(),
+                        xhttp_hub_conn.clone(),
+                        xhttp_h2,
                         &passwords,
                         Some(peer),
                         conn_local,
@@ -339,6 +366,8 @@ pub(crate) async fn run_trojan_server(
                         up_path_conn.as_deref(),
                         grpc_service_conn.as_deref(),
                         xhttp_cfg_conn.as_ref(),
+                        xhttp_hub_conn.clone(),
+                        xhttp_h2,
                         &passwords,
                         Some(peer),
                         conn_local,
@@ -371,6 +400,8 @@ async fn serve_trojan_transport<S>(
     up_path: Option<&str>,
     grpc_service: Option<&str>,
     xhttp_cfg: Option<&crate::transport::xhttp::XhttpConfig>,
+    hub: Option<std::sync::Arc<crate::transport::xhttp::XhttpHub>>,
+    xhttp_h2: bool,
     passwords: &trojan_server::TrojanUserTable,
     peer: Option<std::net::SocketAddr>,
     local: Option<std::net::SocketAddr>,
@@ -473,29 +504,110 @@ where
             Ok(())
         }
         "xhttp" | "splithttp" => {
-            // stream-one 直连路径：accept 读完 HTTP 请求头并回 200，返回双向 XhttpStream，
-            // 再把 trojan 协议跑在这条流上。packet-up/stream-up 的多请求会话由 XhttpHub 承载，
-            // 暂未在 trojan 入站接入（见回传遗留问题）。
-            let cfg = xhttp_cfg.cloned().unwrap_or_default();
-            match crate::transport::xhttp::accept_cfg_with_xff(stream, &cfg, &[], remote).await {
-                Ok((s, p)) => {
-                    trojan_server::serve(
-                        s,
-                        passwords,
-                        Some(p),
-                        local,
-                        router,
-                        tag,
-                        Some((ctx, tag.to_string())),
-                        fallbacks,
-                        tls_meta,
+            if let Some(hub) = hub {
+                if xhttp_h2 {
+                    // h2 载体：一条 h2 连接上每条 stream 是一条独立 trojan 隧道，
+                    // 复用 http2::serve_session 的 hub 状态机（packet-up/stream-up）。
+                    let trusted = std::sync::Arc::new(Vec::<String>::new());
+                    let passwords = passwords.clone();
+                    let fallbacks = fallbacks.to_vec();
+                    let router = router.clone();
+                    let tag = tag.to_string();
+                    let ctx = ctx.clone();
+                    let tls_meta_owned: Option<(String, Option<String>)> =
+                        tls_meta.map(|(s, a)| (s.to_string(), a.map(str::to_string)));
+                    let res = crate::transport::http2::serve_session(
+                        stream,
+                        hub,
+                        trusted,
+                        remote,
+                        move |s, p| {
+                            let passwords = passwords.clone();
+                            let fallbacks = fallbacks.clone();
+                            let router = router.clone();
+                            let tag = tag.clone();
+                            let ctx = ctx.clone();
+                            let tls_meta = tls_meta_owned.clone();
+                            async move {
+                                let meta = tls_meta
+                                    .as_ref()
+                                    .map(|(s, a)| (s.as_str(), a.as_deref()));
+                                if let Err(e) = trojan_server::serve(
+                                    s,
+                                    &passwords,
+                                    Some(p),
+                                    local,
+                                    router,
+                                    &tag,
+                                    Some((ctx, tag.clone())),
+                                    &fallbacks,
+                                    meta,
+                                )
+                                .await
+                                {
+                                    eprintln!("rxray: trojan h2 stream error: {e}");
+                                }
+                            }
+                        },
                     )
-                    .await
-                }
-                Err(e) => {
-                    // 与 runserver 的 xhttp 入站同口径：path/padding 失败按官方文案落日志，其余静默。
-                    crate::app::dispatch::log_xhttp_error(remote, &e);
+                    .await;
+                    if let Err(e) = res {
+                        crate::app::dispatch::log_xhttp_error(remote, &e);
+                    }
                     Ok(())
+                } else {
+                    // h1 载体：hub.handle 处理 POST/GET 多请求会话；GET 下行返回
+                    // XhttpStream 后才跑 trojan，POST/分片连接返回 Ok(None)。
+                    let peer_slot = std::sync::Arc::new(std::sync::Mutex::new(remote));
+                    let slot = peer_slot.clone();
+                    let res = hub.handle(stream, &[], remote, &slot).await;
+                    match res {
+                        Ok(Some(s)) => {
+                            trojan_server::serve(
+                                s,
+                                passwords,
+                                Some(remote),
+                                local,
+                                router,
+                                tag,
+                                Some((ctx, tag.to_string())),
+                                fallbacks,
+                                tls_meta,
+                            )
+                            .await
+                        }
+                        Ok(None) => Ok(()),
+                        Err(e) => {
+                            // 与 runserver 的 xhttp 入站同口径：path/padding 失败按官方文案落日志。
+                            crate::app::dispatch::log_xhttp_error(remote, &e);
+                            Ok(())
+                        }
+                    }
+                }
+            } else {
+                // stream-one 直连路径：accept 读完 HTTP 请求头并回 200，返回双向 XhttpStream，
+                // 再把 trojan 协议跑在这条流上。
+                let cfg = xhttp_cfg.cloned().unwrap_or_default();
+                match crate::transport::xhttp::accept_cfg_with_xff(stream, &cfg, &[], remote).await {
+                    Ok((s, p)) => {
+                        trojan_server::serve(
+                            s,
+                            passwords,
+                            Some(p),
+                            local,
+                            router,
+                            tag,
+                            Some((ctx, tag.to_string())),
+                            fallbacks,
+                            tls_meta,
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        // 与 runserver 的 xhttp 入站同口径：path/padding 失败按官方文案落日志，其余静默。
+                        crate::app::dispatch::log_xhttp_error(remote, &e);
+                        Ok(())
+                    }
                 }
             }
         }
