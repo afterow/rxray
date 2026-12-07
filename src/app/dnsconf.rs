@@ -491,9 +491,10 @@ pub(crate) fn dns_server_from_address(
         s.endpoint = dns_endpoint_text(base, port);
         return Ok(Some(s));
     }
-    // 走到这里的只剩 fakedns / 无法识别的写法：DoH(`https://`、`https+local://`)、
-    // 明文 h2(`h2c://`、`h2c+local://`)、DoT(`tls://`?)、TCP(`tcp://`、`tcp+local://`)、
-    // `localhost` 都由上面的分支接管并已实现，这里返回 None 只是「不是普通 UDP 服务器」的兜底。
+    // 走到这里的只剩 fakedns 与无法识别的写法：DoH(`https://`、`https+local://`)、
+    // 明文 h2(`h2c://`、`h2c+local://`)、DoQ(`quic+local://`)、TCP(`tcp://`、`tcp+local://`)、
+    // `localhost` 都已由上面的分支接管并实现（官方没有 `tls://` 这种 DoT 写法），
+    // 这里返回 None 只是「不是普通 UDP 服务器」的兜底。
     if base.starts_with("localhost")
         || base.starts_with("fakedns")
         || base.starts_with("https://")
