@@ -48,7 +48,9 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
     // vless / vmess 入站的 UDP 也进 `routing`（官方 dispatcher 语义），复用 trojan 的判定器。
     let udp_ctx: Option<trojan_server::UdpRouteCtx> = {
         let inbound_tag = inbound.tag.clone().unwrap_or_default();
-        let proxies = build_proxies(cfg)?;
+        let mut proxies = build_proxies(cfg)?;
+        // 隧道型出站（wireguard/hysteria/masque）经 ctx.misc 合成进 UDP 路由表。
+        proxies.extend(crate::tunnel_proxies_from_misc(&ctx.misc));
         route::Router::from_config(cfg).map(|r| {
             (
                 std::sync::Arc::new(trojan_server::UdpRouter {
