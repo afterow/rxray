@@ -13,7 +13,10 @@ pub(crate) async fn run_trojan_server(
     inbound: &config::Inbound,
     ctx: std::sync::Arc<Ctx>,
 ) -> Result<(), String> {
-    // trojan 入站 UDP 的目标判定复用 `routing`（block/direct 生效）；proxy 分支未接线。
+    // trojan 入站 UDP 的目标判定复用 `routing`；判给已构建的 proxy 出站（vless/vmess/
+    // trojan/shadowsocks/socks）时走 `open_udp_outbound` 真转发，block 才丢。
+    // 与官方 `proxy/trojan/server.go::handleUDPPayload` 的 dispatcher 语义一致，
+    // 端到端见 `testenv/e2e/udp_server_path_socks_out_e2e.py`。
     let proxies = build_proxies(cfg)?;
     let router = route::Router::from_config(cfg).map(|r| {
         std::sync::Arc::new(trojan_server::UdpRouter {
