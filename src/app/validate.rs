@@ -2526,8 +2526,17 @@ pub(crate) fn expand_dns_qtypes(v: &serde_json::Value) -> Result<Vec<u16>, Strin
 }
 
 pub(crate) fn vless_encryption_unimplemented(cfg: &Config) -> Option<String> {
-    // VLESS Encryption 数据面已在 b308 接通；这里只拦「同一连接里同时要 vision 与
-    // 加密」以及 xorMode=random（尚未实现）这两种组合，其余照常放行。
+    // VLESS Encryption 数据面已接通：xorMode 0=native / 1=xorpub / 2=random 均在
+    // `crate::proto::vless_enc` 实现（`XorConn` 读写 XOR 包装、`ServerInstance`/
+    // `ClientInstance` 握手；单测 `xorpub_mode_still_handshakes`、
+    // `random_mode_1rtt_roundtrips` 覆盖 mode 1/2 往返），服务端入站由
+    // `app/runserver.rs` 的 `ServerInstance::init` 接线、客户端出站由
+    // `app/outbound.rs` 的 `ClientInstance::init` 接线。本函数是 `app/run.rs`
+    // 启动期调用的校验钩子，当前不拒绝任何组合、恒返回 `None`，函数体仅保留
+    // 入站 `decryption` 与出站 `encryption` 的遍历及 `parse_mlkem` 解析占位；
+    // xorMode=random 不再被拒绝，encryption 与 flow=xtls-rprx-vision 也可同用
+    // （vision 组合的说明见本函数下方注释）。真正的配置校验在入站 Build 段
+    // （本文件 vless 入站分支）与出站 `validate_out_protocol` 段完成。
     for i in &cfg.inbounds {
         if i.protocol != "vless" {
             continue;
