@@ -961,7 +961,17 @@ pub(crate) async fn open_transport_inner(
                 .and_then(|g| g.service_name.clone())
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "GunService".to_string());
-            stream = Transport::H2(Box::new(grpc::connect(stream, server, &service).await?));
+            let g = ss.grpc_settings.as_ref();
+            let authority = g
+                .and_then(|x| x.authority.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| server.to_string());
+            let user_agent = g
+                .and_then(|x| x.user_agent.clone())
+                .filter(|v| !v.is_empty());
+            stream = Transport::H2(Box::new(
+                grpc::connect(stream, &authority, &service, user_agent.as_deref()).await?,
+            ));
         } else if network == "xhttp" {
             let session = xhttp::random_session();
             // 传输跑在 TLS/REALITY 上时就切到 HTTP/2。
