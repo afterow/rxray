@@ -1,0 +1,50 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "mw",
+      "port": 443,
+      "protocol": "masque",
+      "settings": {
+        "clients": [
+          {
+            "email": "a@b.c",
+            "pass": "p1"
+          }
+        ],
+        "address": [
+          "10.8.0.1/24"
+        ]
+      },
+      "streamSettings": {
+        "network": "masque",
+        "masqueSettings": {
+          "warp": {
+            "privateKey": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgyfL7C13dqLQM3vOIl7/+x3fPiQsRCegY9q7gc/NxwG6hRANCAATh3M2zT7gR2DaJM/MI8wTleS9sSsq6SqD9hpok3beOlM5N1Jt0tY4miPPLQ5INUtz8exQt6OCIXmgdYJ+7P5Rk",
+            "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4dzNs0+4Edg2iTPzCPME5XkvbErKukqg/YaaJN23jpTOTdSbdLWOJojzy0OSDVLc/HsULejgiF5oHWCfuz+UZA==",
+            "address": [
+              "10.0.0.2"
+            ]
+          }
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "certificates": [
+            {
+              "certificateFile": "/home/user/rxray/testenv/certs/h3.crt",
+              "keyFile": "/home/user/rxray/testenv/certs/h3.key"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}
