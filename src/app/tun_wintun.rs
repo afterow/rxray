@@ -19,6 +19,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
+use md5::{Digest, Md5};
+
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HANDLE, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -76,6 +78,17 @@ fn sym<T>(lib: HMODULE, name: &str) -> Result<T, String> {
     }
 }
 
+/// 官方 `open()`：用 `md5(name)` 作为适配器 GUID，保证同名适配器跨进程稳定。
+/// Windows GUID 的字段按小端存储，这里按 `from_u128` 的大端字段布局重排。
+fn adapter_guid(name: &str) -> GUID {
+    let d = Md5::digest(name.as_bytes());
+    let data1 = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+    let data2 = u16::from_le_bytes([d[4], d[5]]);
+    let data3 = u16::from_le_bytes([d[6], d[7]]);
+    let data4 = u64::from_be_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
+    GUID::from_u128((data1 as u128) << 96 | (data2 as u128) << 80 | (data3 as u128) << 64 | data4 as u128)
+}
+
 fn load_api() -> Result<Arc<Api>, String> {
     let name = wide("wintun.dll");
     let lib = unsafe { LoadLibraryW(name.as_ptr()) };
@@ -116,13 +129,14 @@ pub(crate) struct WintunDevice {
 }
 
 impl WintunDevice {
-    pub(crate) fn open(name: &str, mtu: usize) -> Result<Self, String> {
+    pub(crate) fn open(name: &str, desc: &str, mtu: usize) -> Result<Self, String> {
         let api = load_api()?;
         let name_w = wide(name);
-        let tunnel = wide("rxray");
+        let desc_w = wide(if desc.is_empty() { "rxray" } else { desc });
+        let guid = adapter_guid(name);
         let adapter = unsafe { (api.open)(name_w.as_ptr()) };
         let adapter = if adapter.is_null() {
-            unsafe { (api.create)(name_w.as_ptr(), tunnel.as_ptr(), std::ptr::null()) }
+            unsafe { (api.create)(name_w.as_ptr(), desc_w.as_ptr(), &guid) }
         } else {
             adapter
         };
@@ -387,7 +401,7 @@ pub(crate) async fn start(
     tun: config::TunInbound,
     tag: &str,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    let mut dev = WintunDevice::open(&tun.name, tun.mtu as usize)?;
+    let mut dev = WintunDevice::open(&tun.name, &tun.desc, tun.mtu as usize)?;
     apply_system(&tun)?;
     let route4 = tun
         .gateway
