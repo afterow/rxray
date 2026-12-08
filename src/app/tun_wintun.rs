@@ -14,6 +14,7 @@
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::process::Command;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -356,7 +357,12 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
             "New-NetIPAddress -InterfaceAlias '{name}' -AddressFamily {family} -IPAddress '{ip}' -PrefixLength {len} | Out-Null\n"
         ));
     }
+    // 官方按 `RouteData` 去重后写入；这里按 CIDR 文本去重，避免重复下发。
+    let mut seen = HashSet::new();
     for raw in &tun.auto_system_routing_table {
+        if !seen.insert(raw.clone()) {
+            continue;
+        }
         let (ip, len) = split_cidr(raw).ok_or_else(|| format!("bad route {raw}"))?;
         if off6 && ip.is_ipv6() {
             log_line(LogLevel::Warning, "[tun] ignore IPv6 route: DisabledComponents turns IPv6 off");
@@ -368,7 +374,7 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
             "Get-NetRoute -InterfaceAlias '{name}' -AddressFamily {family} -DestinationPrefix '{ip}/{len}' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue\n"
         ));
         script.push_str(&format!(
-            "New-NetRoute -InterfaceAlias '{name}' -AddressFamily {family} -DestinationPrefix '{ip}/{len}' -NextHop '{next}' | Out-Null\n"
+            "New-NetRoute -InterfaceAlias '{name}' -AddressFamily {family} -DestinationPrefix '{ip}/{len}' -NextHop '{next}' -RouteMetric 0 | Out-Null\n"
         ));
     }
     if !tun.dns.is_empty() {
