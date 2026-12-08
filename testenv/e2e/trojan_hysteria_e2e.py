@@ -12,6 +12,7 @@ rxray 此前在 `trojan_transport_supported` 里直接拒绝 hysteria，这里�
   7. finalmask.udp=salamander 时 rxray↔rxray 与官方客户端→rxray 均能回显，
      两侧 psk 不一致时握手失败（不静默降级）。
 """
+# E2E_PORTS: 12481-12483
 import json, os, socket, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
