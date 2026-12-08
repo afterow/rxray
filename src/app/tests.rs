@@ -271,17 +271,25 @@ mod cli_tests {
         };
 
         let err = mk(serde_json::json!({"autoSystemDnsToGateway": true})).unwrap_err();
-        assert_eq!(err, "infra/conf: autoSystemDnsToGateway needs gateway to be set");
+        assert_eq!(
+            err,
+            "infra/conf: autoSystemDnsToGateway needs gateway to be set"
+        );
 
         let err = mk(serde_json::json!({"autoSystemWfpBlockLeak": ["udp/0"]})).unwrap_err();
-        assert_eq!(err, "proxy/tun: unknown autoSystemWfpBlockLeak value: udp/0");
+        assert_eq!(
+            err,
+            "proxy/tun: unknown autoSystemWfpBlockLeak value: udp/0"
+        );
 
         let tun = mk(serde_json::json!({
             "autoSystemWfpBlockLeak": ["dns", "TCP/1-65535", "all"]
         }))
         .unwrap();
-        assert_eq!(tun.auto_system_wfp_block_leak,
-                   ["53", "853", "windnsclient", "tcp", "all"]);
+        assert_eq!(
+            tun.auto_system_wfp_block_leak,
+            ["53", "853", "windnsclient", "tcp", "all"]
+        );
 
         let tun = mk(serde_json::json!({
             "autoSystemRoutingTable": ["0.0.0.0/1", "::/1"]
