@@ -1,0 +1,39 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "vi",
+      "listen": "127.0.0.1",
+      "port": 25860,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+          }
+        ],
+        "decryption": "none",
+        "fallbacks": [
+          {
+            "name": "u",
+            "alpn": "h2",
+            "path": "/u",
+            "dest": "/tmp/rx-fb.sock",
+            "xver": 1,
+            "type": "unix"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom"
+    }
+  ]
+}
