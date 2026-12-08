@@ -6,8 +6,13 @@
 //! 用它自己的私钥签名（ECDSA P-256 / RSA-PSS / Ed25519）。
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex};
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 
 use ring::signature::{EcdsaKeyPair, Ed25519KeyPair, RsaKeyPair};
 use ring::{rand as ring_rand, signature};
@@ -16,6 +21,8 @@ pub struct ServerCert {
     /// 叶子证书在前，中间证书在后（TLS 按此顺序发送证书链）。
     pub chain: Vec<Vec<u8>>,
     key: Key,
+    /// 现场签发叶证书的 PKCS#8 私钥；QUIC 侧要把它转成 rustls 的签名键。
+    key_pkcs8: Option<Vec<u8>>,
     /// 官方 `usage: "AUTHORITY_ISSUE"`：用 CA 按 SNI 现场签叶证书。
     issuer: Option<Issuer>,
 }
@@ -161,6 +168,7 @@ impl ServerCert {
         Ok(Arc::new(ServerCert {
             chain,
             key,
+            key_pkcs8: None,
             issuer,
         }))
     }
@@ -188,6 +196,7 @@ impl ServerCert {
         let cert = Arc::new(ServerCert {
             chain,
             key,
+            key_pkcs8: Some(kp.serialize_der()),
             issuer: None,
         });
         if let Ok(mut g) = issuer.cache.lock() {
@@ -215,4 +224,111 @@ impl ServerCert {
             }
         }
     }
+}
+/// rustls 的 `ResolvesServerCert`：有 SNI 就取/签叶证书，没 SNI 回退配置里的证书。
+struct SniResolver {
+    base: Arc<ServerCert>,
+    fallback: Arc<CertifiedKey>,
+    cache: Mutex<HashMap<String, Arc<CertifiedKey>>>,
+}
+
+impl fmt::Debug for SniResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SniResolver")
+            .field("chain_len", &self.base.chain.len())
+            .finish()
+    }
+}
+
+impl ResolvesServerCert for SniResolver {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let Some(sni) = hello.server_name().filter(|s| !s.is_empty()) else {
+            return Some(self.fallback.clone());
+        };
+        if let Ok(g) = self.cache.lock() {
+            if let Some(k) = g.get(sni) {
+                return Some(k.clone());
+            }
+        }
+        let issued = self.base.issued_for(Some(sni))?;
+        let key = issued.certified_key()?;
+        if let Ok(mut g) = self.cache.lock() {
+            g.insert(sni.to_string(), key.clone());
+        }
+        Some(key)
+    }
+}
+
+impl ServerCert {
+    fn certified_key(&self) -> Option<Arc<CertifiedKey>> {
+        let der = self.key_pkcs8.as_ref()?;
+        let key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
+            der.clone().into(),
+        ))
+        .ok()?;
+        Some(Arc::new(CertifiedKey::new(
+            self.chain
+                .iter()
+                .cloned()
+                .map(CertificateDer::from)
+                .collect(),
+            key,
+        )))
+    }
+}
+
+/// 建 QUIC/h3 用的 rustls 服务端配置；`usage` 为 AUTHORITY_ISSUE 时按 SNI 现场签叶证书，
+/// 否则等价于原来的 `with_single_cert`。
+pub fn rustls_server_config(
+    cert_path: &str,
+    key_path: &str,
+    usage: Option<&str>,
+    build_chain: bool,
+    alpn: &[&str],
+) -> io::Result<rustls::ServerConfig> {
+    let base = ServerCert::load_with_usage(cert_path, key_path, usage, build_chain)?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::other(format!("tls: provider: {e}")))?
+        .with_no_client_auth();
+    let key_der = std::fs::read(key_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("read {key_path}: {e}")))?;
+    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(&key_der[..]))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("read private key: {e}")))?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "key file has no PRIVATE KEY block",
+            )
+        })?;
+    let mut cfg = if base.issuer.is_some() {
+        let signing = rustls::crypto::ring::sign::any_supported_type(&key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("cert/key: {e}")))?;
+        let fallback = Arc::new(CertifiedKey::new(
+            base.chain
+                .iter()
+                .cloned()
+                .map(CertificateDer::from)
+                .collect(),
+            signing,
+        ));
+        builder.with_cert_resolver(Arc::new(SniResolver {
+            base,
+            fallback,
+            cache: Mutex::new(HashMap::new()),
+        }))
+    } else {
+        let certs = base
+            .chain
+            .iter()
+            .cloned()
+            .map(CertificateDer::from)
+            .collect::<Vec<_>>();
+        builder
+            .with_single_cert(certs, key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("cert/key: {e}")))?
+    };
+    cfg.alpn_protocols = alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
+    Ok(cfg)
 }

@@ -12,12 +12,13 @@
   4. buildChain=true 时链里带 CA，false 时只有叶证书；
   5. 无 SNI 时回退配置里的原证书。
 """
-# E2E_PORTS: 13541-13543
-import json, os, re, shutil, subprocess, tempfile, time
+# E2E_PORTS: 13541-13546
+import asyncio, json, os, re, shutil, ssl, subprocess, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("RXRAY_BIN", "target/debug/rxray")
 PORT_A, PORT_B, PORT_C = 13541, 13542, 13543
+PORT_HY, PORT_H3, PORT_MQ = 13544, 13545, 13546
 
 ok = fail = 0
 
@@ -55,6 +56,59 @@ def server_cfg(port, ca, key, build_chain):
         }],
         "outbounds": [{"protocol": "freedom"}],
     }
+
+
+def quic_server_cfg(port, kind, ca, key):
+    cert = [{
+        "certificateFile": ca, "keyFile": key,
+        "usage": "AUTHORITY_ISSUE", "buildChain": kind != "xhttp",
+    }]
+    tls = {"alpn": ["h3"], "certificates": cert}
+    if kind == "hysteria":
+        inb = {
+            "tag": "hy", "protocol": "hysteria", "listen": "127.0.0.1", "port": port,
+            "settings": {"version": 2, "clients": [{"auth": "pw"}]},
+            "streamSettings": {
+                "network": "hysteria", "security": "tls", "tlsSettings": tls,
+                "hysteriaSettings": {"version": 2, "auth": "pw"},
+            },
+        }
+    elif kind == "xhttp":
+        inb = {
+            "tag": "h3", "protocol": "trojan", "listen": "127.0.0.1", "port": port,
+            "settings": {"clients": [{"password": "pw"}]},
+            "streamSettings": {
+                "network": "xhttp", "security": "tls", "tlsSettings": tls,
+                "xhttpSettings": {"path": "/x"},
+            },
+        }
+    else:
+        inb = {
+            "tag": "mq", "protocol": "masque", "listen": "127.0.0.1", "port": port,
+            "settings": {"address": ["10.0.0.1/24"], "users": [{"email": "u1", "pass": "p1"}], "mtu": 1280},
+            "streamSettings": {
+                "network": "masque", "security": "tls", "tlsSettings": tls,
+                "masqueSettings": {},
+            },
+        }
+    return {"log": {"loglevel": "warning"}, "inbounds": [inb],
+            "outbounds": [{"protocol": "freedom"}]}
+
+
+async def quic_peer_certs(port, sni):
+    from aioquic.asyncio import connect
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.quic.configuration import QuicConfiguration
+    cfg = QuicConfiguration(is_client=True, alpn_protocols=["h3"],
+                            server_name=sni, verify_mode=ssl.CERT_NONE)
+    async with connect("127.0.0.1", port, configuration=cfg,
+                       create_protocol=QuicConnectionProtocol) as p:
+        await p.wait_connected()
+        return p._quic.tls.peer_certificates
+
+
+def quic_chain(port, sni):
+    return asyncio.run(quic_peer_certs(port, sni))
 
 
 def s_client(port, sni=None):
@@ -148,6 +202,31 @@ def main():
         plain = s_client(PORT_A, None)
         tp = leaf_text(plain)
         check("无 SNI 回退原 CA 证书", "CN = rxray test CA" in tp, tp[:120])
+
+        # QUIC 侧（hysteria / xhttp h3 / masque h3）走 rustls resolver，同样按 SNI 签。
+        try:
+            hy_cfg = write_cfg(quic_server_cfg(PORT_HY, "hysteria", ca, ca_key))
+            h3_cfg = write_cfg(quic_server_cfg(PORT_H3, "xhttp", ca, ca_key))
+            mq_cfg = write_cfg(quic_server_cfg(PORT_MQ, "masque", ca, ca_key))
+            for cfg in (hy_cfg, h3_cfg, mq_cfg):
+                procs.append(subprocess.Popen([BIN, "-config", cfg],
+                                              stdout=subprocess.DEVNULL,
+                                              stderr=subprocess.DEVNULL))
+            time.sleep(2)
+            hy = quic_chain(PORT_HY, "a.example.com")
+            check("hysteria 按 SNI 签叶证书", len(hy) == 2
+                  and hy[0].subject.rfc4514_string() == "CN=a.example.com",
+                  f"{len(hy)} {[c.subject.rfc4514_string() for c in hy]}")
+            h3 = quic_chain(PORT_H3, "a.example.com")
+            check("xhttp h3 按 SNI 签叶证书且 buildChain=false",
+                  len(h3) == 1 and h3[0].subject.rfc4514_string() == "CN=a.example.com",
+                  f"{len(h3)} {[c.subject.rfc4514_string() for c in h3]}")
+            mq = quic_chain(PORT_MQ, "a.example.com")
+            check("masque h3 按 SNI 签叶证书", len(mq) == 2
+                  and mq[0].subject.rfc4514_string() == "CN=a.example.com",
+                  f"{len(mq)} {[c.subject.rfc4514_string() for c in mq]}")
+        except ImportError:
+            check("aioquic 可用（QUIC 侧验证）", False, "aioquic not installed")
     finally:
         for p in procs:
             p.terminate()
