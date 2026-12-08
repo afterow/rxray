@@ -6814,6 +6814,11 @@ fn parse_custom_item(item: &Value, is_tcp: bool) -> Result<CustomItemRaw<'_>, St
 fn validate_custom_item_spec(item: &CustomItemRaw<'_>) -> Result<(), String> {
     validate_custom_var(&item.capture)?;
     validate_custom_var(&item.reuse)?;
+    // 官方对「声明了 `type` 却没有 `packet`」的项会在 json.Unmarshal 空 raw message 时报
+    // `unexpected end of JSON input`；本仓此前静默按空 packet 处理，这里对齐成同样的拒绝。
+    if item.packet.is_none() && !item.typ.is_empty() {
+        return Err("unexpected end of JSON input".into());
+    }
     let mut kinds = 0;
     if item.packet.is_some() {
         kinds += 1;
@@ -10584,7 +10589,10 @@ mod tests {
             "type": "field", "outboundTag": "direct", "webhook": {"url": ""}
         });
         let built = build_routing_rule(&rule).unwrap();
-        assert!(built.get("webhook").is_none(), "空 url 的 webhook 应被整条丢弃");
+        assert!(
+            built.get("webhook").is_none(),
+            "空 url 的 webhook 应被整条丢弃"
+        );
     }
 
     /// 官方 `conf.FreedomConfig.Build` 的 `fragment` 段：`packets: "tlshello"`
