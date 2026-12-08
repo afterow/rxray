@@ -2607,6 +2607,107 @@ fn from_masque_transport(obj: &Map<String, Value>) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
+/// `headers.http.Config` → JSON `{type:"http", request:{...}, response:{...}}`。
+/// pb 里每个 `Header` 是 `{name, value[]}`，JSON 侧要合成 `{name: [value...]}`；
+/// 正向按名字排序重编，这里也按名字排序，保证 pb 字节一致。
+fn from_http_header(obj: &Map<String, Value>) -> Result<Value, String> {
+    // 内置模板在 pb 里的名字顺序不是字典序，而 JSON 显式 `headers` 会被正向按名字排序；
+    // 因此「非字典序」只可能是模板，省略即可让正向原样重建（UA 由版本号确定性生成）。
+    fn headers_of(v: &Map<String, Value>, ctx: &str) -> Result<Option<Value>, String> {
+        let mut by_name: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
+        let mut order = Vec::new();
+        if let Some(list) = v.get("header").and_then(|x| x.as_array()) {
+            for h in list {
+                let hobj = body(h, ctx)?;
+                let name = hobj.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                if order.last() != Some(&name.to_string()) {
+                    order.push(name.to_string());
+                }
+                let vals = by_name.entry(name.to_string()).or_default();
+                if let Some(arr) = hobj.get("value").and_then(|x| x.as_array()) {
+                    for val in arr {
+                        vals.push(val.clone());
+                    }
+                }
+            }
+        }
+        let mut sorted = order.clone();
+        sorted.sort();
+        if order != sorted || order.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Value::Object(
+            by_name
+                .into_iter()
+                .map(|(k, v)| (k, Value::Array(v)))
+                .collect(),
+        )))
+    }
+
+    let mut m = Map::new();
+    m.insert("type".into(), json!("http"));
+    if let Some(req) = obj.get("request") {
+        let robj = body(req, "tcpSettings.header.request")?;
+        let mut r = Map::new();
+        if let Some(v) = robj.get("version") {
+            let vobj = body(v, "tcpSettings.header.request.version")?;
+            if let Some(text) = vobj.get("value").and_then(|x| x.as_str()) {
+                if !text.is_empty() {
+                    r.insert("version".into(), json!(text));
+                }
+            }
+        }
+        if let Some(v) = robj.get("method") {
+            let vobj = body(v, "tcpSettings.header.request.method")?;
+            if let Some(text) = vobj.get("value").and_then(|x| x.as_str()) {
+                if !text.is_empty() {
+                    r.insert("method".into(), json!(text));
+                }
+            }
+        }
+        let uri = str_list(robj.get("uri"));
+        if !uri.is_empty() {
+            r.insert("path".into(), json!(uri));
+        }
+        if let Some(hs) = headers_of(&robj, "tcpSettings.header.request.header")? {
+            r.insert("headers".into(), hs);
+        }
+        m.insert("request".into(), Value::Object(r));
+    }
+    if let Some(resp) = obj.get("response") {
+        let robj = body(resp, "tcpSettings.header.response")?;
+        let mut r = Map::new();
+        if let Some(v) = robj.get("version") {
+            let vobj = body(v, "tcpSettings.header.response.version")?;
+            if let Some(text) = vobj.get("value").and_then(|x| x.as_str()) {
+                if !text.is_empty() {
+                    r.insert("version".into(), json!(text));
+                }
+            }
+        }
+        if let Some(v) = robj.get("status") {
+            let sobj = body(v, "tcpSettings.header.response.status")?;
+            let code = sobj.get("code").and_then(|x| x.as_str()).unwrap_or("");
+            let reason = sobj.get("reason").and_then(|x| x.as_str()).unwrap_or("");
+            // 正向只在用户给了 status/reason 时才建 Status 消息，重建时补默认 200/OK。
+            if !code.is_empty() {
+                r.insert("status".into(), json!(code));
+            }
+            if !reason.is_empty() {
+                r.insert("reason".into(), json!(reason));
+            }
+        }
+        if let Some(hs) = headers_of(&robj, "tcpSettings.header.response.header")? {
+            r.insert("headers".into(), hs);
+        }
+        m.insert("response".into(), Value::Object(r));
+    }
+    Ok(Value::Object(m))
+}
+
 fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
     // `TransportConfig{protocolName, settings(TypedMessage)}`：真正的载荷在 settings 里。
     let inner = t.get("settings").ok_or("transportSettings 缺少 settings")?;
@@ -2621,9 +2722,13 @@ fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String
                     "xray.transport.internet.headers.noop.ConnectionConfig" => {
                         m.insert("header".into(), json!({"type": "none"}));
                     }
+                    "xray.transport.internet.headers.http.Config" => {
+                        let h = body(header, "tcpSettings.header")?;
+                        m.insert("header".into(), from_http_header(&h)?);
+                    }
                     other => {
                         return Err(format!(
-                            "{other}: TCP 混淆头暂不支持运行期转换（当前支持 none）"
+                            "{other}: TCP 混淆头暂不支持运行期转换（当前支持 none / http）"
                         ))
                     }
                 }
