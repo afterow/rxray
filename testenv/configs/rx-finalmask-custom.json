@@ -1,0 +1,104 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {},
+      "streamSettings": {
+        "network": "tcp",
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "header-custom",
+              "settings": {
+                "clients": [
+                  [],
+                  [
+                    {
+                      "packet": [
+                        1,
+                        2
+                      ],
+                      "capture": "x",
+                      "delay": "0-5"
+                    },
+                    {
+                      "reuse": "x"
+                    },
+                    {
+                      "transform": {
+                        "op": "add",
+                        "args": [
+                          {
+                            "bytes": [
+                              3
+                            ]
+                          },
+                          {
+                            "u64": 7
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                ],
+                "servers": [
+                  [
+                    {
+                      "packet": "aGVsbG8=",
+                      "type": "base64"
+                    }
+                  ]
+                ],
+                "errors": [
+                  [
+                    {
+                      "rand": 3,
+                      "randRange": "1-9"
+                    }
+                  ]
+                ]
+              }
+            }
+          ],
+          "udp": [
+            {
+              "type": "header-custom",
+              "settings": {
+                "mode": "standalone",
+                "client": [
+                  {
+                    "packet": [
+                      4,
+                      5
+                    ],
+                    "capture": "y"
+                  },
+                  {
+                    "reuse": "y"
+                  }
+                ],
+                "server": [
+                  {
+                    "packet": "0a0b",
+                    "type": "hex"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}
