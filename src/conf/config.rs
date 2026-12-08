@@ -840,6 +840,27 @@ pub struct InSettings {
     /// `tun` inbound: 策略级别（官方默认 0）。
     #[serde(default, rename = "userLevel")]
     pub user_level: Option<u32>,
+    /// `tun` inbound: 官方 `TunConfig.desc`（缺省 `Wintun`）。
+    #[serde(default)]
+    pub desc: Option<String>,
+    /// `tun` inbound: 官方 `TunConfig.gateway`（`[]string`，本端地址/前缀）。
+    #[serde(default)]
+    pub gateway: Vec<String>,
+    /// `tun` inbound: 官方 `TunConfig.DNS`（`[]string`，自动写系统 DNS 的候选）。
+    #[serde(default)]
+    pub dns: Vec<String>,
+    /// `tun` inbound: 官方 `TunConfig.autoSystemRoutingTable`。
+    #[serde(default, rename = "autoSystemRoutingTable")]
+    pub auto_system_routing_table: Vec<String>,
+    /// `tun` inbound: 官方 `TunConfig.autoOutboundsInterface`（`*string`）。
+    #[serde(default, rename = "autoOutboundsInterface")]
+    pub auto_outbounds_interface: Option<String>,
+    /// `tun` inbound: 官方 `TunConfig.autoSystemDnsToGateway`。
+    #[serde(default, rename = "autoSystemDnsToGateway")]
+    pub auto_system_dns_to_gateway: bool,
+    /// `tun` inbound: 官方 `TunConfig.autoSystemWfpBlockLeak`（`[]string`）。
+    #[serde(default, rename = "autoSystemWfpBlockLeak")]
+    pub auto_system_wfp_block_leak: Vec<String>,
     // ---- wireguard inbound（官方 `WireGuardConfig` 的 JSON 视图）----
     /// 本端私钥：64 位 hex 或 base64。
     #[serde(default, rename = "secretKey")]
@@ -851,32 +872,256 @@ pub struct InSettings {
     pub reserved: Option<serde_json::Value>,
 }
 
-/// `tun` 入站的生效参数（官方 `proxy/tun.Config` 的三个字段）。
+/// `tun` 入站的生效参数（官方 `proxy/tun.Config` 的运行期视图）。
 #[derive(Debug, Clone)]
 pub struct TunInbound {
     pub name: String,
+    pub desc: String,
     pub mtu: u32,
+    pub gateway: Vec<String>,
+    pub dns: Vec<String>,
     pub user_level: u32,
+    pub auto_system_routing_table: Vec<String>,
+    pub auto_outbounds_interface: Option<String>,
+    pub auto_system_dns_to_gateway: bool,
+    pub auto_system_wfp_block_leak: Vec<String>,
 }
 
 impl TunInbound {
-    /// 官方 `TunConfig.Build` 的默认值：空名字 → `xray0`，MTU 0 → 1500，userLevel 缺省 0。
-    pub fn from_settings(s: &InSettings) -> Self {
-        let name = s
-            .name
-            .clone()
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "xray0".to_string());
+    /// 官方 `TunConfig.Build`：默认值、WFP 展开、平台约束校验与
+    /// `autoOutboundsInterface` 的 `auto` 回填都在这里完成。
+    pub fn from_settings(s: &InSettings) -> Result<Self, String> {
+        let name = match s.name.clone().filter(|n| !n.is_empty()) {
+            Some(n) => n,
+            None => available_tun_name()
+                .ok_or_else(|| "no available TUN interface name in range utun10-utun1024".to_string())?,
+        };
         let mtu = match s.mtu.unwrap_or(0) {
             0 => 1500,
             v => v,
         };
-        TunInbound {
+        let leaks = expand_wfp_block_leak(&s.auto_system_wfp_block_leak)?;
+        // 官方 `infra/conf/tun.go` 的 Build 期平台校验（Linux 分支）。
+        if (cfg!(target_os = "linux") || cfg!(target_os = "freebsd"))
+            && s.auto_system_dns_to_gateway
+            && s.gateway.is_empty()
+        {
+            return Err("infra/conf: autoSystemDnsToGateway needs gateway to be set".to_string());
+        }
+        if cfg!(target_os = "windows") {
+            if !leaks.is_empty() && s.auto_system_routing_table.is_empty() {
+                return Err("autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".to_string());
+            }
+            if blocks_system_dns(&leaks) && s.dns.is_empty() {
+                return Err(
+                    r#"autoSystemWfpBlockLeak "all", "allexceptlan", "dns", "windnsclient", or TCP or UDP port 53, needs dns to be set"#
+                        .to_string(),
+                );
+            }
+        }
+        let mut auto_outbounds_interface = s.auto_outbounds_interface.clone();
+        if !s.auto_system_routing_table.is_empty() && auto_outbounds_interface.is_none() {
+            auto_outbounds_interface = Some("auto".to_string());
+        }
+        Ok(TunInbound {
             name,
+            desc: s
+                .desc
+                .clone()
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "Wintun".to_string()),
             mtu,
+            gateway: s.gateway.clone(),
+            dns: s.dns.clone(),
             user_level: s.user_level.unwrap_or(0),
+            auto_system_routing_table: s.auto_system_routing_table.clone(),
+            auto_outbounds_interface,
+            auto_system_dns_to_gateway: s.auto_system_dns_to_gateway,
+            auto_system_wfp_block_leak: leaks,
+        })
+    }
+}
+
+/// 官方 `GetAvailableTunName`：在 `utun10`-`utun1024` 里随机挑一个系统里不存在的。
+fn available_tun_name() -> Option<String> {
+    use std::collections::HashSet;
+    let used: HashSet<String> = std::fs::read_dir("/sys/class/net")
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    // 官方用 crypto/rand；这里取进程内单调种子即可，名字只要求不冲突。
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(0);
+    let count = 1024 - 10 + 1;
+    let start = 10 + seed % count;
+    for i in 0..count {
+        let n = 10 + (start - 10 + i) % count;
+        let name = format!("utun{n}");
+        if !used.contains(&name) {
+            return Some(name);
         }
     }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WfpLeak {
+    prefix: Option<String>,
+    name: String,
+    low: u16,
+    high: u16,
+}
+
+impl WfpLeak {
+    fn render(&self) -> String {
+        let mut s = self.name.clone();
+        if self.low != 0 {
+            if !s.is_empty() {
+                s.push('/');
+            }
+            s.push_str(&self.low.to_string());
+            if self.high != self.low {
+                s.push('-');
+                s.push_str(&self.high.to_string());
+            }
+        }
+        match &self.prefix {
+            None => s,
+            Some(p) if p.contains(':') => format!("[{p}]:{s}"),
+            Some(p) => format!("{p}:{s}"),
+        }
+    }
+
+    fn covers(&self, protocol: &str, port: u16) -> bool {
+        match self.name.as_str() {
+            "all" => true,
+            "" => self.low == 0 || (self.low <= port && port <= self.high),
+            n => n == protocol && (self.low == 0 || (self.low <= port && port <= self.high)),
+        }
+    }
+
+    fn blocks_dns(&self) -> bool {
+        self.name == "windnsclient" || self.covers("udp", 53) || self.covers("tcp", 53)
+    }
+}
+
+fn parse_ip_prefix(v: &str) -> Option<String> {
+    let (addr, bits) = v.split_once('/')?;
+    let ip: std::net::IpAddr = addr.parse().ok()?;
+    let bits: u32 = bits.parse().ok()?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    if bits > max {
+        return None;
+    }
+    Some(format!("{ip}/{bits}"))
+}
+
+/// 官方 `parseLeak`：CIDR、协议/端口、关键字三类；失败返回 `None`。
+fn parse_wfp_leak(value: &str) -> Option<WfpLeak> {
+    let value = value.to_ascii_lowercase();
+    let (cidr, rest, ipv6) = if let Some(v) = value.strip_prefix('[') {
+        let (cidr, rest) = v.split_once("]:")?;
+        (Some(cidr), rest, true)
+    } else if let Some((cidr, rest)) = value.split_once(':') {
+        (Some(cidr), rest, false)
+    } else {
+        (None, value.as_str(), false)
+    };
+    let prefix = match cidr {
+        Some(c) => {
+            let p = parse_ip_prefix(c)?;
+            let is6 = p.split_once('/').map(|(a, _)| a.contains(':'))?;
+            if is6 != ipv6 {
+                return None;
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    let (name, ports, has_ports) = match rest.split_once('/') {
+        Some((n, p)) => (n, Some(p), true),
+        None if matches!(
+            rest,
+            "tcp" | "udp" | "dns" | "windnsclient" | "misconfigtun" | "all" | "allexceptlan" | "icmp"
+        ) => (rest, None, false),
+        // 裸端口（"53" / "10-20"）等价于 TCP+UDP 的这些端口。
+        None => ("", Some(rest), false),
+    };
+    let mut leak = WfpLeak {
+        prefix,
+        name: name.to_string(),
+        low: 0,
+        high: 0,
+    };
+    match name {
+        "tcp" | "udp" => {
+            if !has_ports {
+                return Some(leak);
+            }
+        }
+        "dns" | "windnsclient" | "misconfigtun" | "all" | "allexceptlan" | "icmp" => {
+            return (!has_ports).then_some(leak);
+        }
+        _ => {
+            if has_ports {
+                return None;
+            }
+        }
+    }
+    let port_text = ports?;
+    let (low, high) = match port_text.split_once('-') {
+        Some((l, h)) => (l.parse::<u16>().ok()?, h.parse::<u16>().ok()?),
+        None => (port_text.parse::<u16>().ok()?, 0),
+    };
+    if low == 0 || (high != 0 && high < low) {
+        return None;
+    }
+    let high = if high == 0 { low } else { high };
+    if !leak.name.is_empty() && low == 1 && high == 65535 {
+        return Some(leak);
+    }
+    leak.low = low;
+    leak.high = high;
+    Some(leak)
+}
+
+/// 官方 `ExpandWfpBlockLeak`：小写、去重、`dns`/`allexceptlan` 展开成
+/// 53/853/windnsclient，端口归一。
+fn expand_wfp_block_leak(values: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |l: WfpLeak| {
+        let v = l.render();
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    for raw in values {
+        let l = parse_wfp_leak(raw).ok_or_else(|| {
+            format!("proxy/tun: unknown autoSystemWfpBlockLeak value: {raw}")
+        })?;
+        if l.name != "dns" {
+            add(l.clone());
+        }
+        if l.name == "dns" || l.name == "allexceptlan" {
+            for dns in ["53", "853", "windnsclient"] {
+                let mut d = parse_wfp_leak(dns).expect("static leak");
+                d.prefix = l.prefix.clone();
+                add(d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn blocks_system_dns(leaks: &[String]) -> bool {
+    leaks.iter().any(|v| {
+        parse_wfp_leak(v)
+            .map(|l| l.blocks_dns())
+            .unwrap_or(false)
+    })
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
