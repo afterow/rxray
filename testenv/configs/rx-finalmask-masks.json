@@ -1,0 +1,87 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {
+        "udp": true
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "sudoku",
+              "settings": {
+                "password": "s",
+                "ascii": "x",
+                "customTables": [
+                  "a",
+                  "b"
+                ],
+                "paddingMin": 3,
+                "paddingMax": 9
+              }
+            },
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "tlshello",
+                "lengths": [
+                  "10-20",
+                  "30"
+                ],
+                "delays": [
+                  "1-2",
+                  "0"
+                ],
+                "maxSplit": "2-4"
+              }
+            }
+          ],
+          "udp": [
+            {
+              "type": "salamander",
+              "settings": {
+                "password": "pw",
+                "packetSize": "10-2048"
+              }
+            },
+            {
+              "type": "xicmp",
+              "settings": {
+                "dgram": true,
+                "ips": [
+                  "127.0.0.1",
+                  "1.2.3.4"
+                ]
+              }
+            },
+            {
+              "type": "filter",
+              "settings": {
+                "blockedSourceIPs": [
+                  "1.2.3.4/32",
+                  "192.168.0.0/16"
+                ],
+                "allowedSourceIPs": [
+                  "10.0.0.0/8"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}
