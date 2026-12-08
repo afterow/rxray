@@ -1392,7 +1392,10 @@ fn from_wireguard(obj: &Map<String, Value>, is_client: bool) -> Result<Value, St
         for u in list {
             let ub = body(u, "wireguard user")?;
             let all_u = Value::Object(ub.clone());
-            let acc = account_body(ub.get("account").unwrap_or(&Value::Null), "wireguard account")?;
+            let acc = account_body(
+                ub.get("account").unwrap_or(&Value::Null),
+                "wireguard account",
+            )?;
             let mut peer = wireguard_peer_from_pb(&acc)?;
             if let Some(m) = peer.as_object_mut() {
                 if let Some(email) = str_of(&all_u, "email") {
@@ -1700,10 +1703,74 @@ fn from_stream(v: &Value) -> Result<Value, String> {
     if obj.get("tcpmasks").is_some() || obj.get("udpmasks").is_some() {
         return Err("finalmask（tcpmasks / udpmasks）暂不支持运行期转换".into());
     }
-    if obj.get("quicParams").is_some() {
-        return Err("streamSettings.quicParams 暂不支持运行期转换".into());
+    if let Some(q) = obj.get("quicParams").filter(|v| !v.is_null()) {
+        let qv = from_quic_params(q)?;
+        let fm = out
+            .entry("finalmask".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(fm_obj) = fm {
+            fm_obj.insert("quicParams".into(), qv);
+        }
     }
     Ok(Value::Object(out))
+}
+
+/// `xray.transport.internet.QuicParams`：JSON 侧挂在 `finalmask.quicParams` 下。
+/// `bbrProfile` 缺省 `standard`（官方 Build 期总会写进去），反向只在非缺省时输出，
+/// 否则重编码会多出一个 JSON 键、但 pb 仍然一致。
+fn from_quic_params(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "quicParams")?;
+    let all = Value::Object(obj.clone());
+    let mut m = Map::new();
+    if let Some(c) = str_of(&all, "congestion") {
+        if !c.is_empty() {
+            m.insert("congestion".into(), json!(c));
+        }
+    }
+    if let Some(p) = str_of(&all, "bbrProfile") {
+        if !p.is_empty() && p != "standard" {
+            m.insert("bbrProfile".into(), json!(p));
+        }
+    }
+    // pb 里是 bytes/s；JSON 侧 `Bandwidth` 只接受字符串，按比特数写回才能精确还原。
+    for key in ["brutalUp", "brutalDown"] {
+        if let Some(n) = u64_of(&all, key) {
+            if n != 0 {
+                m.insert(key.into(), json!(format!("{} bps", n.saturating_mul(8))));
+            }
+        }
+    }
+    // pb 侧与 JSON 侧有两组键名不一致：`disablePathMtuDiscovery` ↔ `disablePathMTUDiscovery`。
+    for (proto_key, json_key) in [
+        (
+            "brutalDisableLossCompensation",
+            "brutalDisableLossCompensation",
+        ),
+        ("disablePathMtuDiscovery", "disablePathMTUDiscovery"),
+        ("disableChromeParrot", "disableChromeParrot"),
+        ("disableGSO", "disableGSO"),
+        ("disableStatelessReset", "disableStatelessReset"),
+    ] {
+        if bool_of(&all, proto_key) {
+            m.insert(json_key.into(), json!(true));
+        }
+    }
+    for (proto_key, json_key) in [
+        ("initStreamReceiveWindow", "initStreamReceiveWindow"),
+        ("maxStreamReceiveWindow", "maxStreamReceiveWindow"),
+        ("initConnReceiveWindow", "initConnectionReceiveWindow"),
+        ("maxConnReceiveWindow", "maxConnectionReceiveWindow"),
+        ("maxIdleTimeout", "maxIdleTimeout"),
+        ("keepAlivePeriod", "keepAlivePeriod"),
+        ("maxIncomingStreams", "maxIncomingStreams"),
+    ] {
+        if let Some(n) = i64_of(&all, proto_key) {
+            if n != 0 {
+                m.insert(json_key.into(), json!(n));
+            }
+        }
+    }
+    Ok(Value::Object(m))
 }
 
 /// `xray.transport.internet.hysteria.Config`：`auth` / `udpIdleTimeout`（缺省 60）/ `masq*` 一组。
@@ -2394,7 +2461,10 @@ fn from_vless_in(obj: &Map<String, Value>) -> Result<Value, String> {
 
 /// 入站 `decryption` 在 pb 里只存 mlkem 尾巴，`xorMode` / `secondsFrom` / `secondsTo` / `padding`
 /// 是同一份字符串拆出去的独立字段；这里按官方 `parse_mlkem` 的拆法逆拼回去。
-fn mlkem_inbound_decryption(obj: &Map<String, Value>, tail: &str) -> Result<Option<String>, String> {
+fn mlkem_inbound_decryption(
+    obj: &Map<String, Value>,
+    tail: &str,
+) -> Result<Option<String>, String> {
     if tail == "none" {
         return Ok(None);
     }
@@ -3541,7 +3611,10 @@ mod tests {
         }"#;
         let hook = webhook_roundtrip(raw);
         assert_eq!(hook["url"], "http://127.0.0.1:9/alert");
-        assert!(hook.get("deduplication").is_none(), "deduplication=0 不得写出");
+        assert!(
+            hook.get("deduplication").is_none(),
+            "deduplication=0 不得写出"
+        );
         assert!(hook.get("headers").is_none());
         assert_eq!(hook.as_object().unwrap().len(), 1);
     }
