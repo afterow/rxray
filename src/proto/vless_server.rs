@@ -671,7 +671,7 @@ impl AsyncRead for FallbackStream {
     ) -> std::task::Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-                        #[cfg(unix)]
+            #[cfg(unix)]
             Self::Unix(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -685,7 +685,7 @@ impl AsyncWrite for FallbackStream {
     ) -> std::task::Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-                        #[cfg(unix)]
+            #[cfg(unix)]
             Self::Unix(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }

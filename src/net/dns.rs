@@ -261,8 +261,7 @@ impl Resolver {
     /// server 是 `localhost` 时，解析可能落回系统解析器。tun 的 DNS 接管必须
     /// 在这种配置下拒绝，否则 systemd-resolved 指向 TUN 会形成解析回环。
     pub fn may_use_system_resolver(&self) -> bool {
-        self.servers.is_empty()
-            || self.servers.iter().any(|s| s.kind == ServerKind::Local)
+        self.servers.is_empty() || self.servers.iter().any(|s| s.kind == ServerKind::Local)
     }
 }
 

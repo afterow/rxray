@@ -127,8 +127,8 @@ fn go_rfc3339(secs: i64, local: bool) -> String {
 /// `+08:00` 偏移，这里只影响错误文案的可读性，不影响校验结论）。
 #[cfg(not(unix))]
 fn go_rfc3339(secs: i64, _local: bool) -> String {
-    let dt = time::OffsetDateTime::from_unix_timestamp(secs)
-        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    let dt =
+        time::OffsetDateTime::from_unix_timestamp(secs).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         dt.year(),

@@ -483,9 +483,8 @@ where
     F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let tls = crate::tls_cert::rustls_server_config(
-        cert_path, key_path, usage, build_chain, &["h3"],
-    )?;
+    let tls =
+        crate::tls_cert::rustls_server_config(cert_path, key_path, usage, build_chain, &["h3"])?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -956,9 +955,8 @@ fn build_server_endpoint(
     usage: Option<&str>,
     build_chain: bool,
 ) -> io::Result<quinn::Endpoint> {
-    let server_cfg = server_config_with_cert(
-        cert_path, key_path, &["h3"], quic, usage, build_chain,
-    )?;
+    let server_cfg =
+        server_config_with_cert(cert_path, key_path, &["h3"], quic, usage, build_chain)?;
     quinn::Endpoint::server(server_cfg, addr)
 }
 
@@ -1177,7 +1175,10 @@ async fn dispatch<F, Fut>(
             return;
         }
         // 保活门：Referer 非空，或 obfs padding 命中，且 scStreamUpServerSecs 为正。
-        let referer_present = headers.get("referer").map(|v| !v.is_empty()).unwrap_or(false);
+        let referer_present = headers
+            .get("referer")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
         let keepalive = crate::xhttp::stream_up_keepalive_enabled(
             hub.cfg(),
             referer_present,

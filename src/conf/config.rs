@@ -893,8 +893,9 @@ impl TunInbound {
     pub fn from_settings(s: &InSettings) -> Result<Self, String> {
         let name = match s.name.clone().filter(|n| !n.is_empty()) {
             Some(n) => n,
-            None => available_tun_name()
-                .ok_or_else(|| "no available TUN interface name in range utun10-utun1024".to_string())?,
+            None => available_tun_name().ok_or_else(|| {
+                "no available TUN interface name in range utun10-utun1024".to_string()
+            })?,
         };
         let mtu = match s.mtu.unwrap_or(0) {
             0 => 1500,
@@ -910,7 +911,9 @@ impl TunInbound {
         }
         if cfg!(target_os = "windows") {
             if !leaks.is_empty() && s.auto_system_routing_table.is_empty() {
-                return Err("autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".to_string());
+                return Err(
+                    "autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".to_string(),
+                );
             }
             if blocks_system_dns(&leaks) && s.dns.is_empty() {
                 return Err(
@@ -958,25 +961,25 @@ fn available_tun_name() -> Option<String> {
     {
         use std::collections::HashSet;
         let used: HashSet<String> = std::fs::read_dir("/sys/class/net")
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    // 官方用 crypto/rand；这里取进程内单调种子即可，名字只要求不冲突。
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as usize)
-        .unwrap_or(0);
-    let count = 1024 - 10 + 1;
-    let start = 10 + seed % count;
-    for i in 0..count {
-        let n = 10 + (start - 10 + i) % count;
-        let name = format!("utun{n}");
-        if !used.contains(&name) {
-            return Some(name);
+            .ok()?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        // 官方用 crypto/rand；这里取进程内单调种子即可，名字只要求不冲突。
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(0);
+        let count = 1024 - 10 + 1;
+        let start = 10 + seed % count;
+        for i in 0..count {
+            let n = 10 + (start - 10 + i) % count;
+            let name = format!("utun{n}");
+            if !used.contains(&name) {
+                return Some(name);
+            }
         }
-    }
-    None
+        None
     }
 }
 
@@ -1058,8 +1061,18 @@ fn parse_wfp_leak(value: &str) -> Option<WfpLeak> {
         Some((n, p)) => (n, Some(p), true),
         None if matches!(
             rest,
-            "tcp" | "udp" | "dns" | "windnsclient" | "misconfigtun" | "all" | "allexceptlan" | "icmp"
-        ) => (rest, None, false),
+            "tcp"
+                | "udp"
+                | "dns"
+                | "windnsclient"
+                | "misconfigtun"
+                | "all"
+                | "allexceptlan"
+                | "icmp"
+        ) =>
+        {
+            (rest, None, false)
+        }
         // 裸端口（"53" / "10-20"）等价于 TCP+UDP 的这些端口。
         None => ("", Some(rest), false),
     };
@@ -1112,9 +1125,8 @@ fn expand_wfp_block_leak(values: &[String]) -> Result<Vec<String>, String> {
         }
     };
     for raw in values {
-        let l = parse_wfp_leak(raw).ok_or_else(|| {
-            format!("proxy/tun: unknown autoSystemWfpBlockLeak value: {raw}")
-        })?;
+        let l = parse_wfp_leak(raw)
+            .ok_or_else(|| format!("proxy/tun: unknown autoSystemWfpBlockLeak value: {raw}"))?;
         if l.name != "dns" {
             add(l.clone());
         }
@@ -1130,11 +1142,9 @@ fn expand_wfp_block_leak(values: &[String]) -> Result<Vec<String>, String> {
 }
 
 fn blocks_system_dns(leaks: &[String]) -> bool {
-    leaks.iter().any(|v| {
-        parse_wfp_leak(v)
-            .map(|l| l.blocks_dns())
-            .unwrap_or(false)
-    })
+    leaks
+        .iter()
+        .any(|v| parse_wfp_leak(v).map(|l| l.blocks_dns()).unwrap_or(false))
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

@@ -104,7 +104,9 @@ async fn fetch_async(target: &str) -> Result<Vec<u8>, String> {
     #[cfg(not(unix))]
     {
         let _ = (&sock, &path);
-        Err(format!("failed to dial to {target} > unix sockets are not supported on this platform"))
+        Err(format!(
+            "failed to dial to {target} > unix sockets are not supported on this platform"
+        ))
     }
 }
 

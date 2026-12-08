@@ -207,9 +207,7 @@ impl Leak {
         match self.name.as_str() {
             "all" => true,
             "" => self.low == 0 || (self.low <= port && port <= self.high),
-            name if name == protocol => {
-                self.low == 0 || (self.low <= port && port <= self.high)
-            }
+            name if name == protocol => self.low == 0 || (self.low <= port && port <= self.high),
             _ => false,
         }
     }
@@ -325,9 +323,7 @@ const IPPROTO_UDP: u8 = 17;
 const IPPROTO_ICMP: u8 = 1;
 const IPPROTO_ICMPV6: u8 = 58;
 
-const DHCPV6_SERVERS: [u8; 16] = [
-    0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0x02,
-];
+const DHCPV6_SERVERS: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0x02];
 
 fn remote(prefixes: &[Prefix]) -> Vec<Cond> {
     if prefixes.iter().any(|p| p.bits == 0) {
@@ -360,7 +356,12 @@ fn has_name(block: &[Leak], name: &str) -> bool {
 ///
 /// `luid` 是 TUN 适配器的 64 位 LUID（`WintunGetAdapterLUID` 的低 64 位）；
 /// `route4`/`route6` 表示该 IP 版本有路由指向 TUN，供 `misconfigtun` 使用。
-pub(crate) fn plan_block(leaks: &[String], luid: u64, route4: bool, route6: bool) -> Vec<FilterSpec> {
+pub(crate) fn plan_block(
+    leaks: &[String],
+    luid: u64,
+    route4: bool,
+    route6: bool,
+) -> Vec<FilterSpec> {
     let mut block: Vec<Leak> = Vec::new();
     for value in leaks {
         let mut l = match Leak::parse(value) {
@@ -428,10 +429,7 @@ pub(crate) fn plan_block(leaks: &[String], luid: u64, route4: bool, route6: bool
         );
 
         let mut permits: Vec<(&str, Vec<Cond>)> = Vec::new();
-        permits.push((
-            "loopback",
-            vec![Cond::Loopback],
-        ));
+        permits.push(("loopback", vec![Cond::Loopback]));
         if !layer.ipv6() {
             permits.push((
                 "DHCP",
@@ -499,7 +497,11 @@ pub(crate) fn plan_block(leaks: &[String], luid: u64, route4: bool, route6: bool
                 "tcp" => vec![IPPROTO_TCP],
                 "udp" => vec![IPPROTO_UDP],
                 "" => vec![IPPROTO_TCP, IPPROTO_UDP],
-                "icmp" => vec![if layer.ipv6() { IPPROTO_ICMPV6 } else { IPPROTO_ICMP }],
+                "icmp" => vec![if layer.ipv6() {
+                    IPPROTO_ICMPV6
+                } else {
+                    IPPROTO_ICMP
+                }],
                 "all" | "misconfigtun" => Vec::new(),
                 _ => continue,
             };
@@ -608,8 +610,12 @@ mod tests {
         // 每个 v4 层 5 条、每个 v6 层 6 条，两个层各一份。
         assert_eq!(v4.len(), 10);
         assert_eq!(v6.len(), 12);
-        assert!(v4.iter().any(|s| s.weight == WEIGHT_SELF && s.action == Action::Permit));
-        assert!(v4.iter().any(|s| s.name == "block all" && s.action == Action::Block));
+        assert!(v4
+            .iter()
+            .any(|s| s.weight == WEIGHT_SELF && s.action == Action::Permit));
+        assert!(v4
+            .iter()
+            .any(|s| s.name == "block all" && s.action == Action::Block));
         assert_eq!(v6.iter().filter(|s| s.weight == WEIGHT_PERMIT).count(), 8);
     }
 
@@ -623,16 +629,28 @@ mod tests {
             .iter()
             .find(|s| s.name == "permit the local network")
             .unwrap();
-        assert!(permit.conditions.iter().any(|c| matches!(c, Cond::RemoteAddr(_))));
+        assert!(permit
+            .conditions
+            .iter()
+            .any(|c| matches!(c, Cond::RemoteAddr(_))));
         // 没有 CIDR 的 allexceptlan 就是「全部地址」，block 不再挂地址条件。
-        let block = specs.iter().find(|s| s.name == "block allexceptlan").unwrap();
-        assert!(!block.conditions.iter().any(|c| matches!(c, Cond::RemoteAddr(_))));
+        let block = specs
+            .iter()
+            .find(|s| s.name == "block allexceptlan")
+            .unwrap();
+        assert!(!block
+            .conditions
+            .iter()
+            .any(|c| matches!(c, Cond::RemoteAddr(_))));
     }
 
     #[test]
     fn plan_dns_client_has_sid_rule() {
         let specs = plan_block(&["windnsclient".to_string()], 7, true, true);
-        let spec = specs.iter().find(|s| s.name == "block the DNS Client service").unwrap();
+        let spec = specs
+            .iter()
+            .find(|s| s.name == "block the DNS Client service")
+            .unwrap();
         assert_eq!(spec.weight, WEIGHT_DNS_CLIENT);
         assert!(spec.conditions.contains(&Cond::DnsClientSid));
         assert!(specs.iter().any(|s| s.name.contains("mDNS")));
@@ -642,7 +660,10 @@ mod tests {
     fn misconfig_blocks_only_unrouted_family() {
         // IPv4 有路由、IPv6 没有：只补一条 IPv6 的 block all。
         let specs = plan_block(&["misconfigtun".to_string()], 7, true, false);
-        let block: Vec<_> = specs.iter().filter(|s| s.name == "block misconfigtun").collect();
+        let block: Vec<_> = specs
+            .iter()
+            .filter(|s| s.name == "block misconfigtun")
+            .collect();
         assert_eq!(block.len(), 2); // 两个 IPv6 层
         assert!(block.iter().all(|s| s.layer.ipv6()));
         // 两族都有路由：misconfigtun 不生成任何 block。

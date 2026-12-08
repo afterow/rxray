@@ -104,7 +104,15 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
             .key_file
             .clone()
             .ok_or_else(|| "security tls: keyFile required".to_string())?;
-        Some(tls_cert::ServerCert::load_with_usage(&cert_file, &key_file, cert.usage.as_deref(), cert.build_chain).map_err(|e| e.to_string())?)
+        Some(
+            tls_cert::ServerCert::load_with_usage(
+                &cert_file,
+                &key_file,
+                cert.usage.as_deref(),
+                cert.build_chain,
+            )
+            .map_err(|e| e.to_string())?,
+        )
     } else {
         None
     };
@@ -375,30 +383,35 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                 .map(|s| s.trusted_x_forwarded_for.clone())
                 .unwrap_or_default(),
         );
-        http3::serve(addr, &cert_path, &key_path, trusted, move |stream, peer| {
-            let udp_ctx = udp_ctx.clone();
-            let tcp_ctx = tcp_ctx.clone();
-            let users = users.clone();
-            async move {
-                if let Err(e) = proxy_serve(
-                    kind,
-                    stream,
-                    &users,
-                    peer,
-                    None,
-                    udp_ctx.clone(),
-                    h3_obfs,
-                    tcp_ctx.clone(),
-                )
-                .await
-                {
-                    log_proxy_serve_error(kind, None, &e);
+        http3::serve(
+            addr,
+            &cert_path,
+            &key_path,
+            trusted,
+            move |stream, peer| {
+                let udp_ctx = udp_ctx.clone();
+                let tcp_ctx = tcp_ctx.clone();
+                let users = users.clone();
+                async move {
+                    if let Err(e) = proxy_serve(
+                        kind,
+                        stream,
+                        &users,
+                        peer,
+                        None,
+                        udp_ctx.clone(),
+                        h3_obfs,
+                        tcp_ctx.clone(),
+                    )
+                    .await
+                    {
+                        log_proxy_serve_error(kind, None, &e);
+                    }
                 }
-            }
-        },
-        ss.quic_params.as_ref(),
-        cert_usage.as_deref(),
-        cert_build_chain,
+            },
+            ss.quic_params.as_ref(),
+            cert_usage.as_deref(),
+            cert_build_chain,
         )
         .await
         .map_err(|e| format!("h3 serve {listen}: {e}"))?;
@@ -542,7 +555,10 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         );
         let http_obfs = http_obfs_enabled(ss);
         let udp_layers = crate::transport::finalmask_udp::layers_from_chain(
-            &ss.finalmask.as_ref().map(|f| f.udp.clone()).unwrap_or_default(),
+            &ss.finalmask
+                .as_ref()
+                .map(|f| f.udp.clone())
+                .unwrap_or_default(),
         )
         .map_err(|e| format!("finalmask.udp: {e}"))?;
         return kcp::serve(
@@ -711,26 +727,27 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                             peer,
                             xhttp_cfg.h2_params.clone(),
                             move |s, p| {
-                            let udp_ctx = udp_ctx.clone();
-                            let tcp_ctx = tcp_ctx.clone();
-                            let users = users.clone();
-                            async move {
-                                if let Err(e) = proxy_serve(
-                                    kind,
-                                    s,
-                                    &users,
-                                    Some(p),
-                                    conn_local,
-                                    udp_ctx.clone(),
-                                    http_obfs,
-                                    tcp_ctx.clone(),
-                                )
-                                .await
-                                {
-                                    log_proxy_serve_error(kind, Some(p), &e);
+                                let udp_ctx = udp_ctx.clone();
+                                let tcp_ctx = tcp_ctx.clone();
+                                let users = users.clone();
+                                async move {
+                                    if let Err(e) = proxy_serve(
+                                        kind,
+                                        s,
+                                        &users,
+                                        Some(p),
+                                        conn_local,
+                                        udp_ctx.clone(),
+                                        http_obfs,
+                                        tcp_ctx.clone(),
+                                    )
+                                    .await
+                                    {
+                                        log_proxy_serve_error(kind, Some(p), &e);
+                                    }
                                 }
-                            }
-                        })
+                            },
+                        )
                         .await
                         {
                             eprintln!("rxray: xhttp/h2 error from {peer}: {e}");
@@ -937,13 +954,12 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         }
                         if params.xhttp_h2 {
                             let trusted = Arc::new(params.trusted_xff.clone());
-                            if let Err(e) =
-                                http2::serve_streams(
-                                    stream,
-                                    trusted,
-                                    peer,
-                                    xhttp_cfg.h2_params.clone(),
-                                    move |s, p| {
+                            if let Err(e) = http2::serve_streams(
+                                stream,
+                                trusted,
+                                peer,
+                                xhttp_cfg.h2_params.clone(),
+                                move |s, p| {
                                     let udp_ctx = udp_ctx.clone();
                                     let tcp_ctx = tcp_ctx.clone();
                                     let users = users.clone();
@@ -963,8 +979,9 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                             log_proxy_serve_error(kind, Some(p), &e);
                                         }
                                     }
-                                })
-                                .await
+                                },
+                            )
+                            .await
                             {
                                 eprintln!("rxray: xhttp/h2 error from {peer}: {e}");
                             }
