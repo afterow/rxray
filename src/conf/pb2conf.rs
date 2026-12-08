@@ -1700,8 +1700,23 @@ fn from_stream(v: &Value) -> Result<Value, String> {
     if let Some(sock) = obj.get("socketSettings") {
         out.insert("sockopt".into(), from_sockopt(sock)?);
     }
-    if obj.get("tcpmasks").is_some() || obj.get("udpmasks").is_some() {
-        return Err("finalmask（tcpmasks / udpmasks）暂不支持运行期转换".into());
+    if let Some(m) = obj.get("tcpmasks").filter(|v| !v.is_null()) {
+        let list = from_final_mask_list(m, true)?;
+        let fm = out
+            .entry("finalmask".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(fm_obj) = fm {
+            fm_obj.insert("tcp".into(), list);
+        }
+    }
+    if let Some(m) = obj.get("udpmasks").filter(|v| !v.is_null()) {
+        let list = from_final_mask_list(m, false)?;
+        let fm = out
+            .entry("finalmask".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(fm_obj) = fm {
+            fm_obj.insert("udp".into(), list);
+        }
     }
     if let Some(q) = obj.get("quicParams").filter(|v| !v.is_null()) {
         let qv = from_quic_params(q)?;
@@ -1713,6 +1728,208 @@ fn from_stream(v: &Value) -> Result<Value, String> {
         }
     }
     Ok(Value::Object(out))
+}
+
+// —— finalmask：pb 里 `tcpmasks` / `udpmasks` 是 typed mask 列表，反向逐条还原成
+// `finalmask.tcp[] / udp[]`（`{type, settings}`）。暂不支持的类型显式报错，不静默丢。
+
+fn from_final_mask_list(v: &Value, tcp: bool) -> Result<Value, String> {
+    let arr = v.as_array().ok_or("finalmask 的 mask 列表必须是数组")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for m in arr {
+        out.push(from_final_mask_one(m, tcp)?);
+    }
+    Ok(Value::Array(out))
+}
+
+fn mask_type_name(v: &Value) -> String {
+    v.get("_TypedMessage_")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn mask_json(mask_type: &str, settings: Map<String, Value>) -> Value {
+    let mut o = Map::new();
+    o.insert("type".into(), json!(mask_type));
+    if !settings.is_empty() {
+        o.insert("settings".into(), Value::Object(settings));
+    }
+    Value::Object(o)
+}
+
+fn range_str(min: i64, max: i64) -> String {
+    if min == max {
+        format!("{min}")
+    } else {
+        format!("{min}-{max}")
+    }
+}
+
+fn i64_arr(v: &Value, key: &str) -> Vec<i64> {
+    v.get(key)
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().map(|x| x.as_i64().unwrap_or(0)).collect())
+        .unwrap_or_default()
+}
+
+fn from_final_mask_one(v: &Value, tcp: bool) -> Result<Value, String> {
+    let all = v;
+    let t = mask_type_name(v);
+    let obj = body(v, "mask")?;
+    match t.as_str() {
+        "xray.transport.internet.finalmask.filter.Config" => {
+            let mut s = Map::new();
+            for (pb_key, json_key) in [
+                ("blockedSourceIps", "blockedSourceIPs"),
+                ("allowedSourceIps", "allowedSourceIPs"),
+            ] {
+                if let Some(arr) = obj.get(pb_key).and_then(|x| x.as_array()) {
+                    let mut items = Vec::new();
+                    for r in arr {
+                        items.push(json!(ip_rule_text(r)?));
+                    }
+                    if !items.is_empty() {
+                        s.insert(json_key.into(), Value::Array(items));
+                    }
+                }
+            }
+            Ok(mask_json("filter", s))
+        }
+        "xray.transport.internet.finalmask.fragment.Config" => {
+            let pf = i64_of(all, "packetsFrom").unwrap_or(0);
+            let pt = i64_of(all, "packetsTo").unwrap_or(0);
+            let mut s = Map::new();
+            if pf == 0 && pt == 0 {
+                // 空 packets：builder 会原样还原成 0/0。
+            } else if pf == 0 && pt == 1 {
+                s.insert("packets".into(), json!("tlshello"));
+            } else {
+                s.insert("packets".into(), json!(range_str(pf, pt)));
+            }
+            let lm = i64_arr(all, "lengthsMin");
+            let lx = i64_arr(all, "lengthsMax");
+            if !lm.is_empty() {
+                let mut lengths = Vec::new();
+                for (a, b) in lm.iter().zip(lx.iter()) {
+                    lengths.push(json!(range_str(*a, *b)));
+                }
+                s.insert("lengths".into(), Value::Array(lengths));
+            }
+            let dm = i64_arr(all, "delaysMin");
+            let dx = i64_arr(all, "delaysMax");
+            if !dm.is_empty() {
+                let mut delays = Vec::new();
+                for (a, b) in dm.iter().zip(dx.iter()) {
+                    delays.push(json!(range_str(*a, *b)));
+                }
+                s.insert("delays".into(), Value::Array(delays));
+            }
+            let sf = i64_of(all, "maxSplitMin").unwrap_or(0);
+            let st = i64_of(all, "maxSplitMax").unwrap_or(0);
+            if sf != 0 || st != 0 {
+                s.insert("maxSplit".into(), json!(range_str(sf, st)));
+            }
+            Ok(mask_json("fragment", s))
+        }
+        "xray.transport.internet.finalmask.sudoku.Config" => {
+            let mut s = Map::new();
+            for key in ["password", "ascii", "customTable"] {
+                if let Some(x) = str_of(all, key).filter(|x| !x.is_empty()) {
+                    s.insert(key.into(), json!(x));
+                }
+            }
+            if let Some(arr) = obj.get("customTables").and_then(|x| x.as_array()) {
+                let list: Vec<Value> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|x| json!(x)))
+                    .collect();
+                if !list.is_empty() {
+                    s.insert("customTables".into(), Value::Array(list));
+                }
+            }
+            for key in ["paddingMin", "paddingMax"] {
+                if let Some(n) = i64_of(all, key).filter(|n| *n != 0) {
+                    s.insert(key.into(), json!(n));
+                }
+            }
+            Ok(mask_json("sudoku", s))
+        }
+        "xray.transport.internet.finalmask.salamander.Config" => {
+            let mut s = Map::new();
+            if let Some(x) = str_of(all, "password").filter(|x| !x.is_empty()) {
+                s.insert("password".into(), json!(x));
+            }
+            Ok(mask_json("salamander", s))
+        }
+        "xray.transport.internet.finalmask.salamander.GeckoConfig" => {
+            let mut s = Map::new();
+            if let Some(x) = str_of(all, "password").filter(|x| !x.is_empty()) {
+                s.insert("password".into(), json!(x));
+            }
+            s.insert(
+                "packetSize".into(),
+                json!(range_str(
+                    i64_of(all, "MinPacketSize").unwrap_or(0),
+                    i64_of(all, "MaxPacketSize").unwrap_or(0)
+                )),
+            );
+            Ok(mask_json("salamander", s))
+        }
+        "xray.transport.internet.finalmask.mkcp.original.Config" => Ok(Value::Object({
+            let mut o = Map::new();
+            o.insert("type".into(), json!("mkcp-legacy"));
+            o
+        })),
+        "xray.transport.internet.finalmask.mkcp.aes128gcm.Config" => {
+            let mut s = Map::new();
+            if let Some(x) = str_of(all, "password").filter(|x| !x.is_empty()) {
+                s.insert("value".into(), json!(x));
+            }
+            Ok(mask_json("mkcp-legacy", s))
+        }
+        "xray.transport.internet.finalmask.mkcp.header.Config" => {
+            let id = i64_of(all, "ID").unwrap_or(0);
+            let mut s = Map::new();
+            let header = match id {
+                0 => "dns",
+                1 => "dtls",
+                2 => "srtp",
+                3 => "utp",
+                4 => "wechat",
+                5 => "wireguard",
+                other => return Err(format!("mkcp header ID {other} 不认识")),
+            };
+            s.insert("header".into(), json!(header));
+            if let Some(x) = str_of(all, "domain").filter(|x| !x.is_empty()) {
+                s.insert("value".into(), json!(x));
+            }
+            Ok(mask_json("mkcp-legacy", s))
+        }
+        "xray.transport.internet.finalmask.xicmp.Config" => {
+            let mut s = Map::new();
+            if bool_of(all, "DGRAM") {
+                s.insert("dgram".into(), json!(true));
+            }
+            if let Some(arr) = obj.get("IPs").and_then(|x| x.as_array()) {
+                let list: Vec<Value> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|x| json!(x)))
+                    .collect();
+                if !list.is_empty() {
+                    s.insert("ips".into(), Value::Array(list));
+                }
+            }
+            Ok(mask_json("xicmp", s))
+        }
+        other => {
+            let short = other.rsplit('.').nth(1).unwrap_or(other);
+            Err(format!(
+                "finalmask 类型 {short} 暂不支持运行期转换（{} 下）",
+                if tcp { "tcpmasks" } else { "udpmasks" }
+            ))
+        }
+    }
 }
 
 /// `xray.transport.internet.QuicParams`：JSON 侧挂在 `finalmask.quicParams` 下。
