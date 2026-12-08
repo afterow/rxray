@@ -174,6 +174,23 @@ impl Core {
         local_v4: Option<smoltcp::wire::Ipv4Address>,
         local_v6: Option<smoltcp::wire::Ipv6Address>,
     ) -> Self {
+        // `tun` / `wireguard` 入站没有「本端隧道地址」配置（官方同样只建设备，地址与
+        // 路由交给用户侧的 `ip`），但 smoltcp 需要一个本机地址当锚点：地址集合为空时
+        // AnyIP 校验（`process_ipv4`）要求「目的地址命中路由且网关是本机地址」，
+        // 两个条件都不成立，**入包会被静默丢弃、回包也无路可出**，接口再也没活干。
+        // 这里补一对固定锚点并挂默认路由；真实源/目的地址由 NAT 记录，出包时
+        // `rewrite_source_tcp` 会把源地址复原成客户端原本要连的目标地址。
+        let synthetic = local_v4.is_none() && local_v6.is_none();
+        let local_v4 = local_v4.or(if synthetic {
+            Some(smoltcp::wire::Ipv4Address::new(10, 0, 0, 1))
+        } else {
+            None
+        });
+        let local_v6 = local_v6.or(if synthetic {
+            Some(smoltcp::wire::Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1))
+        } else {
+            None
+        });
         let mut cfg = Config::new(HardwareAddress::Ip);
         cfg.random_seed = 0x5eed_1234;
         let mut dev = Dev {
@@ -1256,6 +1273,55 @@ mod tests {
         assert!(!c.peer_half_closed(port, h));
         assert!(!c.peer_half_closed_drained(port, h));
         c.close_socket(port, h);
+    }
+
+    /// 没有本端隧道地址的栈（`tun` / `wireguard` 入站的常态）必须能接住 TCP SYN
+    /// 并回 SYN-ACK。`ip_addrs` 为空时 smoltcp 的 AnyIP 校验会把入包全丢，
+    /// 这条用例就是那个缺陷的回归点。
+    #[test]
+    fn tcp_syn_accepted_without_local_addr() {
+        let mut c = Core::new(1500, None, None);
+        let mut pkt = tcp_syn_v4(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            80,
+        );
+        assert!(c.prepare_tcp(&mut pkt), "SYN 应被接受进栈");
+        c.dev.rx.push_back(pkt);
+        c.poll();
+        let out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        assert!(!out.is_empty(), "没有产生 SYN-ACK：入包被 AnyIP 校验丢弃");
+        assert_eq!(out[0][9], 6, "回包应是 TCP");
+    }
+
+    /// 构造一条 IPv4 TCP SYN（IP 头 + TCP 头校验和都算对，避免被 smoltcp 校验掉）。
+    fn tcp_syn_v4(src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16) -> Vec<u8> {
+        let total = 40usize;
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[6] = 0x40; // DF
+        p[8] = 64;
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src.octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        let ip_csum = inet_csum(&p[..20]).to_be_bytes();
+        p[10..12].copy_from_slice(&ip_csum);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..28].copy_from_slice(&0x1234_5678u32.to_be_bytes()); // seq
+        p[32] = 0x50; // data offset = 5
+        p[33] = 0x02; // SYN
+        p[34..36].copy_from_slice(&65535u16.to_be_bytes()); // window
+        let mut pseudo = Vec::with_capacity(12 + 20);
+        pseudo.extend_from_slice(&src.octets());
+        pseudo.extend_from_slice(&dst.octets());
+        pseudo.extend_from_slice(&[0, 0, 0, 6]);
+        pseudo.extend_from_slice(&(20u16).to_be_bytes());
+        pseudo.extend_from_slice(&p[20..40]);
+        p[36..38].copy_from_slice(&inet_csum(&pseudo).to_be_bytes());
+        p
     }
 
     fn icmp_echo_request_v4(
