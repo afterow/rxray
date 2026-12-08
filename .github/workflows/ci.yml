@@ -118,9 +118,9 @@ jobs:
           path: target/release/rxray
           retention-days: 7
 
-  # ── 完整 e2e（六分片并行，约 8 min）────────────────────────────────────
-  # 223 条用例串行 45 分钟，六分片后约 7.5 分钟；跑器是「取任务队列」式并行，
-  # 长用例（masque_keepalive 80s、masque_idle 75s）自然被摊开，不需要手工均衡。
+  # ── 完整 e2e（两路并行，约 20 min）────────────────────────────────────
+  # runner 只有 2 核，六分片会把用例挤到超时/串包；两路并行与本地验证口径一致，
+  # 长用例仍会被队列自然摊开，不再额外加压。
   e2e:
     needs: gates
     runs-on: ubuntu-latest
@@ -176,11 +176,11 @@ jobs:
       - name: 准备 system-hosts e2e 条目
         run: printf '127.0.0.2\taccounts.feishu.cn\n' | sudo tee -a /etc/hosts >/dev/null
 
-      - name: 跑完整 e2e（六分片并行）
+      - name: 跑完整 e2e（两路并行）
         run: |
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
               -u ALL_PROXY -u all_proxy \
-              python3 testenv/run_e2e.py -j 6
+              python3 testenv/run_e2e.py -j 2
 
       - name: 上传 e2e 日志作为 artifact
         if: always()
@@ -249,6 +249,8 @@ jobs:
       - name: 校验产物齐全（四平台）
         shell: bash
         run: |
+          # gates 的 debug 产物也叫 rxray，会一起下载进来，发版前剔除。
+          rm -f dist/rxray
           ls -l dist
           count=$(ls dist | wc -l)
           if [ "$count" -ne 4 ]; then
