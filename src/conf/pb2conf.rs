@@ -2544,23 +2544,47 @@ fn from_hysteria_transport(obj: &Map<String, Value>) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
-/// `xray.transport.internet.masque.Config`：`host` / `path` / `headers` / `xmux`。
-/// `warp` 本仓尚无实现（缺少可用的真实端点），这里显式拒转，不静默丢字段。
+/// `xray.transport.internet.masque.Config`：`host` / `path` / `headers` / `warp` / `xmux`。
+/// `warp` 的 key 在 pb 里存的是 DER（私钥 PKCS8、公钥 SPKI），JSON 侧是二者的标准 base64；
+/// `host` / `path` 在启用 warp 时会被官方补成 `cloudflareaccess.com` / `/`，反向按缺省省略。
 fn from_masque_transport(obj: &Map<String, Value>) -> Result<Value, String> {
-    if obj.get("warp").is_some_and(|v| !v.is_null()) {
-        return Err("masqueSettings.warp 暂不支持运行期转换".into());
-    }
+    use base64::Engine as _;
     let all = Value::Object(obj.clone());
     let mut m = Map::new();
+    let mut warp = None;
+    if let Some(w) = obj.get("warp").and_then(|x| x.as_object()) {
+        let mut wo = Map::new();
+        for (pb_key, json_key) in [("privateKey", "privateKey"), ("publicKey", "publicKey")] {
+            let bytes = bytes_of(w.get(pb_key)).unwrap_or_default();
+            if !bytes.is_empty() {
+                wo.insert(
+                    json_key.into(),
+                    json!(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+                );
+            }
+        }
+        if let Some(addrs) = w.get("address").and_then(|x| x.as_array()) {
+            if !addrs.is_empty() {
+                wo.insert("address".into(), Value::Array(addrs.clone()));
+            }
+        }
+        if !wo.is_empty() {
+            warp = Some(Value::Object(wo));
+        }
+    }
+    let warp_host_path = warp.is_some();
     if let Some(h) = str_of(&all, "host") {
-        if !h.is_empty() {
+        if !h.is_empty() && !(warp_host_path && h == "cloudflareaccess.com") {
             m.insert("host".into(), json!(h));
         }
     }
     if let Some(p) = str_of(&all, "path") {
-        if !p.is_empty() {
+        if !p.is_empty() && !(warp_host_path && p == "/") {
             m.insert("path".into(), json!(p));
         }
+    }
+    if let Some(w) = warp {
+        m.insert("warp".into(), w);
     }
     if let Some(h) = obj.get("headers").and_then(|x| x.as_object()) {
         if !h.is_empty() {
