@@ -386,6 +386,13 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
             .filter_map(|r| split_cidr(r).map(|(ip, _)| ip))
             .any(|ip| ip.is_ipv6());
     let mut script = String::from("$ErrorActionPreference='Stop'\n$WarningPreference='Continue'\n");
+    let dns_quoted: Vec<String> = tun.dns.iter().map(|d| format!("'{d}'")).collect();
+    let dns_v4 = tun
+        .dns
+        .iter()
+        .find(|d| d.parse::<std::net::IpAddr>().map(|ip| ip.is_ipv4()).unwrap_or(false))
+        .map(|d| d.as_str())
+        .unwrap_or("127.0.0.1");
     // 官方接口参数：关路由发现、关 DAD；有系统路由的族再关自动 metric 并设 0。
     // 这些 cmdlet 参数在各 Windows 版本上并非都可用，失败只告警，不阻断启动。
     script.push_str(&format!(
@@ -406,9 +413,18 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     }
     // 官方 `disableDNSRegistration`：不让接口地址通过动态 DNS 注册到域控。
     // 这里走 `Set-DnsClient`，失败只告警。
-    script.push_str(&format!(
-        "try {{ Set-DnsClient -InterfaceAlias '{name}' -RegisterThisConnectionsAddress $false -ErrorAction Stop | Out-Null }} catch {{ Write-Warning \"dns registration: $_\" }}\n"
-    ));
+    if dns_quoted.is_empty() {
+        script.push_str(&format!(
+            "try {{ Set-DnsClient -InterfaceAlias '{name}' -RegisterThisConnectionsAddress $false -ErrorAction Stop | Out-Null }} catch {{ Write-Warning \"dns registration: $_\" }}\n"
+        ));
+    } else {
+        // 旧系统没有 `Set-DnsClient` 的注册开关时走 netsh；netsh 只能连同 IPv4 DNS
+        // 一起设，设完再把配置里的 DNS 全量写回。
+        script.push_str(&format!(
+            "try {{ Set-DnsClient -InterfaceAlias '{name}' -RegisterThisConnectionsAddress $false -ErrorAction Stop | Out-Null }} catch {{\n  Write-Warning \"dns registration: $_\"\n  try {{\n    $idx=(Get-NetAdapter -InterfaceAlias '{name}' -ErrorAction Stop).ifIndex\n    netsh interface ipv4 set dnsservers name=$idx source=static address='{dns_v4}' register=none validate=no | Out-Null\n    Set-DnsClientServerAddress -InterfaceAlias '{name}' -ServerAddresses @({}) | Out-Null\n  }} catch {{ Write-Warning \"dns registration fallback: $_\" }}\n}}\n",
+            dns_quoted.join(",")
+        ));
+    }
     for raw in &tun.gateway {
         let (ip, len) = split_cidr(raw).ok_or_else(|| format!("bad gateway {raw}"))?;
         if off6 && ip.is_ipv6() {
