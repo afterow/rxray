@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""trojan over hysteria 传输（batch 27）。
+"""trojan over hysteria 传输（batch 27/28/29）。
 
 官方把 hysteria 当成通用传输：QUIC/H3 鉴权后中继出的流仍按 trojan 解析。
 rxray 此前在 `trojan_transport_supported` 里直接拒绝 hysteria，这里验证：
   1. rxray -test 接受 trojan + network=hysteria；
-  2. rxray 服务端起得来，官方客户端（trojan 出站 + hysteria 传输）经 SOCKS 回显；
-  3. 错误 auth 时 SOCKS 请求失败但不挂死；
-  4. hysteria 传输没配 auth 时按官方语义拒绝启动（validator is nil）。
+  2. hysteria 传输没配 auth 时按官方语义拒绝启动（validator is nil）；
+  3. 官方客户端经 rxray 服务端回显；
+  4. rxray 客户端经 rxray 服务端回显；
+  5. rxray 客户端经官方服务端回显；
+  6. 错误 auth 时 SOCKS 请求失败但不挂死。
 """
 import json, os, socket, subprocess, sys, tempfile, threading, time
 
@@ -150,41 +152,63 @@ def main():
     if not ready.wait(2):
         check("echo 就绪", False)
         return 1
+
+    off_env = {**os.environ, "XRAY_LOCATION_ASSET": os.path.join(ROOT, "bin")}
     procs = []
+
+    def start(cmd, env=None):
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        procs.append(p)
+        return p
+
+    def echo_once():
+        time.sleep(1.8)
+        c = socks_connect(SOCKS_PORT)
+        got = b""
+        if c:
+            c.sendall(b"ping")
+            got = c.recv(4)
+            c.close()
+        return got
+
     try:
         srv_cfg = cfg
         cli_cfg = write_cfg(client_cfg())
-        p1 = subprocess.Popen([BIN, "run", "-c", srv_cfg],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        p2 = subprocess.Popen([XRAY, "run", "-c", cli_cfg],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              env={**os.environ, "XRAY_LOCATION_ASSET": os.path.join(ROOT, "bin")})
-        procs = [p1, p2]
-        time.sleep(2)
-        s = socks_connect(SOCKS_PORT)
-        got = b""
-        if s:
-            s.sendall(b"ping")
-            got = s.recv(4)
-            s.close()
-        check("官方客户端经 trojan+hysteria 回显", got == b"ping", f"got {got!r}")
 
+        p1 = start([BIN, "run", "-c", srv_cfg])
+        p2 = start([XRAY, "run", "-c", cli_cfg], off_env)
+        got = echo_once()
+        check("官方客户端经 rxray 服务端（trojan+hysteria）回显", got == b"ping", f"got {got!r}")
         p2.terminate(); p2.wait(timeout=5)
+
+        p3 = start([BIN, "run", "-c", cli_cfg])
+        got = echo_once()
+        check("rxray 客户端经 rxray 服务端（trojan+hysteria）回显", got == b"ping")
+        p3.terminate(); p3.wait(timeout=5)
+        p1.terminate(); p1.wait(timeout=5)
+        time.sleep(1)
+
+        p4 = start([XRAY, "run", "-c", srv_cfg], off_env)
+        p5 = start([BIN, "run", "-c", cli_cfg])
+        got = echo_once()
+        check("rxray 客户端经官方服务端（trojan+hysteria）回显", got == b"ping")
+        p5.terminate(); p5.wait(timeout=5)
+        p4.terminate(); p4.wait(timeout=5)
+        time.sleep(1)
+
+        p6 = start([BIN, "run", "-c", srv_cfg])
         bad = write_cfg(client_cfg("wrong"))
-        p3 = subprocess.Popen([XRAY, "run", "-c", bad],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              env={**os.environ, "XRAY_LOCATION_ASSET": os.path.join(ROOT, "bin")})
-        procs.append(p3)
+        p7 = start([XRAY, "run", "-c", bad], off_env)
         time.sleep(1.5)
-        s = socks_connect(SOCKS_PORT, timeout=5)
+        c = socks_connect(SOCKS_PORT, timeout=5)
         bad_closed = True
-        if s:
-            s.sendall(b"ping")
+        if c:
+            c.sendall(b"ping")
             try:
-                bad_closed = s.recv(4) != b"ping"
+                bad_closed = c.recv(4) != b"ping"
             except OSError:
                 bad_closed = True
-            s.close()
+            c.close()
         check("错误 auth 不会正常回显且不挂死", bad_closed)
     finally:
         for p in procs:
