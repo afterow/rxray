@@ -1922,6 +1922,10 @@ fn from_final_mask_one(v: &Value, tcp: bool) -> Result<Value, String> {
             }
             Ok(mask_json("xicmp", s))
         }
+        "xray.transport.internet.finalmask.udphop.Config" => from_udphop_mask(&obj),
+        "xray.transport.internet.finalmask.realm.Config" => from_realm_mask(&obj),
+        "xray.transport.internet.finalmask.xdns.Config" => from_xdns_mask(&obj),
+        "xray.transport.internet.finalmask.noise.Config" => from_noise_mask(&obj),
         other => {
             let short = other.rsplit('.').nth(1).unwrap_or(other);
             Err(format!(
@@ -1930,6 +1934,316 @@ fn from_final_mask_one(v: &Value, tcp: bool) -> Result<Value, String> {
             ))
         }
     }
+}
+
+// —— 第二批 finalmask 掩码反向：udphop / realm / xdns / noise。
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{:02X}", c as u32));
+        }
+    }
+    out
+}
+
+fn collapse_ports(nums: &[i64]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < nums.len() {
+        let start = nums[i];
+        let mut end = start;
+        while i + 1 < nums.len() && nums[i + 1] == end + 1 {
+            i += 1;
+            end = nums[i];
+        }
+        if start == end {
+            parts.push(format!("{start}"));
+        } else {
+            parts.push(format!("{start}-{end}"));
+        }
+        i += 1;
+    }
+    parts.join(",")
+}
+
+fn from_udphop_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut modes = Vec::new();
+    if bool_of(&all, "local") {
+        modes.push("intervalLocal");
+    }
+    if bool_of(&all, "remote") {
+        modes.push("intervalRemote");
+    }
+    if bool_of(&all, "remoteOnce") {
+        modes.push("perConnRemote");
+    }
+    let mut s = Map::new();
+    if !modes.is_empty() {
+        s.insert("mode".into(), json!(modes.join(",")));
+    }
+    s.insert(
+        "interval".into(),
+        json!(range_str(
+            i64_of(&all, "intervalMin").unwrap_or(0),
+            i64_of(&all, "intervalMax").unwrap_or(0)
+        )),
+    );
+    if let Some(arr) = obj.get("remoteIPs").and_then(|x| x.as_array()) {
+        let list: Vec<Value> = arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|x| json!(x)))
+            .collect();
+        if !list.is_empty() {
+            s.insert("remoteIPs".into(), Value::Array(list));
+        }
+    }
+    if let Some(arr) = obj.get("remotePorts").and_then(|x| x.as_array()) {
+        let nums: Vec<i64> = arr.iter().filter_map(|x| x.as_i64()).collect();
+        if !nums.is_empty() {
+            s.insert("remotePorts".into(), json!(collapse_ports(&nums)));
+        }
+    }
+    Ok(mask_json("udphop", s))
+}
+
+fn from_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let scheme_raw = str_of(&all, "scheme").unwrap_or_else(|| "https".into());
+    let scheme = if scheme_raw == "http" {
+        "realm+http"
+    } else {
+        "realm"
+    };
+    let host = str_of(&all, "host").unwrap_or_default();
+    let port = str_of(&all, "port").unwrap_or_default();
+    let token = str_of(&all, "token").unwrap_or_default();
+    let id = str_of(&all, "ID").unwrap_or_default();
+    let host_part = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let url = format!(
+        "{scheme}://{}@{host_part}:{port}/{}",
+        pct_encode(&token),
+        pct_encode(&id)
+    );
+    let mut s = Map::new();
+    s.insert("url".into(), json!(url));
+    if let Some(list) = obj.get("stunServers").and_then(|x| x.as_array()) {
+        let items: Vec<Value> = list
+            .iter()
+            .filter_map(|x| x.as_str().map(|x| json!(x)))
+            .collect();
+        if !items.is_empty() {
+            s.insert("stunServers".into(), Value::Array(items));
+        }
+    }
+    if let Some(t) = obj.get("tlsConfig").filter(|v| !v.is_null()) {
+        s.insert("tlsConfig".into(), from_tls(t)?);
+    }
+    if let Some(m) = str_of(&all, "IPMode").filter(|x| !x.is_empty()) {
+        s.insert("ipMode".into(), json!(m));
+    }
+    if let Some(pm) = obj.get("portMapping").filter(|v| !v.is_null()) {
+        let p = body(pm, "portMapping")?;
+        let pv = Value::Object(p.clone());
+        let mut m = Map::new();
+        if bool_of(&pv, "enabled") {
+            m.insert("enabled".into(), json!(true));
+        }
+        for key in ["timeout", "lifetime"] {
+            if let Some(n) = i64_of(&pv, key).filter(|n| *n != 0) {
+                m.insert(key.into(), json!(n));
+            }
+        }
+        s.insert("portMapping".into(), Value::Object(m));
+    }
+    Ok(mask_json("realm", s))
+}
+
+fn from_xdns_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut domains = Vec::new();
+    if let Some(arr) = obj.get("domains").and_then(|x| x.as_array()) {
+        let mut groups: Vec<(Vec<i64>, Vec<String>)> = Vec::new();
+        for d in arr {
+            let dobj = body(d, "xdns domain")?;
+            let dv = Value::Object(dobj.clone());
+            let name = str_of(&dv, "name").unwrap_or_default();
+            let limits = [
+                i64_of(&dv, "lenLimit").unwrap_or(0),
+                i64_of(&dv, "labelLimit").unwrap_or(0),
+                i64_of(&dv, "edns0").unwrap_or(0),
+            ];
+            let types: Vec<i64> = dobj
+                .get("types")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+            let key = vec![limits[0], limits[1], limits[2], types.len() as i64]
+                .into_iter()
+                .chain(types.iter().copied())
+                .collect::<Vec<i64>>();
+            if let Some((k, names)) = groups.last_mut() {
+                if *k == key {
+                    names.push(name);
+                    continue;
+                }
+            }
+            groups.push((key, vec![name]));
+        }
+        for (key, names) in groups {
+            let mut d = Map::new();
+            let (len_limit, label_limit, edns0) = (key[0], key[1], key[2]);
+            if len_limit != 0 {
+                d.insert("lenLimit".into(), json!(len_limit));
+            }
+            if label_limit != 0 {
+                d.insert("labelLimit".into(), json!(label_limit));
+            }
+            if edns0 != 0 {
+                d.insert("edns0".into(), json!(edns0));
+            }
+            if key.len() > 4 {
+                d.insert(
+                    "types".into(),
+                    Value::Array(key[4..].iter().map(|x| json!(x)).collect()),
+                );
+            }
+            d.insert(
+                "names".into(),
+                Value::Array(names.into_iter().map(|n| json!(n)).collect()),
+            );
+            domains.push(Value::Object(d));
+        }
+    }
+    let mut s = Map::new();
+    if !domains.is_empty() {
+        s.insert("domains".into(), Value::Array(domains));
+    }
+    let mut resolvers = Vec::new();
+    if let Some(arr) = obj.get("resolvers").and_then(|x| x.as_array()) {
+        for r in arr {
+            let robj = body(r, "xdns resolver")?;
+            let rv = Value::Object(robj.clone());
+            let typ = str_of(&rv, "type").unwrap_or_default();
+            let addr = str_of(&rv, "addr").unwrap_or_default();
+            let addr_text = if typ == "https" {
+                addr.clone()
+            } else {
+                format!("{typ}://{addr}")
+            };
+            let mut m = Map::new();
+            m.insert("addrs".into(), json!([addr_text]));
+            if let Some(w) = i64_of(&rv, "worker").filter(|n| *n != 0) {
+                m.insert("worker".into(), json!(w));
+            }
+            if let Some(t) = robj.get("tlsConfig").filter(|v| !v.is_null()) {
+                m.insert("tlsConfig".into(), from_tls(t)?);
+            }
+            if let Some(q) = robj.get("quicConfig").filter(|v| !v.is_null()) {
+                m.insert("quicConfig".into(), from_quic_params(q)?);
+            }
+            resolvers.push(Value::Object(m));
+        }
+    }
+    if !resolvers.is_empty() {
+        s.insert("resolvers".into(), Value::Array(resolvers));
+    }
+    if let Some(n) = i64_of(&all, "extraPoll").filter(|n| *n != 0) {
+        s.insert("extraPoll".into(), json!(n));
+    }
+    Ok(mask_json("xdns", s))
+}
+
+fn noise_seg_text(seg: &Value) -> Result<String, String> {
+    let obj = seg.as_object().ok_or("noise segment 必须是对象")?;
+    let kind = obj.get("kind").and_then(|x| x.as_str()).unwrap_or("BYTES");
+    let min = obj.get("minSize").and_then(|x| x.as_i64()).unwrap_or(0);
+    let max = obj.get("maxSize").and_then(|x| x.as_i64()).unwrap_or(0);
+    let text = match kind {
+        "BYTES" => {
+            let bytes = bytes_of(obj.get("bytes")).unwrap_or_default();
+            let mut hex = String::new();
+            for b in &bytes {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            format!("<b 0x{hex}>")
+        }
+        "RANDOM" => format!("<r {}>", range_str(min, max)),
+        "RANDOM_ASCII" => format!("<rc {}>", range_str(min, max)),
+        "RANDOM_DIGIT" => format!("<rd {}>", range_str(min, max)),
+        "TIMESTAMP" => "<t>".to_string(),
+        "COUNTER" => "<c>".to_string(),
+        "NONCE" => "<n>".to_string(),
+        other => return Err(format!("noise segment kind {other} 不认识")),
+    };
+    Ok(text)
+}
+
+fn from_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut s = Map::new();
+    let rmin = i64_of(&all, "resetMin").unwrap_or(0);
+    let rmax = i64_of(&all, "resetMax").unwrap_or(0);
+    if rmin != 0 || rmax != 0 {
+        s.insert("reset".into(), json!(range_str(rmin, rmax)));
+    }
+    if let Some(script) = str_of(&all, "script").filter(|x| !x.is_empty()) {
+        s.insert("script".into(), json!(script));
+    }
+    if let Some(arr) = obj.get("items").and_then(|x| x.as_array()) {
+        let mut items = Vec::new();
+        for it in arr {
+            let iobj = body(it, "noise item")?;
+            let iv = Value::Object(iobj.clone());
+            let mut m = Map::new();
+            if let Some(segments) = iobj.get("segments").and_then(|x| x.as_array()) {
+                let mut text = String::new();
+                for seg in segments {
+                    text.push_str(&noise_seg_text(seg)?);
+                }
+                m.insert("type".into(), json!("exp"));
+                m.insert("packet".into(), json!(text));
+            } else {
+                let rmin = i64_of(&iv, "randMin").unwrap_or(0);
+                let rmax = i64_of(&iv, "randMax").unwrap_or(0);
+                if rmin != 0 || rmax != 0 {
+                    m.insert("rand".into(), json!(range_str(rmin, rmax)));
+                }
+                let rrmin = i64_of(&iv, "randRangeMin").unwrap_or(0);
+                let rrmax = i64_of(&iv, "randRangeMax").unwrap_or(0);
+                if rrmin != 0 || rrmax != 255 {
+                    m.insert("randRange".into(), json!(range_str(rrmin, rrmax)));
+                }
+                if let Some(p) = iobj.get("packet") {
+                    let bytes = bytes_of(Some(p)).unwrap_or_default();
+                    if !bytes.is_empty() {
+                        m.insert(
+                            "packet".into(),
+                            Value::Array(bytes.iter().map(|b| json!(b)).collect()),
+                        );
+                    }
+                }
+            }
+            let dmin = i64_of(&iv, "delayMin").unwrap_or(0);
+            let dmax = i64_of(&iv, "delayMax").unwrap_or(0);
+            if dmin != 0 || dmax != 0 {
+                m.insert("delay".into(), json!(range_str(dmin, dmax)));
+            }
+            items.push(Value::Object(m));
+        }
+        if !items.is_empty() {
+            s.insert("noise".into(), Value::Array(items));
+        }
+    }
+    Ok(mask_json("noise", s))
 }
 
 /// `xray.transport.internet.QuicParams`：JSON 侧挂在 `finalmask.quicParams` 下。
