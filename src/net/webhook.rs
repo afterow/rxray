@@ -189,6 +189,7 @@ fn resolve_socket_path(path: &str) -> Vec<u8> {
     path.as_bytes().to_vec()
 }
 
+#[cfg(unix)]
 async fn connect_socket(path: &[u8]) -> io::Result<tokio::net::UnixStream> {
     if path.first() == Some(&b'@') {
         #[cfg(target_os = "linux")]
@@ -321,10 +322,21 @@ async fn post_inner(
     let req = request_bytes(&target, headers, body);
     let mut stream: Box<dyn HttpStream> = match socket {
         Some(path) => {
-            let mut s = connect_socket(path).await?;
-            // Unix socket 上没有 TLS 语义，官方也是裸 HTTP。
-            s.write_all(&req).await?;
-            Box::new(s)
+            #[cfg(unix)]
+            {
+                let mut s = connect_socket(path).await?;
+                // Unix socket 上没有 TLS 语义，官方也是裸 HTTP。
+                s.write_all(&req).await?;
+                Box::new(s)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unix socket is not supported on this platform",
+                ));
+            }
         }
         None => {
             let addr = (target.host.as_str(), target.port);
