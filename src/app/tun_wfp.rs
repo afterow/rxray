@@ -65,7 +65,7 @@ impl Prefix {
         }
     }
 
-    fn contains(self, addr: IpAddr) -> bool {
+    pub(crate) fn contains(self, addr: IpAddr) -> bool {
         match (self.addr, addr) {
             (IpAddr::V4(net), IpAddr::V4(a)) => {
                 let mask = v4_mask(self.bits);
