@@ -531,9 +531,8 @@ impl MasqueH2 {
             #[cfg(all(unix, not(target_os = "linux")))]
             if bind.is_ipv6() {
                 // macOS/BSD 的标准库 UdpSocket 没有 set_only_v6，走 socket2 的可移植实现。
-                if let Ok(sock_ref) = socket2::SockRef::from(&sock) {
-                    let _ = sock_ref.set_only_v6(false);
-                }
+                let sock_ref = socket2::SockRef::from(&sock);
+                let _ = sock_ref.set_only_v6(false);
             }
             quinn::Endpoint::new(econf, None, sock, std::sync::Arc::new(quinn::TokioRuntime))?
         } else {
