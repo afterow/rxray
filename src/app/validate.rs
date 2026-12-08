@@ -383,7 +383,7 @@ pub(crate) fn reality_settings_json(rs: &config::RealitySettings) -> serde_json:
     put(&mut m, "spiderX", &rs.spider_x);
     put(&mut m, "mldsa65Verify", &rs.mldsa65_verify);
     put(&mut m, "fingerprint", &rs.fingerprint);
-    if let Some(v) = rs.dest.as_ref() {
+    if let Some(v) = rs.target.as_ref().or(rs.dest.as_ref()) {
         m.insert("dest".into(), v.clone());
     }
     put(&mut m, "privateKey", &rs.private_key);
