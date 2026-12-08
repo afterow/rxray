@@ -70,10 +70,20 @@ jobs:
           ip route get 1.1.1.1 || true
           sudo ip route get 1.1.1.1 || true
 
+          ip link show xray0
+          sudo iptables -t mangle -S || true
+          sudo ip -s link show xray0
+
           echo "=== 经 tun 的 TCP 请求 ==="
+          (sudo timeout 8 tcpdump -i xray0 -n -c 4 'tcp' > /tmp/tcpdump.txt 2>&1 &) || true
+          sleep 1
           code=$(curl -s --max-time 10 -o /tmp/body.txt -w '%{http_code}' http://1.1.1.1/ || true)
           echo "tun tcp http_code=$code"
           head -c 120 /tmp/body.txt 2>/dev/null || true
+
+          sudo ip -s link show xray0
+          echo "--- tcpdump ---"
+          cat /tmp/tcpdump.txt 2>/dev/null || true
 
           echo "=== rxray 日志 ==="
           tail -40 /tmp/xray.log
