@@ -222,6 +222,22 @@ fn apply_app(app: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
             out.insert("api".into(), from_commander(&obj)?);
             Ok(())
         }
+        "xray.app.metrics.Config" => {
+            let mut m = Map::new();
+            if let Some(tag) = obj.get("tag").and_then(|x| x.as_str()) {
+                if !tag.is_empty() {
+                    // 正向缺 tag 时补默认 `Metrics`，反向原样回填，重编码一致。
+                    m.insert("tag".into(), json!(tag));
+                }
+            }
+            if let Some(listen) = obj.get("listen").and_then(|x| x.as_str()) {
+                if !listen.is_empty() {
+                    m.insert("listen".into(), json!(listen));
+                }
+            }
+            out.insert("metrics".into(), Value::Object(m));
+            Ok(())
+        }
         "xray.core.app.observatory.Config" => {
             out.insert("observatory".into(), from_observatory(&obj)?);
             Ok(())
