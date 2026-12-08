@@ -24,7 +24,7 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
-# 避开内核临时端口段（12346-60999）：E2E_PORTS 25850-25856
+# 避开内核临时端口段（12346-60999）：E2E_PORTS: 25850-25856
 HOP = 25850
 M_IN = 25851
 UP_RX = 25852
