@@ -3391,6 +3391,7 @@ mod proxy_tests {
 
     /// unix 上游：请求行按客户端 path（官方把 URL 重写成 `http://localhost`），
     /// Host 头默认沿用客户端（`rewriteHost` 未开）。
+    #[cfg(unix)]
     #[tokio::test]
     async fn proxy_forward_unix_upstream() {
         let dir = std::env::temp_dir().join(format!("rxray-masq-{}", std::process::id()));
