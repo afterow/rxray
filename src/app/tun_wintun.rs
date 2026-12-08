@@ -342,7 +342,36 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     if tun.gateway.is_empty() && tun.auto_system_routing_table.is_empty() {
         return Ok(());
     }
-    let mut script = String::from("$ErrorActionPreference='Stop'\n");
+    let route4 = tun
+        .auto_system_routing_table
+        .iter()
+        .filter_map(|r| split_cidr(r).map(|(ip, _)| ip))
+        .any(|ip| ip.is_ipv4());
+    let route6 = !off6
+        && tun
+            .auto_system_routing_table
+            .iter()
+            .filter_map(|r| split_cidr(r).map(|(ip, _)| ip))
+            .any(|ip| ip.is_ipv6());
+    let mut script = String::from("$ErrorActionPreference='Stop'\n$WarningPreference='Continue'\n");
+    // 官方接口参数：关路由发现、关 DAD；有系统路由的族再关自动 metric 并设 0。
+    // 这些 cmdlet 参数在各 Windows 版本上并非都可用，失败只告警，不阻断启动。
+    script.push_str(&format!(
+        "try {{ Set-NetIPInterface -InterfaceAlias '{name}' -AddressFamily IPv4 -RouterDiscovery Disabled -DadTransmits 0 -ErrorAction Stop"
+    ));
+    if route4 {
+        script.push_str(" -AutomaticMetric Disabled -InterfaceMetric 0");
+    }
+    script.push_str(" | Out-Null } catch { Write-Warning \"ipv4 interface params: $_\" }\n");
+    if !off6 {
+        script.push_str(&format!(
+            "try {{ Set-NetIPInterface -InterfaceAlias '{name}' -AddressFamily IPv6 -RouterDiscovery Disabled -DadTransmits 0 -ErrorAction Stop"
+        ));
+        if route6 {
+            script.push_str(" -AutomaticMetric Disabled -InterfaceMetric 0");
+        }
+        script.push_str(" | Out-Null } catch { Write-Warning \"ipv6 interface params: $_\" }\n");
+    }
     for raw in &tun.gateway {
         let (ip, len) = split_cidr(raw).ok_or_else(|| format!("bad gateway {raw}"))?;
         if off6 && ip.is_ipv6() {
