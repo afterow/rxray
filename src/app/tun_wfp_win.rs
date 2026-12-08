@@ -227,7 +227,7 @@ pub(crate) fn install(leaks: &[String], luid: u64, route4: bool, route6: bool) -
         let sid_ptr = sid_blob.as_ref().map(|b| &**b as *const FWP_BYTE_BLOB);
 
         for spec in &specs {
-            if matches!(spec.conditions.iter().find(|c| matches!(c, Cond::DnsClientSid)), Some(_)) && sid_ptr.is_none() {
+            if spec.conditions.iter().any(|c| matches!(c, Cond::DnsClientSid)) && sid_ptr.is_none() {
                 return Err("DNS Client SID unavailable".to_string());
             }
             let conds = translate(spec, luid, app_id, sid_ptr);
