@@ -224,6 +224,99 @@ pub(crate) async fn run_trojan_server(
         inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
         inbound.port.unwrap_or(0)
     );
+    // HTTP/3 上的 XHTTP（trojan 侧此前只有 h2/TCP 载体）：TLS 在 QUIC 内部，
+    // 入站要监听 UDP，每条 h3 流仍是一条独立 trojan 隧道。
+    let h3_alpn = ss
+        .tls_settings
+        .as_ref()
+        .map(|t| t.alpn.iter().any(|a| a == "h3"))
+        .unwrap_or(false);
+    if matches!(network.as_str(), "xhttp" | "splithttp") && h3_alpn {
+        let tls = ss.tls_settings.as_ref().expect("tlsSettings for h3");
+        let cert_path = tls
+            .certificates
+            .first()
+            .and_then(|c| c.certificate_file.clone())
+            .ok_or_else(|| "trojan h3: certificateFile required".to_string())?;
+        let key_path = tls
+            .certificates
+            .first()
+            .and_then(|c| c.key_file.clone())
+            .ok_or_else(|| "trojan h3: keyFile required".to_string())?;
+        let addr: std::net::SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("trojan h3: bad listen addr {listen}: {e}"))?;
+        log_line(
+            LogLevel::Info,
+            &format!("transport/internet/splithttp: listening QUIC for XHTTP/3 on {listen}"),
+        );
+        let server_addr = addr;
+        let handler = {
+            let passwords = passwords.clone();
+            let fallbacks = trojan_fallbacks.clone();
+            let router = router.clone();
+            let tag = served_tag.clone();
+            let ctx = ctx.clone();
+            let tls_meta: Option<(String, Option<String>)> = None;
+            move |stream: crate::xhttp::XhttpStream, peer: Option<std::net::SocketAddr>| {
+                let passwords = passwords.clone();
+                let fallbacks = fallbacks.clone();
+                let router = router.clone();
+                let tag = tag.clone();
+                let ctx = ctx.clone();
+                let tls_meta = tls_meta.clone();
+                async move {
+                    let meta = tls_meta.as_ref().map(|(s, a)| (s.as_str(), a.as_deref()));
+                    if let Err(e) = trojan_server::serve(
+                        stream,
+                        &passwords,
+                        peer,
+                        Some(server_addr),
+                        router,
+                        &tag,
+                        Some((ctx, tag.clone())),
+                        &fallbacks,
+                        meta,
+                    )
+                    .await
+                    {
+                        eprintln!("rxray: trojan h3 stream error: {e}");
+                    }
+                }
+            }
+        };
+        let trusted = std::sync::Arc::new(
+            ss.sockopt
+                .as_ref()
+                .map(|s| s.trusted_x_forwarded_for.clone())
+                .unwrap_or_default(),
+        );
+        return match xhttp_hub.clone() {
+            Some(hub) => {
+                crate::transport::http3::serve_hub(
+                    addr,
+                    &cert_path,
+                    &key_path,
+                    hub,
+                    trusted,
+                    handler,
+                    ss.quic_params.as_ref(),
+                )
+                .await
+                .map_err(|e| format!("trojan h3 serve {listen}: {e}"))
+            }
+            None => crate::transport::http3::serve(
+                addr,
+                &cert_path,
+                &key_path,
+                trusted,
+                handler,
+                ss.quic_params.as_ref(),
+            )
+            .await
+            .map_err(|e| format!("trojan h3 serve {listen}: {e}")),
+        };
+    }
     // kcp 是 UDP 传输：官方 `streamSettings.network=kcp` 时直接起 UDP 监听，
     // 不走下面的 TCP/TLS accept 循环（与 runserver.rs 里 vless/vmess 的 kcp 分支一致）。
     // 每条 KcpStream 是一条可靠字节流，还原后交给 `proxy/trojan`。
