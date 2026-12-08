@@ -773,7 +773,14 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let mut wkeys = TrafficKeys::from_secret(suite, &server_hs);
     let mut rkeys = TrafficKeys::from_secret(suite, &client_hs);
 
-    let (chain, reality_cert) = match params.tls_cert.as_ref() {
+    // `usage: "AUTHORITY_ISSUE"`：官方按 ClientHello 的 SNI 用 CA 现场签叶证书，
+    // 同一 SNI 缓存复用（`getGetCertificateFunc`）。无 CA 时沿用配置里的证书。
+    let issued = params
+        .tls_cert
+        .as_ref()
+        .and_then(|c| c.issued_for(hello.sni.as_deref()));
+    let tls_cert = issued.as_deref().or(params.tls_cert.as_deref());
+    let (chain, reality_cert) = match tls_cert {
         Some(c) => (c.chain.clone(), None),
         None => (
             vec![params.cert.certificate(&auth.auth_key)],
@@ -787,7 +794,7 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     transcript.extend_from_slice(&cert_msg);
     let cert_verify = build_certificate_verify(
         reality_cert.as_deref(),
-        params.tls_cert.as_deref(),
+        tls_cert,
         suite,
         &transcript,
     );

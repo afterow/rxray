@@ -2124,6 +2124,12 @@ pub struct TlsCertificate {
     pub certificate_file: Option<String>,
     #[serde(rename = "keyFile")]
     pub key_file: Option<String>,
+    /// 官方 `Certificate.usage`：`ENCIPHERMENT`（默认）/`AUTHORITY_VERIFY`/`AUTHORITY_ISSUE`。
+    #[serde(default)]
+    pub usage: Option<String>,
+    /// 官方 `Certificate.buildChain`：AUTHORITY_ISSUE 签出的叶证书是否带上 CA。
+    #[serde(rename = "buildChain", default)]
+    pub build_chain: bool,
 }
 
 /// 官方 `duration.Duration.UnmarshalJSON`：字符串走 `time.ParseDuration`，其余类型报
