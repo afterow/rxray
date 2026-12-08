@@ -52,6 +52,14 @@ try {
     if ($dns.Count -eq 0) { Fail '没有设置 DNS' }
     Ok "DNS=$($dns -join ',')"
 
+    $reg = (Get-DnsClient -InterfaceAlias $InterfaceName -ErrorAction SilentlyContinue).RegisterThisConnectionsAddress
+    if ($reg -ne $false) { Fail "动态 DNS 注册未关闭: $reg" }
+    Ok '动态 DNS 注册已关闭'
+
+    $ipif = Get-NetIPInterface -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    if ($null -eq $ipif) { Fail '取不到 IPv4 接口参数' }
+    Ok "IPv4 metric=$($ipif.InterfaceMetric) autoMetric=$($ipif.AutomaticMetric) routerDiscovery=$($ipif.RouterDiscovery) dad=$($ipif.DadTransmits)"
+
     $xml = Join-Path $env:TEMP 'rxray-wfp.xml'
     netsh wfp show filters file=$xml | Out-Null
     [xml]$doc = Get-Content $xml
