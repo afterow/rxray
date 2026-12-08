@@ -659,6 +659,7 @@ fn go_dial_err(network: &str, dest: &str, e: &std::io::Error) -> String {
 /// 不能直接拼成 trait object），读写下推给内部流。
 enum FallbackStream {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(tokio::net::UnixStream),
 }
 
@@ -670,6 +671,7 @@ impl AsyncRead for FallbackStream {
     ) -> std::task::Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+                        #[cfg(unix)]
             Self::Unix(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -683,6 +685,7 @@ impl AsyncWrite for FallbackStream {
     ) -> std::task::Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+                        #[cfg(unix)]
             Self::Unix(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
@@ -693,6 +696,7 @@ impl AsyncWrite for FallbackStream {
     ) -> std::task::Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(unix)]
             Self::Unix(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
@@ -703,6 +707,7 @@ impl AsyncWrite for FallbackStream {
     ) -> std::task::Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(unix)]
             Self::Unix(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
@@ -715,20 +720,30 @@ const RAW_SOCKADDR_UNIX_PATH: usize = 107;
 async fn dial_fallback(fb: &crate::config::Fallback) -> io::Result<FallbackStream> {
     match crate::app::validate::fallback_dest_kind(&fb.dest) {
         Some(crate::app::validate::FallbackDestKind::Unix) => {
-            if fb.dest.starts_with("@@") {
-                // 官方：`copy(fullAddr, fb.Dest[1:])` 填到 `RawSockaddrUnix.Path` 的 107 字节，
-                // 再把整串交给 `net.Dial("unix", ...)`；Go 看到首字符 `@` 会当作抽象地址、
-                // **再去掉这一个 `@`**，所以内核侧的名字是 `dest[2..]` 补齐到 106 字节。
-                let mut buf = [0u8; RAW_SOCKADDR_UNIX_PATH - 1];
-                let src = &fb.dest.as_bytes()[2..];
-                let n = src.len().min(buf.len());
-                buf[..n].copy_from_slice(&src[..n]);
-                unix_abstract_connect(&buf).await
-            } else if let Some(name) = fb.dest.strip_prefix('@') {
-                unix_abstract_connect(name.as_bytes()).await
-            } else {
-                Ok(FallbackStream::Unix(
-                    tokio::net::UnixStream::connect(&fb.dest).await?,
+            #[cfg(unix)]
+            {
+                if fb.dest.starts_with("@@") {
+                    // 官方：`copy(fullAddr, fb.Dest[1:])` 填到 `RawSockaddrUnix.Path` 的 107 字节，
+                    // 再把整串交给 `net.Dial("unix", ...)`；Go 看到首字符 `@` 会当作抽象地址、
+                    // **再去掉这一个 `@`**，所以内核侧的名字是 `dest[2..]` 补齐到 106 字节。
+                    let mut buf = [0u8; RAW_SOCKADDR_UNIX_PATH - 1];
+                    let src = &fb.dest.as_bytes()[2..];
+                    let n = src.len().min(buf.len());
+                    buf[..n].copy_from_slice(&src[..n]);
+                    unix_abstract_connect(&buf).await
+                } else if let Some(name) = fb.dest.strip_prefix('@') {
+                    unix_abstract_connect(name.as_bytes()).await
+                } else {
+                    Ok(FallbackStream::Unix(
+                        tokio::net::UnixStream::connect(&fb.dest).await?,
+                    ))
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unix fallback is not supported on this platform",
                 ))
             }
         }
@@ -747,11 +762,19 @@ async fn unix_abstract_connect(name: &[u8]) -> io::Result<FallbackStream> {
     Ok(FallbackStream::Unix(tokio::net::UnixStream::from_std(s)?))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 async fn unix_abstract_connect(_name: &[u8]) -> io::Result<FallbackStream> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "abstract unix socket is only supported on linux",
+    ))
+}
+
+#[cfg(not(unix))]
+async fn unix_abstract_connect(_name: &[u8]) -> io::Result<FallbackStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "unix socket is not supported on this platform",
     ))
 }
 
