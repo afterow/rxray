@@ -194,7 +194,7 @@ pub(crate) async fn run_trojan_server(
             .key_file
             .clone()
             .ok_or_else(|| "trojan tls: keyFile required".to_string())?;
-        Some(tls_cert::ServerCert::load(&cert_file, &key_file).map_err(|e| e.to_string())?)
+        Some(tls_cert::ServerCert::load_with_usage(&cert_file, &key_file, cert.usage.as_deref(), cert.build_chain).map_err(|e| e.to_string())?)
     } else {
         None
     };

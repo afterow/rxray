@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""tlsSettings.certificates[].usage="AUTHORITY_ISSUE"（batch 31）。
+
+官方把标记 AUTHORITY_ISSUE 的证书当 CA：握手时按 ClientHello 的 SNI 用
+`Generate(parent, CommonName(domain), DNSNames(domain))` 现场签叶证书并缓存，
+`buildChain` 控制是否把 CA 拼进证书链。rxray 此前把 CA 直接当叶证书下发。
+
+断言：
+  1. `-test` 接受 usage/buildChain；
+  2. SNI 签出的叶证书能被 CA 验证通过，CN/SAN 都是 SNI；
+  3. 不同 SNI 得到不同证书；同一 SNI 复用缓存；
+  4. buildChain=true 时链里带 CA，false 时只有叶证书；
+  5. 无 SNI 时回退配置里的原证书。
+"""
+# E2E_PORTS: 13541-13543
+import json, os, re, shutil, subprocess, tempfile, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.environ.get("RXRAY_BIN", "target/debug/rxray")
+PORT_A, PORT_B, PORT_C = 13541, 13542, 13543
+
+ok = fail = 0
+
+
+def check(name, cond, detail=""):
+    global ok, fail
+    if cond:
+        ok += 1
+        print(f"  PASS {name}")
+    else:
+        fail += 1
+        print(f"  FAIL {name} {detail}")
+
+
+def write_cfg(obj):
+    f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump(obj, f)
+    f.close()
+    return f.name
+
+
+def server_cfg(port, ca, key, build_chain):
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "tag": "t", "protocol": "trojan", "listen": "127.0.0.1", "port": port,
+            "settings": {"clients": [{"password": "pw"}]},
+            "streamSettings": {
+                "network": "tcp", "security": "tls",
+                "tlsSettings": {"certificates": [{
+                    "certificateFile": ca, "keyFile": key,
+                    "usage": "AUTHORITY_ISSUE", "buildChain": build_chain,
+                }]},
+            },
+        }],
+        "outbounds": [{"protocol": "freedom"}],
+    }
+
+
+def s_client(port, sni=None):
+    cmd = ["openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-showcerts"]
+    if sni:
+        cmd += ["-servername", sni]
+    else:
+        cmd += ["-noservername"]
+    p = subprocess.run(cmd, input=b"", capture_output=True, timeout=20)
+    return p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
+
+
+def pem_blocks(out):
+    return re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", out, re.S)
+
+
+def leaf_text(out):
+    blocks = pem_blocks(out)
+    if not blocks:
+        return ""
+    return subprocess.run(
+        ["openssl", "x509", "-noout", "-text"], input=blocks[0].encode(),
+        capture_output=True, timeout=10).stdout.decode()
+
+
+def fingerprint(out):
+    blocks = pem_blocks(out)
+    if not blocks:
+        return ""
+    return subprocess.run(
+        ["openssl", "x509", "-noout", "-fingerprint", "-sha256"], input=blocks[0].encode(),
+        capture_output=True, timeout=10).stdout.decode().strip()
+
+
+def verify_ok(out, ca):
+    blocks = pem_blocks(out)
+    if not blocks:
+        return False, "no cert"
+    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
+        f.write(blocks[0] + "\n")
+        leaf = f.name
+    p = subprocess.run(["openssl", "verify", "-CAfile", ca, leaf],
+                       capture_output=True, timeout=10)
+    return p.returncode == 0, p.stdout.decode().strip() + p.stderr.decode().strip()
+
+
+def main():
+    if not shutil.which("openssl"):
+        print("  FAIL openssl not found")
+        return 1
+    d = tempfile.mkdtemp(prefix="tls-issue-")
+    ca, ca_key = os.path.join(d, "ca.crt"), os.path.join(d, "ca.key")
+    for cmd in (
+        ["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", ca_key],
+        ["openssl", "req", "-x509", "-new", "-key", ca_key, "-sha256", "-days", "365",
+         "-subj", "/CN=rxray test CA", "-addext", "basicConstraints=critical,CA:TRUE",
+         "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", ca],
+    ):
+        subprocess.run(cmd, check=True, capture_output=True)
+    cfg_a = write_cfg(server_cfg(PORT_A, ca, ca_key, True))
+    cfg_b = write_cfg(server_cfg(PORT_B, ca, ca_key, False))
+    okc = subprocess.run([BIN, "-test", "-config", cfg_a], capture_output=True)
+    check("-test 接受 AUTHORITY_ISSUE/buildChain", okc.returncode == 0,
+          okc.stdout.decode()[-200:] + okc.stderr.decode()[-200:])
+    procs = []
+    try:
+        for cfg in (cfg_a, cfg_b):
+            procs.append(subprocess.Popen([BIN, "-config", cfg],
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        time.sleep(2)
+
+        a1 = s_client(PORT_A, "a.example.com")
+        good, detail = verify_ok(a1, ca)
+        check("SNI 叶证书由 CA 验证通过", good, detail)
+        t = leaf_text(a1)
+        check("CN 等于 SNI", "Subject: CN = a.example.com" in t, t[:120])
+        check("SAN 含 SNI", "DNS:a.example.com" in t)
+
+        a2 = s_client(PORT_A, "a.example.com")
+        check("同一 SNI 复用缓存", fingerprint(a1) != "" and fingerprint(a1) == fingerprint(a2))
+
+        b = s_client(PORT_A, "b.example.com")
+        check("不同 SNI 签不同证书", fingerprint(a1) != fingerprint(b))
+        good_b, detail_b = verify_ok(b, ca)
+        check("第二个 SNI 也验证通过", good_b, detail_b)
+
+        check("buildChain=true 链含 CA", len(pem_blocks(a1)) == 2, f"chain={len(pem_blocks(a1))}")
+        nb = s_client(PORT_B, "a.example.com")
+        check("buildChain=false 只发叶证书", len(pem_blocks(nb)) == 1, f"chain={len(pem_blocks(nb))}")
+
+        plain = s_client(PORT_A, None)
+        tp = leaf_text(plain)
+        check("无 SNI 回退原 CA 证书", "CN = rxray test CA" in tp, tp[:120])
+    finally:
+        for p in procs:
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+    print(f"  {ok} passed, {fail} failed")
+    return 0 if fail == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
