@@ -1880,15 +1880,24 @@ fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String
                     m.insert("user_agent".into(), json!(text));
                 }
             }
-            for key in [
-                "authority",
-                "multiMode",
-                "idleTimeout",
-                "healthCheckTimeout",
-                "initialWindowsSize",
+            let all_grpc = Value::Object(obj.clone());
+            if let Some(a) = str_of(&all_grpc, "authority") {
+                if !a.is_empty() {
+                    m.insert("authority".into(), json!(a));
+                }
+            }
+            if bool_of(&all_grpc, "multiMode") {
+                m.insert("multiMode".into(), json!(true));
+            }
+            for (proto_key, json_key) in [
+                ("idleTimeout", "idle_timeout"),
+                ("healthCheckTimeout", "health_check_timeout"),
+                ("initialWindowsSize", "initial_windows_size"),
             ] {
-                if obj.get(key).is_some() {
-                    return Err(format!("grpcSettings.{key} 暂不支持运行期转换"));
+                if let Some(n) = i64_of(&all_grpc, proto_key) {
+                    if n > 0 {
+                        m.insert(json_key.into(), json!(n));
+                    }
                 }
             }
             out.insert("grpcSettings".into(), Value::Object(m));
@@ -1969,23 +1978,42 @@ fn from_tls(v: &Value) -> Result<Value, String> {
     if !names.is_empty() {
         m.insert("verifyPeerCertByName".into(), json!(names.join(",")));
     }
-    for key in [
-        "enableSessionResumption",
-        "disableSystemRoot",
-        "minVersion",
-        "maxVersion",
-        "cipherSuites",
-        "masterKeyLog",
-        "rejectUnknownSni",
-        "curvePreferences",
-        "echServerKeys",
-        "echConfigList",
-        "echSocketSettings",
-        "useSystemCa",
+    for (proto_key, json_key) in [
+        ("enableSessionResumption", "enableSessionResumption"),
+        ("disableSystemRoot", "disableSystemRoot"),
+        ("rejectUnknownSni", "rejectUnknownSni"),
+        ("useSystemCa", "useSystemCA"),
     ] {
-        if all.get(key).is_some() {
-            return Err(format!("tlsSettings.{key} 暂不支持运行期转换"));
+        if bool_of(&all, proto_key) {
+            m.insert(json_key.into(), json!(true));
         }
+    }
+    for (proto_key, json_key) in [
+        ("minVersion", "minVersion"),
+        ("maxVersion", "maxVersion"),
+        ("cipherSuites", "cipherSuites"),
+        ("masterKeyLog", "masterKeyLog"),
+        ("echConfigList", "echConfigList"),
+    ] {
+        if let Some(text) = str_of(&all, proto_key) {
+            if !text.is_empty() {
+                m.insert(json_key.into(), json!(text));
+            }
+        }
+    }
+    let curves = str_list(obj.get("curvePreferences"));
+    if !curves.is_empty() {
+        m.insert("curvePreferences".into(), json!(curves));
+    }
+    if let Some(bytes) = bytes_of(obj.get("echServerKeys")) {
+        use base64::Engine as _;
+        m.insert(
+            "echServerKeys".into(),
+            json!(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+        );
+    }
+    if let Some(ecs) = obj.get("echSocketSettings") {
+        m.insert("echSockopt".into(), from_sockopt(ecs)?);
     }
     Ok(Value::Object(m))
 }
@@ -2006,19 +2034,35 @@ fn from_tls_cert(v: &Value) -> Result<Value, String> {
         if !path.is_empty() {
             m.insert("keyFile".into(), json!(path));
         }
-    } else if v.get("key").is_some() {
-        return Err("TLS 证书的内联私钥（key bytes）暂不支持运行期转换".into());
+    } else if let Some(bytes) = bytes_of(v.get("key")) {
+        // 与 `certificate` 对称：字节按行拆成 PEM 行数组，正向建配置时再 `join("\n")` 还原。
+        m.insert(
+            "key".into(),
+            json!([String::from_utf8_lossy(&bytes).to_string()]),
+        );
     }
     if let Some(usage) = v.get("usage").and_then(|x| x.as_str()) {
         match usage {
             "" | "ENCIPHERMENT" => {}
+            "AUTHORITY_VERIFY" => {
+                m.insert("usage".into(), json!("verify"));
+            }
+            "AUTHORITY_ISSUE" => {
+                m.insert("usage".into(), json!("issue"));
+            }
             other => return Err(format!("证书 usage={other} 暂不支持运行期转换")),
         }
     }
-    for key in ["OneTimeLoading", "ocspStapling", "buildChain"] {
-        if v.get(key).is_some() {
-            return Err(format!("证书 {key} 暂不支持运行期转换"));
+    if bool_of_value(v.get("OneTimeLoading")) {
+        m.insert("oneTimeLoading".into(), json!(true));
+    }
+    if let Some(n) = u64_of(v, "ocspStapling") {
+        if n != 0 {
+            m.insert("ocspStapling".into(), json!(n));
         }
+    }
+    if bool_of_value(v.get("buildChain")) {
+        m.insert("buildChain".into(), json!(true));
     }
     Ok(Value::Object(m))
 }
@@ -2301,7 +2345,6 @@ fn account_body(account: &Value, ctx: &str) -> Result<Map<String, Value>, String
 }
 
 fn from_vless_in(obj: &Map<String, Value>) -> Result<Value, String> {
-    let all = Value::Object(obj.clone());
     let mut settings = Map::new();
     let mut users = Vec::new();
     if let Some(list) = obj.get("users").and_then(|x| x.as_array()) {
@@ -2328,12 +2371,15 @@ fn from_vless_in(obj: &Map<String, Value>) -> Result<Value, String> {
         .get("decryption")
         .and_then(|x| x.as_str())
         .unwrap_or("none");
-    if decryption != "none" {
-        return Err(format!(
-            "VLESS decryption={decryption}（mlkem 封装）暂不支持运行期转换"
-        ));
+    match mlkem_inbound_decryption(obj, decryption) {
+        Ok(Some(text)) => {
+            settings.insert("decryption".into(), json!(text));
+        }
+        Ok(None) => {
+            settings.insert("decryption".into(), json!("none"));
+        }
+        Err(e) => return Err(e),
     }
-    settings.insert("decryption".into(), json!("none"));
     if let Some(fbs) = obj.get("fallbacks").and_then(|x| x.as_array()) {
         let mut list = Vec::new();
         for fb in fbs {
@@ -2343,12 +2389,65 @@ fn from_vless_in(obj: &Map<String, Value>) -> Result<Value, String> {
             settings.insert("fallbacks".into(), Value::Array(list));
         }
     }
-    for key in ["xorMode", "secondsFrom", "secondsTo", "padding"] {
-        if all.get(key).is_some() {
-            return Err(format!("VLESS settings.{key} 暂不支持运行期转换"));
-        }
-    }
     Ok(Value::Object(settings))
+}
+
+/// 入站 `decryption` 在 pb 里只存 mlkem 尾巴，`xorMode` / `secondsFrom` / `secondsTo` / `padding`
+/// 是同一份字符串拆出去的独立字段；这里按官方 `parse_mlkem` 的拆法逆拼回去。
+fn mlkem_inbound_decryption(obj: &Map<String, Value>, tail: &str) -> Result<Option<String>, String> {
+    if tail == "none" {
+        return Ok(None);
+    }
+    let all = Value::Object(obj.clone());
+    let mode = match u64_of(&all, "xorMode").unwrap_or(0) {
+        0 => "native",
+        1 => "xorpub",
+        2 => "random",
+        other => return Err(format!("VLESS xorMode={other} 暂不支持运行期转换")),
+    };
+    let from = i64_of(&all, "secondsFrom").unwrap_or(0);
+    let to = i64_of(&all, "secondsTo").unwrap_or(0);
+    let time = if to != 0 {
+        format!("{from}-{to}s")
+    } else {
+        format!("{from}s")
+    };
+    let padding = str_of(&all, "padding").unwrap_or_default();
+    let suffix = if padding.is_empty() {
+        tail.to_string()
+    } else {
+        format!("{padding}.{tail}")
+    };
+    Ok(Some(format!("mlkem768x25519plus.{mode}.{time}.{suffix}")))
+}
+
+/// 出站账号：`encryption` 存尾巴，`xorMode` / `seconds` / `padding` 拆开存；`0` 秒是 `1rtt`。
+fn mlkem_outbound_encryption(
+    acc: &Map<String, Value>,
+    tail: &str,
+) -> Result<Option<String>, String> {
+    if tail.is_empty() || tail == "none" {
+        return Ok(None);
+    }
+    let all = Value::Object(acc.clone());
+    let mode = match u64_of(&all, "xorMode").unwrap_or(0) {
+        0 => "native",
+        1 => "xorpub",
+        2 => "random",
+        other => return Err(format!("VLESS xorMode={other} 暂不支持运行期转换")),
+    };
+    let time = if u64_of(&all, "seconds").unwrap_or(0) == 0 {
+        "1rtt"
+    } else {
+        "0rtt"
+    };
+    let padding = str_of(&all, "padding").unwrap_or_default();
+    let suffix = if padding.is_empty() {
+        tail.to_string()
+    } else {
+        format!("{padding}.{tail}")
+    };
+    Ok(Some(format!("mlkem768x25519plus.{mode}.{time}.{suffix}")))
 }
 
 fn from_fallback(v: &Value) -> Result<Value, String> {
@@ -2406,14 +2505,15 @@ fn from_vless_out(obj: &Map<String, Value>) -> Result<Value, String> {
                 fields.insert("flow".into(), json!(flow));
             }
         }
-        for key in [
-            "xorMode", "seconds", "padding", "reverse", "testpre", "testseed",
-        ] {
+        for key in ["reverse", "testpre", "testseed"] {
             if acc.get(key).is_some() {
                 return Err(format!("VLESS 账号字段 {key} 暂不支持运行期转换"));
             }
         }
         user = fields;
+        if let Some(mlkem) = mlkem_outbound_encryption(&acc, encryption)? {
+            user.insert("encryption".into(), json!(mlkem));
+        }
     }
     server.insert("users".into(), json!([Value::Object(user)]));
     Ok(json!({ "vnext": [Value::Object(server)] }))
