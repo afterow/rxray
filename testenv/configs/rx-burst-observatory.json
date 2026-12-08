@@ -1,0 +1,35 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "burstObservatory": {
+    "subjectSelector": [
+      "proxy"
+    ],
+    "pingConfig": {
+      "destination": "https://example.com/204",
+      "connectivity": "https://example.com/204",
+      "interval": "5s",
+      "sampling": 10,
+      "timeout": "3s",
+      "httpMethod": "GET"
+    }
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "freedom"
+    }
+  ],
+  "inbounds": [
+    {
+      "tag": "i",
+      "listen": "127.0.0.1",
+      "port": 25872,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth"
+      }
+    }
+  ]
+}
