@@ -1,0 +1,40 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "protocol": "socks",
+      "listen": "127.0.0.1",
+      "port": 1080,
+      "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "mq-out",
+      "protocol": "masque",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 12477,
+        "remoteDNS": [
+          "1.1.1.1"
+        ]
+      },
+      "streamSettings": {
+        "network": "masque",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "localhost",
+          "alpn": [
+            "h3"
+          ]
+        },
+        "masqueSettings": {
+          "path": "/.well-known/masque/ip/*/*/"
+        }
+      }
+    }
+  ]
+}

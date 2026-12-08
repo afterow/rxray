@@ -682,8 +682,12 @@ fn from_proxy_in(name: &str, v: &Value) -> Result<(&'static str, Option<Value>),
             Ok(("shadowsocks", Some(from_ss2022_relay(&obj)?)))
         }
         "xray.proxy.dokodemo.Config" => Ok(("dokodemo-door", Some(from_dokodemo(&obj)?))),
+        "xray.proxy.tun.Config" => Ok(("tun", Some(from_tun(&obj)?))),
+        "xray.proxy.wireguard.DeviceConfig" => Ok(("wireguard", Some(from_wireguard(&obj, false)?))),
+        "xray.proxy.masque.ServerConfig" => Ok(("masque", Some(from_masque_in(&obj)?))),
+        "xray.proxy.hysteria.ServerConfig" => Ok(("hysteria", Some(from_hysteria_in(&obj)?))),
         other => Err(format!(
-            "{other}: 该入站协议的 pb 配置暂不支持运行期转换（当前支持 socks / http / vless / vmess / trojan / shadowsocks）"
+            "{other}: 该入站协议的 pb 配置暂不支持运行期转换（当前支持 socks / http / vless / vmess / trojan / shadowsocks / dokodemo-door / tun / wireguard / masque / hysteria）"
         )),
     }
 }
@@ -816,8 +820,12 @@ fn from_proxy_out(name: &str, v: &Value) -> Result<(&'static str, Option<Value>)
         }
         "xray.proxy.freedom.Config" => Ok(("freedom", Some(from_freedom(&obj)?))),
         "xray.proxy.blackhole.Config" => Ok(("blackhole", Some(from_blackhole(&obj)?))),
+        "xray.proxy.wireguard.DeviceConfig" => Ok(("wireguard", Some(from_wireguard(&obj, true)?))),
+        "xray.proxy.masque.ClientConfig" => Ok(("masque", Some(from_masque_out(&obj)?))),
+        "xray.proxy.hysteria.ClientConfig" => Ok(("hysteria", Some(from_hysteria_out(&obj)?))),
+        "xray.proxy.dns.Config" => Ok(("dns", Some(from_dns_out(&obj)?))),
         other => Err(format!(
-            "{other}: 该出站协议的 pb 配置暂不支持运行期转换（当前支持 socks / http / vless / vmess / trojan / shadowsocks / freedom / blackhole）"
+            "{other}: 该出站协议的 pb 配置暂不支持运行期转换（当前支持 socks / http / vless / vmess / trojan / shadowsocks / freedom / blackhole / wireguard / masque / hysteria / dns）"
         )),
     }
 }
@@ -1266,6 +1274,374 @@ fn from_blackhole(obj: &Map<String, Value>) -> Result<Value, String> {
     Ok(Value::Object(settings))
 }
 
+// ------------------------------------------------ tun / wireguard / masque / hysteria / dns
+
+/// `xray.proxy.tun.Config`：官方 `TunConfig` 的十个字段原样回写。
+/// 除 `name`/`MTU`/`user_level` 外的系统接管键本仓只做类型校验（A1），转换不丢字段。
+fn from_tun(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut s = Map::new();
+    if let Some(n) = str_of(&all, "name") {
+        if !n.is_empty() {
+            s.insert("name".into(), json!(n));
+        }
+    }
+    if let Some(d) = str_of(&all, "desc") {
+        if !d.is_empty() {
+            s.insert("desc".into(), json!(d));
+        }
+    }
+    if let Some(m) = u64_of(&all, "MTU") {
+        if m != 0 {
+            s.insert("mtu".into(), json!(m));
+        }
+    }
+    for (pk, jk) in [
+        ("gateway", "gateway"),
+        ("DNS", "dns"),
+        ("autoSystemRoutingTable", "autoSystemRoutingTable"),
+        ("autoSystemWfpBlockLeak", "autoSystemWfpBlockLeak"),
+    ] {
+        if let Some(a) = obj.get(pk).and_then(|x| x.as_array()) {
+            let list: Vec<Value> = a
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|x| json!(x))
+                .collect();
+            if !list.is_empty() {
+                s.insert(jk.into(), Value::Array(list));
+            }
+        }
+    }
+    if let Some(l) = u64_of(&all, "userLevel") {
+        if l != 0 {
+            s.insert("userLevel".into(), json!(l));
+        }
+    }
+    if let Some(o) = str_of(&all, "autoOutboundsInterface") {
+        if !o.is_empty() {
+            s.insert("autoOutboundsInterface".into(), json!(o));
+        }
+    }
+    if bool_of(&all, "autoSystemDnsToGateway") {
+        s.insert("autoSystemDnsToGateway".into(), json!(true));
+    }
+    Ok(Value::Object(s))
+}
+
+/// 一个 wireguard peer（客户端形态直接是 `PeerConfig`，服务端形态在其外面套一层
+/// `User{email,level,account}`）。`keepAlive` 在 pb 里是字符串，JSON 侧是数字。
+fn wireguard_peer_from_pb(p: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(p.clone());
+    let mut peer = Map::new();
+    if let Some(k) = str_of(&all, "publicKey") {
+        if !k.is_empty() {
+            peer.insert("publicKey".into(), json!(k));
+        }
+    }
+    if let Some(k) = str_of(&all, "preSharedKey") {
+        if !k.is_empty() {
+            peer.insert("preSharedKey".into(), json!(k));
+        }
+    }
+    if let Some(ep) = str_of(&all, "endpoint") {
+        if !ep.is_empty() {
+            peer.insert("endpoint".into(), json!(ep));
+        }
+    }
+    if let Some(ka) = str_of(&all, "keepAlive") {
+        if let Ok(n) = ka.parse::<u64>() {
+            if n != 0 {
+                peer.insert("keepAlive".into(), json!(n));
+            }
+        }
+    }
+    if let Some(ips) = p.get("allowedIps").and_then(|x| x.as_array()) {
+        peer.insert("allowedIPs".into(), Value::Array(ips.clone()));
+    }
+    Ok(Value::Object(peer))
+}
+
+fn from_wireguard(obj: &Map<String, Value>, is_client: bool) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut s = Map::new();
+    if let Some(k) = str_of(&all, "secretKey") {
+        if !k.is_empty() {
+            s.insert("secretKey".into(), json!(k));
+        }
+    }
+    if let Some(ep) = obj.get("endpoint").and_then(|x| x.as_array()) {
+        let list: Vec<Value> = ep
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|x| json!(x))
+            .collect();
+        if !list.is_empty() {
+            s.insert("address".into(), Value::Array(list));
+        }
+    }
+    let mut peers = Vec::new();
+    if is_client {
+        if let Some(list) = obj.get("peers").and_then(|x| x.as_array()) {
+            for p in list {
+                let pb = body(p, "wireguard peer")?;
+                peers.push(wireguard_peer_from_pb(&pb)?);
+            }
+        }
+    } else if let Some(list) = obj.get("users").and_then(|x| x.as_array()) {
+        for u in list {
+            let ub = body(u, "wireguard user")?;
+            let all_u = Value::Object(ub.clone());
+            let acc = account_body(ub.get("account").unwrap_or(&Value::Null), "wireguard account")?;
+            let mut peer = wireguard_peer_from_pb(&acc)?;
+            if let Some(m) = peer.as_object_mut() {
+                if let Some(email) = str_of(&all_u, "email") {
+                    if !email.is_empty() {
+                        m.insert("email".into(), json!(email));
+                    }
+                }
+                if let Some(level) = u64_of(&all_u, "level") {
+                    if level != 0 {
+                        m.insert("level".into(), json!(level));
+                    }
+                }
+            }
+            peers.push(peer);
+        }
+    }
+    if !peers.is_empty() {
+        s.insert("peers".into(), Value::Array(peers));
+    }
+    if let Some(m) = u64_of(&all, "mtu") {
+        if m != 0 {
+            s.insert("mtu".into(), json!(m));
+        }
+    }
+    if let Some(res) = obj.get("reserved").and_then(|x| x.as_array()) {
+        if !res.is_empty() {
+            s.insert("reserved".into(), Value::Array(res.clone()));
+        }
+    }
+    if is_client {
+        s.insert("IsClient".into(), json!(true));
+    }
+    if bool_of(&all, "noKernelTun") {
+        s.insert("noKernelTun".into(), json!(true));
+    }
+    if let Some(dns) = obj.get("DNS").and_then(|x| x.as_array()) {
+        let list: Vec<Value> = dns
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|x| json!(x))
+            .collect();
+        if !list.is_empty() {
+            s.insert("remoteDNS".into(), Value::Array(list));
+        }
+    }
+    Ok(Value::Object(s))
+}
+
+fn from_masque_in(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut s = Map::new();
+    if let Some(list) = obj.get("users").and_then(|x| x.as_array()) {
+        let mut users = Vec::new();
+        for u in list {
+            let ub = body(u, "masque user")?;
+            let all = Value::Object(ub.clone());
+            let acc = account_body(ub.get("account").unwrap_or(&Value::Null), "masque account")?;
+            let mut user = Map::new();
+            if let Some(email) = str_of(&all, "email") {
+                if !email.is_empty() {
+                    user.insert("email".into(), json!(email));
+                }
+            }
+            if let Some(pass) = acc.get("password").and_then(|x| x.as_str()) {
+                user.insert("pass".into(), json!(pass));
+            }
+            if let Some(level) = u64_of(&all, "level") {
+                if level != 0 {
+                    user.insert("level".into(), json!(level));
+                }
+            }
+            users.push(Value::Object(user));
+        }
+        if !users.is_empty() {
+            s.insert("users".into(), Value::Array(users));
+        }
+    }
+    if let Some(addr) = obj.get("address").and_then(|x| x.as_array()) {
+        let list: Vec<Value> = addr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|x| json!(x))
+            .collect();
+        if !list.is_empty() {
+            s.insert("address".into(), Value::Array(list));
+        }
+    }
+    if let Some(m) = u64_of(&Value::Object(obj.clone()), "mtu") {
+        if m != 0 {
+            s.insert("mtu".into(), json!(m));
+        }
+    }
+    Ok(Value::Object(s))
+}
+
+fn from_masque_out(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut s = Map::new();
+    if let Some(server) = obj.get("server") {
+        let sb = body(server, "masque server")?;
+        if let Some(addr) = ip_or_domain(sb.get("address"), "masque server.address")? {
+            s.insert("address".into(), json!(addr));
+        }
+        if let Some(port) = u64_of(&Value::Object(sb.clone()), "port") {
+            if port != 0 {
+                s.insert("port".into(), json!(port));
+            }
+        }
+    }
+    if let Some(dns) = obj.get("remoteDns").and_then(|x| x.as_array()) {
+        let list: Vec<Value> = dns
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|x| json!(x))
+            .collect();
+        if !list.is_empty() {
+            s.insert("remoteDNS".into(), Value::Array(list));
+        }
+    }
+    Ok(Value::Object(s))
+}
+
+fn from_hysteria_in(obj: &Map<String, Value>) -> Result<Value, String> {
+    // 官方 `HysteriaServerConfig` 没有 version 字段，JSON 侧靠 `version: 2` 选协议。
+    let mut s = Map::new();
+    s.insert("version".into(), json!(2));
+    if let Some(list) = obj.get("users").and_then(|x| x.as_array()) {
+        let mut users = Vec::new();
+        for u in list {
+            let ub = body(u, "hysteria user")?;
+            let all = Value::Object(ub.clone());
+            let acc = account_body(
+                ub.get("account").unwrap_or(&Value::Null),
+                "hysteria account",
+            )?;
+            let mut user = Map::new();
+            if let Some(auth) = acc.get("auth").and_then(|x| x.as_str()) {
+                user.insert("auth".into(), json!(auth));
+            }
+            if let Some(email) = str_of(&all, "email") {
+                if !email.is_empty() {
+                    user.insert("email".into(), json!(email));
+                }
+            }
+            if let Some(level) = u64_of(&all, "level") {
+                if level != 0 {
+                    user.insert("level".into(), json!(level));
+                }
+            }
+            users.push(Value::Object(user));
+        }
+        if !users.is_empty() {
+            s.insert("users".into(), Value::Array(users));
+        }
+    }
+    Ok(Value::Object(s))
+}
+
+fn from_hysteria_out(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut s = Map::new();
+    s.insert("version".into(), json!(2));
+    if let Some(server) = obj.get("server") {
+        let sb = body(server, "hysteria server")?;
+        if let Some(addr) = ip_or_domain(sb.get("address"), "hysteria server.address")? {
+            s.insert("address".into(), json!(addr));
+        }
+        if let Some(port) = u64_of(&Value::Object(sb.clone()), "port") {
+            if port != 0 {
+                s.insert("port".into(), json!(port));
+            }
+        }
+    }
+    Ok(Value::Object(s))
+}
+
+/// `xray.proxy.dns.Config`：`rewriteServer` + `userLevel` + `rule[]`。
+/// `qType` 在 pb 里是连续整数列表，JSON 侧用逗号字符串（逐项写，避免区间被展开成别的集合）。
+fn from_dns_out(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut s = Map::new();
+    if let Some(server) = obj.get("rewriteServer") {
+        let sb = body(server, "dns rewriteServer")?;
+        let sb_all = Value::Object(sb.clone());
+        if let Some(net) = str_of(&sb_all, "network") {
+            let text = match net.as_str() {
+                "TCP" => "tcp",
+                "UDP" => "udp",
+                "UNIX" => "unix",
+                _ => "",
+            };
+            if !text.is_empty() {
+                s.insert("rewriteNetwork".into(), json!(text));
+            }
+        }
+        if let Some(port) = u64_of(&sb_all, "port") {
+            if port != 0 {
+                s.insert("rewritePort".into(), json!(port));
+            }
+        }
+        if let Some(addr) = ip_or_domain(sb.get("address"), "dns rewriteServer.address")? {
+            s.insert("rewriteAddress".into(), json!(addr));
+        }
+    }
+    if let Some(l) = u64_of(&all, "userLevel") {
+        if l != 0 {
+            s.insert("userLevel".into(), json!(l));
+        }
+    }
+    if let Some(list) = obj.get("rule").and_then(|x| x.as_array()) {
+        let mut rules = Vec::new();
+        for r in list {
+            let rb = body(r, "dns rule")?;
+            let rall = Value::Object(rb.clone());
+            let mut rule = Map::new();
+            let action = str_of(&rall, "action").unwrap_or_else(|| "Direct".to_string());
+            let action = action.to_lowercase();
+            rule.insert("action".into(), json!(action));
+            if let Some(q) = rb.get("qType").and_then(|x| x.as_array()) {
+                let nums: Vec<u64> = q.iter().filter_map(|v| v.as_u64()).collect();
+                if !nums.is_empty() {
+                    let text = nums
+                        .iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    rule.insert("qType".into(), json!(text));
+                }
+            }
+            if let Some(rc) = u64_of(&rall, "rCode") {
+                if rc != 0 {
+                    rule.insert("rCode".into(), json!(rc));
+                }
+            }
+            if let Some(domains) = rb.get("domain").and_then(|x| x.as_array()) {
+                let mut list_out = Vec::new();
+                for d in domains {
+                    list_out.push(json!(domain_rule_text(d)?));
+                }
+                if !list_out.is_empty() {
+                    rule.insert("domain".into(), Value::Array(list_out));
+                }
+            }
+            rules.push(Value::Object(rule));
+        }
+        if !rules.is_empty() {
+            s.insert("rules".into(), Value::Array(rules));
+        }
+    }
+    Ok(Value::Object(s))
+}
+
 // ---------------------------------------------------------------- streamSettings
 
 fn from_stream(v: &Value) -> Result<Value, String> {
@@ -1330,6 +1706,97 @@ fn from_stream(v: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// `xray.transport.internet.hysteria.Config`：`auth` / `udpIdleTimeout`（缺省 60）/ `masq*` 一组。
+fn from_hysteria_transport(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut m = Map::new();
+    m.insert("version".into(), json!(2));
+    if let Some(a) = str_of(&all, "auth") {
+        if !a.is_empty() {
+            m.insert("auth".into(), json!(a));
+        }
+    }
+    m.insert(
+        "udpIdleTimeout".into(),
+        json!(u64_of(&all, "udpIdleTimeout").unwrap_or(60)),
+    );
+    let mut masq = Map::new();
+    for (proto_key, json_key) in [
+        ("masqType", "type"),
+        ("masqFile", "dir"),
+        ("masqUrl", "url"),
+        ("masqString", "content"),
+    ] {
+        if let Some(v) = str_of(&all, proto_key) {
+            if !v.is_empty() {
+                masq.insert(json_key.into(), json!(v));
+            }
+        }
+    }
+    for (proto_key, json_key) in [
+        ("masqUrlRewriteHost", "rewriteHost"),
+        ("masqUrlXForwarded", "xForwarded"),
+        ("masqUrlInsecure", "insecure"),
+    ] {
+        if bool_of(&all, proto_key) {
+            masq.insert(json_key.into(), json!(true));
+        }
+    }
+    if let Some(h) = obj.get("masqStringHeaders").and_then(|x| x.as_object()) {
+        if !h.is_empty() {
+            masq.insert("headers".into(), Value::Object(h.clone()));
+        }
+    }
+    if let Some(sc) = u64_of(&all, "masqStringStatusCode") {
+        if sc != 0 {
+            masq.insert("statusCode".into(), json!(sc));
+        }
+    }
+    if !masq.is_empty() {
+        m.insert("masquerade".into(), Value::Object(masq));
+    }
+    Ok(Value::Object(m))
+}
+
+/// `xray.transport.internet.masque.Config`：`host` / `path` / `headers` / `xmux`。
+/// `warp` 本仓尚无实现（缺少可用的真实端点），这里显式拒转，不静默丢字段。
+fn from_masque_transport(obj: &Map<String, Value>) -> Result<Value, String> {
+    if obj.get("warp").is_some_and(|v| !v.is_null()) {
+        return Err("masqueSettings.warp 暂不支持运行期转换".into());
+    }
+    let all = Value::Object(obj.clone());
+    let mut m = Map::new();
+    if let Some(h) = str_of(&all, "host") {
+        if !h.is_empty() {
+            m.insert("host".into(), json!(h));
+        }
+    }
+    if let Some(p) = str_of(&all, "path") {
+        if !p.is_empty() {
+            m.insert("path".into(), json!(p));
+        }
+    }
+    if let Some(h) = obj.get("headers").and_then(|x| x.as_object()) {
+        if !h.is_empty() {
+            m.insert("headers".into(), Value::Object(h.clone()));
+        }
+    }
+    if let Some(x) = obj.get("xmux").and_then(|x| x.as_object()) {
+        let mut xmux = Map::new();
+        for (key, value) in x {
+            if let Some(v) = range_json(Some(value)) {
+                xmux.insert(key.clone(), v);
+            } else if !value.is_null() {
+                xmux.insert(key.clone(), value.clone());
+            }
+        }
+        if !xmux.is_empty() {
+            m.insert("xmux".into(), Value::Object(xmux));
+        }
+    }
+    Ok(Value::Object(m))
+}
+
 fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
     // `TransportConfig{protocolName, settings(TypedMessage)}`：真正的载荷在 settings 里。
     let inner = t.get("settings").ok_or("transportSettings 缺少 settings")?;
@@ -1379,6 +1846,14 @@ fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String
             out.insert("kcpSettings".into(), Value::Object(m));
             Ok(())
         }
+        "xray.transport.internet.hysteria.Config" => {
+            out.insert("hysteriaSettings".into(), from_hysteria_transport(&obj)?);
+            Ok(())
+        }
+        "xray.transport.internet.masque.Config" => {
+            out.insert("masqueSettings".into(), from_masque_transport(&obj)?);
+            Ok(())
+        }
         "xray.transport.internet.websocket.Config" => {
             out.insert("wsSettings".into(), from_ws(&obj, "wsSettings")?);
             Ok(())
@@ -1420,7 +1895,7 @@ fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String
             Ok(())
         }
         other => Err(format!(
-            "[{other}] 该传输方式的 pb 配置暂不支持运行期转换（当前支持 tcp / ws / httpupgrade / grpc / xhttp）"
+            "[{other}] 该传输方式的 pb 配置暂不支持运行期转换（当前支持 tcp / ws / httpupgrade / grpc / xhttp / kcp / hysteria / masque）"
         )),
     }
 }
