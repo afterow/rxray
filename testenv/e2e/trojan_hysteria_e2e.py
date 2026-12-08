@@ -5,7 +5,8 @@
 rxray 此前在 `trojan_transport_supported` 里直接拒绝 hysteria，这里验证：
   1. rxray -test 接受 trojan + network=hysteria；
   2. rxray 服务端起得来，官方客户端（trojan 出站 + hysteria 传输）经 SOCKS 回显；
-  3. 错误 auth 时 SOCKS 请求失败但不挂死。
+  3. 错误 auth 时 SOCKS 请求失败但不挂死；
+  4. hysteria 传输没配 auth 时按官方语义拒绝启动（validator is nil）。
 """
 import json, os, socket, subprocess, sys, tempfile, threading, time
 
@@ -129,6 +130,20 @@ def main():
     check("rxray -test 接受 trojan+hysteria",
           r.returncode == 0 and "Configuration OK" in (r.stdout + r.stderr),
           (r.stdout + r.stderr).strip()[-200:])
+
+    # 官方 `transport/internet/hysteria:Listen`：trojan 等协议没有 hysteria validator，
+    # auth 为空时直接以 `validator is nil` 拒绝启动；官方 `-test` 不触发这一层。
+    noauth = server_cfg()
+    noauth["inbounds"][0]["streamSettings"]["hysteriaSettings"].pop("auth")
+    noauth_cfg = write_cfg(noauth)
+    try:
+        r = subprocess.run([BIN, "run", "-c", noauth_cfg], capture_output=True, text=True,
+                           timeout=5)
+        text = r.stdout + r.stderr
+        check("hysteria 传输无 auth 时拒绝启动",
+              r.returncode != 0 and "validator is nil" in text, text.strip()[-200:])
+    except subprocess.TimeoutExpired:
+        check("hysteria 传输无 auth 时拒绝启动", False, "进程没有退出")
 
     ready = threading.Event()
     srv = echo_server(ready)
