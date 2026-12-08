@@ -2856,6 +2856,13 @@ fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String
             out.insert("hysteriaSettings".into(), from_hysteria_transport(&obj)?);
             Ok(())
         }
+        "xray.transport.internet.xdrive.Config" => {
+            out.insert(
+                "xdriveSettings".into(),
+                from_xdrive_transport(&obj)?,
+            );
+            Ok(())
+        }
         "xray.transport.internet.masque.Config" => {
             out.insert("masqueSettings".into(), from_masque_transport(&obj)?);
             Ok(())
@@ -2910,9 +2917,81 @@ fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String
             Ok(())
         }
         other => Err(format!(
-            "[{other}] 该传输方式的 pb 配置暂不支持运行期转换（当前支持 tcp / ws / httpupgrade / grpc / xhttp / kcp / hysteria / masque）"
+            "[{other}] 该传输方式的 pb 配置暂不支持运行期转换（当前支持 tcp / ws / httpupgrade / grpc / xhttp / kcp / hysteria / masque / xdrive）"
         )),
     }
+}
+
+/// `xray.transport.internet.xdrive.Config`：`remoteFolder` / `service` / `secrets` /
+/// 八个数值键 / `template`（pb 里存的是 JSON 文本）/ `s3` / `xmux`。
+fn from_xdrive_transport(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut m = Map::new();
+    for key in ["remoteFolder", "service"] {
+        if let Some(text) = str_of(&all, key) {
+            if !text.is_empty() {
+                m.insert(key.into(), json!(text));
+            }
+        }
+    }
+    let secrets = str_list(obj.get("secrets"));
+    if !secrets.is_empty() {
+        m.insert("secrets".into(), json!(secrets));
+    }
+    for key in [
+        "segmentBytes",
+        "flushIntervalMs",
+        "pollIntervalMs",
+        "maxPollIntervalMs",
+        "sessionTtlSeconds",
+        "concurrency",
+        "eagerWindowMs",
+        "holeTimeoutMs",
+    ] {
+        if let Some(n) = u64_of(&all, key) {
+            if n != 0 {
+                m.insert(key.into(), json!(n));
+            }
+        }
+    }
+    if let Some(text) = str_of(&all, "template") {
+        if !text.is_empty() {
+            let template: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("xdrive template 不是合法 JSON: {e}"))?;
+            m.insert("template".into(), template);
+        }
+    }
+    if let Some(s3) = obj.get("s3") {
+        let sb = body(s3, "xdriveSettings.s3")?;
+        let mut so = Map::new();
+        for key in ["endpoint", "region", "bucket"] {
+            if let Some(text) = sb.get(key).and_then(|x| x.as_str()) {
+                if !text.is_empty() {
+                    so.insert(key.into(), json!(text));
+                }
+            }
+        }
+        // 正向默认 path_style=true，pb 里是显式 bool，原样回填。
+        so.insert(
+            "pathStyle".into(),
+            json!(bool_of_value(sb.get("pathStyle"))),
+        );
+        m.insert("s3".into(), Value::Object(so));
+    }
+    if let Some(x) = obj.get("xmux").and_then(|x| x.as_object()) {
+        let mut xmux = Map::new();
+        for (key, value) in x {
+            if let Some(v) = range_json(Some(value)) {
+                xmux.insert(key.clone(), v);
+            } else if !value.is_null() {
+                xmux.insert(key.clone(), value.clone());
+            }
+        }
+        if !xmux.is_empty() {
+            m.insert("xmux".into(), Value::Object(xmux));
+        }
+    }
+    Ok(Value::Object(m))
 }
 
 fn from_ws(obj: &Map<String, Value>, ctx: &str) -> Result<Value, String> {
