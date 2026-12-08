@@ -309,10 +309,10 @@ impl Device for Dev {
 struct NatTable {
     /// 合成端口 → 客户端眼里的目标地址:端口
     dst: HashMap<u16, SocketAddr>,
-    /// 合成端口 → (客户端源端口, 客户端目标端口, 目标 IP)
-    origin: HashMap<u16, (u16, u16, IpAddr)>,
-    /// (客户端源端口, 客户端目标端口, 目标 IP) → 合成端口
-    forward: HashMap<(u16, u16, IpAddr), u16>,
+    /// 合成端口 → (客户端源地址, 客户端目标端口)
+    origin: HashMap<u16, (SocketAddr, u16)>,
+    /// (客户端源端口, 客户端 IP, 客户端目标端口, 目标 IP) → 合成端口
+    forward: HashMap<(u16, IpAddr, u16, IpAddr), u16>,
 }
 
 struct Core {
@@ -396,20 +396,23 @@ impl Core {
             self.wakers.remove(&port);
             self.sockets.remove(h);
             let mut n = self.nat.lock().unwrap();
-            if let Some(k) = n.origin.remove(&port) {
-                n.forward.remove(&k);
+            let dst = n.dst.remove(&port);
+            if let Some((client, dport)) = n.origin.remove(&port) {
+                if let Some(dst) = dst {
+                    n.forward
+                        .remove(&(client.port(), client.ip(), dport, dst.ip()));
+                }
             }
-            n.dst.remove(&port);
         }
     }
 
     /// 客户端 TCP 包进栈前：按连接分配合成端口并改写目的端口。
     /// 返回 false 表示这包不归我们处理。
     fn prepare(&mut self, pkt: &mut [u8]) -> bool {
-        let Some((sport, dport, is_syn, dst, _)) = tcp_parts(pkt) else {
+        let Some((src, dst, is_syn, _)) = tcp_parts(pkt) else {
             return false;
         };
-        let key = (sport, dport, dst.ip());
+        let key = (src.port(), src.ip(), dst.port(), dst.ip());
         let synth = {
             let mut n = self.nat.lock().unwrap();
             match n.forward.get(&key).copied() {
@@ -430,7 +433,7 @@ impl Core {
                     }
                     self.next_synth = if s >= SYNTH_MAX { SYNTH_MIN } else { s + 1 };
                     n.forward.insert(key, s);
-                    n.origin.insert(s, key);
+                    n.origin.insert(s, (src, dst.port()));
                     n.dst.insert(s, dst);
                     s
                 }
@@ -493,10 +496,11 @@ impl Core {
                     .get(port)
                     .copied()
                     .unwrap_or_else(|| SocketAddr::new(to_std_ip(local.addr), local.port));
-                let src = match n.origin.get(port).copied() {
-                    Some((csport, _cdport, ip)) => SocketAddr::new(ip, csport),
-                    None => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                };
+                let src = n
+                    .origin
+                    .get(port)
+                    .map(|(client, _)| *client)
+                    .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
                 (dst, src)
             };
             self.flowing.insert(*port, true);
@@ -680,8 +684,8 @@ fn inet_csum(data: &[u8]) -> u16 {
 }
 
 /// 解析 IP/TCP 头：返回 (源端口, 目的端口, 是否裸 SYN, 目标地址) 与 TCP 段起始偏移。
-fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, SocketAddr, usize)> {
-    let (l4, dst_ip) = match pkt.first().map(|b| b >> 4) {
+fn tcp_parts(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, bool, usize)> {
+    let (l4, src_ip, dst_ip) = match pkt.first().map(|b| b >> 4) {
         Some(4) if pkt.len() >= 40 && pkt[9] == 6 => {
             let ihl = ((pkt[0] & 0x0f) as usize) << 2;
             if ihl < 20 || pkt.len() < ihl + 20 {
@@ -689,13 +693,20 @@ fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, SocketAddr, usize)> {
             }
             (
                 ihl,
+                IpAddr::V4(Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15])),
                 IpAddr::V4(Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19])),
             )
         }
         Some(6) if pkt.len() >= 60 && pkt[6] == 6 => {
-            let mut ip = [0u8; 16];
-            ip.copy_from_slice(&pkt[24..40]);
-            (40, IpAddr::V6(Ipv6Addr::from(ip)))
+            let mut src = [0u8; 16];
+            let mut dst = [0u8; 16];
+            src.copy_from_slice(&pkt[8..24]);
+            dst.copy_from_slice(&pkt[24..40]);
+            (
+                40,
+                IpAddr::V6(Ipv6Addr::from(src)),
+                IpAddr::V6(Ipv6Addr::from(dst)),
+            )
         }
         _ => return None,
     };
@@ -706,12 +717,17 @@ fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, SocketAddr, usize)> {
     let dport = u16::from_be_bytes([pkt[l4 + 2], pkt[l4 + 3]]);
     let flags = pkt[l4 + 13];
     let syn = flags & 0x02 != 0 && flags & 0x10 == 0;
-    Some((sport, dport, syn, SocketAddr::new(dst_ip, dport), l4))
+    Some((
+        SocketAddr::new(src_ip, sport),
+        SocketAddr::new(dst_ip, dport),
+        syn,
+        l4,
+    ))
 }
 
 /// 重算 IP(v4 头) 与 TCP 校验和（收包只算不验，改过端口/地址后必须自己算对）。
 fn fix_tcp_checksum(pkt: &mut [u8]) {
-    let Some((_, _, _, _, l4)) = tcp_parts(pkt) else {
+    let Some((_, _, _, l4)) = tcp_parts(pkt) else {
         return;
     };
     if pkt[0] >> 4 == 4 {
@@ -744,7 +760,7 @@ fn fix_tcp_checksum(pkt: &mut [u8]) {
 
 /// 客户端包进栈前把目的端口改写成该连接的合成端口。
 fn rewrite_dport(pkt: &mut [u8], synth: u16) {
-    let Some((_, _, _, _, l4)) = tcp_parts(pkt) else {
+    let Some((_, _, _, l4)) = tcp_parts(pkt) else {
         return;
     };
     pkt[l4 + 2..l4 + 4].copy_from_slice(&synth.to_be_bytes());
@@ -753,33 +769,46 @@ fn rewrite_dport(pkt: &mut [u8], synth: u16) {
 
 /// 见 [`InboundStack::rewrite_source`]。
 fn rewrite_source(pkt: &mut [u8], nat: &Arc<Mutex<NatTable>>) {
-    let Some((sport, _, _, _, l4)) = tcp_parts(pkt) else {
+    let Some((_, _, _, l4)) = tcp_parts(pkt) else {
         return;
     };
-    let (client_dport, dst) = {
+    let sport = u16::from_be_bytes([pkt[l4], pkt[l4 + 1]]);
+    let (client, client_dport, dst) = {
         let n = nat.lock().unwrap();
-        let Some((_, cd, _)) = n.origin.get(&sport).copied() else {
+        let Some((client, cd)) = n.origin.get(&sport).copied() else {
             return;
         };
-        (cd, n.dst.get(&sport).copied())
+        (client, cd, n.dst.get(&sport).copied())
     };
     let Some(dst) = dst else { return };
     pkt[l4..l4 + 2].copy_from_slice(&client_dport.to_be_bytes());
-    match (pkt[0] >> 4, dst.ip()) {
-        (4, IpAddr::V4(target)) => {
-            let cur = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
-            if cur != target {
+    match (pkt[0] >> 4, dst.ip(), client.ip()) {
+        (4, IpAddr::V4(target), IpAddr::V4(client_ip)) => {
+            let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+            if src != target {
                 pkt[12..16].copy_from_slice(&target.octets());
             }
+            let cur = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+            if cur != client_ip {
+                pkt[16..20].copy_from_slice(&client_ip.octets());
+            }
         }
-        (6, IpAddr::V6(target)) => {
-            let cur = {
+        (6, IpAddr::V6(target), IpAddr::V6(client_ip)) => {
+            let src = {
                 let mut v = [0u8; 16];
                 v.copy_from_slice(&pkt[8..24]);
                 Ipv6Addr::from(v)
             };
-            if cur != target {
+            if src != target {
                 pkt[8..24].copy_from_slice(&target.octets());
+            }
+            let cur = {
+                let mut v = [0u8; 16];
+                v.copy_from_slice(&pkt[24..40]);
+                Ipv6Addr::from(v)
+            };
+            if cur != client_ip {
+                pkt[24..40].copy_from_slice(&client_ip.octets());
             }
         }
         _ => return,
@@ -1024,6 +1053,31 @@ mod tests {
         p
     }
 
+    /// 完成三次握手：发 SYN → 等 SYN-ACK → 回 ACK，返回服务端初始序号 + 1。
+    /// 栈要到 `Established` 才回调 `on_tcp`，所以必须先回 ACK 再等 flow。
+    async fn complete_handshake(
+        stack: &InboundStack,
+        reply_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        client: SocketAddr,
+        target: SocketAddr,
+        seq: u32,
+    ) -> u32 {
+        stack.push(v4_tcp(client, target, 0x02, seq, 0, &[]));
+        let syn_ack = tokio::time::timeout(std::time::Duration::from_secs(2), reply_rx.recv())
+            .await
+            .expect("应回 SYN-ACK")
+            .expect("pkt");
+        let l4 = 20;
+        let server_seq = u32::from_be_bytes([
+            syn_ack[l4 + 4],
+            syn_ack[l4 + 5],
+            syn_ack[l4 + 6],
+            syn_ack[l4 + 7],
+        ]);
+        stack.push(v4_tcp(client, target, 0x10, seq + 1, server_seq + 1, &[]));
+        server_seq + 1
+    }
+
     fn v4_udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
         let (IpAddr::V4(s), IpAddr::V4(d)) = (src.ip(), dst.ip()) else {
             panic!("v4 only");
@@ -1079,7 +1133,7 @@ mod tests {
 
         let client = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 50000);
         let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443);
-        stack.push(v4_tcp(client, target, 0x02, 1000, 0, &[]));
+        let server_seq = complete_handshake(&stack, &mut reply_rx, client, target, 1000).await;
 
         let mut flow = tokio::time::timeout(std::time::Duration::from_secs(2), flow_rx.recv())
             .await
@@ -1088,20 +1142,9 @@ mod tests {
         assert_eq!(flow.dst, target, "目标地址必须是客户端原始目的地址");
         assert_eq!(flow.src, client, "源地址必须是客户端地址");
 
-        // 栈回 SYN-ACK 后，客户端发 ACK + 数据。
-        let syn_ack = tokio::time::timeout(std::time::Duration::from_secs(2), reply_rx.recv())
-            .await
-            .expect("应回 SYN-ACK")
-            .expect("pkt");
+        // 握手完成后客户端发数据；回包源地址/端口由栈改回目标视角。
         let l4 = 20;
-        let server_seq = u32::from_be_bytes([
-            syn_ack[l4 + 4],
-            syn_ack[l4 + 5],
-            syn_ack[l4 + 6],
-            syn_ack[l4 + 7],
-        ]);
-        stack.push(v4_tcp(client, target, 0x10, 1001, server_seq + 1, b""));
-        stack.push(v4_tcp(client, target, 0x18, 1001, server_seq + 1, b"hello"));
+        stack.push(v4_tcp(client, target, 0x18, 1001, server_seq, b"hello"));
 
         let mut buf = [0u8; 16];
         let n = tokio::time::timeout(std::time::Duration::from_secs(2), flow.stream.read(&mut buf))
@@ -1117,6 +1160,7 @@ mod tests {
             .expect("应回数据")
             .expect("pkt");
         assert_eq!(&out[12..16], &[1, 2, 3, 4], "回包源地址应为目标地址");
+        assert_eq!(&out[16..20], &[10, 0, 0, 2], "回包目的地址应为客户端地址");
         assert_eq!(
             u16::from_be_bytes([out[l4], out[l4 + 1]]),
             443,
@@ -1187,7 +1231,7 @@ mod tests {
 
     #[tokio::test]
     async fn max_flows_caps_concurrent_tcp_flows() {
-        let (reply_tx, _reply_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (flow_tx, mut flow_rx) = mpsc::unbounded_channel::<TcpFlow>();
         let stack = start(
             StackOpts {
@@ -1203,7 +1247,7 @@ mod tests {
         for i in 0..4u16 {
             let client = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 50000 + i);
             let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443);
-            stack.push(v4_tcp(client, target, 0x02, 1000, 0, &[]));
+            complete_handshake(&stack, &mut reply_rx, client, target, 1000).await;
         }
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), flow_rx.recv())
             .await
