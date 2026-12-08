@@ -1,0 +1,48 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "in",
+      "listen": "127.0.0.1",
+      "port": 25863,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "vo",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "encryption": "none",
+        "level": 0,
+        "reverse": {
+          "tag": "rv",
+          "sniffing": {
+            "enabled": true,
+            "destOverride": [
+              "http",
+              "tls"
+            ],
+            "routeOnly": true
+          }
+        },
+        "testpre": 7,
+        "testseed": [
+          1,
+          2,
+          3,
+          4
+        ]
+      }
+    }
+  ]
+}

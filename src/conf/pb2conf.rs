@@ -3300,6 +3300,10 @@ fn from_fallback(v: &Value) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
+fn acc_value(m: &Map<String, Value>) -> Value {
+    Value::Object(m.clone())
+}
+
 fn from_vless_out(obj: &Map<String, Value>) -> Result<Value, String> {
     let vnext = obj.get("vnext").ok_or("vless 出站缺少 vnext")?;
     let mut server = Map::new();
@@ -3328,14 +3332,50 @@ fn from_vless_out(obj: &Map<String, Value>) -> Result<Value, String> {
                 fields.insert("flow".into(), json!(flow));
             }
         }
-        for key in ["reverse", "testpre", "testseed"] {
-            if acc.get(key).is_some() {
-                return Err(format!("VLESS 账号字段 {key} 暂不支持运行期转换"));
-            }
-        }
         user = fields;
         if let Some(mlkem) = mlkem_outbound_encryption(&acc, encryption)? {
             user.insert("encryption".into(), json!(mlkem));
+        }
+        // `reverse` 只有简化写法能表达（官方在 vnext 的 users 里会直接拒绝），
+        // 一旦出现就整体切到简化形态；其余账号字段两边结构一致。
+        if let Some(rv) = acc.get("reverse").and_then(|v| v.as_object()) {
+            let mut out = Map::new();
+            if let Some(a) = server.get("address") {
+                out.insert("address".into(), a.clone());
+            }
+            if let Some(p) = server.get("port") {
+                out.insert("port".into(), p.clone());
+            }
+            for (k, v) in &user {
+                out.insert(k.clone(), v.clone());
+            }
+            let mut rev = Map::new();
+            if let Some(tag) = rv.get("tag").and_then(|v| v.as_str()) {
+                if !tag.is_empty() {
+                    rev.insert("tag".into(), json!(tag));
+                }
+            }
+            if let Some(sn) = rv.get("sniffing").filter(|v| !v.is_null()) {
+                rev.insert("sniffing".into(), from_sniffing(sn)?);
+            }
+            out.insert("reverse".into(), Value::Object(rev));
+            if let Some(pre) = u64_of(&acc_value(&acc), "testpre").filter(|n| *n > 0) {
+                out.insert("testpre".into(), json!(pre));
+            }
+            if let Some(seed) = acc.get("testseed").and_then(|v| v.as_array()) {
+                if !seed.is_empty() {
+                    out.insert("testseed".into(), Value::Array(seed.clone()));
+                }
+            }
+            return Ok(Value::Object(out));
+        }
+        if let Some(pre) = u64_of(&acc_value(&acc), "testpre").filter(|n| *n > 0) {
+            user.insert("testpre".into(), json!(pre));
+        }
+        if let Some(seed) = acc.get("testseed").and_then(|v| v.as_array()) {
+            if !seed.is_empty() {
+                user.insert("testseed".into(), Value::Array(seed.clone()));
+            }
         }
     }
     server.insert("users".into(), json!([Value::Object(user)]));
