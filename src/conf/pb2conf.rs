@@ -222,10 +222,85 @@ fn apply_app(app: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
             out.insert("api".into(), from_commander(&obj)?);
             Ok(())
         }
+        "xray.core.app.observatory.Config" => {
+            out.insert("observatory".into(), from_observatory(&obj)?);
+            Ok(())
+        }
+        "xray.core.app.observatory.burst.Config" => {
+            out.insert("burstObservatory".into(), from_burst_observatory(&obj)?);
+            Ok(())
+        }
         other => Err(format!(
             "{other}: 该 app 的 pb 配置暂不支持运行期转换（当前支持 log / routing / stats）"
         )),
     }
+}
+
+/// Go `time.Duration` 的 ns 值 → 可被 `time.ParseDuration` 还原的文本。
+/// 只按整秒 / 整毫秒 / 纳秒三级输出，保证解析回来逐 ns 相同。
+fn duration_text(ns: i64) -> String {
+    if ns % 1_000_000_000 == 0 {
+        format!("{}s", ns / 1_000_000_000)
+    } else if ns % 1_000_000 == 0 {
+        format!("{}ms", ns / 1_000_000)
+    } else {
+        format!("{ns}ns")
+    }
+}
+
+fn from_observatory(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut m = Map::new();
+    let subjects = str_list(obj.get("subjectSelector"));
+    if !subjects.is_empty() {
+        m.insert("subjectSelector".into(), json!(subjects));
+    }
+    if let Some(url) = obj.get("probeUrl").and_then(|x| x.as_str()) {
+        if !url.is_empty() {
+            m.insert("probeURL".into(), json!(url));
+        }
+    }
+    if let Some(ns) = i64_of(&Value::Object(obj.clone()), "probeInterval").filter(|n| *n != 0) {
+        m.insert("probeInterval".into(), json!(duration_text(ns)));
+    }
+    if bool_of_value(obj.get("enableConcurrency")) {
+        m.insert("enableConcurrency".into(), json!(true));
+    }
+    Ok(Value::Object(m))
+}
+
+fn from_burst_observatory(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut m = Map::new();
+    let subjects = str_list(obj.get("subjectSelector"));
+    if !subjects.is_empty() {
+        m.insert("subjectSelector".into(), json!(subjects));
+    }
+    let ping = obj.get("pingConfig").ok_or("burstObservatory 缺少 pingConfig")?;
+    let p = body(ping, "burstObservatory.pingConfig")?;
+    let all = Value::Object(p.clone());
+    let mut pc = Map::new();
+    for key in ["destination", "connectivity"] {
+        if let Some(text) = p.get(key).and_then(|x| x.as_str()) {
+            if !text.is_empty() {
+                pc.insert(key.into(), json!(text));
+            }
+        }
+    }
+    for key in ["interval", "timeout"] {
+        if let Some(ns) = i64_of(&all, key).filter(|n| *n != 0) {
+            pc.insert(key.into(), json!(duration_text(ns)));
+        }
+    }
+    if let Some(n) = i64_of(&all, "samplingCount").filter(|n| *n != 0) {
+        pc.insert("sampling".into(), json!(n));
+    }
+    if let Some(method) = p.get("httpMethod").and_then(|x| x.as_str()) {
+        pc.insert(
+            "httpMethod".into(),
+            json!(if method.is_empty() { "HEAD" } else { method }),
+        );
+    }
+    m.insert("pingConfig".into(), Value::Object(pc));
+    Ok(Value::Object(m))
 }
 
 /// DNS app 的 pb 形态（`xray.app.dns.Config`）。顶层开关、`clientIp`、
