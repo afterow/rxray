@@ -404,6 +404,11 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
         }
         script.push_str(" | Out-Null } catch { Write-Warning \"ipv6 interface params: $_\" }\n");
     }
+    // 官方 `disableDNSRegistration`：不让接口地址通过动态 DNS 注册到域控。
+    // 这里走 `Set-DnsClient`，失败只告警。
+    script.push_str(&format!(
+        "try {{ Set-DnsClient -InterfaceAlias '{name}' -RegisterThisConnectionsAddress $false -ErrorAction Stop | Out-Null }} catch {{ Write-Warning \"dns registration: $_\" }}\n"
+    ));
     for raw in &tun.gateway {
         let (ip, len) = split_cidr(raw).ok_or_else(|| format!("bad gateway {raw}"))?;
         if off6 && ip.is_ipv6() {
@@ -456,6 +461,12 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     )
 }
 
+fn flush_dns_cache() {
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "Clear-DnsClientCache"])
+        .output();
+}
+
 /// Windows 的 tun 任务：适配器与系统配置的生命周期都挂在返回的 future 上。
 pub(crate) async fn start(
     ctx: Arc<Ctx>,
@@ -494,12 +505,17 @@ pub(crate) async fn start(
             dev.name, dev.luid, tun.mtu
         ),
     );
+    let tun_dns_set = !tun.dns.is_empty();
     let tag = tag.to_string();
     Ok(tokio::spawn(async move {
         if let Err(e) = run(ctx, &mut dev, tag).await {
             eprintln!("rxray: tun inbound: {e}");
         }
         drop(wfp);
+        drop(dev);
+        if tun_dns_set {
+            flush_dns_cache();
+        }
     }))
 }
 
