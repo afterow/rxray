@@ -1,0 +1,27 @@
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [
+    {"tag": "in", "listen": "127.0.0.1", "port": 1086, "protocol": "socks", "settings": {}}
+  ],
+  "outbounds": [
+    {
+      "tag": "hy",
+      "protocol": "hysteria",
+      "settings": {"version": 2, "address": "127.0.0.1", "port": 12490},
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "tlsSettings": {"serverName": "localhost", "alpn": ["h3"]},
+        "hysteriaSettings": {"version": 2, "auth": "a", "udpIdleTimeout": 60},
+        "finalmask": {
+          "udp": [
+            {"type": "udphop", "settings": {"mode": "intervalRemote,perConnRemote", "interval": "5-10", "remoteIPs": ["1.2.3.4", "5.6.7.8/32"], "remotePorts": "1000-1002,2000"}},
+            {"type": "realm", "settings": {"url": "realm://tok@127.0.0.1:8443/rid", "stunServers": ["1.2.3.4:3478"], "ipMode": "ipv4"}},
+            {"type": "xdns", "settings": {"domains": [{"lenLimit": 255, "labelLimit": 63, "types": [1, 28], "names": ["a.com", "b.com"]}], "resolvers": [{"addrs": ["udp://1.2.3.4:53"], "worker": 32}], "extraPoll": 1}},
+            {"type": "noise", "settings": {"reset": "1-3", "noise": [{"packet": [1, 2], "delay": "0-5"}, {"type": "exp", "packet": "<b 0x0102><r 1-2><t>", "delay": "1"}]}}
+          ]
+        }
+      }
+    }
+  ]
+}
