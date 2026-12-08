@@ -3218,8 +3218,13 @@ fn from_xhttp(obj: &Map<String, Value>) -> Result<Value, String> {
             m.insert("downloadSettings".into(), from_stream(dl)?);
         }
     }
-    if obj.get("h2Params").is_some() {
-        return Err("xhttpSettings.h2Params 暂不支持运行期转换".into());
+    if let Some(bytes) = bytes_of(obj.get("h2Params")) {
+        // 正向是把 `h2Params` 交给 serde 序列化成字符串再塞进 bytes；这里原路反序列化。
+        let text = String::from_utf8(bytes.clone())
+            .map_err(|_| "xhttpSettings.h2Params 不是合法 UTF-8".to_string())?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("xhttpSettings.h2Params 反序列化失败: {e}"))?;
+        m.insert("h2Params".into(), value);
     }
     Ok(Value::Object(m))
 }

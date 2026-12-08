@@ -1,0 +1,56 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "in",
+      "protocol": "vless",
+      "listen": "127.0.0.1",
+      "port": 1085,
+      "settings": {
+        "clients": [
+          {
+            "id": "11111111-1111-1111-1111-111111111111"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com",
+          "alpn": [
+            "h2"
+          ]
+        },
+        "xhttpSettings": {
+          "mode": "stream-up",
+          "path": "/x",
+          "h2Params": {
+            "maxConcurrentStreams": 128,
+            "initialWindowSize": 65535,
+            "maxHeaderListSize": 8192
+          },
+          "downloadSettings": {
+            "network": "xhttp",
+            "xhttpSettings": {
+              "mode": "auto",
+              "path": "/d",
+              "h2Params": {
+                "maxConcurrentStreams": 64
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "settings": {}
+    }
+  ]
+}
