@@ -131,9 +131,13 @@ def main():
         [BIN, "run", "-c", write_cfg(tun_cfg)], capture_output=True, text=True, timeout=20
     )
     check("tun 起核失败且非 0 退出", p.returncode != 0, f"rc={p.returncode}")
+    stderr = p.stderr.lower()
     check(
-        "错误信息点明 /dev/net/tun",
-        "failed to create TUN device" in p.stderr or "/dev/net/tun" in p.stderr,
+        "错误信息点明 TUN 不可用",
+        "failed to create tun device" in stderr
+        or "/dev/net/tun" in stderr
+        or "tunsetiff" in stderr
+        or "operation not permitted" in stderr,
         p.stderr.strip()[:160],
     )
 

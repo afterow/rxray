@@ -184,7 +184,7 @@ def main():
         good, detail = verify_ok(a1, ca)
         check("SNI 叶证书由 CA 验证通过", good, detail)
         t = leaf_text(a1)
-        check("CN 等于 SNI", "Subject: CN = a.example.com" in t, t[:120])
+        check("CN 等于 SNI", re.search(r"Subject:\s*CN\s*=\s*a\.example\.com", t) is not None, t[:120])
         check("SAN 含 SNI", "DNS:a.example.com" in t)
 
         a2 = s_client(PORT_A, "a.example.com")
@@ -201,7 +201,7 @@ def main():
 
         plain = s_client(PORT_A, None)
         tp = leaf_text(plain)
-        check("无 SNI 回退原 CA 证书", "CN = rxray test CA" in tp, tp[:120])
+        check("无 SNI 回退原 CA 证书", re.search(r"Subject:\s*CN\s*=\s*rxray test CA", tp) is not None, tp[:120])
 
         # QUIC 侧（hysteria / xhttp h3 / masque h3）走 rustls resolver，同样按 SNI 签。
         try:
