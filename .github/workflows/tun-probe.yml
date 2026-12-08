@@ -3,6 +3,8 @@ name: tun-probe
 # 临时探针：只回答「GitHub 托管 runner 上能不能建 TUN 接口」，不跑项目构建。
 on:
   workflow_dispatch:
+  push:
+    branches: ['test/tun-probe']
 
 jobs:
   probe:
