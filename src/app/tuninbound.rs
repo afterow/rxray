@@ -5,8 +5,9 @@
 //! WireGuard 是 UDP 解密出来的。
 //!
 //! 系统侧：按官方 `LinuxTun.Start` 的顺序设 MTU、拉起链路、加 `gateway` 地址、
-//! 按 `autoSystemRoutingTable` 加 metric 1 路由，退出时逆序回收。DNS 接管
-//! （`autoSystemDnsToGateway`）涉及官方 `verifyDNSRouting` 的路由探测，尚未实现。
+//! 按 `autoSystemRoutingTable` 加 metric 1 路由；`autoSystemDnsToGateway` 先做
+//! 路由探测（拒绝系统解析器回环、要求 `<gateway+1>:53` 落到 DNS 出站），再用
+//! `resolvectl` 接管；退出时逆序回收。
 
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
@@ -115,6 +116,8 @@ struct TunSystem {
     runner: Arc<dyn SystemRunner>,
     addrs: Vec<String>,
     routes: Vec<String>,
+    dns: bool,
+    dns_addr: Option<String>,
 }
 
 impl TunSystem {
@@ -124,6 +127,8 @@ impl TunSystem {
             runner,
             addrs: Vec::new(),
             routes: Vec::new(),
+            dns: false,
+            dns_addr: None,
         };
         if let Err(e) = s.configure(tun) {
             s.revert();
@@ -173,11 +178,36 @@ impl TunSystem {
             .map_err(|e| format!("failed to add system route {cidr}: {e}"))?;
             self.routes.push(masked);
         }
+        if tun.auto_system_dns_to_gateway {
+            let (_, dns) = system_dns_addrs(&tun.gateway)
+                .ok_or_else(|| "no gateway, cannot derive a system DNS address".to_string())?;
+            r.run(
+                "resolvectl",
+                &["dns".into(), self.iface.clone(), dns.to_string()],
+            )
+            .map_err(|e| format!("resolvectl dns failed: {e}"))?;
+            r.run(
+                "resolvectl",
+                &["domain".into(), self.iface.clone(), "~.".into()],
+            )
+            .map_err(|e| format!("resolvectl domain failed: {e}"))?;
+            r.run(
+                "resolvectl",
+                &["default-route".into(), self.iface.clone(), "true".into()],
+            )
+            .map_err(|e| format!("resolvectl default-route failed: {e}"))?;
+            self.dns = true;
+            self.dns_addr = Some(dns.to_string());
+        }
         Ok(())
     }
 
     fn revert(&mut self) {
         let r = self.runner.clone();
+        if self.dns {
+            let _ = r.run("resolvectl", &["revert".into(), self.iface.clone()]);
+            self.dns = false;
+        }
         for cidr in self.routes.drain(..).rev() {
             let _ = r.run(
                 "ip",
@@ -209,6 +239,55 @@ impl Drop for TunSystem {
     fn drop(&mut self) {
         self.revert();
     }
+}
+
+/// 官方 `systemDNSAddrs`：取第一个 IPv4（没有则第一个 IPv6）网关地址和它的下一个地址；
+/// 前者是查询的源地址，后者是 resolvectl 要指向的 TUN 内应答地址。
+fn system_dns_addrs(gateway: &[String]) -> Option<(std::net::IpAddr, std::net::IpAddr)> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut first6 = None;
+    for raw in gateway {
+        let Some((addr, _)) = raw.split_once('/') else { continue };
+        let Ok(ip) = addr.parse::<IpAddr>() else { continue };
+        match ip {
+            IpAddr::V4(v4) => {
+                return Some((IpAddr::V4(v4), IpAddr::V4(Ipv4Addr::from(v4.to_bits().checked_add(1)?))))
+            }
+            IpAddr::V6(v6) => {
+                first6.get_or_insert(v6);
+            }
+        }
+    }
+    let v6 = first6?;
+    Some((IpAddr::V6(v6), IpAddr::V6(Ipv6Addr::from(v6.to_bits().checked_add(1)?))))
+}
+
+/// 官方 `verifyDNSRouting` 的 rxray 版：只有路由把 `<gateway+1>:53` 交给 DNS 出站，
+/// 且解析器不会落回系统解析器时，才允许接管系统 DNS。
+fn verify_dns_routing(
+    ctx: &Ctx,
+    inbound_tag: &str,
+    source: std::net::IpAddr,
+    address: std::net::IpAddr,
+) -> Result<(), String> {
+    if ctx.resolver.may_use_system_resolver() {
+        return Err("DNS feature is the system resolver, takeover would loop".to_string());
+    }
+    let meta = crate::route::RouteMeta {
+        source: Some(source),
+        source_port: 49152,
+        ..Default::default()
+    };
+    let (_, _, out) = ctx.route_summary(&address.to_string(), 53, "udp", inbound_tag, &meta);
+    let out = out.ok_or_else(|| format!("no route for {address}:53"))?;
+    let dns_capable = ctx
+        .misc
+        .iter()
+        .any(|(t, m)| t == &out && matches!(m, crate::app::router::MiscOutbound::Dns(_)));
+    if !dns_capable {
+        return Err(format!("outbound {out} does not handle DNS"));
+    }
+    Ok(())
 }
 
 /// 官方 `netip.ParsePrefix(...).Masked()`：路由按掩码后的前缀写入。
@@ -244,6 +323,12 @@ pub(crate) async fn start(
     tag: &str,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let dev = TunDevice::open(&tun.name, tun.mtu as usize)?;
+    if tun.auto_system_dns_to_gateway {
+        let (source, address) = system_dns_addrs(&tun.gateway)
+            .ok_or_else(|| "no gateway, cannot derive a system DNS address".to_string())?;
+        verify_dns_routing(&ctx, tag, source, address)
+            .map_err(|e| format!("no DNS path at {address}:53: {e}"))?;
+    }
     let sys = TunSystem::apply(Arc::new(CommandRunner), &tun)?;
     let name = dev.name.clone();
     log_line(
@@ -381,7 +466,7 @@ mod tests {
         }
     }
 
-    fn tun_with(gateway: &[&str], routes: &[&str]) -> config::TunInbound {
+    fn tun_with(gateway: &[&str], routes: &[&str], dns: bool) -> config::TunInbound {
         config::TunInbound {
             name: "utun99".into(),
             desc: "Wintun".into(),
@@ -391,7 +476,7 @@ mod tests {
             user_level: 0,
             auto_system_routing_table: routes.iter().map(|s| s.to_string()).collect(),
             auto_outbounds_interface: None,
-            auto_system_dns_to_gateway: false,
+            auto_system_dns_to_gateway: dns,
             auto_system_wfp_block_leak: Vec::new(),
         }
     }
@@ -402,7 +487,7 @@ mod tests {
             calls: std::sync::Mutex::new(Vec::new()),
             fail_at: None,
         });
-        let t = tun_with(&["198.18.0.1/15"], &["1.2.3.4/24"]);
+        let t = tun_with(&["198.18.0.1/15"], &["1.2.3.4/24"], true);
         let sys = TunSystem::apply(fake.clone(), &t).unwrap();
         let calls = fake.calls.lock().unwrap().clone();
         let first: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
@@ -411,10 +496,29 @@ mod tests {
             && a[0] == "addr" && a[1] == "add" && a[2] == "198.18.0.1/15"));
         assert!(calls.iter().any(|(p, a)| p == "ip"
             && a[0] == "route" && a[1] == "add" && a[2] == "1.2.3.0/24"));
+        assert!(calls.iter().any(|(p, a)| p == "resolvectl"
+            && a[0] == "dns" && a[2] == "198.18.0.2"));
+        assert!(calls.iter().any(|(p, a)| p == "resolvectl"
+            && a[0] == "domain" && a[2] == "~."));
+        assert!(calls.iter().any(|(p, a)| p == "resolvectl"
+            && a[0] == "default-route" && a[2] == "true"));
         drop(sys);
         let after = fake.calls.lock().unwrap().clone();
+        assert!(after.iter().any(|(p, a)| p == "resolvectl" && a[0] == "revert"));
         assert!(after.iter().any(|(p, a)| p == "ip" && a[0] == "route" && a[1] == "del"));
         assert!(after.iter().any(|(p, a)| p == "ip" && a[0] == "addr" && a[1] == "del"));
+    }
+
+    #[test]
+    fn derives_dns_from_first_v4_or_v6_gateway() {
+        let (src, dns) = system_dns_addrs(&["fc00::1/64".to_string(), "198.18.0.1/15".to_string()])
+            .unwrap();
+        assert_eq!(src.to_string(), "198.18.0.1");
+        assert_eq!(dns.to_string(), "198.18.0.2");
+        let (src, dns) = system_dns_addrs(&["fc00::1/64".to_string()]).unwrap();
+        assert_eq!(src.to_string(), "fc00::1");
+        assert_eq!(dns.to_string(), "fc00::2");
+        assert!(system_dns_addrs(&[]).is_none());
     }
 
     #[test]
@@ -423,7 +527,7 @@ mod tests {
             calls: std::sync::Mutex::new(Vec::new()),
             fail_at: Some(3),
         });
-        let t = tun_with(&["198.18.0.1/15"], &["1.2.3.4/24"]);
+        let t = tun_with(&["198.18.0.1/15"], &["1.2.3.4/24"], false);
         assert!(TunSystem::apply(fake.clone(), &t).is_err());
         let calls = fake.calls.lock().unwrap().clone();
         assert!(calls.iter().any(|(p, a)| p == "ip" && a[0] == "addr" && a[1] == "del"));
