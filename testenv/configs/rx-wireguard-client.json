@@ -1,0 +1,43 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "protocol": "socks",
+      "listen": "127.0.0.1",
+      "port": 1080,
+      "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "wg-out",
+      "protocol": "wireguard",
+      "settings": {
+        "secretKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        "address": [
+          "10.9.0.2/32"
+        ],
+        "peers": [
+          {
+            "publicKey": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+            "endpoint": "peer.example.com:51820",
+            "keepAlive": 25,
+            "allowedIPs": [
+              "10.9.0.1/32",
+              "::/0"
+            ]
+          }
+        ],
+        "mtu": 1420,
+        "remoteDNS": [
+          "1.1.1.1"
+        ],
+        "noKernelTun": true,
+        "IsClient": true
+      }
+    }
+  ]
+}
