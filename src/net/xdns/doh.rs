@@ -732,6 +732,10 @@ async fn dial_h3_one(
     let mut ep_config = quinn::EndpointConfig::default();
     crate::quic_params::apply_chrome_parrot(Some(quic), &mut ep_config);
     let sock = std::net::UdpSocket::bind(bind)?;
+    {
+        use std::os::fd::AsRawFd;
+        let _ = crate::sockopt::apply_global_interface_fd(sock.as_raw_fd());
+    }
     let mut endpoint = quinn::Endpoint::new(
         ep_config,
         None,

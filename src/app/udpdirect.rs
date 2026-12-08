@@ -470,9 +470,14 @@ pub(crate) async fn handle_udp_direct(
                                 continue;
                             }
                         },
-                        None => match tokio::net::UdpSocket::bind(local).await {
+                        None => match crate::sockopt::bind_udp(local, &Default::default())
+                            .and_then(tokio::net::UdpSocket::from_std)
+                        {
                             Ok(s) => s,
-                            Err(_) => continue,
+                            Err(e) => {
+                                eprintln!("rxray: freedom udp bind {target}: {e}");
+                                continue;
+                            }
                         },
                     };
                     crate::log_line(
