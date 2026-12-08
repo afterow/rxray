@@ -92,6 +92,86 @@ pub(crate) async fn run_trojan_server(
             .unwrap_or_default(),
     );
 
+    // `network: "hysteria"`：官方把它当通用传输，QUIC/H3 鉴权后中继出的每条流
+    // 仍按入站协议（这里是 trojan）解析。走独立的 UDP 监听，不进下面的 TCP 分支。
+    if network == "hysteria" {
+        let settings = std::sync::Arc::new(hysteria_transport_settings(inbound)?);
+        let listen = format!(
+            "{}:{}",
+            inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
+            inbound.port.unwrap_or(0)
+        );
+        let addr: std::net::SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("trojan hysteria listen {listen}: {e}"))?;
+        let prebuilt = match hysteria_server::prebuild_mask_socket(
+            addr,
+            &settings.udp_layers,
+            ss.sockopt
+                .as_ref()
+                .unwrap_or(&crate::config::Sockopt::default()),
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(inner) => {
+                return Err(format!(
+                    "app/proxyman/inbound: failed to listen TCP on {} > transport/internet: failed to listen on address: {addr} > {inner}",
+                    addr.port()
+                ))
+            }
+        };
+        let passwords = passwords.clone();
+        let router = router.clone();
+        let fallbacks = trojan_fallbacks.clone();
+        let served_tag = served_tag.clone();
+        let ctx_for_stream = ctx.clone();
+        let on_tcp = Arc::new(
+            move |stream: hysteria_server::QuicStream,
+                  peer: std::net::SocketAddr,
+                  _email: Option<String>| {
+                let passwords = passwords.clone();
+                let router = router.clone();
+                let fallbacks = fallbacks.clone();
+                let tag = served_tag.clone();
+                let ctx = ctx_for_stream.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = trojan_server::serve(
+                        stream,
+                        &passwords,
+                        Some(peer),
+                        None,
+                        router,
+                        &tag,
+                        Some((ctx, tag.clone())),
+                        &fallbacks,
+                        None,
+                    )
+                    .await
+                    {
+                        eprintln!("rxray: trojan hysteria stream error: {e}");
+                    }
+                });
+            },
+        ) as Arc<
+            dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr, Option<String>) + Send + Sync,
+        >;
+        return hysteria_server::serve_with_socket(
+            addr,
+            settings,
+            hysteria_server::Callbacks {
+                on_tcp: Some(on_tcp),
+                on_udp: None,
+            },
+            prebuilt,
+            ss.sockopt
+                .as_ref()
+                .unwrap_or(&crate::config::Sockopt::default()),
+        )
+        .await
+        .map_err(|e| format!("trojan hysteria serve {listen}: {e}"));
+    }
+
     let tls_cert = if tls_mode {
         let cert = ss
             .tls_settings
@@ -815,10 +895,58 @@ pub(crate) fn hysteria_inbound_settings(
 /// trojan 入站支持的传输网络。官方 trojan 入站与其它入站共用 `transport/internet`，
 /// 这里只放行已在 `run_trojan_server` / `serve_trojan_transport` 落地的传输；
 /// 其余网络仍由入口显式报错，避免「配置说支持、实际裸奔」。
+/// hysteria 传输（非 `protocol: hysteria` 入站）的运行期配置：和
+/// `hysteria_inbound_settings` 同源，但 `protocol_mode=false`（流由 hub 中继，
+/// 不走 hysteria 自己的 0x401 首帧协议），鉴权用户表留空、由 `hysteriaSettings.auth`
+/// 单口令校验。
+fn hysteria_transport_settings(
+    inb: &config::Inbound,
+) -> Result<hysteria_server::HysteriaServerSettings, String> {
+    let ss = inb
+        .stream_settings
+        .as_ref()
+        .ok_or_else(|| "hysteria transport: streamSettings is required".to_string())?;
+    let tls = ss
+        .tls_settings
+        .as_ref()
+        .ok_or_else(|| "hysteria transport: tlsSettings is required".to_string())?;
+    let cert_file = tls
+        .certificates
+        .first()
+        .and_then(|c| c.certificate_file.clone())
+        .ok_or_else(|| "hysteria transport: certificateFile required".to_string())?;
+    let key_file = tls
+        .certificates
+        .first()
+        .and_then(|c| c.key_file.clone())
+        .ok_or_else(|| "hysteria transport: keyFile required".to_string())?;
+    let hs = ss.hysteria_settings.clone().unwrap_or_default();
+    Ok(hysteria_server::HysteriaServerSettings {
+        auth: hs.auth.clone().unwrap_or_default(),
+        users: Vec::new(),
+        protocol_mode: false,
+        udp_idle: hs.udp_idle_timeout.filter(|v| *v > 0).unwrap_or(60) as u64,
+        masquerade: hs.masquerade.clone().unwrap_or_default(),
+        cert_file,
+        key_file,
+        udp_layers: ss
+            .finalmask
+            .as_ref()
+            .map(|f| crate::finalmask_udp::layers_from_chain(&f.udp))
+            .transpose()?
+            .unwrap_or_default(),
+        cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
+            .unwrap_or_default(),
+        quic: ss.finalmask.as_ref().and_then(|f| f.quic_params.clone()),
+        filter: maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new),
+    })
+}
+
 fn trojan_transport_supported(network: &str) -> bool {
     matches!(
         network,
         "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "xhttp" | "splithttp" | "kcp"
+            | "hysteria"
     )
 }
 
@@ -839,7 +967,7 @@ mod tests {
     #[test]
     fn trojan_transport_gate_allows_implemented() {
         for n in [
-            "tcp", "raw", "ws", "httpupgrade", "grpc", "xhttp", "splithttp", "kcp",
+            "tcp", "raw", "ws", "httpupgrade", "grpc", "xhttp", "splithttp", "kcp", "hysteria",
         ] {
             assert!(trojan_transport_supported(n), "{n} 应被 trojan 入站支持");
         }
@@ -847,7 +975,7 @@ mod tests {
 
     #[test]
     fn trojan_transport_gate_rejects_unimplemented() {
-        for n in ["hysteria", "masque", "quic", "xdrive", ""] {
+        for n in ["masque", "quic", "xdrive", ""] {
             assert!(!trojan_transport_supported(n), "{n} 不应被静默放行");
         }
     }

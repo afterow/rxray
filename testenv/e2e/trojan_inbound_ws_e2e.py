@@ -203,8 +203,8 @@ def scenario(network, srv_bin, cli_bin, tag):
 def rejection_check():
     """未接入 trojan 的网络仍要报同一句（不能因为放宽白名单而静默接受）。
 
-    grpc/xhttp/kcp 已在各自定向用例落地，这里用 hysteria（独立代理协议传输，
-    不在 trojan 入站放行名单）做白名单回归守卫。
+    grpc/xhttp/kcp/hysteria 已在各自定向用例落地，这里用 masque：官方配置层就
+    只允许 masque 入站使用，断言这种组合在启动阶段被拒绝，而不是静默接受。
     """
     srv_port = free_port()
     cfg = {
@@ -216,7 +216,7 @@ def rejection_check():
                 "port": srv_port,
                 "protocol": "trojan",
                 "settings": {"clients": [{"password": PW, "email": "a@b"}]},
-                "streamSettings": {"network": "hysteria"},
+                "streamSettings": {"network": "masque"},
             }
         ],
         "outbounds": [{"protocol": "freedom"}],
@@ -232,8 +232,8 @@ def rejection_check():
     with open("/tmp/trojan_inbound_ws-reject.log", "r", errors="replace") as f:
         text = f.read()
     check(
-        "hysteria 仍被拒绝",
-        "trojan inbound: transport hysteria not supported yet" in text,
+        "masque 组合仍在启动阶段被拒绝",
+        "the masque transport can only be used by the masque inbound" in text,
         text[-300:],
     )
 
