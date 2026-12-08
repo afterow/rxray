@@ -2372,11 +2372,15 @@ impl XhttpHub {
             let mut rx = bounded_rx;
             loop {
                 tokio::select! {
-                    Some(chunk) = rx.recv() => {
-                        if out_tx.send(chunk).is_err() {
-                            break;
+                    chunk = rx.recv() => match chunk {
+                        Some(chunk) => {
+                            if out_tx.send(chunk).is_err() {
+                                break;
+                            }
                         }
-                    }
+                        // 上行 close_uplink 丢弃 sender：关闭 out_tx 让 GET 读到 EOF。
+                        None => break,
+                    },
                     _ = out_tx.closed() => break,
                 }
             }
