@@ -290,7 +290,9 @@ fn from_burst_observatory(obj: &Map<String, Value>) -> Result<Value, String> {
     if !subjects.is_empty() {
         m.insert("subjectSelector".into(), json!(subjects));
     }
-    let ping = obj.get("pingConfig").ok_or("burstObservatory 缺少 pingConfig")?;
+    let ping = obj
+        .get("pingConfig")
+        .ok_or("burstObservatory 缺少 pingConfig")?;
     let p = body(ping, "burstObservatory.pingConfig")?;
     let all = Value::Object(p.clone());
     let mut pc = Map::new();
@@ -2997,7 +2999,11 @@ fn from_xdrive_transport(obj: &Map<String, Value>) -> Result<Value, String> {
 fn from_ws(obj: &Map<String, Value>, ctx: &str) -> Result<Value, String> {
     let all = Value::Object(obj.clone());
     let mut m = Map::new();
-    let mut path = obj.get("path").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    let mut path = obj
+        .get("path")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
     // `ed` 在 JSON 里是 path 的查询参数（官方 Build 时从 `?ed=` 摘出来存独立字段），
     // 反向拼回查询串；无查询时接 `?ed=`，已有查询时接 `&ed=`。
     if let Some(ed) = u64_of(&all, "ed").filter(|n| *n > 0) {

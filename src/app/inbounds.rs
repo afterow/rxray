@@ -161,9 +161,12 @@ pub(crate) async fn run_trojan_server(
                     }
                 });
             },
-        ) as Arc<
-            dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr, Option<String>) + Send + Sync,
-        >;
+        )
+            as Arc<
+                dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr, Option<String>)
+                    + Send
+                    + Sync,
+            >;
         return hysteria_server::serve_with_socket(
             addr,
             settings,
@@ -194,7 +197,15 @@ pub(crate) async fn run_trojan_server(
             .key_file
             .clone()
             .ok_or_else(|| "trojan tls: keyFile required".to_string())?;
-        Some(tls_cert::ServerCert::load_with_usage(&cert_file, &key_file, cert.usage.as_deref(), cert.build_chain).map_err(|e| e.to_string())?)
+        Some(
+            tls_cert::ServerCert::load_with_usage(
+                &cert_file,
+                &key_file,
+                cert.usage.as_deref(),
+                cert.build_chain,
+            )
+            .map_err(|e| e.to_string())?,
+        )
     } else {
         None
     };
@@ -225,7 +236,9 @@ pub(crate) async fn run_trojan_server(
     };
     // xhttp（含旧名 splithttp）：stream-one 直连路径复用 transport/xhttp 的 accept_cfg。
     let xhttp_cfg = if matches!(network.as_str(), "xhttp" | "splithttp") {
-        Some(crate::app::checks::xhttp_cfg_from(ss.xhttp_settings.as_ref()))
+        Some(crate::app::checks::xhttp_cfg_from(
+            ss.xhttp_settings.as_ref(),
+        ))
     } else {
         None
     };
@@ -240,9 +253,9 @@ pub(crate) async fn run_trojan_server(
                 _ => security != "reality" || cfg.download.is_some(),
             };
             if matches!(mode, "packet-up" | "stream-up") || auto_needs_hub {
-                Some(std::sync::Arc::new(
-                    crate::transport::xhttp::XhttpHub::new(cfg.clone()),
-                ))
+                Some(std::sync::Arc::new(crate::transport::xhttp::XhttpHub::new(
+                    cfg.clone(),
+                )))
             } else {
                 None
             }
@@ -386,21 +399,19 @@ pub(crate) async fn run_trojan_server(
                 .unwrap_or_default(),
         );
         return match xhttp_hub.clone() {
-            Some(hub) => {
-                crate::transport::http3::serve_hub(
-                    addr,
-                    &cert_path,
-                    &key_path,
-                    hub,
-                    trusted,
-                    handler,
-                    ss.quic_params.as_ref(),
-                    cert_usage.as_deref(),
-                    cert_build_chain,
-                )
-                .await
-                .map_err(|e| format!("trojan h3 serve {listen}: {e}"))
-            }
+            Some(hub) => crate::transport::http3::serve_hub(
+                addr,
+                &cert_path,
+                &key_path,
+                hub,
+                trusted,
+                handler,
+                ss.quic_params.as_ref(),
+                cert_usage.as_deref(),
+                cert_build_chain,
+            )
+            .await
+            .map_err(|e| format!("trojan h3 serve {listen}: {e}")),
             None => crate::transport::http3::serve(
                 addr,
                 &cert_path,
@@ -433,7 +444,10 @@ pub(crate) async fn run_trojan_server(
         let tag_k = served_tag.clone();
         let ctx_k = ctx.clone();
         let udp_layers_k = crate::transport::finalmask_udp::layers_from_chain(
-            &ss.finalmask.as_ref().map(|f| f.udp.clone()).unwrap_or_default(),
+            &ss.finalmask
+                .as_ref()
+                .map(|f| f.udp.clone())
+                .unwrap_or_default(),
         )
         .map_err(|e| format!("finalmask.udp: {e}"))?;
         return crate::transport::kcp::serve(
@@ -725,9 +739,8 @@ where
                             let ctx = ctx.clone();
                             let tls_meta = tls_meta_owned.clone();
                             async move {
-                                let meta = tls_meta
-                                    .as_ref()
-                                    .map(|(s, a)| (s.as_str(), a.as_deref()));
+                                let meta =
+                                    tls_meta.as_ref().map(|(s, a)| (s.as_str(), a.as_deref()));
                                 if let Err(e) = trojan_server::serve(
                                     s,
                                     &passwords,
@@ -784,7 +797,8 @@ where
                 // stream-one 直连路径：accept 读完 HTTP 请求头并回 200，返回双向 XhttpStream，
                 // 再把 trojan 协议跑在这条流上。
                 let cfg = xhttp_cfg.cloned().unwrap_or_default();
-                match crate::transport::xhttp::accept_cfg_with_xff(stream, &cfg, &[], remote).await {
+                match crate::transport::xhttp::accept_cfg_with_xff(stream, &cfg, &[], remote).await
+                {
                     Ok((s, p)) => {
                         trojan_server::serve(
                             s,
@@ -979,8 +993,7 @@ fn hysteria_transport_settings(
 fn trojan_transport_supported(network: &str) -> bool {
     matches!(
         network,
-        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "xhttp" | "splithttp" | "kcp"
-            | "hysteria"
+        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "xhttp" | "splithttp" | "kcp" | "hysteria"
     )
 }
 
@@ -1001,7 +1014,15 @@ mod tests {
     #[test]
     fn trojan_transport_gate_allows_implemented() {
         for n in [
-            "tcp", "raw", "ws", "httpupgrade", "grpc", "xhttp", "splithttp", "kcp", "hysteria",
+            "tcp",
+            "raw",
+            "ws",
+            "httpupgrade",
+            "grpc",
+            "xhttp",
+            "splithttp",
+            "kcp",
+            "hysteria",
         ] {
             assert!(trojan_transport_supported(n), "{n} 应被 trojan 入站支持");
         }

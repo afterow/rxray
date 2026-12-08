@@ -170,12 +170,24 @@ impl TunSystem {
         )?;
         r.run(
             "ip",
-            &["link".into(), "set".into(), "dev".into(), self.iface.clone(), "up".into()],
+            &[
+                "link".into(),
+                "set".into(),
+                "dev".into(),
+                self.iface.clone(),
+                "up".into(),
+            ],
         )?;
         for addr in &tun.gateway {
             r.run(
                 "ip",
-                &["addr".into(), "add".into(), addr.clone(), "dev".into(), self.iface.clone()],
+                &[
+                    "addr".into(),
+                    "add".into(),
+                    addr.clone(),
+                    "dev".into(),
+                    self.iface.clone(),
+                ],
             )?;
             self.addrs.push(addr.clone());
         }
@@ -243,12 +255,24 @@ impl TunSystem {
         for addr in self.addrs.drain(..).rev() {
             let _ = r.run(
                 "ip",
-                &["addr".into(), "del".into(), addr, "dev".into(), self.iface.clone()],
+                &[
+                    "addr".into(),
+                    "del".into(),
+                    addr,
+                    "dev".into(),
+                    self.iface.clone(),
+                ],
             );
         }
         let _ = r.run(
             "ip",
-            &["link".into(), "set".into(), "dev".into(), self.iface.clone(), "down".into()],
+            &[
+                "link".into(),
+                "set".into(),
+                "dev".into(),
+                self.iface.clone(),
+                "down".into(),
+            ],
         );
     }
 }
@@ -326,11 +350,18 @@ fn system_dns_addrs(gateway: &[String]) -> Option<(std::net::IpAddr, std::net::I
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let mut first6 = None;
     for raw in gateway {
-        let Some((addr, _)) = raw.split_once('/') else { continue };
-        let Ok(ip) = addr.parse::<IpAddr>() else { continue };
+        let Some((addr, _)) = raw.split_once('/') else {
+            continue;
+        };
+        let Ok(ip) = addr.parse::<IpAddr>() else {
+            continue;
+        };
         match ip {
             IpAddr::V4(v4) => {
-                return Some((IpAddr::V4(v4), IpAddr::V4(Ipv4Addr::from(v4.to_bits().checked_add(1)?))))
+                return Some((
+                    IpAddr::V4(v4),
+                    IpAddr::V4(Ipv4Addr::from(v4.to_bits().checked_add(1)?)),
+                ))
             }
             IpAddr::V6(v6) => {
                 first6.get_or_insert(v6);
@@ -338,7 +369,10 @@ fn system_dns_addrs(gateway: &[String]) -> Option<(std::net::IpAddr, std::net::I
         }
     }
     let v6 = first6?;
-    Some((IpAddr::V6(v6), IpAddr::V6(Ipv6Addr::from(v6.to_bits().checked_add(1)?))))
+    Some((
+        IpAddr::V6(v6),
+        IpAddr::V6(Ipv6Addr::from(v6.to_bits().checked_add(1)?)),
+    ))
 }
 
 /// 官方 `verifyDNSRouting` 的 rxray 版：只有路由把 `<gateway+1>:53` 交给 DNS 出站，
@@ -375,22 +409,42 @@ fn mask_cidr(cidr: &str) -> Result<String, String> {
     let (addr, bits) = cidr
         .split_once('/')
         .ok_or_else(|| format!("invalid system route {cidr}"))?;
-    let ip: IpAddr = addr.parse().map_err(|_| format!("invalid system route {cidr}"))?;
-    let bits: u32 = bits.parse().map_err(|_| format!("invalid system route {cidr}"))?;
+    let ip: IpAddr = addr
+        .parse()
+        .map_err(|_| format!("invalid system route {cidr}"))?;
+    let bits: u32 = bits
+        .parse()
+        .map_err(|_| format!("invalid system route {cidr}"))?;
     match ip {
         IpAddr::V4(v) => {
             if bits > 32 {
                 return Err(format!("invalid system route {cidr}"));
             }
-            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
-            Ok(format!("{}/{}", std::net::Ipv4Addr::from(v.to_bits() & mask), bits))
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits)
+            };
+            Ok(format!(
+                "{}/{}",
+                std::net::Ipv4Addr::from(v.to_bits() & mask),
+                bits
+            ))
         }
         IpAddr::V6(v) => {
             if bits > 128 {
                 return Err(format!("invalid system route {cidr}"));
             }
-            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
-            Ok(format!("{}/{}", std::net::Ipv6Addr::from(v.to_bits() & mask), bits))
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits)
+            };
+            Ok(format!(
+                "{}/{}",
+                std::net::Ipv6Addr::from(v.to_bits() & mask),
+                bits
+            ))
         }
     }
 }
@@ -404,7 +458,11 @@ pub(crate) async fn start(
     let dev = TunDevice::open(&tun.name, tun.mtu as usize)?;
     let runner: Arc<dyn SystemRunner> = Arc::new(CommandRunner);
     let outbound_iface = match tun.auto_outbounds_interface.as_deref() {
-        Some(setting) => Some(find_outbound_interface(runner.as_ref(), &tun.name, setting)?),
+        Some(setting) => Some(find_outbound_interface(
+            runner.as_ref(),
+            &tun.name,
+            setting,
+        )?),
         None => None,
     };
     if tun.auto_system_dns_to_gateway {
@@ -591,21 +649,32 @@ mod tests {
         let calls = fake.calls.lock().unwrap().clone();
         let first: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(first.iter().filter(|p| **p == "ip").count(), 4);
-        assert!(calls.iter().any(|(p, a)| p == "ip"
-            && a[0] == "addr" && a[1] == "add" && a[2] == "198.18.0.1/15"));
-        assert!(calls.iter().any(|(p, a)| p == "ip"
-            && a[0] == "route" && a[1] == "add" && a[2] == "1.2.3.0/24"));
-        assert!(calls.iter().any(|(p, a)| p == "resolvectl"
-            && a[0] == "dns" && a[2] == "198.18.0.2"));
-        assert!(calls.iter().any(|(p, a)| p == "resolvectl"
-            && a[0] == "domain" && a[2] == "~."));
-        assert!(calls.iter().any(|(p, a)| p == "resolvectl"
-            && a[0] == "default-route" && a[2] == "true"));
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "ip" && a[0] == "addr" && a[1] == "add" && a[2] == "198.18.0.1/15"));
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "ip" && a[0] == "route" && a[1] == "add" && a[2] == "1.2.3.0/24"));
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "resolvectl" && a[0] == "dns" && a[2] == "198.18.0.2"));
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "resolvectl" && a[0] == "domain" && a[2] == "~."));
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "resolvectl" && a[0] == "default-route" && a[2] == "true"));
         drop(sys);
         let after = fake.calls.lock().unwrap().clone();
-        assert!(after.iter().any(|(p, a)| p == "resolvectl" && a[0] == "revert"));
-        assert!(after.iter().any(|(p, a)| p == "ip" && a[0] == "route" && a[1] == "del"));
-        assert!(after.iter().any(|(p, a)| p == "ip" && a[0] == "addr" && a[1] == "del"));
+        assert!(after
+            .iter()
+            .any(|(p, a)| p == "resolvectl" && a[0] == "revert"));
+        assert!(after
+            .iter()
+            .any(|(p, a)| p == "ip" && a[0] == "route" && a[1] == "del"));
+        assert!(after
+            .iter()
+            .any(|(p, a)| p == "ip" && a[0] == "addr" && a[1] == "del"));
     }
 
     #[test]
@@ -614,13 +683,16 @@ mod tests {
 default via 10.0.0.1 dev utun99 metric 10\n\
 default via 10.8.0.1 dev wlan0 metric 200\n";
         assert_eq!(pick_default_route(out, "utun99").as_deref(), Some("eth0"));
-        assert_eq!(pick_default_route("default via 10.0.0.1 dev lo", "utun99"), None);
+        assert_eq!(
+            pick_default_route("default via 10.0.0.1 dev lo", "utun99"),
+            None
+        );
     }
 
     #[test]
     fn derives_dns_from_first_v4_or_v6_gateway() {
-        let (src, dns) = system_dns_addrs(&["fc00::1/64".to_string(), "198.18.0.1/15".to_string()])
-            .unwrap();
+        let (src, dns) =
+            system_dns_addrs(&["fc00::1/64".to_string(), "198.18.0.1/15".to_string()]).unwrap();
         assert_eq!(src.to_string(), "198.18.0.1");
         assert_eq!(dns.to_string(), "198.18.0.2");
         let (src, dns) = system_dns_addrs(&["fc00::1/64".to_string()]).unwrap();
@@ -638,7 +710,11 @@ default via 10.8.0.1 dev wlan0 metric 200\n";
         let t = tun_with(&["198.18.0.1/15"], &["1.2.3.4/24"], false);
         assert!(TunSystem::apply(fake.clone(), &t).is_err());
         let calls = fake.calls.lock().unwrap().clone();
-        assert!(calls.iter().any(|(p, a)| p == "ip" && a[0] == "addr" && a[1] == "del"));
-        assert!(calls.iter().any(|(p, a)| p == "ip" && a[0] == "link" && a[4] == "down"));
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "ip" && a[0] == "addr" && a[1] == "del"));
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "ip" && a[0] == "link" && a[4] == "down"));
     }
 }

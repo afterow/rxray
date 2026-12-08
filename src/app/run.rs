@@ -1645,8 +1645,13 @@ pub(crate) async fn spawn_inbound_listeners(
                 .key_file
                 .clone()
                 .ok_or_else(|| "masque inbound: keyFile required".to_string())?;
-            let tls_cert =
-                tls_cert::ServerCert::load_with_usage(&cert_file, &key_file, cert.usage.as_deref(), cert.build_chain).map_err(|e| e.to_string())?;
+            let tls_cert = tls_cert::ServerCert::load_with_usage(
+                &cert_file,
+                &key_file,
+                cert.usage.as_deref(),
+                cert.build_chain,
+            )
+            .map_err(|e| e.to_string())?;
             // 官方 `hub.go` 的 `serverVersions`：`h2 = alpn 含 h2`，`h3 = alpn 含 h3 || !h2`
             // （也就是说「没写 alpn」默认只开 h3）。
             let alpn: Vec<String> = ss

@@ -842,7 +842,11 @@ fn udp_parts(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, Vec<u8>)> {
             let mut d = [0u8; 16];
             s.copy_from_slice(&pkt[8..24]);
             d.copy_from_slice(&pkt[24..40]);
-            (40, IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(d)))
+            (
+                40,
+                IpAddr::V6(Ipv6Addr::from(s)),
+                IpAddr::V6(Ipv6Addr::from(d)),
+            )
         }
         _ => return None,
     };
@@ -867,7 +871,12 @@ fn udp_parts(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, Vec<u8>)> {
 }
 
 /// 合成一个「源 = `from`、目的 = `to`」的 IP/UDP 包（回包 spoof 用）。
-fn build_udp_packet(from: SocketAddr, to: SocketAddr, payload: &[u8], mtu: usize) -> Option<Vec<u8>> {
+fn build_udp_packet(
+    from: SocketAddr,
+    to: SocketAddr,
+    payload: &[u8],
+    mtu: usize,
+) -> Option<Vec<u8>> {
     let ulen = 8 + payload.len();
     match (from.ip(), to.ip()) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
@@ -1030,7 +1039,14 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// 造一个 v4 TCP 段（校验和留 0：设备收包只算不验）。
-    fn v4_tcp(src: SocketAddr, dst: SocketAddr, flags: u8, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
+    fn v4_tcp(
+        src: SocketAddr,
+        dst: SocketAddr,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let (IpAddr::V4(s), IpAddr::V4(d)) = (src.ip(), dst.ip()) else {
             panic!("v4 only");
         };
@@ -1098,7 +1114,13 @@ mod tests {
         p
     }
 
-    fn v4_icmp_echo(src: SocketAddr, dst: SocketAddr, id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+    fn v4_icmp_echo(
+        src: SocketAddr,
+        dst: SocketAddr,
+        id: u16,
+        seq: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let (IpAddr::V4(s), IpAddr::V4(d)) = (src.ip(), dst.ip()) else {
             panic!("v4 only");
         };
@@ -1147,10 +1169,13 @@ mod tests {
         stack.push(v4_tcp(client, target, 0x18, 1001, server_seq, b"hello"));
 
         let mut buf = [0u8; 16];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(2), flow.stream.read(&mut buf))
-            .await
-            .expect("读超时")
-            .expect("read");
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            flow.stream.read(&mut buf),
+        )
+        .await
+        .expect("读超时")
+        .expect("read");
         assert_eq!(&buf[..n], b"hello");
 
         // 回包必须看起来来自客户端原目标。

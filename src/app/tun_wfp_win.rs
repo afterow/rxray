@@ -24,7 +24,10 @@ const DNS_CLIENT_SDDL: &str =
     "O:SYG:SYD:(A;;CCRC;;;S-1-5-80-859482183-879914841-863379149-1145462774-2388618682)";
 
 fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn guid_random() -> GUID {
@@ -81,12 +84,24 @@ fn value_of(val: &Val) -> FWP_CONDITION_VALUE0 {
         Val::U8(v) => FWP_CONDITION_VALUE0_0 { uint8: *v },
         Val::U16(v) => FWP_CONDITION_VALUE0_0 { uint16: *v },
         Val::U32(v) => FWP_CONDITION_VALUE0_0 { uint32: *v },
-        Val::U64(v) => FWP_CONDITION_VALUE0_0 { uint64: &**v as *const u64 as *mut u64 },
-        Val::V4(v) => FWP_CONDITION_VALUE0_0 { v4AddrMask: &**v as *const _ as *mut _ },
-        Val::V6(v) => FWP_CONDITION_VALUE0_0 { v6AddrMask: &**v as *const _ as *mut _ },
-        Val::B16(v) => FWP_CONDITION_VALUE0_0 { byteArray16: &**v as *const _ as *mut _ },
-        Val::Range(v) => FWP_CONDITION_VALUE0_0 { rangeValue: &**v as *const _ as *mut _ },
-        Val::Blob(p) => FWP_CONDITION_VALUE0_0 { byteBlob: *p as *mut _ },
+        Val::U64(v) => FWP_CONDITION_VALUE0_0 {
+            uint64: &**v as *const u64 as *mut u64,
+        },
+        Val::V4(v) => FWP_CONDITION_VALUE0_0 {
+            v4AddrMask: &**v as *const _ as *mut _,
+        },
+        Val::V6(v) => FWP_CONDITION_VALUE0_0 {
+            v6AddrMask: &**v as *const _ as *mut _,
+        },
+        Val::B16(v) => FWP_CONDITION_VALUE0_0 {
+            byteArray16: &**v as *const _ as *mut _,
+        },
+        Val::Range(v) => FWP_CONDITION_VALUE0_0 {
+            rangeValue: &**v as *const _ as *mut _,
+        },
+        Val::Blob(p) => FWP_CONDITION_VALUE0_0 {
+            byteBlob: *p as *mut _,
+        },
     };
     let r#type = match val {
         Val::U8(_) => FWP_UINT8,
@@ -99,7 +114,10 @@ fn value_of(val: &Val) -> FWP_CONDITION_VALUE0 {
         Val::Range(_) => FWP_RANGE_TYPE,
         Val::Blob(_) => FWP_BYTE_BLOB_TYPE,
     };
-    FWP_CONDITION_VALUE0 { r#type, Anonymous: anonymous }
+    FWP_CONDITION_VALUE0 {
+        r#type,
+        Anonymous: anonymous,
+    }
 }
 
 fn owned(field: GUID, match_type: FWP_MATCH_TYPE, val: Val) -> OwnedCond {
@@ -120,7 +138,10 @@ fn prefix_cond(p: Prefix, ipv6: bool) -> OwnedCond {
         owned(
             FWPM_CONDITION_IP_REMOTE_ADDRESS,
             FWP_MATCH_EQUAL,
-            Val::V6(Box::new(FWP_V6_ADDR_AND_MASK { addr, prefixLength: prefix_length })),
+            Val::V6(Box::new(FWP_V6_ADDR_AND_MASK {
+                addr,
+                prefixLength: prefix_length,
+            })),
         )
     } else {
         let (addr, mask) = p.v4_addr_mask().expect("IPv4 prefix");
@@ -132,33 +153,70 @@ fn prefix_cond(p: Prefix, ipv6: bool) -> OwnedCond {
     }
 }
 
-fn translate(spec: &FilterSpec, luid: u64, app_id: *const FWP_BYTE_BLOB, sid: Option<*const FWP_BYTE_BLOB>) -> Vec<OwnedCond> {
+fn translate(
+    spec: &FilterSpec,
+    luid: u64,
+    app_id: *const FWP_BYTE_BLOB,
+    sid: Option<*const FWP_BYTE_BLOB>,
+) -> Vec<OwnedCond> {
     let ipv6 = matches!(spec.layer, Layer::AuthConnectV6 | Layer::RecvAcceptV6);
     let mut out = Vec::new();
     for c in &spec.conditions {
         out.push(match c {
             Cond::Protocol(v) => owned(FWPM_CONDITION_IP_PROTOCOL, FWP_MATCH_EQUAL, Val::U8(*v)),
-            Cond::LocalPort(v) => owned(FWPM_CONDITION_IP_LOCAL_PORT, FWP_MATCH_EQUAL, Val::U16(*v)),
-            Cond::RemotePort(v) => owned(FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, Val::U16(*v)),
+            Cond::LocalPort(v) => {
+                owned(FWPM_CONDITION_IP_LOCAL_PORT, FWP_MATCH_EQUAL, Val::U16(*v))
+            }
+            Cond::RemotePort(v) => {
+                owned(FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, Val::U16(*v))
+            }
             Cond::RemotePortRange(low, high) => owned(
                 FWPM_CONDITION_IP_REMOTE_PORT,
                 FWP_MATCH_RANGE,
                 Val::Range(Box::new(FWP_RANGE0 {
-                    valueLow: FWP_VALUE0 { r#type: FWP_UINT16, Anonymous: FWP_VALUE0_0 { uint16: *low } },
-                    valueHigh: FWP_VALUE0 { r#type: FWP_UINT16, Anonymous: FWP_VALUE0_0 { uint16: *high } },
+                    valueLow: FWP_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_VALUE0_0 { uint16: *low },
+                    },
+                    valueHigh: FWP_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_VALUE0_0 { uint16: *high },
+                    },
                 })),
             ),
             Cond::RemoteAddr(p) => prefix_cond(*p, ipv6),
             Cond::RemoteAddr16(bytes) => owned(
                 FWPM_CONDITION_IP_REMOTE_ADDRESS,
                 FWP_MATCH_EQUAL,
-                Val::B16(Box::new(FWP_BYTE_ARRAY16 { byteArray16: *bytes })),
+                Val::B16(Box::new(FWP_BYTE_ARRAY16 {
+                    byteArray16: *bytes,
+                })),
             ),
-            Cond::LocalInterface(v) => owned(FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_MATCH_EQUAL, Val::U64(Box::new(*v))),
-            Cond::NexthopInterface(v) => owned(FWPM_CONDITION_IP_NEXTHOP_INTERFACE, FWP_MATCH_EQUAL, Val::U64(Box::new(*v))),
-            Cond::ArrivalInterface(v) => owned(FWPM_CONDITION_IP_ARRIVAL_INTERFACE, FWP_MATCH_EQUAL, Val::U64(Box::new(*v))),
-            Cond::Loopback => owned(FWPM_CONDITION_FLAGS, FWP_MATCH_FLAGS_ALL_SET, Val::U32(FWP_CONDITION_FLAG_IS_LOOPBACK)),
-            Cond::SelfAppId => owned(FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, Val::Blob(app_id)),
+            Cond::LocalInterface(v) => owned(
+                FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                FWP_MATCH_EQUAL,
+                Val::U64(Box::new(*v)),
+            ),
+            Cond::NexthopInterface(v) => owned(
+                FWPM_CONDITION_IP_NEXTHOP_INTERFACE,
+                FWP_MATCH_EQUAL,
+                Val::U64(Box::new(*v)),
+            ),
+            Cond::ArrivalInterface(v) => owned(
+                FWPM_CONDITION_IP_ARRIVAL_INTERFACE,
+                FWP_MATCH_EQUAL,
+                Val::U64(Box::new(*v)),
+            ),
+            Cond::Loopback => owned(
+                FWPM_CONDITION_FLAGS,
+                FWP_MATCH_FLAGS_ALL_SET,
+                Val::U32(FWP_CONDITION_FLAG_IS_LOOPBACK),
+            ),
+            Cond::SelfAppId => owned(
+                FWPM_CONDITION_ALE_APP_ID,
+                FWP_MATCH_EQUAL,
+                Val::Blob(app_id),
+            ),
             Cond::DnsClientSid => owned(
                 FWPM_CONDITION_ALE_USER_ID,
                 FWP_MATCH_EQUAL,
@@ -171,9 +229,16 @@ fn translate(spec: &FilterSpec, luid: u64, app_id: *const FWP_BYTE_BLOB, sid: Op
 }
 
 /// 安装规则；失败时回滚事务并关闭 engine（不留下半个子层）。
-pub(crate) fn install(leaks: &[String], luid: u64, route4: bool, route6: bool) -> Result<WfpGuard, String> {
+pub(crate) fn install(
+    leaks: &[String],
+    luid: u64,
+    route4: bool,
+    route6: bool,
+) -> Result<WfpGuard, String> {
     let specs = plan_block(leaks, luid, route4, route6);
-    let needs_sid = specs.iter().any(|s| s.conditions.iter().any(|c| matches!(c, Cond::DnsClientSid)));
+    let needs_sid = specs
+        .iter()
+        .any(|s| s.conditions.iter().any(|c| matches!(c, Cond::DnsClientSid)));
 
     let mut session = FWPM_SESSION0::default();
     let name = wide("rxray TUN");
@@ -181,22 +246,40 @@ pub(crate) fn install(leaks: &[String], luid: u64, route4: bool, route6: bool) -
     session.flags = FWPM_SESSION_FLAG_DYNAMIC;
     let mut engine: HANDLE = std::ptr::null_mut();
     check(
-        unsafe { FwpmEngineOpen0(std::ptr::null(), RPC_C_AUTHN_WINNT, std::ptr::null(), &session, &mut engine) },
+        unsafe {
+            FwpmEngineOpen0(
+                std::ptr::null(),
+                RPC_C_AUTHN_WINNT,
+                std::ptr::null(),
+                &session,
+                &mut engine,
+            )
+        },
         "FwpmEngineOpen0",
     )?;
 
     let guard = WfpGuard(engine);
-    check(unsafe { FwpmTransactionBegin0(engine, 0) }, "FwpmTransactionBegin0")?;
+    check(
+        unsafe { FwpmTransactionBegin0(engine, 0) },
+        "FwpmTransactionBegin0",
+    )?;
 
     let result = (|| -> Result<(), String> {
         let mut sub = FWPM_SUBLAYER0::default();
         sub.displayData.name = name.as_ptr() as *mut u16;
         sub.weight = 0xffff;
         sub.subLayerKey = guid_random();
-        check(unsafe { FwpmSubLayerAdd0(engine, &sub, std::ptr::null_mut()) }, "FwpmSubLayerAdd0")?;
+        check(
+            unsafe { FwpmSubLayerAdd0(engine, &sub, std::ptr::null_mut()) },
+            "FwpmSubLayerAdd0",
+        )?;
 
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let exe_w: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let mut app_id: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
         check(
             unsafe { FwpmGetAppIdFromFileName0(exe_w.as_ptr(), &mut app_id) },
@@ -215,7 +298,9 @@ pub(crate) fn install(leaks: &[String], luid: u64, route4: bool, route6: bool) -
                 )
             };
             if ok == 0 {
-                return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
+                return Err(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string(),
+                );
             }
             Some(Box::new(FWP_BYTE_BLOB {
                 size: unsafe { GetSecurityDescriptorLength(sd) },
@@ -227,7 +312,12 @@ pub(crate) fn install(leaks: &[String], luid: u64, route4: bool, route6: bool) -
         let sid_ptr = sid_blob.as_ref().map(|b| &**b as *const FWP_BYTE_BLOB);
 
         for spec in &specs {
-            if spec.conditions.iter().any(|c| matches!(c, Cond::DnsClientSid)) && sid_ptr.is_none() {
+            if spec
+                .conditions
+                .iter()
+                .any(|c| matches!(c, Cond::DnsClientSid))
+                && sid_ptr.is_none()
+            {
                 return Err("DNS Client SID unavailable".to_string());
             }
             let conds = translate(spec, luid, app_id, sid_ptr);
@@ -237,13 +327,18 @@ pub(crate) fn install(leaks: &[String], luid: u64, route4: bool, route6: bool) -
             filter.flags = spec.flags;
             filter.layerKey = layer_guid(spec.layer);
             filter.subLayerKey = sub.subLayerKey;
-            filter.weight = FWP_VALUE0 { r#type: FWP_UINT8, Anonymous: FWP_VALUE0_0 { uint8: spec.weight } };
+            filter.weight = FWP_VALUE0 {
+                r#type: FWP_UINT8,
+                Anonymous: FWP_VALUE0_0 { uint8: spec.weight },
+            };
             filter.action = FWPM_ACTION0 {
                 r#type: match spec.action {
                     Action::Block => FWP_ACTION_BLOCK,
                     Action::Permit => FWP_ACTION_PERMIT,
                 },
-                Anonymous: FWPM_ACTION0_0 { filterType: GUID::from_u128(0) },
+                Anonymous: FWPM_ACTION0_0 {
+                    filterType: GUID::from_u128(0),
+                },
             };
             filter.numFilterConditions = conds.len() as u32;
             filter.filterCondition = if conds.is_empty() {
@@ -252,7 +347,9 @@ pub(crate) fn install(leaks: &[String], luid: u64, route4: bool, route6: bool) -
                 conds.as_ptr() as *mut FWPM_FILTER_CONDITION0
             };
             check(
-                unsafe { FwpmFilterAdd0(engine, &filter, std::ptr::null_mut(), std::ptr::null_mut()) },
+                unsafe {
+                    FwpmFilterAdd0(engine, &filter, std::ptr::null_mut(), std::ptr::null_mut())
+                },
                 &format!("FwpmFilterAdd0 ({})", spec.name),
             )?;
         }
@@ -268,7 +365,10 @@ pub(crate) fn install(leaks: &[String], luid: u64, route4: bool, route6: bool) -
 
     match result {
         Ok(()) => {
-            check(unsafe { FwpmTransactionCommit0(engine) }, "FwpmTransactionCommit0")?;
+            check(
+                unsafe { FwpmTransactionCommit0(engine) },
+                "FwpmTransactionCommit0",
+            )?;
             Ok(guard)
         }
         Err(e) => {

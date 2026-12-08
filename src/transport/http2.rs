@@ -429,9 +429,7 @@ async fn dispatch<F, Fut>(
         for (k, v) in hdrs {
             builder = builder.header(*k, *v);
         }
-        builder
-            .body(())
-            .unwrap_or_else(|_| http::Response::new(()))
+        builder.body(()).unwrap_or_else(|_| http::Response::new(()))
     };
 
     // h2 的 `:authority` 即 Host 头；对齐官方 hub.go:98-108 的 host/path 校验。
@@ -877,7 +875,10 @@ mod tests {
         let mut b2 = h2::server::Builder::new();
         apply_h2_params(&mut b2, &serde_json::json!("bad"));
         apply_h2_params(&mut b2, &serde_json::json!([1, 2]));
-        apply_h2_params(&mut b2, &serde_json::json!({"initialWindowSize": "not-a-number"}));
+        apply_h2_params(
+            &mut b2,
+            &serde_json::json!({"initialWindowSize": "not-a-number"}),
+        );
         apply_h2_params(&mut b2, &serde_json::json!({}));
         // None 走默认 Builder。
         let _ = build_server(None);

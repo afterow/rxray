@@ -2106,9 +2106,8 @@ pub(crate) fn validate_mode_gate(
     method: &str,
 ) -> Result<(), (u16, &'static str)> {
     let mode = cfg.mode.as_str();
-    let mode_allows = |allowed: &[&str]| {
-        mode.is_empty() || mode == "auto" || allowed.contains(&mode)
-    };
+    let mode_allows =
+        |allowed: &[&str]| mode.is_empty() || mode == "auto" || allowed.contains(&mode);
 
     // hub.go:157：无 session 的 stream-one 形态，只允许 stream-one/stream-up/auto/空。
     if session_id.is_empty() && !mode_allows(&["stream-one", "stream-up"]) {
@@ -2116,11 +2115,7 @@ pub(crate) fn validate_mode_gate(
     }
 
     // hub.go:191-196：GET 带 seq 也算上行；其余非 GET（POST）默认上行。
-    let is_uplink = if method == "GET" {
-        seq.is_some()
-    } else {
-        true
-    };
+    let is_uplink = if method == "GET" { seq.is_some() } else { true };
 
     if is_uplink && !session_id.is_empty() {
         if seq.is_none() {
@@ -2313,12 +2308,7 @@ impl XhttpHub {
     }
 
     /// packet-up 分片：seq 重组 + 窗口背压。
-    pub async fn push_packet(
-        &self,
-        id: &str,
-        seq: u64,
-        payload: Vec<u8>,
-    ) -> Result<(), PushError> {
+    pub async fn push_packet(&self, id: &str, seq: u64, payload: Vec<u8>) -> Result<(), PushError> {
         self.upsert_session(id)
             .await
             .push_packet(seq, payload)
@@ -2327,10 +2317,7 @@ impl XhttpHub {
 
     /// stream-up 长连块顺序入队（h2/h3 过渡与 stream-up 批次共用）。
     pub async fn push_stream_chunk(&self, id: &str, data: Vec<u8>) -> Result<(), PushError> {
-        self.upsert_session(id)
-            .await
-            .push_stream_chunk(data)
-            .await
+        self.upsert_session(id).await.push_stream_chunk(data).await
     }
 
     /// 兼容 h2/h3 适配层的旧入口：按到达顺序入队（无 seq 重组）。
@@ -2460,7 +2447,10 @@ impl XhttpHub {
             wr.flush().await?;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("failed to validate host, request:{host_header}, config:{:?}", self.cfg.host),
+                format!(
+                    "failed to validate host, request:{host_header}, config:{:?}",
+                    self.cfg.host
+                ),
             ));
         }
         {
@@ -2500,7 +2490,11 @@ impl XhttpHub {
         if let Err((status, msg)) =
             validate_mode_gate(&self.cfg, &session_id, seq.as_deref(), &method)
         {
-            let reason = if status == 400 { "Bad Request" } else { "Error" };
+            let reason = if status == 400 {
+                "Bad Request"
+            } else {
+                "Error"
+            };
             let _ = wr
                 .write_all(
                     format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
@@ -2562,10 +2556,8 @@ impl XhttpHub {
             };
             // hub.go:323-327：合并 header/cookie/body 后再查一次尺寸。
             if payload.len() > limit {
-                wr.write_all(
-                    b"HTTP/1.1 413 Request Entity Too Large\r\nContent-Length: 0\r\n\r\n",
-                )
-                .await?;
+                wr.write_all(b"HTTP/1.1 413 Request Entity Too Large\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
                 wr.flush().await?;
                 return Ok(None);
             }
@@ -2586,10 +2578,8 @@ impl XhttpHub {
                 if dbg {
                     eprintln!("XDBG srv packet push failed: {e:?}");
                 }
-                wr.write_all(
-                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
-                )
-                .await?;
+                wr.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
                 wr.flush().await?;
                 return Ok(None);
             }
@@ -2618,7 +2608,10 @@ impl XhttpHub {
                 return Ok(None);
             }
             // 保活门：Referer 非空，或 obfs padding 命中，且 scStreamUpServerSecs 为正。
-            let referer_present = headers.get("referer").map(|v| !v.is_empty()).unwrap_or(false);
+            let referer_present = headers
+                .get("referer")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
             let keepalive =
                 stream_up_keepalive_enabled(&self.cfg, referer_present, !padding.is_empty());
             let ka_cfg = self.cfg.clone();
@@ -3215,10 +3208,7 @@ mod tests {
         assert_eq!(out, vec![b"a".to_vec()]);
         // 补 seq=1：连续排空 1/2/3。
         let out = rb.insert(1, b"b".to_vec()).unwrap();
-        assert_eq!(
-            out,
-            vec![b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
-        );
+        assert_eq!(out, vec![b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]);
     }
 
     #[test]
@@ -3290,7 +3280,10 @@ mod tests {
     fn host_validation_matches_official() {
         assert!(validate_host("example.com", &Some("example.com".into())));
         assert!(validate_host("EXAMPLE.COM", &Some("example.com".into())));
-        assert!(validate_host("example.com:443", &Some("example.com".into())));
+        assert!(validate_host(
+            "example.com:443",
+            &Some("example.com".into())
+        ));
         assert!(!validate_host("evil.com", &Some("example.com".into())));
         // 配置为空：放行（官方调用方先判 len(h.host)>0）。
         assert!(validate_host("anything", &None));
@@ -3366,7 +3359,10 @@ mod tests {
         };
         let hub = XhttpHub::new(cfg);
         let sess = hub.upsert_session("cas").await;
-        assert!(sess.acquire_stream_reader(), "首条 stream-up POST 应占用 reader");
+        assert!(
+            sess.acquire_stream_reader(),
+            "首条 stream-up POST 应占用 reader"
+        );
         assert!(
             !sess.acquire_stream_reader(),
             "重复 stream-up POST 必须被单 reader CAS 拒绝（官方 409）"
