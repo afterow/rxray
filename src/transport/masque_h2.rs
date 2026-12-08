@@ -488,7 +488,11 @@ impl MasqueH2 {
         // 所以 salamander / noise / sudoku 这些 udp 链层对 masque 的 QUIC 同样生效。
         // 没有 udp 链时仍走原生 `Endpoint::client`：真 socket 才能做 DPLPMTUD，
         // 换成 `AsyncUdpSocket` 包装后 quinn 探不到 MTU，会退到 1280 让隧道包长不足。
-        let custom = !s.udp_layers.is_empty() || s.sockopt_active() || via.is_some() || proxied;
+        let custom = !s.udp_layers.is_empty()
+            || s.sockopt_active()
+            || via.is_some()
+            || proxied
+            || crate::sockopt::global_outbound_interface().is_some();
         let mut econf = quinn::EndpointConfig::default();
         if s.warp {
             // 官方 `tr.ConnectionIDLength = 20`（QuicParams 之外的 Cloudflare 要求）。
