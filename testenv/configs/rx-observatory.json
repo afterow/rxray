@@ -1,0 +1,30 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "observatory": {
+    "subjectSelector": [
+      "proxy"
+    ],
+    "probeURL": "https://example.com/x",
+    "probeInterval": "10s",
+    "enableConcurrency": true
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "freedom"
+    }
+  ],
+  "inbounds": [
+    {
+      "tag": "i",
+      "listen": "127.0.0.1",
+      "port": 25871,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth"
+      }
+    }
+  ]
+}
