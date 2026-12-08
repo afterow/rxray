@@ -1,0 +1,53 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "in",
+      "listen": "127.0.0.1",
+      "port": 25876,
+      "protocol": "vless",
+      "settings": {
+        "decryption": "mlkem768x25519plus.native.600s.WDhyJj96GSvfbxM26Vpr6Y56wf1ZX0yDS6mHLbII6Hs",
+        "clients": [
+          {
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+          }
+        ]
+      },
+      "streamSettings": {
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "x.example.com",
+          "alpn": [
+            "h3"
+          ]
+        },
+        "network": "xdrive",
+        "xdriveSettings": {
+          "service": "s3",
+          "remoteFolder": "rx-test/s3",
+          "secrets": [
+            "AKID",
+            "SECRET"
+          ],
+          "segmentBytes": 65536,
+          "concurrency": 4,
+          "s3": {
+            "endpoint": "https://s3.example.com",
+            "region": "us-east-1",
+            "bucket": "rx-bucket",
+            "pathStyle": true
+          }
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}
