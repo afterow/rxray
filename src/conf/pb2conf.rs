@@ -2722,10 +2722,15 @@ fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String
 fn from_ws(obj: &Map<String, Value>, ctx: &str) -> Result<Value, String> {
     let all = Value::Object(obj.clone());
     let mut m = Map::new();
-    if let Some(path) = obj.get("path").and_then(|x| x.as_str()) {
-        if !path.is_empty() {
-            m.insert("path".into(), json!(path));
-        }
+    let mut path = obj.get("path").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    // `ed` 在 JSON 里是 path 的查询参数（官方 Build 时从 `?ed=` 摘出来存独立字段），
+    // 反向拼回查询串；无查询时接 `?ed=`，已有查询时接 `&ed=`。
+    if let Some(ed) = u64_of(&all, "ed").filter(|n| *n > 0) {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        path = format!("{path}{sep}ed={ed}");
+    }
+    if !path.is_empty() {
+        m.insert("path".into(), json!(path));
     }
     if let Some(host) = obj.get("host").and_then(|x| x.as_str()) {
         if !host.is_empty() {
@@ -2740,8 +2745,11 @@ fn from_ws(obj: &Map<String, Value>, ctx: &str) -> Result<Value, String> {
     if bool_of(&all, "acceptProxyProtocol") {
         m.insert("acceptProxyProtocol".into(), json!(true));
     }
-    if obj.get("ed").is_some() || obj.get("heartbeatPeriod").is_some() {
-        return Err(format!("{ctx} 的 ed / heartbeatPeriod 暂不支持运行期转换"));
+    // `heartbeatPeriod` 只有 WebSocket 的 JSON 配置有这个键。
+    if ctx.starts_with("ws") {
+        if let Some(hb) = u64_of(&all, "heartbeatPeriod").filter(|n| *n > 0) {
+            m.insert("heartbeatPeriod".into(), json!(hb));
+        }
     }
     Ok(Value::Object(m))
 }
