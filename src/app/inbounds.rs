@@ -95,7 +95,6 @@ pub(crate) async fn run_trojan_server(
     // `network: "hysteria"`：官方把它当通用传输，QUIC/H3 鉴权后中继出的每条流
     // 仍按入站协议（这里是 trojan）解析。走独立的 UDP 监听，不进下面的 TCP 分支。
     if network == "hysteria" {
-        let settings = std::sync::Arc::new(hysteria_transport_settings(inbound)?);
         let listen = format!(
             "{}:{}",
             inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
@@ -104,6 +103,15 @@ pub(crate) async fn run_trojan_server(
         let addr: std::net::SocketAddr = listen
             .parse()
             .map_err(|e| format!("trojan hysteria listen {listen}: {e}"))?;
+        let settings = match hysteria_transport_settings(inbound) {
+            Ok(s) => std::sync::Arc::new(s),
+            Err(inner) => {
+                return Err(format!(
+                    "app/proxyman/inbound: failed to listen TCP on {} > transport/internet: failed to listen on address: {addr} > {inner}",
+                    addr.port()
+                ))
+            }
+        };
         let prebuilt = match hysteria_server::prebuild_mask_socket(
             addr,
             &settings.udp_layers,
@@ -921,6 +929,13 @@ fn hysteria_transport_settings(
         .and_then(|c| c.key_file.clone())
         .ok_or_else(|| "hysteria transport: keyFile required".to_string())?;
     let hs = ss.hysteria_settings.clone().unwrap_or_default();
+    // 官方 `transport/internet/hysteria:Listen`：hysteria 入站有 validator 上下文；
+    // trojan 等其它协议没有，`validator == nil && Auth == ""` 时直接拒绝启动
+    // （`transport/internet/hysteria: validator is nil`），否则等于开放无鉴权的
+    // QUIC 端点。官方 `-test` 不触发 Listen，只有真起服务才报。
+    if hs.auth.as_deref().unwrap_or("").is_empty() {
+        return Err("transport/internet/hysteria: validator is nil".to_string());
+    }
     Ok(hysteria_server::HysteriaServerSettings {
         auth: hs.auth.clone().unwrap_or_default(),
         users: Vec::new(),

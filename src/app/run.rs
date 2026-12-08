@@ -788,7 +788,10 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             let ctx_srv = ctx.clone();
             server_tasks.push(tokio::spawn(async move {
                 if let Err(e) = run_server(&sub, ctx_srv).await {
-                    eprintln!("rxray: server: {e}");
+                    // 官方启动阶段任一入站监听失败都会让整个进程退出（`Failed to start:`），
+                    // 不允许「日志报错但进程常驻」。API 动态添加走 `dynamic` 分支，不在此列。
+                    println!("Failed to start: {e}");
+                    std::process::exit(1);
                 }
             }));
         }
