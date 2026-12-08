@@ -47,7 +47,7 @@ jobs:
 
           sudo ip tuntap del dev xray0 mode tun 2>/dev/null || true
           sudo ip rule del lookup 100 2>/dev/null || true
-          sudo ip rule del fwmark 0x1 lookup main 2>/dev/null || true
+          sudo ip rule del not uidrange 0-0 lookup 100 2>/dev/null || true
 
           sudo nohup ./target/debug/rxray -c /tmp/tun.json > /tmp/xray.log 2>&1 &
           for i in $(seq 1 40); do
@@ -60,11 +60,13 @@ jobs:
           sudo ip link set xray0 up
           sudo ip addr add 10.10.0.1/24 dev xray0 || true
 
-          # 非 root 的流量走 table 100（进 tun）；root（rxray 自己的出站）打 mark 走 main
+          # 用 uidrange 规则分流（路由查表时就生效，不像 mangle MARK 那样要等
+          # OUTPUT 钩子，本地出包会先查完表才打 mark，会自环）：
+          #   - 非 root（curl / 客户端）→ table 100 → 打进 tun
+          #   - root（rxray 自己的 freedom 出站）→ main → 走 eth0 真出去
           sudo ip route add 1.1.1.1/32 dev xray0 table 100
-          sudo ip rule add fwmark 0x1 lookup main priority 100
-          sudo ip rule add lookup 100 priority 101
-          sudo iptables -t mangle -A OUTPUT -m owner --uid-owner 0 -j MARK --set-mark 1
+          sudo ip rule add not uidrange 0-0 lookup 100 priority 101
+          ip rule show || true
 
           echo "=== 路由 ==="
           ip route get 1.1.1.1 || true
@@ -75,9 +77,10 @@ jobs:
           sudo ip -s link show xray0
 
           echo "=== 经 tun 的 TCP 请求 ==="
-          (sudo timeout 8 tcpdump -i xray0 -n -c 4 'tcp' > /tmp/tcpdump.txt 2>&1 &) || true
+          (sudo timeout 14 tcpdump -i xray0 -n 'tcp' > /tmp/tcpdump.txt 2>&1 &) || true
           sleep 1
-          code=$(curl -s --max-time 10 -o /tmp/body.txt -w '%{http_code}' http://1.1.1.1/ || true)
+          code=$(curl -s --max-time 10 -o /tmp/body.txt -w '%{http_code}' http://1.1.1.1/ 2>/tmp/curlerr.txt || true)
+          echo "curl exit=$? err=$(cat /tmp/curlerr.txt 2>/dev/null)"
           echo "tun tcp http_code=$code"
           head -c 120 /tmp/body.txt 2>/dev/null || true
 
@@ -98,7 +101,6 @@ jobs:
         if: always()
         run: |
           sudo pkill -f 'target/debug/rxray' 2>/dev/null || true
-          sudo iptables -t mangle -D OUTPUT -m owner --uid-owner 0 -j MARK --set-mark 1 2>/dev/null || true
           sudo ip rule del lookup 100 2>/dev/null || true
-          sudo ip rule del fwmark 0x1 lookup main 2>/dev/null || true
+          sudo ip rule del not uidrange 0-0 lookup 100 2>/dev/null || true
           sudo ip tuntap del dev xray0 mode tun 2>/dev/null || true
