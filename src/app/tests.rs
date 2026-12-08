@@ -237,8 +237,10 @@ mod cli_tests {
         )
         .unwrap();
         let st = cfg.inbounds[0].settings.clone().unwrap_or_default();
-        let tun = config::TunInbound::from_settings(&st);
-        assert_eq!(tun.name, "xray0");
+        let tun = config::TunInbound::from_settings(&st).unwrap();
+        assert!(tun.name.starts_with("utun"), "name={}", tun.name);
+        let idx: u32 = tun.name[4..].parse().unwrap();
+        assert!((10..=1024).contains(&idx));
         assert_eq!(tun.mtu, 1500);
         assert_eq!(tun.user_level, 0);
 
@@ -248,12 +250,52 @@ mod cli_tests {
         )
         .unwrap();
         let st = cfg.inbounds[0].settings.clone().unwrap_or_default();
-        let tun = config::TunInbound::from_settings(&st);
+        let tun = config::TunInbound::from_settings(&st).unwrap();
         assert_eq!(tun.name, "tun9");
         assert_eq!(tun.mtu, 1420);
         assert_eq!(tun.user_level, 2);
         // tun 入站没有端口，缺省 port=0 不应被当成错误
         assert!(validate_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn tun_build_semantics_match_official() {
+        let mk = |v: serde_json::Value| {
+            let cfg: Config = serde_json::from_value(serde_json::json!({
+                "inbounds": [{"protocol": "tun", "settings": v}],
+                "outbounds": [{"protocol": "freedom"}]
+            }))
+            .unwrap();
+            let st = cfg.inbounds[0].settings.clone().unwrap_or_default();
+            config::TunInbound::from_settings(&st)
+        };
+
+        let err = mk(serde_json::json!({"autoSystemDnsToGateway": true})).unwrap_err();
+        assert_eq!(err, "infra/conf: autoSystemDnsToGateway needs gateway to be set");
+
+        let err = mk(serde_json::json!({"autoSystemWfpBlockLeak": ["udp/0"]})).unwrap_err();
+        assert_eq!(err, "proxy/tun: unknown autoSystemWfpBlockLeak value: udp/0");
+
+        let tun = mk(serde_json::json!({
+            "autoSystemWfpBlockLeak": ["dns", "TCP/1-65535", "all"]
+        }))
+        .unwrap();
+        assert_eq!(tun.auto_system_wfp_block_leak,
+                   ["53", "853", "windnsclient", "tcp", "all"]);
+
+        let tun = mk(serde_json::json!({
+            "autoSystemRoutingTable": ["0.0.0.0/1", "::/1"]
+        }))
+        .unwrap();
+        assert_eq!(tun.auto_outbounds_interface.as_deref(), Some("auto"));
+        assert_eq!(tun.desc, "Wintun");
+
+        let tun = mk(serde_json::json!({
+            "autoOutboundsInterface": "eth0",
+            "autoSystemRoutingTable": ["0.0.0.0/1"]
+        }))
+        .unwrap();
+        assert_eq!(tun.auto_outbounds_interface.as_deref(), Some("eth0"));
     }
 
     #[test]

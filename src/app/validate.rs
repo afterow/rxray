@@ -2096,6 +2096,15 @@ infra/conf: Failed to build Hysteria config. > infra/conf: UdpIdleTimeout must b
                     return Err(format!("tun inbound: invalid MTU {mtu}"));
                 }
             }
+            // 官方 `TunConfig.Build` 的默认值/平台约束/WFP 展开都在入站构建期执行。
+            let settings = i.settings.clone().unwrap_or_default();
+            if let Err(e) = config::TunInbound::from_settings(&settings) {
+                let tag = i.tag.clone().unwrap_or_default();
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol tun > {e}"
+                ));
+            }
         }
         // masque 入站：官方在 Build 期就校验 users / address 前缀 / mtu。
         if i.protocol == "masque" {
