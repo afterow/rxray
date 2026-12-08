@@ -256,6 +256,16 @@ pub struct DnsServer {
     pub tag: String,
 }
 
+impl Resolver {
+    /// 官方 `app/dns.DNS.MayUseSystemResolver()`：没有任何 name server，或某个
+    /// server 是 `localhost` 时，解析可能落回系统解析器。tun 的 DNS 接管必须
+    /// 在这种配置下拒绝，否则 systemd-resolved 指向 TUN 会形成解析回环。
+    pub fn may_use_system_resolver(&self) -> bool {
+        self.servers.is_empty()
+            || self.servers.iter().any(|s| s.kind == ServerKind::Local)
+    }
+}
+
 impl DnsServer {
     /// 官方各 name server 的 `Name()`（日志与 `will use DNS in order` 里用它标识上游）：
     /// UDP 走 `strings.ToUpper(dest.String())` → `UDP:1.1.1.1:53`；TCP 是 `TCP//host:port`
@@ -2000,6 +2010,18 @@ impl std::fmt::Debug for Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_resolver_detection_matches_official() {
+        assert!(Resolver::new(Vec::new()).may_use_system_resolver());
+        let udp = DnsServer::new("1.1.1.1:53".parse().unwrap());
+        let r = Resolver::new(vec![udp]);
+        assert!(!r.may_use_system_resolver());
+        let mut local = DnsServer::new("127.0.0.1:53".parse().unwrap());
+        local.kind = ServerKind::Local;
+        let r = Resolver::new(vec![DnsServer::new("8.8.8.8:53".parse().unwrap()), local]);
+        assert!(r.may_use_system_resolver());
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
