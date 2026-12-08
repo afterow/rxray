@@ -1,0 +1,39 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "in",
+      "protocol": "vless",
+      "listen": "127.0.0.1",
+      "port": 1083,
+      "settings": {
+        "clients": [
+          {
+            "id": "11111111-1111-1111-1111-111111111111"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "grpc",
+        "grpcSettings": {
+          "serviceName": "svc",
+          "authority": "auth.example.com",
+          "multiMode": true,
+          "idle_timeout": 30,
+          "health_check_timeout": 15,
+          "initial_windows_size": 2048,
+          "user_agent": "ua/1"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "settings": {}
+    }
+  ]
+}
