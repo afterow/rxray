@@ -145,7 +145,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
     };
 
     let dest = rs
-        .and_then(|r| r.dest.as_ref())
+        .and_then(|r| r.target.as_ref().or(r.dest.as_ref()))
         .map(reality_dest_text)
         .filter(|s| !s.is_empty())
         .or_else(|| inbound.settings.as_ref().and_then(|s| s.dest.clone()))

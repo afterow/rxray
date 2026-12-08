@@ -1152,6 +1152,24 @@ mod transport_security_tests {
         );
     }
 
+    /// 官方 `target` 与 `dest` 互为 alias（`if c.Target != nil { c.Dest = c.Target }`），
+    /// 只写 `target` 也必须走服务端分支而不是以 `empty "password"` 落进客户端分支。
+    #[test]
+    fn reality_target_is_alias_of_dest() {
+        let pk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        let mut s = ss("reality", None);
+        s.reality_settings = Some(config::RealitySettings {
+            target: Some(serde_json::json!("www.example.com:443")),
+            server_names: vec!["www.example.com".into()],
+            private_key: Some(pk.into()),
+            short_ids: vec!["0123abcd".into()],
+            ..Default::default()
+        });
+        check_stream("in", "P", &s).expect("target 应等价于 dest");
+        let raw = crate::app::validate::reality_settings_json(s.reality_settings.as_ref().unwrap());
+        assert_eq!(raw["dest"], serde_json::json!("www.example.com:443"));
+    }
+
     /// REALITY 客户端字段级校验：缺 `password`/`publicKey` 报 `empty "password"`，
     /// 与官方 `REALITYConfig.Build` 的 client 分支一致。
     #[test]

@@ -206,6 +206,13 @@ pub(crate) async fn dial_h2_conn(
     tcp.set_nodelay(true).ok();
     let security = ss.security.clone().unwrap_or_default();
     let server_name = tls_server_name(server, ss);
+    // h2 载体必须协商 ALPN `h2`：官方客户端在 REALITY/TLS 的 ClientHello 里都带
+    // `alpn=["h2"]`，不带上时官方服务端会回退 HTTP/1.1 并拒绝 h2 preface。
+    let alpn: Vec<String> = ss
+        .tls_settings
+        .as_ref()
+        .map(|t| t.alpn.clone())
+        .unwrap_or_default();
     let stream: Transport = match security.as_str() {
         "reality" => {
             let rs = ss.reality_settings.as_ref().ok_or_else(|| {
@@ -217,13 +224,16 @@ pub(crate) async fn dial_h2_conn(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             let short_id = hex::decode(rs.short_id.clone().unwrap_or_default()).unwrap_or_default();
             Transport::Tls(
-                tls13::connect(
+                tls13::connect_with_alpn(
                     tcp,
                     &server_name,
                     Some(tls13::RealityClient {
                         server_pub: pubkey,
                         short_id,
                     }),
+                    None,
+                    false,
+                    alpn,
                 )
                 .await?,
             )
@@ -237,7 +247,7 @@ pub(crate) async fn dial_h2_conn(
                 None => Default::default(),
             };
             Transport::Tls(
-                tls13::connect_policy(tcp, &server_name, None, &policy, Vec::new()).await?,
+                tls13::connect_policy(tcp, &server_name, None, &policy, alpn).await?,
             )
         }
         "" => Transport::Tcp(tcp),

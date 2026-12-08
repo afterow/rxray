@@ -2043,6 +2043,9 @@ pub struct RealitySettings {
     /// 其余形态得到空串再报 `please fill in a valid value for "target"`（批次 328）。
     #[serde(default, deserialize_with = "de_present_value")]
     pub dest: Option<serde_json::Value>,
+    /// 官方 `Target` 与 `Dest` 互为 alias：`if c.Target != nil { c.Dest = c.Target }`。
+    #[serde(default, deserialize_with = "de_present_value")]
+    pub target: Option<serde_json::Value>,
     #[serde(rename = "serverNames", default, deserialize_with = "de_string_list")]
     pub server_names: Vec<String>,
     #[serde(rename = "privateKey")]
