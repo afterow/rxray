@@ -18,9 +18,10 @@ import tempfile
 import threading
 import time
 
-RXRAY = "/home/user/rxray/target/debug/rxray"
-OFFICIAL = "/home/user/rxray/testenv/bin/xray"
-ASSET = "/home/user/rxray/testenv/bin"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RXRAY = os.path.join(ROOT, "..", "target", "debug", "rxray")
+OFFICIAL = os.path.join(ROOT, "bin", "xray")
+ASSET = os.path.join(ROOT, "bin")
 fail = 0
 
 
