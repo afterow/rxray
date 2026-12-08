@@ -76,6 +76,8 @@ pub async fn serve(
     pool: Arc<MasquePool>,
     quic: Option<&crate::config::QuicParams>,
     filter: Option<Arc<crate::maskfilter::MaskFilter>>,
+    usage: Option<&str>,
+    build_chain: bool,
 ) -> io::Result<()> {
     let layers = settings.udp_layers.clone();
     let opts = settings.sockopt.clone().unwrap_or_default();
@@ -84,7 +86,7 @@ pub async fn serve(
     // 被拒来源的 QUIC 包在读出来时就被丢掉；`ListenSystemPacket` 还会先套 `sockopt`
     // （mark/interface）。三者任一存在，都必须换成自建 socket。
     let endpoint = if layers.is_empty() && filter.is_none() && !has_opts {
-        endpoint_with_quic(addr, cert_path, key_path, quic)?
+        endpoint_with_quic_cert(addr, cert_path, key_path, quic, usage, build_chain)?
     } else {
         if !layers.is_empty() {
             // 官方 `masque/hub.go`：`FinalMask.ListenPacket` 包住入站的 QUIC socket。
@@ -93,7 +95,10 @@ pub async fn serve(
                 &format!("masque h3 入站: finalmask udp 链 {} 层", layers.len()),
             );
         }
-        endpoint_with_masks(addr, cert_path, key_path, quic, &layers, filter, &opts).await?
+        endpoint_with_masks_cert(
+            addr, cert_path, key_path, quic, &layers, filter, &opts, usage, build_chain,
+        )
+        .await?
     };
     serve_endpoint(endpoint, settings, pool).await
 }
@@ -111,7 +116,18 @@ pub(crate) fn endpoint_with_quic(
     key_path: &str,
     quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<Endpoint> {
-    let server_cfg = h3_server_config(cert_path, key_path, quic)?;
+    endpoint_with_quic_cert(addr, cert_path, key_path, quic, None, false)
+}
+
+fn endpoint_with_quic_cert(
+    addr: SocketAddr,
+    cert_path: &str,
+    key_path: &str,
+    quic: Option<&crate::config::QuicParams>,
+    usage: Option<&str>,
+    build_chain: bool,
+) -> io::Result<Endpoint> {
+    let server_cfg = h3_server_config(cert_path, key_path, quic, usage, build_chain)?;
     Endpoint::server(server_cfg, addr)
 }
 
@@ -126,10 +142,29 @@ pub(crate) async fn endpoint_with_masks(
     filter: Option<Arc<crate::maskfilter::MaskFilter>>,
     opts: &crate::config::Sockopt,
 ) -> io::Result<Endpoint> {
+    endpoint_with_masks_cert(
+        addr, cert_path, key_path, quic, layers, filter, opts, None, false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn endpoint_with_masks_cert(
+    addr: SocketAddr,
+    cert_path: &str,
+    key_path: &str,
+    quic: Option<&crate::config::QuicParams>,
+    layers: &[crate::finalmask_udp::UdpLayer],
+    filter: Option<Arc<crate::maskfilter::MaskFilter>>,
+    opts: &crate::config::Sockopt,
+    usage: Option<&str>,
+    build_chain: bool,
+) -> io::Result<Endpoint> {
     // 包了 finalmask 之后 quinn 的 PLPMTUD 拿不到「底层真实 MTU」（线程/探测都经过包装层），
     // 会退化成初始 MTU，于是对端看到的 `max_datagram_frame_size` 掉到 1200 出头、
     // 隧道包长不足 1280。这里显式给 1500 作为初始 MTU。
-    let server_cfg = h3_server_config_with_mtu(cert_path, key_path, quic, Some(1500))?;
+    let server_cfg =
+        h3_server_config_with_mtu(cert_path, key_path, quic, Some(1500), usage, build_chain)?;
     let mut raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
         crate::finalmask_udp::PlainUdpSocket::bind_with_opts_inbound(addr, opts)?;
     if let Some(f) = filter {
@@ -157,8 +192,10 @@ fn h3_server_config(
     cert_path: &str,
     key_path: &str,
     quic: Option<&crate::config::QuicParams>,
+    usage: Option<&str>,
+    build_chain: bool,
 ) -> io::Result<quinn::ServerConfig> {
-    h3_server_config_with_mtu(cert_path, key_path, quic, None)
+    h3_server_config_with_mtu(cert_path, key_path, quic, None, usage, build_chain)
 }
 
 fn h3_server_config_with_mtu(
@@ -166,8 +203,12 @@ fn h3_server_config_with_mtu(
     key_path: &str,
     quic: Option<&crate::config::QuicParams>,
     initial_mtu: Option<u16>,
+    usage: Option<&str>,
+    build_chain: bool,
 ) -> io::Result<quinn::ServerConfig> {
-    let mut server_cfg = crate::http3::server_config(cert_path, key_path, &["h3"], quic)?;
+    let mut server_cfg = crate::http3::server_config_with_cert(
+        cert_path, key_path, &["h3"], quic, usage, build_chain,
+    )?;
     let mut transport = TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);

@@ -476,19 +476,16 @@ pub async fn serve<F, Fut>(
     trusted: Arc<Vec<String>>,
     handler: F,
     quic: Option<&crate::config::QuicParams>,
+    usage: Option<&str>,
+    build_chain: bool,
 ) -> io::Result<()>
 where
     F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::other(format!("h3: tls: {e}")))?
-        .with_no_client_auth()
-        .with_single_cert(load_cert(cert_path)?, load_key(key_path)?)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: cert/key: {e}")))?;
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let tls = crate::tls_cert::rustls_server_config(
+        cert_path, key_path, usage, build_chain, &["h3"],
+    )?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -909,14 +906,19 @@ pub(crate) fn server_config(
     alpn: &[&str],
     quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<quinn::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::other(format!("h3: tls: {e}")))?
-        .with_no_client_auth()
-        .with_single_cert(load_cert(cert_path)?, load_key(key_path)?)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: cert/key: {e}")))?;
-    tls.alpn_protocols = alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
+    server_config_with_cert(cert_path, key_path, alpn, quic, None, false)
+}
+
+/// 同 `server_config`，额外接入 `AUTHORITY_ISSUE` 的按 SNI 签发。
+pub(crate) fn server_config_with_cert(
+    cert_path: &str,
+    key_path: &str,
+    alpn: &[&str],
+    quic: Option<&crate::config::QuicParams>,
+    usage: Option<&str>,
+    build_chain: bool,
+) -> io::Result<quinn::ServerConfig> {
+    let tls = crate::tls_cert::rustls_server_config(cert_path, key_path, usage, build_chain, alpn)?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -938,8 +940,12 @@ fn build_server_endpoint(
     cert_path: &str,
     key_path: &str,
     quic: Option<&crate::config::QuicParams>,
+    usage: Option<&str>,
+    build_chain: bool,
 ) -> io::Result<quinn::Endpoint> {
-    let server_cfg = server_config(cert_path, key_path, &["h3"], quic)?;
+    let server_cfg = server_config_with_cert(
+        cert_path, key_path, &["h3"], quic, usage, build_chain,
+    )?;
     quinn::Endpoint::server(server_cfg, addr)
 }
 
@@ -953,12 +959,14 @@ pub async fn serve_hub<F, Fut>(
     trusted: Arc<Vec<String>>,
     handler: F,
     quic: Option<&crate::config::QuicParams>,
+    usage: Option<&str>,
+    build_chain: bool,
 ) -> io::Result<()>
 where
     F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let endpoint = build_server_endpoint(addr, cert_path, key_path, quic)?;
+    let endpoint = build_server_endpoint(addr, cert_path, key_path, quic, usage, build_chain)?;
     loop {
         let Some(connecting) = endpoint.accept().await else {
             break;

@@ -326,6 +326,12 @@ pub(crate) async fn run_trojan_server(
             .first()
             .and_then(|c| c.certificate_file.clone())
             .ok_or_else(|| "trojan h3: certificateFile required".to_string())?;
+        let cert_usage = tls.certificates.first().and_then(|c| c.usage.clone());
+        let cert_build_chain = tls
+            .certificates
+            .first()
+            .map(|c| c.build_chain)
+            .unwrap_or(false);
         let key_path = tls
             .certificates
             .first()
@@ -389,6 +395,8 @@ pub(crate) async fn run_trojan_server(
                     trusted,
                     handler,
                     ss.quic_params.as_ref(),
+                    cert_usage.as_deref(),
+                    cert_build_chain,
                 )
                 .await
                 .map_err(|e| format!("trojan h3 serve {listen}: {e}"))
@@ -400,6 +408,8 @@ pub(crate) async fn run_trojan_server(
                 trusted,
                 handler,
                 ss.quic_params.as_ref(),
+                cert_usage.as_deref(),
+                cert_build_chain,
             )
             .await
             .map_err(|e| format!("trojan h3 serve {listen}: {e}")),
@@ -881,6 +891,7 @@ pub(crate) fn hysteria_inbound_settings(
         .unwrap_or_default();
     // 官方 hysteria 是 UDP 传输：`filter` 只可能出现在 `finalmask.udp` 链上。
     let filter = maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new);
+    let first_cert = tls.certificates.first();
     Ok(hysteria_server::HysteriaServerSettings {
         auth: hs.auth.clone().unwrap_or_default(),
         users,
@@ -889,6 +900,8 @@ pub(crate) fn hysteria_inbound_settings(
         masquerade: masq,
         cert_file,
         key_file,
+        cert_usage: first_cert.and_then(|c| c.usage.clone()),
+        cert_build_chain: first_cert.map(|c| c.build_chain).unwrap_or(false),
         udp_layers,
         cc,
         quic: quic_params,
@@ -944,6 +957,12 @@ fn hysteria_transport_settings(
         masquerade: hs.masquerade.clone().unwrap_or_default(),
         cert_file,
         key_file,
+        cert_usage: tls.certificates.first().and_then(|c| c.usage.clone()),
+        cert_build_chain: tls
+            .certificates
+            .first()
+            .map(|c| c.build_chain)
+            .unwrap_or(false),
         udp_layers: ss
             .finalmask
             .as_ref()
