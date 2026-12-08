@@ -1197,7 +1197,7 @@ pub(crate) async fn spawn_inbound_listeners(
         // 注意设备本身不带地址/路由配置，路由由用户侧工具负责（与官方一致）。
         "tun" => {
             let settings = inb.settings.clone().unwrap_or_default();
-            let tun = config::TunInbound::from_settings(&settings);
+            let tun = config::TunInbound::from_settings(&settings)?;
             out.push(
                 tuninbound::start(ctx.clone(), tun, &tag)
                     .await
