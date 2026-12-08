@@ -8,8 +8,11 @@ rxray 此前在 `trojan_transport_supported` 里直接拒绝 hysteria，这里�
   3. 官方客户端经 rxray 服务端回显；
   4. rxray 客户端经 rxray 服务端回显；
   5. rxray 客户端经官方服务端回显；
-  6. 错误 auth 时 SOCKS 请求失败但不挂死。
+  6. 错误 auth 时 SOCKS 请求失败但不挂死；
+  7. finalmask.udp=salamander 时 rxray↔rxray 与官方客户端→rxray 均能回显，
+     两侧 psk 不一致时握手失败（不静默降级）。
 """
+# E2E_PORTS: 12481-12483
 import json, os, socket, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -194,6 +197,45 @@ def main():
         check("rxray 客户端经官方服务端（trojan+hysteria）回显", got == b"ping")
         p5.terminate(); p5.wait(timeout=5)
         p4.terminate(); p4.wait(timeout=5)
+        time.sleep(1)
+
+        # finalmask.udp=salamander：hysteria 传输的包级混淆层。
+        sal = {"type": "salamander", "settings": {"password": "psk-salamander-33"}}
+        srv_m = server_cfg()
+        srv_m["inbounds"][0]["streamSettings"]["finalmask"] = {"udp": [sal]}
+        cli_m = client_cfg()
+        cli_m["outbounds"][0]["streamSettings"]["finalmask"] = {"udp": [sal]}
+        srv_m_cfg, cli_m_cfg = write_cfg(srv_m), write_cfg(cli_m)
+
+        p8 = start([BIN, "run", "-c", srv_m_cfg])
+        p9 = start([BIN, "run", "-c", cli_m_cfg])
+        got = echo_once()
+        check("rxray↔rxray（salamander）回显", got == b"ping", f"got {got!r}")
+        p9.terminate(); p9.wait(timeout=5)
+        p10 = start([XRAY, "run", "-c", cli_m_cfg], off_env)
+        got = echo_once()
+        check("官方客户端→rxray（salamander）回显", got == b"ping", f"got {got!r}")
+        p10.terminate(); p10.wait(timeout=5)
+        p8.terminate(); p8.wait(timeout=5)
+        time.sleep(1)
+        p11 = start([BIN, "run", "-c", srv_m_cfg])
+        bad_m = client_cfg()
+        bad_m["outbounds"][0]["streamSettings"]["finalmask"] = {
+            "udp": [{"type": "salamander", "settings": {"password": "wrong-psk"}}]}
+        p12 = start([XRAY, "run", "-c", write_cfg(bad_m)], off_env)
+        time.sleep(1.5)
+        c = socks_connect(SOCKS_PORT, timeout=5)
+        badmask_closed = True
+        if c:
+            c.sendall(b"ping")
+            try:
+                badmask_closed = c.recv(4) != b"ping"
+            except OSError:
+                badmask_closed = True
+            c.close()
+        check("salamander psk 不一致时握手失败", badmask_closed)
+        p12.terminate(); p12.wait(timeout=5)
+        p11.terminate(); p11.wait(timeout=5)
         time.sleep(1)
 
         p6 = start([BIN, "run", "-c", srv_cfg])
