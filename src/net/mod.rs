@@ -8,6 +8,10 @@ pub(crate) mod dns;
 pub(crate) mod dns_script;
 pub(crate) mod fakedns;
 pub(crate) mod finalrule;
+#[cfg(unix)]
+pub(crate) mod find_process;
+#[cfg(windows)]
+#[path = "find_process_windows.rs"]
 pub(crate) mod find_process;
 pub(crate) mod geoip;
 pub(crate) mod geosite;

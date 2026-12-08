@@ -31,6 +31,10 @@ pub(crate) mod udpdirect;
 pub(crate) mod wginbound;
 
 /// `tun` 入站：TUN 设备读写循环，与 wireguard 共用 L3 数据面。
+#[cfg(unix)]
+pub(crate) mod tuninbound;
+#[cfg(windows)]
+#[path = "tuninbound_windows.rs"]
 pub(crate) mod tuninbound;
 
 /// 运行期总装配：从配置到各入站监听任务。

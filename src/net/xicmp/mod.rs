@@ -15,6 +15,10 @@ pub mod config;
 pub mod icmp;
 pub mod link;
 pub mod netip;
+#[cfg(unix)]
+pub mod os;
+#[cfg(windows)]
+#[path = "os_windows.rs"]
 pub mod os;
 pub mod socket;
 

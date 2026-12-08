@@ -36,8 +36,7 @@ struct Slot {
 impl Slot {
     fn bind(local: SocketAddr) -> io::Result<Slot> {
         let std_sock = std::net::UdpSocket::bind(local)?;
-        use std::os::fd::AsRawFd;
-        crate::sockopt::apply_global_interface_fd(std_sock.as_raw_fd())?;
+        crate::sockopt::apply_global_interface_socket(&std_sock)?;
         std_sock.set_nonblocking(true)?;
         let state = UdpSocketState::new((&std_sock).into())?;
         Ok(Slot {
