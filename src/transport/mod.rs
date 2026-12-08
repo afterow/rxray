@@ -34,6 +34,7 @@ pub(crate) mod quic_params;
 pub(crate) mod quinn_migrate;
 pub(crate) mod raw_http_obfs;
 pub(crate) mod realm;
+pub(crate) mod socks_udp;
 pub(crate) mod sudoku;
 pub(crate) mod sudoku_stream;
 pub(crate) mod suite;
