@@ -312,6 +312,12 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
             .first()
             .and_then(|c| c.key_file.clone())
             .ok_or_else(|| "h3 server: tlsSettings.certificates[0].keyFile required".to_string())?;
+        let cert_usage = tls.certificates.first().and_then(|c| c.usage.clone());
+        let cert_build_chain = tls
+            .certificates
+            .first()
+            .map(|c| c.build_chain)
+            .unwrap_or(false);
         let addr: std::net::SocketAddr = listen
             .parse()
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
@@ -356,6 +362,8 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                     }
                 },
                 ss.quic_params.as_ref(),
+                cert_usage.as_deref(),
+                cert_build_chain,
             )
             .await
             .map_err(|e| format!("h3 serve {listen}: {e}"))?;
@@ -389,6 +397,8 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
             }
         },
         ss.quic_params.as_ref(),
+        cert_usage.as_deref(),
+        cert_build_chain,
         )
         .await
         .map_err(|e| format!("h3 serve {listen}: {e}"))?;
@@ -431,6 +441,12 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
             masquerade: hs.masquerade.clone().unwrap_or_default(),
             cert_file: cert_path,
             key_file: key_path,
+            cert_usage: tls.certificates.first().and_then(|c| c.usage.clone()),
+            cert_build_chain: tls
+                .certificates
+                .first()
+                .map(|c| c.build_chain)
+                .unwrap_or(false),
             udp_layers: ss
                 .finalmask
                 .as_ref()

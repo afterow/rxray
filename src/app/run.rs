@@ -1661,6 +1661,17 @@ pub(crate) async fn spawn_inbound_listeners(
             let settings_h3 = settings.clone();
             let pool_h3 = pool.clone();
             let cert_h3 = cert_file.clone();
+            let cert_usage_h3 = ss
+                .tls_settings
+                .as_ref()
+                .and_then(|t| t.certificates.first())
+                .and_then(|c| c.usage.clone());
+            let cert_chain_h3 = ss
+                .tls_settings
+                .as_ref()
+                .and_then(|t| t.certificates.first())
+                .map(|c| c.build_chain)
+                .unwrap_or(false);
             let key_h3 = key_file.clone();
             if h2 {
                 // 官方 `hub.go` 的 serverVersions：alpn 含 h2 才开 TCP/h2 监听。
@@ -1803,6 +1814,8 @@ pub(crate) async fn spawn_inbound_listeners(
                         pool_h3,
                         quic_h3.as_ref(),
                         filter_h3,
+                        cert_usage_h3.as_deref(),
+                        cert_chain_h3,
                     )
                     .await
                     {
