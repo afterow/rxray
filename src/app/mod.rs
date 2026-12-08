@@ -36,6 +36,10 @@ pub(crate) mod tuninbound;
 
 /// Windows WFP 规则规划（纯逻辑，Windows 后端拿到 LUID 后消费）。
 pub(crate) mod tun_wfp;
+
+#[cfg(windows)]
+#[path = "tun_wfp_win.rs"]
+pub(crate) mod tun_wfp_win;
 #[cfg(windows)]
 #[path = "tuninbound_windows.rs"]
 pub(crate) mod tuninbound;
