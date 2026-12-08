@@ -130,9 +130,13 @@ impl DohResolver {
             .to_string();
         let port = uri.port_u16().unwrap_or(if plain { 80 } else { 443 });
         // 官方只在 `nextProtocol == ["h3"]` 时才走 http3.Transport，其余走 h2 / h1.1。
+        // 配置层的官方字段名是 `tlsConfig.alpn`（`infra/conf` 把 `alpn` 直接写进
+        // `tls.Config.NextProtocol`，见 `transport_security.go`），proto 层才叫
+        // `nextProtocol`；两个都认，否则官方写法配 h3 会被当成 TCP DoH。
         let h3 = !plain
             && tls
                 .get("nextProtocol")
+                .or_else(|| tls.get("alpn"))
                 .and_then(|v| v.as_array())
                 .map(|np| {
                     let list: Vec<&str> = np.iter().filter_map(|v| v.as_str()).collect();

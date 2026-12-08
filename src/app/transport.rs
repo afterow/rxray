@@ -832,7 +832,14 @@ pub(crate) async fn open_transport_inner(
             )
         })?;
         Transport::Kcp(Box::new(
-            kcp::connect(addr, kcp_cfg_from(ss.kcp_settings.as_ref()), via).await?,
+            kcp::connect(
+                addr,
+                kcp_cfg_from(ss.kcp_settings.as_ref()),
+                via,
+                &finalmask_udp::layers_from_chain(&ss.finalmask.as_ref().map(|f| f.udp.clone()).unwrap_or_default())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("finalmask.udp: {e}")))?,
+            )
+            .await?,
         ))
     } else if use_h3 {
         let addr: std::net::SocketAddr = server.parse().map_err(|e| {

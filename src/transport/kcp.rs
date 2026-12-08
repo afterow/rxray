@@ -983,13 +983,82 @@ impl AsyncWrite for KcpStream {
 // 套接字胶水层：拨号（客户端）与监听（服务端）
 // ---------------------------------------------------------------------------
 
-use tokio::net::UdpSocket;
+/// mKCP 的底层 UDP socket：没挂 `finalmask.udp` 时是裸 tokio socket，
+/// 挂了（xdns / salamander / …）就是逐层包出来的 `AsyncUdpSocket`。
+enum UdpSock {
+    Plain(tokio::net::UdpSocket),
+    Masked(Arc<dyn quinn::AsyncUdpSocket>),
+}
+
+impl UdpSock {
+    async fn send_to(&self, data: &[u8], dest: std::net::SocketAddr) -> io::Result<()> {
+        match self {
+            UdpSock::Plain(s) => s.send_to(data, dest).await.map(|_| ()),
+            UdpSock::Masked(s) => {
+                let t = quinn::udp::Transmit {
+                    destination: dest,
+                    ecn: None,
+                    contents: data,
+                    segment_size: None,
+                    src_ip: None,
+                };
+                // 裸 socket 刚绑定时 `try_send` 可能是 WouldBlock，让出后重试（quinn 同做法）。
+                for _ in 0..50 {
+                    match s.try_send(&t) {
+                        Ok(()) => return Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            tokio::time::sleep(std::time::Duration::from_millis(2)).await
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "kcp finalmask socket: try_send kept returning WouldBlock",
+                ))
+            }
+        }
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, std::net::SocketAddr)> {
+        match self {
+            UdpSock::Plain(s) => s.recv_from(buf).await,
+            UdpSock::Masked(s) => {
+                let mut meta = [quinn::udp::RecvMeta::default()];
+                let mut bufs = [std::io::IoSliceMut::new(buf)];
+                std::future::poll_fn(move |cx| {
+                    let poll = s.poll_recv(cx, &mut bufs, &mut meta);
+                    poll.map(|r| {
+                        r.map(|n| (if n == 0 { 0 } else { meta[0].len }, meta[0].addr))
+                    })
+                })
+                .await
+            }
+        }
+    }
+}
+
+/// 裸 tokio socket 与 `finalmask.udp` 链二选一：空链走裸 socket（保留原行为）。
+async fn bind_sock(
+    local: std::net::SocketAddr,
+    layers: &[crate::transport::finalmask_udp::UdpLayer],
+    is_client: bool,
+    dest: crate::transport::finalmask_udp::WrapDest,
+) -> io::Result<Arc<UdpSock>> {
+    if layers.is_empty() {
+        return Ok(Arc::new(UdpSock::Plain(tokio::net::UdpSocket::bind(local).await?)));
+    }
+    let raw = crate::transport::finalmask_udp::PlainUdpSocket::bind(local)?;
+    let wrapped = crate::transport::finalmask_udp::wrap_layers(raw, layers, is_client, dest).await?;
+    Ok(Arc::new(UdpSock::Masked(wrapped)))
+}
 
 /// 用新的会话 id 向 `addr` 拨一条 mKCP 会话。
 pub async fn connect(
     addr: std::net::SocketAddr,
     cfg: KcpConfig,
     via: Option<std::net::IpAddr>,
+    layers: &[crate::transport::finalmask_udp::UdpLayer],
 ) -> io::Result<KcpStream> {
     // `sendThrough` 给了源地址就绑它，否则按目标族绑通配地址（官方 `KCPConn` 走
     // `net.ListenUDP(laddr)`，`laddr` 就是 outbound 的 `LocalAddr`）。
@@ -997,13 +1066,21 @@ pub async fn connect(
         Some(ip) => std::net::SocketAddr::new(ip, 0),
         None => crate::send_through::wildcard_for(addr),
     };
-    let sock = Arc::new(UdpSocket::bind(bind).await?);
-    sock.connect(addr).await?;
+    let sock = bind_sock(
+        bind,
+        layers,
+        true,
+        crate::transport::finalmask_udp::WrapDest {
+            ip: Some(addr.ip()),
+            is_domain: false,
+        },
+    )
+    .await?;
     let (out_tx, mut out_rx) = unbounded_channel::<Vec<u8>>();
     let writer_sock = sock.clone();
     tokio::spawn(async move {
         while let Some(data) = out_rx.recv().await {
-            let _ = writer_sock.send(&data).await;
+            let _ = writer_sock.send_to(&data, addr).await;
         }
     });
 
@@ -1014,7 +1091,7 @@ pub async fn connect(
     let reader_conn = conn.clone();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
-        while let Ok(n) = sock.recv(&mut buf).await {
+        while let Ok((n, _)) = sock.recv_from(&mut buf).await {
             reader_conn.feed(parse_packet(&buf[..n]));
         }
     });
@@ -1023,12 +1100,26 @@ pub async fn connect(
 }
 
 /// 在 `addr` 上监听，并把每个新会话交给 `handler`。
-pub async fn serve<F, Fut>(addr: std::net::SocketAddr, cfg: KcpConfig, handler: F) -> io::Result<()>
+pub async fn serve<F, Fut>(
+    addr: std::net::SocketAddr,
+    cfg: KcpConfig,
+    layers: &[crate::transport::finalmask_udp::UdpLayer],
+    handler: F,
+) -> io::Result<()>
 where
     F: Fn(KcpStream, std::net::SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let sock = Arc::new(UdpSocket::bind(addr).await?);
+    let sock = bind_sock(
+        addr,
+        layers,
+        false,
+        crate::transport::finalmask_udp::WrapDest {
+            ip: None,
+            is_domain: false,
+        },
+    )
+    .await?;
     let handler = Arc::new(handler);
     let mut sessions: HashMap<(std::net::SocketAddr, u16), Arc<KcpConn>> = HashMap::new();
     let mut buf = vec![0u8; 4096];
