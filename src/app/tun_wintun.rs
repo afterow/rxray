@@ -302,6 +302,38 @@ fn ipv6_disabled() -> bool {
         .unwrap_or(false)
 }
 
+fn is_not_found(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("not found")
+        || m.contains("0x80070490")
+        || m.contains("element not found")
+        || msg.contains("找不到")
+}
+
+/// 官方对 `ERROR_NOT_FOUND` 最多重试 15 次、每次 1s；其他错误立即返回。
+fn run_with_retry(program: &str, args: &[&str], what: &str) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..16 {
+        let out = Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|e| format!("{what}: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        last = format!(
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        if attempt == 15 || !is_not_found(&last) {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Err(format!("{what}: {last}"))
+}
+
 /// 地址、MTU、路由与 DNS 一次写入系统；适配器关闭时随接口清理。
 fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     let name = ps_quote(&tun.name);
@@ -417,17 +449,11 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
         ));
         script.push_str("Clear-DnsClientCache | Out-Null\n");
     }
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|e| format!("powershell: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "system config failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
+    run_with_retry(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+        "system config",
+    )
 }
 
 /// Windows 的 tun 任务：适配器与系统配置的生命周期都挂在返回的 future 上。
