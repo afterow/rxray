@@ -31,7 +31,7 @@ use crate::*;
 type Adapter = *mut c_void;
 type Session = *mut c_void;
 
-const WINTUN_CAPACITY: u32 = 0x40_0000;
+const WINTUN_CAPACITY: u32 = 0x80_0000;
 const ERROR_NO_MORE_ITEMS: i32 = 259;
 const WAIT_TIMEOUT_MS: u32 = 200;
 
@@ -273,10 +273,20 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
         "netsh interface ipv4 set subinterface \"{}\" mtu={} store=active",
         tun.name, tun.mtu
     ));
-    netsh.push(format!(
-        "netsh interface ipv6 set subinterface \"{}\" mtu={} store=active",
-        tun.name, tun.mtu
-    ));
+    // IPv6 只有在确实要配 IPv6 地址或路由时才动它：DisabledComponents 关掉
+    // IPv6 的机器上，netsh 的 ipv6 子命令会失败，不应因此让整个 tun 起不来。
+    let has6 = tun
+        .gateway
+        .iter()
+        .chain(tun.auto_system_routing_table.iter())
+        .filter_map(|r| split_cidr(r).map(|(ip, _)| ip))
+        .any(|ip| ip.is_ipv6());
+    if has6 {
+        netsh.push(format!(
+            "netsh interface ipv6 set subinterface \"{}\" mtu={} store=active",
+            tun.name, tun.mtu
+        ));
+    }
     for cmd in netsh {
         let out = Command::new("cmd")
             .args(["/C", &cmd])
