@@ -1,0 +1,26 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "mixed",
+      "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "d",
+      "protocol": "dns",
+      "settings": {
+        "nonIPQuery": "skip",
+        "blockTypes": [
+          28,
+          65
+        ]
+      }
+    }
+  ]
+}
