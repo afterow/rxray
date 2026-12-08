@@ -45,6 +45,9 @@ pub struct HysteriaServerSettings {
     pub masquerade: crate::config::Masquerade,
     pub cert_file: String,
     pub key_file: String,
+    /// 官方 `tlsSettings.certificates[0].usage` / `buildChain`，QUIC 侧按 SNI 签发叶证书。
+    pub cert_usage: Option<String>,
+    pub cert_build_chain: bool,
     /// `finalmask.udp` 的包级层（salamander / sudoku / header-custom），链序正序 = 内→外。
     pub udp_layers: Vec<crate::finalmask_udp::UdpLayer>,
     /// 官方 `finalmask.quicParams` 落成的 quinn 控制器计划。
@@ -2410,22 +2413,14 @@ pub async fn serve_with_socket(
     prebuilt: Option<std::sync::Arc<dyn quinn::AsyncUdpSocket>>,
     opts: &crate::config::Sockopt,
 ) -> std::io::Result<()> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| std::io::Error::other(format!("hysteria tls: {e}")))?
-        .with_no_client_auth()
-        .with_single_cert(
-            crate::http3::load_cert(&cfg.cert_file)?,
-            crate::http3::load_key(&cfg.key_file)?,
-        )
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("hysteria cert/key: {e}"),
-            )
-        })?;
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let tls = crate::tls_cert::rustls_server_config(
+        &cfg.cert_file,
+        &cfg.key_file,
+        cfg.cert_usage.as_deref(),
+        cfg.cert_build_chain,
+        &["h3"],
+    )
+    .map_err(|e| std::io::Error::new(e.kind(), format!("hysteria cert/key: {e}")))?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -4252,6 +4247,8 @@ mod e2e_tests {
             masquerade: masq,
             cert_file: cert_file.to_string_lossy().to_string(),
             key_file: key_file.to_string_lossy().to_string(),
+            cert_usage: None,
+            cert_build_chain: false,
             udp_layers: Vec::new(),
             cc: Default::default(),
             quic: None,
