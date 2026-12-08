@@ -1,0 +1,94 @@
+name: TUN smoke
+
+# 手动触发：在 GitHub 托管 runner 上真建一个 tun 接口，并把一条 TCP 请求
+# 从 tun 打进去，验证 rxray 的 TUN 入站数据面（open/TUNSETIFF/AsyncFd/smoltcp/回写）。
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: tun-smoke
+  cancel-in-progress: true
+
+jobs:
+  tun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}
+
+      - name: Build rxray
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          RUSTFLAGS: "-C debuginfo=0"
+        run: cargo build --bin rxray
+
+      - name: Probe runner capability
+        run: |
+          ls -l /dev/net/tun
+          sudo capsh --print | head -2
+
+      - name: TUN dataplane smoke
+        run: |
+          set -uo pipefail
+          cat > /tmp/tun.json <<'JSON'
+          {
+            "log": {"loglevel": "debug"},
+            "inbounds": [{"tag": "tun-in", "protocol": "tun", "settings": {"name": "xray0", "mtu": 1500}}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+          }
+          JSON
+
+          sudo ip tuntap del dev xray0 mode tun 2>/dev/null || true
+          sudo ip rule del lookup 100 2>/dev/null || true
+          sudo ip rule del fwmark 0x1 lookup main 2>/dev/null || true
+
+          sudo nohup ./target/debug/rxray -c /tmp/tun.json > /tmp/xray.log 2>&1 &
+          for i in $(seq 1 40); do
+            if ip link show xray0 >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+
+          echo "=== 设备 ==="
+          ip link show xray0 || { echo "TUN_DEVICE_MISSING"; tail -30 /tmp/xray.log; exit 1; }
+          sudo ip link set xray0 up
+          sudo ip addr add 10.10.0.1/24 dev xray0 || true
+
+          # 非 root 的流量走 table 100（进 tun）；root（rxray 自己的出站）打 mark 走 main
+          sudo ip route add 1.1.1.1/32 dev xray0 table 100
+          sudo ip rule add fwmark 0x1 lookup main priority 100
+          sudo ip rule add lookup 100 priority 101
+          sudo iptables -t mangle -A OUTPUT -m owner --uid-owner 0 -j MARK --set-mark 1
+
+          echo "=== 路由 ==="
+          ip route get 1.1.1.1 || true
+          sudo ip route get 1.1.1.1 || true
+
+          echo "=== 经 tun 的 TCP 请求 ==="
+          code=$(curl -s --max-time 10 -o /tmp/body.txt -w '%{http_code}' http://1.1.1.1/ || true)
+          echo "tun tcp http_code=$code"
+          head -c 120 /tmp/body.txt 2>/dev/null || true
+
+          echo "=== rxray 日志 ==="
+          tail -40 /tmp/xray.log
+
+          if [ "$code" != "200" ] && [ "$code" != "301" ] && [ "$code" != "302" ]; then
+            echo "TUN_TCP_FAIL"
+            exit 1
+          fi
+          echo "TUN_TCP_OK"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          sudo pkill -f 'target/debug/rxray' 2>/dev/null || true
+          sudo iptables -t mangle -D OUTPUT -m owner --uid-owner 0 -j MARK --set-mark 1 2>/dev/null || true
+          sudo ip rule del lookup 100 2>/dev/null || true
+          sudo ip rule del fwmark 0x1 lookup main 2>/dev/null || true
+          sudo ip tuntap del dev xray0 mode tun 2>/dev/null || true
