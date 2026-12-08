@@ -1,0 +1,55 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "in",
+      "protocol": "socks",
+      "listen": "127.0.0.1",
+      "port": 1086,
+      "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "hysteria",
+      "settings": {
+        "version": 2,
+        "address": "127.0.0.1",
+        "port": 12490
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "localhost",
+          "alpn": [
+            "h3"
+          ]
+        },
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "a"
+        },
+        "finalmask": {
+          "quicParams": {
+            "congestion": "bbr",
+            "bbrProfile": "aggressive",
+            "brutalUp": "100 mbps",
+            "brutalDown": "20 mbps",
+            "initStreamReceiveWindow": 8388608,
+            "maxStreamReceiveWindow": 8388608,
+            "initConnectionReceiveWindow": 4194304,
+            "maxConnectionReceiveWindow": 4194304,
+            "maxIdleTimeout": 30,
+            "keepAlivePeriod": 15,
+            "maxIncomingStreams": 100,
+            "disableGSO": true,
+            "disablePathMTUDiscovery": true
+          }
+        }
+      }
+    }
+  ]
+}
