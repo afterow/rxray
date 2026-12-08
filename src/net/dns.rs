@@ -1910,7 +1910,18 @@ async fn doq_connect(
     } else {
         "0.0.0.0:0".parse().expect("v4 bind")
     };
-    let mut endpoint = quinn::Endpoint::client(bind)?;
+    let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
+        crate::finalmask_udp::PlainUdpSocket::bind_with_opts_via(
+            bind,
+            &crate::config::Sockopt::default(),
+            None,
+        )?;
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        raw,
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )?;
     endpoint.set_default_client_config(doq_client_config()?);
     let conn = endpoint
         .connect(addr, server_name)

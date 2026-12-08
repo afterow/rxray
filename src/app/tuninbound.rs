@@ -88,6 +88,7 @@ impl TunDevice {
 /// 系统命令执行器；单测用假实现记录命令，生产走 `ip`。
 trait SystemRunner: Send + Sync {
     fn run(&self, program: &str, args: &[String]) -> Result<(), String>;
+    fn output(&self, program: &str, args: &[String]) -> Result<String, String>;
 }
 
 struct CommandRunner;
@@ -107,6 +108,21 @@ impl SystemRunner for CommandRunner {
         }
         Ok(())
     }
+
+    fn output(&self, program: &str, args: &[String]) -> Result<String, String> {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|e| format!("{program}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{program} {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
 }
 
 /// TUN 的系统侧配置（官方 `LinuxTun.Start/Close` 的 `ip link` / 地址 / 路由部分）。
@@ -118,6 +134,7 @@ struct TunSystem {
     routes: Vec<String>,
     dns: bool,
     dns_addr: Option<String>,
+    outbound_iface: Option<String>,
 }
 
 impl TunSystem {
@@ -129,6 +146,7 @@ impl TunSystem {
             routes: Vec::new(),
             dns: false,
             dns_addr: None,
+            outbound_iface: None,
         };
         if let Err(e) = s.configure(tun) {
             s.revert();
@@ -238,7 +256,68 @@ impl TunSystem {
 impl Drop for TunSystem {
     fn drop(&mut self) {
         self.revert();
+        if self.outbound_iface.take().is_some() {
+            crate::sockopt::set_outbound_interface(None);
+        }
     }
+}
+
+/// 官方 `findOutboundInterface`：固定名字直接校验；`auto` 从默认路由里取
+/// 非 tun、非 loopback、metric 最小的网卡。
+fn find_outbound_interface(
+    runner: &dyn SystemRunner,
+    tun_name: &str,
+    setting: &str,
+) -> Result<String, String> {
+    if setting != "auto" {
+        if setting == tun_name {
+            return Err("outbound interface cannot be the TUN interface".to_string());
+        }
+        if !std::path::Path::new(&format!("/sys/class/net/{setting}")).exists() {
+            return Err(format!("interface {setting} not found"));
+        }
+        return Ok(setting.to_string());
+    }
+    let v4 = runner
+        .output("ip", &["route".into(), "show".into(), "default".into()])
+        .unwrap_or_default();
+    if let Some(name) = pick_default_route(&v4, tun_name) {
+        return Ok(name);
+    }
+    let v6 = runner
+        .output(
+            "ip",
+            &["-6".into(), "route".into(), "show".into(), "default".into()],
+        )
+        .unwrap_or_default();
+    pick_default_route(&v6, tun_name)
+        .ok_or_else(|| "no usable outbound interface found".to_string())
+}
+
+/// `ip route show default` 的每行形如
+/// `default via 192.168.1.1 dev eth0 proto dhcp src ... metric 100`。
+fn pick_default_route(out: &str, tun_name: &str) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    for line in out.lines() {
+        let mut dev = None;
+        let mut metric = 0u64;
+        let mut it = line.split_whitespace();
+        while let Some(tok) = it.next() {
+            match tok {
+                "dev" => dev = it.next().map(|s| s.to_string()),
+                "metric" => metric = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+                _ => {}
+            }
+        }
+        let Some(dev) = dev else { continue };
+        if dev == tun_name || dev == "lo" {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, dev));
+        }
+    }
+    best.map(|(_, dev)| dev)
 }
 
 /// 官方 `systemDNSAddrs`：取第一个 IPv4（没有则第一个 IPv6）网关地址和它的下一个地址；
@@ -323,13 +402,22 @@ pub(crate) async fn start(
     tag: &str,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let dev = TunDevice::open(&tun.name, tun.mtu as usize)?;
+    let runner: Arc<dyn SystemRunner> = Arc::new(CommandRunner);
+    let outbound_iface = match tun.auto_outbounds_interface.as_deref() {
+        Some(setting) => Some(find_outbound_interface(runner.as_ref(), &tun.name, setting)?),
+        None => None,
+    };
     if tun.auto_system_dns_to_gateway {
         let (source, address) = system_dns_addrs(&tun.gateway)
             .ok_or_else(|| "no gateway, cannot derive a system DNS address".to_string())?;
         verify_dns_routing(&ctx, tag, source, address)
             .map_err(|e| format!("no DNS path at {address}:53: {e}"))?;
     }
-    let sys = TunSystem::apply(Arc::new(CommandRunner), &tun)?;
+    let mut sys = TunSystem::apply(runner, &tun)?;
+    if let Some(iface) = outbound_iface {
+        crate::sockopt::set_outbound_interface(Some(iface.clone()));
+        sys.outbound_iface = Some(iface);
+    }
     let name = dev.name.clone();
     log_line(
         LogLevel::Info,
@@ -440,14 +528,21 @@ mod tests {
         assert!(TunDevice::open("0123456789abcdef", 1500).is_err());
     }
 
-    /// 没有 /dev/net/tun 时（容器里常见）报的是打开失败，而不是假成功。
+    /// 不论本机有没有 /dev/net/tun 都真的 open 一次：没设备必须报打开失败；
+    /// 有设备（CI runner）则接受成功或权限失败，但不允许提前 return 空跑。
     #[test]
     fn reports_missing_device() {
-        if std::path::Path::new("/dev/net/tun").exists() {
-            return;
+        let exists = std::path::Path::new("/dev/net/tun").exists();
+        match TunDevice::open("rxray-probe", 1500) {
+            Ok(dev) => drop(dev),
+            Err(e) => {
+                if !exists {
+                    assert!(e.contains("/dev/net/tun"), "{e}");
+                } else {
+                    assert!(!e.is_empty(), "open error must carry a reason");
+                }
+            }
         }
-        let e = TunDevice::open("xray0", 1500).unwrap_err();
-        assert!(e.contains("/dev/net/tun"), "{e}");
     }
 
     struct FakeRunner {
@@ -456,6 +551,10 @@ mod tests {
     }
 
     impl SystemRunner for FakeRunner {
+        fn output(&self, _program: &str, _args: &[String]) -> Result<String, String> {
+            Ok(String::new())
+        }
+
         fn run(&self, program: &str, args: &[String]) -> Result<(), String> {
             let mut g = self.calls.lock().unwrap();
             g.push((program.to_string(), args.to_vec()));
@@ -507,6 +606,15 @@ mod tests {
         assert!(after.iter().any(|(p, a)| p == "resolvectl" && a[0] == "revert"));
         assert!(after.iter().any(|(p, a)| p == "ip" && a[0] == "route" && a[1] == "del"));
         assert!(after.iter().any(|(p, a)| p == "ip" && a[0] == "addr" && a[1] == "del"));
+    }
+
+    #[test]
+    fn picks_lowest_metric_default_route_and_skips_tun() {
+        let out = "default via 192.168.1.1 dev eth0 metric 100\n\
+default via 10.0.0.1 dev utun99 metric 10\n\
+default via 10.8.0.1 dev wlan0 metric 200\n";
+        assert_eq!(pick_default_route(out, "utun99").as_deref(), Some("eth0"));
+        assert_eq!(pick_default_route("default via 10.0.0.1 dev lo", "utun99"), None);
     }
 
     #[test]

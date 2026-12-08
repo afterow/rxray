@@ -603,7 +603,20 @@ async fn client_open(
         Some(ip) => SocketAddr::new(ip, 0),
         None => crate::send_through::wildcard_for(addr),
     };
-    let mut endpoint = quinn::Endpoint::client(bind)?;
+    // 出站 socket 也吃进程级 `autoOutboundsInterface`：走 `bind_udp` 而不是
+    // `Endpoint::client`，否则 `SO_BINDTODEVICE` 没有机会落上去。
+    let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
+        crate::finalmask_udp::PlainUdpSocket::bind_with_opts_via(
+            bind,
+            &crate::config::Sockopt::default(),
+            via,
+        )?;
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        raw,
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )?;
     endpoint.set_default_client_config(quic_client_config(ca.as_deref(), pin, quic).await?);
     let conn = endpoint
         .connect(addr, server_name)
