@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""trojan over hysteria 传输（batch 27）。
+
+官方把 hysteria 当成通用传输：QUIC/H3 鉴权后中继出的流仍按 trojan 解析。
+rxray 此前在 `trojan_transport_supported` 里直接拒绝 hysteria，这里验证：
+  1. rxray -test 接受 trojan + network=hysteria；
+  2. rxray 服务端起得来，官方客户端（trojan 出站 + hysteria 传输）经 SOCKS 回显；
+  3. 错误 auth 时 SOCKS 请求失败但不挂死。
+"""
+import json, os, socket, subprocess, sys, tempfile, threading, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+XRAY = os.path.join(ROOT, "bin", "xray")
+BIN = os.environ.get("RXRAY_BIN", "target/debug/rxray")
+CERT = os.path.join(ROOT, "certs", "h3.crt")
+KEY = os.path.join(ROOT, "certs", "h3.key")
+PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
+
+HY_PORT, SOCKS_PORT, ECHO_PORT = 12481, 12482, 12483
+AUTH = "thsecret"
+
+ok = fail = 0
+
+
+def check(name, cond, detail=""):
+    global ok, fail
+    if cond:
+        ok += 1
+        print(f"  PASS {name}")
+    else:
+        fail += 1
+        print(f"  FAIL {name} {detail}")
+
+
+def write_cfg(obj):
+    f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump(obj, f, indent=2)
+    f.close()
+    return f.name
+
+
+def server_cfg(auth=AUTH):
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "tag": "t-hy", "protocol": "trojan", "listen": "127.0.0.1", "port": HY_PORT,
+            "settings": {"clients": [{"password": auth, "email": "u1"}]},
+            "streamSettings": {
+                "network": "hysteria", "security": "tls",
+                "tlsSettings": {"certificates": [
+                    {"certificateFile": CERT, "keyFile": KEY}]},
+                "hysteriaSettings": {"version": 2, "auth": auth},
+            },
+        }],
+        "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [
+            {"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+    }
+
+
+def client_cfg(auth=AUTH):
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "s", "protocol": "socks", "listen": "127.0.0.1",
+                      "port": SOCKS_PORT, "settings": {"udp": True}}],
+        "outbounds": [{
+            "protocol": "trojan",
+            "settings": {"servers": [
+                {"address": "127.0.0.1", "port": HY_PORT, "password": auth}]},
+            "streamSettings": {
+                "network": "hysteria", "security": "tls",
+                "tlsSettings": {"serverName": "localhost",
+                                "pinnedPeerCertSha256": PIN, "alpn": ["h3"]},
+                "hysteriaSettings": {"version": 2, "auth": auth},
+            },
+        }],
+    }
+
+
+def echo_server(ready):
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", ECHO_PORT))
+    srv.listen(10)
+    ready.set()
+
+    def handle(c):
+        try:
+            d = c.recv(4096)
+            c.sendall(d)
+        finally:
+            c.close()
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return srv
+
+
+def socks_connect(port, timeout=8):
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    s.settimeout(timeout)
+    s.sendall(b"\x05\x01\x00")
+    if s.recv(2) != b"\x05\x00":
+        s.close()
+        return None
+    s.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + ECHO_PORT.to_bytes(2, "big"))
+    # 应答是 4 字节头 + ATYP 1 + IPv4 4 + 端口 2，必须读干净再发正文。
+    rep = b""
+    while len(rep) < 10:
+        part = s.recv(10 - len(rep))
+        if not part:
+            break
+        rep += part
+    if rep[:2] != b"\x05\x00":
+        s.close()
+        return None
+    return s
+
+
+def main():
+    cfg = write_cfg(server_cfg())
+    r = subprocess.run([BIN, "-test", "-config", cfg], capture_output=True, text=True)
+    check("rxray -test 接受 trojan+hysteria",
+          r.returncode == 0 and "Configuration OK" in (r.stdout + r.stderr),
+          (r.stdout + r.stderr).strip()[-200:])
+
+    ready = threading.Event()
+    srv = echo_server(ready)
+    if not ready.wait(2):
+        check("echo 就绪", False)
+        return 1
+    procs = []
+    try:
+        srv_cfg = cfg
+        cli_cfg = write_cfg(client_cfg())
+        p1 = subprocess.Popen([BIN, "run", "-c", srv_cfg],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p2 = subprocess.Popen([XRAY, "run", "-c", cli_cfg],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              env={**os.environ, "XRAY_LOCATION_ASSET": os.path.join(ROOT, "bin")})
+        procs = [p1, p2]
+        time.sleep(2)
+        s = socks_connect(SOCKS_PORT)
+        got = b""
+        if s:
+            s.sendall(b"ping")
+            got = s.recv(4)
+            s.close()
+        check("官方客户端经 trojan+hysteria 回显", got == b"ping", f"got {got!r}")
+
+        p2.terminate(); p2.wait(timeout=5)
+        bad = write_cfg(client_cfg("wrong"))
+        p3 = subprocess.Popen([XRAY, "run", "-c", bad],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              env={**os.environ, "XRAY_LOCATION_ASSET": os.path.join(ROOT, "bin")})
+        procs.append(p3)
+        time.sleep(1.5)
+        s = socks_connect(SOCKS_PORT, timeout=5)
+        bad_closed = True
+        if s:
+            s.sendall(b"ping")
+            try:
+                bad_closed = s.recv(4) != b"ping"
+            except OSError:
+                bad_closed = True
+            s.close()
+        check("错误 auth 不会正常回显且不挂死", bad_closed)
+    finally:
+        for p in procs:
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        srv.close()
+    return 0 if fail == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
