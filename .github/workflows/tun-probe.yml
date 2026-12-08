@@ -1,0 +1,23 @@
+name: tun-probe
+
+# 临时探针：只回答「GitHub 托管 runner 上能不能建 TUN 接口」，不跑项目构建。
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe tun availability
+        run: |
+          set -x
+          uname -a
+          ls -l /dev/net/tun || echo "no /dev/net/tun"
+          sudo capsh --print | head -2 || true
+          sudo ip tuntap add dev xray0 mode tun && echo "TUN_ADD_OK" || echo "TUN_ADD_FAIL"
+          sudo ip link set xray0 up && echo "TUN_UP_OK" || echo "TUN_UP_FAIL"
+          sudo ip addr add 10.10.0.1/24 dev xray0 && echo "TUN_ADDR_OK" || echo "TUN_ADDR_FAIL"
+          ip -br addr show xray0 || true
+          sudo apt-get install -y socat >/dev/null 2>&1 || true
+          echo "probe done"
