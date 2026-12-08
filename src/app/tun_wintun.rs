@@ -265,6 +265,28 @@ fn ps_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+/// 官方 `ipv6Off`：注册表 `DisabledComponents` 的 0x10 位表示非隧道接口关闭 IPv6。
+fn ipv6_disabled() -> bool {
+    let out = match Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters",
+            "/v",
+            "DisabledComponents",
+        ])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return false,
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|t| t.starts_with("0x") || t.starts_with("0X"))
+        .and_then(|t| u32::from_str_radix(&t[2..], 16).ok())
+        .map(|v| v & 0x10 != 0)
+        .unwrap_or(false)
+}
+
 /// 地址、MTU、路由与 DNS 一次写入系统；适配器关闭时随接口清理。
 fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     let name = ps_quote(&tun.name);
@@ -275,12 +297,14 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     ));
     // IPv6 只有在确实要配 IPv6 地址或路由时才动它：DisabledComponents 关掉
     // IPv6 的机器上，netsh 的 ipv6 子命令会失败，不应因此让整个 tun 起不来。
-    let has6 = tun
-        .gateway
-        .iter()
-        .chain(tun.auto_system_routing_table.iter())
-        .filter_map(|r| split_cidr(r).map(|(ip, _)| ip))
-        .any(|ip| ip.is_ipv6());
+    let off6 = ipv6_disabled();
+    let has6 = !off6
+        && tun
+            .gateway
+            .iter()
+            .chain(tun.auto_system_routing_table.iter())
+            .filter_map(|r| split_cidr(r).map(|(ip, _)| ip))
+            .any(|ip| ip.is_ipv6());
     if has6 {
         netsh.push(format!(
             "netsh interface ipv6 set subinterface \"{}\" mtu={} store=active",
@@ -306,6 +330,10 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     let mut script = String::from("$ErrorActionPreference='Stop'\n");
     for raw in &tun.gateway {
         let (ip, len) = split_cidr(raw).ok_or_else(|| format!("bad gateway {raw}"))?;
+        if off6 && ip.is_ipv6() {
+            log_line(LogLevel::Warning, "[tun] ignore IPv6 gateway: DisabledComponents turns IPv6 off");
+            continue;
+        }
         let family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
         script.push_str(&format!(
             "Get-NetIPAddress -InterfaceAlias '{name}' -AddressFamily {family} -IPAddress '{ip}' -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue\n"
@@ -316,6 +344,10 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     }
     for raw in &tun.auto_system_routing_table {
         let (ip, len) = split_cidr(raw).ok_or_else(|| format!("bad route {raw}"))?;
+        if off6 && ip.is_ipv6() {
+            log_line(LogLevel::Warning, "[tun] ignore IPv6 route: DisabledComponents turns IPv6 off");
+            continue;
+        }
         let family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
         let next = if ip.is_ipv4() { "0.0.0.0" } else { "::" };
         script.push_str(&format!(
@@ -363,12 +395,13 @@ pub(crate) async fn start(
         .chain(tun.auto_system_routing_table.iter())
         .filter_map(|r| split_cidr(r).map(|(ip, _)| ip))
         .any(|ip| ip.is_ipv4());
-    let route6 = tun
-        .gateway
-        .iter()
-        .chain(tun.auto_system_routing_table.iter())
-        .filter_map(|r| split_cidr(r).map(|(ip, _)| ip))
-        .any(|ip| ip.is_ipv6());
+    let route6 = !ipv6_disabled()
+        && tun
+            .gateway
+            .iter()
+            .chain(tun.auto_system_routing_table.iter())
+            .filter_map(|r| split_cidr(r).map(|(ip, _)| ip))
+            .any(|ip| ip.is_ipv6());
     let wfp: Option<WfpGuard> = if tun.auto_system_wfp_block_leak.is_empty() {
         None
     } else {
