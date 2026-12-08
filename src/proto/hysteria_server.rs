@@ -1487,11 +1487,22 @@ async fn proxy_forward_impl(
         }
         match &dest {
             ProxyDest::Unix { path } => {
-                let unix = tokio::net::UnixStream::connect(path).await?;
-                Ok::<_, std::io::Error>((
-                    Box::new(unix) as Box<dyn AsyncReadWrite + Unpin + Send>,
-                    false,
-                ))
+                #[cfg(unix)]
+                {
+                    let unix = tokio::net::UnixStream::connect(path).await?;
+                    Ok::<_, std::io::Error>((
+                        Box::new(unix) as Box<dyn AsyncReadWrite + Unpin + Send>,
+                        false,
+                    ))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    Err::<_, std::io::Error>(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "unix proxy destination is not supported on this platform",
+                    ))
+                }
             }
             ProxyDest::Http { .. } => {
                 let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;

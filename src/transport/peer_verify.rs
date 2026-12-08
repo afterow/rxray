@@ -88,6 +88,7 @@ fn go_verify_text(der: &[u8], name: &str) -> String {
 }
 
 /// Go `time.Time.Format(time.RFC3339)`：UTC 打 `Z`，本地时间打 `+08:00` 这类偏移。
+#[cfg(unix)]
 fn go_rfc3339(secs: i64, local: bool) -> String {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let t = secs as libc::time_t;
@@ -120,6 +121,23 @@ fn go_rfc3339(secs: i64, local: bool) -> String {
         ('+', offset)
     };
     format!("{body}{sign}{:02}:{:02}", off / 3600, (off % 3600) / 60)
+}
+
+/// Windows 没有 `localtime_r`/`tm_gmtoff`：统一按 UTC 打印（官方在本地时区会带
+/// `+08:00` 偏移，这里只影响错误文案的可读性，不影响校验结论）。
+#[cfg(not(unix))]
+fn go_rfc3339(secs: i64, _local: bool) -> String {
+    let dt = time::OffsetDateTime::from_unix_timestamp(secs)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    )
 }
 
 /// 官方 `errors.PrintRemovedFeatureError("allowInsecure", ...)` 的完整文案（含包前缀）。

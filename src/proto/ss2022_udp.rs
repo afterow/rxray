@@ -566,10 +566,7 @@ fn serve_inner(
                     let bind = "0.0.0.0:0";
                     let out = match std::net::UdpSocket::bind(bind) {
                         Ok(s) => {
-                            {
-                                use std::os::fd::AsRawFd;
-                                let _ = crate::sockopt::apply_global_interface_fd(s.as_raw_fd());
-                            }
+                            crate::sockopt::apply_global_interface_socket(&s).ok();
                             s.set_nonblocking(true).ok();
                             match UdpSocket::from_std(s) {
                                 Ok(u) => Arc::new(u),
@@ -764,10 +761,7 @@ pub async fn spawn_client(
         None => crate::send_through::wildcard_for(server),
     };
     let sock = std::net::UdpSocket::bind(bind)?;
-    {
-        use std::os::fd::AsRawFd;
-        let _ = crate::sockopt::apply_global_interface_fd(sock.as_raw_fd());
-    }
+    crate::sockopt::apply_global_interface_socket(&sock)?;
     sock.set_nonblocking(true)?;
     let sock = Arc::new(UdpSocket::from_std(sock)?);
     let mut session_id = [0u8; 8];

@@ -96,8 +96,16 @@ async fn fetch_async(target: &str) -> Result<Vec<u8>, String> {
 
     // 文件系统 socket（`/path.sock:/api`）与抽象 socket（`@name:/api`）。
     let (sock, path) = split_socket_target(&canonical);
-    let stream = connect_unix(&sock, target).await?;
-    exchange(Box::new(stream), "localhost", 80, &path, target).await
+    #[cfg(unix)]
+    {
+        let stream = connect_unix(&sock, target).await?;
+        return exchange(Box::new(stream), "localhost", 80, &path, target).await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (&sock, &path);
+        Err(format!("failed to dial to {target} > unix sockets are not supported on this platform"))
+    }
 }
 
 fn parse_http_url(url: &str) -> Result<(String, u16, String, bool), String> {
@@ -139,6 +147,7 @@ async fn connect_host(host: &str, port: u16, target: &str) -> Result<TcpStream2,
     }
 }
 
+#[cfg(unix)]
 async fn connect_unix(sock: &str, target: &str) -> Result<tokio::net::UnixStream, String> {
     // 抽象 socket：官方用 `@name` 表示首个字节为 0 的地址。
     #[cfg(target_os = "linux")]

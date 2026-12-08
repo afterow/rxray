@@ -30,12 +30,19 @@ pub(crate) fn is_remote_source(arg: &str) -> bool {
     if arg.contains(":/") {
         return true;
     }
-    std::fs::metadata(arg)
-        .map(|m| {
-            use std::os::unix::fs::FileTypeExt;
-            m.file_type().is_socket()
-        })
-        .unwrap_or(false)
+    #[cfg(unix)]
+    let is_socket = {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(arg)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false)
+    };
+    #[cfg(not(unix))]
+    let is_socket = {
+        let _ = arg;
+        false
+    };
+    is_socket
 }
 
 /// 已弃用的 `http+unix:///path.sock/api` → `/path.sock:/api`（同时打官方弃用提示）。
@@ -173,6 +180,7 @@ fn io_err_text(e: &std::io::Error) -> String {
 enum Stream {
     Tcp(TcpStream),
     Tls(Box<tokio_rustls::rustls::StreamOwned<tokio_rustls::rustls::ClientConnection, TcpStream>>),
+    #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
 }
 
@@ -181,6 +189,7 @@ impl Read for Stream {
         match self {
             Stream::Tcp(s) => s.read(buf),
             Stream::Tls(s) => s.read(buf),
+            #[cfg(unix)]
             Stream::Unix(s) => s.read(buf),
         }
     }
@@ -191,6 +200,7 @@ impl Write for Stream {
         match self {
             Stream::Tcp(s) => s.write(buf),
             Stream::Tls(s) => s.write(buf),
+            #[cfg(unix)]
             Stream::Unix(s) => s.write(buf),
         }
     }
@@ -198,6 +208,7 @@ impl Write for Stream {
         match self {
             Stream::Tcp(s) => s.flush(),
             Stream::Tls(s) => s.flush(),
+            #[cfg(unix)]
             Stream::Unix(s) => s.flush(),
         }
     }
@@ -231,6 +242,7 @@ fn dial_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
     }
 }
 
+#[cfg(unix)]
 fn dial_unix(socket_path: &str) -> Result<std::os::unix::net::UnixStream, String> {
     use std::os::unix::net::UnixStream;
     let resolved = resolve_socket_path(socket_path);
@@ -271,7 +283,7 @@ fn abstract_dial(name: &str) -> Result<std::os::unix::net::UnixStream, String> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn abstract_dial(name: &str) -> Result<std::os::unix::net::UnixStream, String> {
     Err(format!(
         "dial unix @{name}: abstract sockets are not supported on this platform"
@@ -289,8 +301,13 @@ fn tls_config() -> std::sync::Arc<tokio_rustls::rustls::ClientConfig> {
 }
 
 fn open_stream(url: &Url, socket_path: &str) -> Result<Stream, String> {
+    #[cfg(unix)]
     if !socket_path.is_empty() {
         return Ok(Stream::Unix(dial_unix(socket_path)?));
+    }
+    #[cfg(not(unix))]
+    if !socket_path.is_empty() {
+        return Err("unix sockets are not supported on this platform".to_string());
     }
     let tcp = dial_tcp(&url.host, url.port)?;
     if url.scheme == "https" {

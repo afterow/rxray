@@ -416,7 +416,6 @@ fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
 /// `mark` / `interface` 是 tcp 与 udp 共用的两项（官方对两种 socket 都设），失败语义按官方
 /// `system_dialer.go:73-100`：`interface` 失败包成 `BindError` 让拨号整体失败（否则配置写了
 /// 个不存在的网卡会静默走默认路由），`mark` 失败只记日志。
-#[cfg(target_os = "linux")]
 /// `tun` 的 `autoOutboundsInterface`：进程级默认出站网卡（官方
 /// `internet.RegisterDialerController` 的等价物）。显式 `sockopt.interface`
 /// 优先；没有时所有出站 socket 都 `SO_BINDTODEVICE` 到它，避免系统路由把
@@ -448,6 +447,7 @@ fn effective_interface(opts: &Sockopt) -> Option<String> {
         .or_else(global_outbound_interface)
 }
 
+#[cfg(target_os = "linux")]
 fn set_bind_device(fd: i32, dev: &str) -> io::Result<()> {
     let bytes = dev.as_bytes();
     let rc = unsafe {
@@ -469,6 +469,25 @@ fn set_bind_device(fd: i32, dev: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn set_bind_device(_fd: i32, _dev: &str) -> io::Result<()> {
+    Ok(())
+}
+
+/// 已 bind 的 std UDP socket 补全局网卡；Windows 没有 `SO_BINDTODEVICE`，此处是空操作。
+pub(crate) fn apply_global_interface_socket(sock: &std::net::UdpSocket) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        apply_global_interface_fd(sock.as_raw_fd())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sock;
+        Ok(())
+    }
+}
+
 /// 给已经 bind 过的裸 socket（udphop 这种自己建 socket 的路径）补上全局网卡。
 pub(crate) fn apply_global_interface_fd(fd: i32) -> io::Result<()> {
     match global_outbound_interface() {
@@ -477,6 +496,7 @@ pub(crate) fn apply_global_interface_fd(fd: i32) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn apply_mark_and_dev(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let fd = sock.as_raw_fd();
