@@ -952,7 +952,7 @@ fn available_tun_name() -> Option<String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos() as usize)
             .unwrap_or(0);
-        return Some(format!("rxray_tun{}", seed % 64));
+        Some(format!("rxray_tun{}", seed % 64))
     }
     #[cfg(not(windows))]
     {

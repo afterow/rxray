@@ -265,26 +265,6 @@ fn ps_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-/// `gateway` 的 DNS 地址：官方取同网段的 `gateway+1`。
-fn dns_addr(gateway: &[String]) -> Option<std::net::IpAddr> {
-    for raw in gateway {
-        let (ip, _) = split_cidr(raw)?;
-        return Some(match ip {
-            std::net::IpAddr::V4(v4) => {
-                let mut o = v4.octets();
-                o[3] = o[3].wrapping_add(1);
-                std::net::IpAddr::V4(o.into())
-            }
-            std::net::IpAddr::V6(v6) => {
-                let mut o = v6.octets();
-                o[15] = o[15].wrapping_add(1);
-                std::net::IpAddr::V6(o.into())
-            }
-        });
-    }
-    None
-}
-
 /// 地址、MTU、路由与 DNS 一次写入系统；适配器关闭时随接口清理。
 fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     let name = ps_quote(&tun.name);
@@ -335,14 +315,16 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
             "New-NetRoute -InterfaceAlias '{name}' -AddressFamily {family} -DestinationPrefix '{ip}/{len}' -NextHop '{next}' | Out-Null\n"
         ));
     }
-    if tun.auto_system_dns_to_gateway {
-        if let Some(dns) = dns_addr(&tun.gateway) {
-            script.push_str(&format!(
-                "Set-DnsClientServerAddress -InterfaceAlias '{name}' -ServerAddresses @('{dns}') | Out-Null\n"
-            ));
-        } else {
-            return Err("autoSystemDnsToGateway: no gateway".to_string());
-        }
+    if !tun.dns.is_empty() {
+        // 官方 Windows 分支用配置里的 `dns` 列表，不是 `gateway+1`；
+        // 这些地址必须落在 `gateway`/`autoSystemRoutingTable` 覆盖范围内，
+        // 否则 WFP 的 systemDNS 规则会把它挡在外面。
+        let list: Vec<String> = tun.dns.iter().map(|d| format!("'{d}'")).collect();
+        script.push_str(&format!(
+            "Set-DnsClientServerAddress -InterfaceAlias '{name}' -ServerAddresses @({}) | Out-Null\n",
+            list.join(",")
+        ));
+        script.push_str("Clear-DnsClientCache | Out-Null\n");
     }
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
