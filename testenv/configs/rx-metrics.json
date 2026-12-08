@@ -1,0 +1,26 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "metrics": {
+    "tag": "mm",
+    "listen": "127.0.0.1:25873"
+  },
+  "outbounds": [
+    {
+      "tag": "mm",
+      "protocol": "freedom"
+    }
+  ],
+  "inbounds": [
+    {
+      "tag": "i",
+      "listen": "127.0.0.1",
+      "port": 25874,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth"
+      }
+    }
+  ]
+}
