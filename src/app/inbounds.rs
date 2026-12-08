@@ -334,9 +334,14 @@ pub(crate) async fn run_trojan_server(
         let router_k = router.clone();
         let tag_k = served_tag.clone();
         let ctx_k = ctx.clone();
+        let udp_layers_k = crate::transport::finalmask_udp::layers_from_chain(
+            &ss.finalmask.as_ref().map(|f| f.udp.clone()).unwrap_or_default(),
+        )
+        .map_err(|e| format!("finalmask.udp: {e}"))?;
         return crate::transport::kcp::serve(
             addr,
             crate::app::transport::kcp_cfg_from(ss.kcp_settings.as_ref()),
+            &udp_layers_k,
             move |stream, peer| {
                 let passwords = passwords_k.clone();
                 let fallbacks = fallbacks_k.clone();

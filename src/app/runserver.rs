@@ -525,9 +525,14 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             &format!("transport/internet/kcp: listening on {listen}"),
         );
         let http_obfs = http_obfs_enabled(ss);
+        let udp_layers = crate::transport::finalmask_udp::layers_from_chain(
+            &ss.finalmask.as_ref().map(|f| f.udp.clone()).unwrap_or_default(),
+        )
+        .map_err(|e| format!("finalmask.udp: {e}"))?;
         return kcp::serve(
             addr,
             kcp_cfg_from(ss.kcp_settings.as_ref()),
+            &udp_layers,
             move |stream, peer| {
                 let udp_ctx = udp_ctx.clone();
                 let tcp_ctx = tcp_ctx.clone();

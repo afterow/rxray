@@ -353,12 +353,15 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
                         e
                     }
                 })?;
+                // 官方 `XDNSResolver.Build`：`tlsConfig`/`quicConfig` 是**每个 resolver 条目**
+                // 的字段，`addrs` 里每个地址都继承同一份配置。早期这里漏成 None，
+                // 用官方 `addrs` 写法配 DoH3 会报 "empty tls config"。
                 resolvers.push(ResolverCfg {
                     kind,
                     addr,
                     worker,
-                    tls: None,
-                    quic: None,
+                    tls: r.get("tlsConfig").cloned(),
+                    quic: r.get("quicConfig").cloned(),
                 });
             }
         }
@@ -382,6 +385,28 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 官方 conf 层的 `addrs` 写法：`tlsConfig`/`quicConfig` 是 **resolver 条目级**字段，
+    /// `addrs` 里每个地址都继承同一份；早期这里漏掉 tls，配 DoH3 会报 "empty tls config"。
+    #[test]
+    fn addrs_form_keeps_resolver_tls_config() {
+        let v = serde_json::json!({
+            "domains": [{"names": ["t.xdns.test"], "types": [16]}],
+            "resolvers": [{
+                "addrs": ["https://127.0.0.1:8443/dns-query"],
+                "tlsConfig": {"serverName": "example.com", "alpn": ["h3"]},
+            }]
+        });
+        let s = from_settings(Some(&v)).unwrap();
+        assert_eq!(s.resolvers.len(), 1);
+        assert_eq!(s.resolvers[0].kind, ResolverKind::Https);
+        assert_eq!(s.resolvers[0].addr, "https://127.0.0.1:8443/dns-query");
+        assert_eq!(s.resolvers[0].worker, 32);
+        assert_eq!(
+            s.resolvers[0].tls.as_ref().and_then(|t| t.get("alpn")).unwrap(),
+            &serde_json::json!(["h3"])
+        );
+    }
 
     /// 官方 `ResolverProto{type, addr}`：type 缺省 udp、addr 裸 host:port、端口缺省 53。
     #[test]
