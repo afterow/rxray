@@ -1028,9 +1028,7 @@ impl UdpSock {
                 let mut bufs = [std::io::IoSliceMut::new(buf)];
                 std::future::poll_fn(move |cx| {
                     let poll = s.poll_recv(cx, &mut bufs, &mut meta);
-                    poll.map(|r| {
-                        r.map(|n| (if n == 0 { 0 } else { meta[0].len }, meta[0].addr))
-                    })
+                    poll.map(|r| r.map(|n| (if n == 0 { 0 } else { meta[0].len }, meta[0].addr)))
                 })
                 .await
             }
@@ -1046,10 +1044,13 @@ async fn bind_sock(
     dest: crate::transport::finalmask_udp::WrapDest,
 ) -> io::Result<Arc<UdpSock>> {
     if layers.is_empty() {
-        return Ok(Arc::new(UdpSock::Plain(tokio::net::UdpSocket::bind(local).await?)));
+        return Ok(Arc::new(UdpSock::Plain(
+            tokio::net::UdpSocket::bind(local).await?,
+        )));
     }
     let raw = crate::transport::finalmask_udp::PlainUdpSocket::bind(local)?;
-    let wrapped = crate::transport::finalmask_udp::wrap_layers(raw, layers, is_client, dest).await?;
+    let wrapped =
+        crate::transport::finalmask_udp::wrap_layers(raw, layers, is_client, dest).await?;
     Ok(Arc::new(UdpSock::Masked(wrapped)))
 }
 

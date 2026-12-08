@@ -96,7 +96,15 @@ pub async fn serve(
             );
         }
         endpoint_with_masks_cert(
-            addr, cert_path, key_path, quic, &layers, filter, &opts, usage, build_chain,
+            addr,
+            cert_path,
+            key_path,
+            quic,
+            &layers,
+            filter,
+            &opts,
+            usage,
+            build_chain,
         )
         .await?
     };
@@ -207,7 +215,12 @@ fn h3_server_config_with_mtu(
     build_chain: bool,
 ) -> io::Result<quinn::ServerConfig> {
     let mut server_cfg = crate::http3::server_config_with_cert(
-        cert_path, key_path, &["h3"], quic, usage, build_chain,
+        cert_path,
+        key_path,
+        &["h3"],
+        quic,
+        usage,
+        build_chain,
     )?;
     let mut transport = TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(1 << 20));

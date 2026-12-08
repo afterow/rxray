@@ -41,11 +41,11 @@ pub(crate) mod tun_wfp;
 #[path = "tun_wfp_win.rs"]
 pub(crate) mod tun_wfp_win;
 #[cfg(windows)]
-#[path = "tun_wintun.rs"]
-pub(crate) mod wintun;
-#[cfg(windows)]
 #[path = "tuninbound_windows.rs"]
 pub(crate) mod tuninbound;
+#[cfg(windows)]
+#[path = "tun_wintun.rs"]
+pub(crate) mod wintun;
 
 /// 运行期总装配：从配置到各入站监听任务。
 pub(crate) mod run;

@@ -11,10 +11,10 @@
 
 #![allow(non_snake_case)]
 
+use std::collections::HashSet;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::process::Command;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -87,7 +87,9 @@ fn adapter_guid(name: &str) -> GUID {
     let data2 = u16::from_le_bytes([d[4], d[5]]);
     let data3 = u16::from_le_bytes([d[6], d[7]]);
     let data4 = u64::from_be_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
-    GUID::from_u128((data1 as u128) << 96 | (data2 as u128) << 80 | (data3 as u128) << 64 | data4 as u128)
+    GUID::from_u128(
+        (data1 as u128) << 96 | (data2 as u128) << 80 | (data3 as u128) << 64 | data4 as u128,
+    )
 }
 
 fn load_api() -> Result<Arc<Api>, String> {
@@ -327,7 +329,9 @@ fn windows_build() -> u32 {
 /// 指定了端口说明 DNS Client 会查非 53，旧系统也不能删这条规则。
 fn dns_client_any_port(leaks: &[String]) -> bool {
     leaks.iter().any(|l| {
-        let Some(rest) = l.strip_prefix("windnsclient") else { return false };
+        let Some(rest) = l.strip_prefix("windnsclient") else {
+            return false;
+        };
         rest.starts_with('/')
     })
 }
@@ -420,7 +424,11 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     let dns_v4 = tun
         .dns
         .iter()
-        .find(|d| d.parse::<std::net::IpAddr>().map(|ip| ip.is_ipv4()).unwrap_or(false))
+        .find(|d| {
+            d.parse::<std::net::IpAddr>()
+                .map(|ip| ip.is_ipv4())
+                .unwrap_or(false)
+        })
         .map(|d| d.as_str())
         .unwrap_or("127.0.0.1");
     // 官方接口参数：关路由发现、关 DAD；有系统路由的族再关自动 metric 并设 0。
@@ -458,7 +466,10 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
     for raw in &tun.gateway {
         let (ip, len) = split_cidr(raw).ok_or_else(|| format!("bad gateway {raw}"))?;
         if off6 && ip.is_ipv6() {
-            log_line(LogLevel::Warning, "[tun] ignore IPv6 gateway: DisabledComponents turns IPv6 off");
+            log_line(
+                LogLevel::Warning,
+                "[tun] ignore IPv6 gateway: DisabledComponents turns IPv6 off",
+            );
             continue;
         }
         let family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
@@ -477,7 +488,10 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
         }
         let (ip, len) = split_cidr(raw).ok_or_else(|| format!("bad route {raw}"))?;
         if off6 && ip.is_ipv6() {
-            log_line(LogLevel::Warning, "[tun] ignore IPv6 route: DisabledComponents turns IPv6 off");
+            log_line(
+                LogLevel::Warning,
+                "[tun] ignore IPv6 route: DisabledComponents turns IPv6 off",
+            );
             continue;
         }
         let family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
@@ -509,7 +523,12 @@ fn apply_system(tun: &config::TunInbound) -> Result<(), String> {
 
 fn flush_dns_cache() {
     let _ = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", "Clear-DnsClientCache"])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Clear-DnsClientCache",
+        ])
         .output();
 }
 
@@ -523,7 +542,9 @@ fn warn_dns_outside(tun: &config::TunInbound) {
         .filter_map(|r| super::tun_wfp::Prefix::parse(r))
         .collect();
     for raw in &tun.dns {
-        let Ok(ip) = raw.parse::<std::net::IpAddr>() else { continue };
+        let Ok(ip) = raw.parse::<std::net::IpAddr>() else {
+            continue;
+        };
         if !prefixes.iter().any(|p| p.contains(ip)) {
             log_line(
                 LogLevel::Warning,

@@ -403,7 +403,11 @@ mod tests {
         assert_eq!(s.resolvers[0].addr, "https://127.0.0.1:8443/dns-query");
         assert_eq!(s.resolvers[0].worker, 32);
         assert_eq!(
-            s.resolvers[0].tls.as_ref().and_then(|t| t.get("alpn")).unwrap(),
+            s.resolvers[0]
+                .tls
+                .as_ref()
+                .and_then(|t| t.get("alpn"))
+                .unwrap(),
             &serde_json::json!(["h3"])
         );
     }

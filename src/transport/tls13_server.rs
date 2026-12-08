@@ -792,12 +792,8 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let cert_msg = build_certificate(&chain);
     transcript.extend_from_slice(&ee);
     transcript.extend_from_slice(&cert_msg);
-    let cert_verify = build_certificate_verify(
-        reality_cert.as_deref(),
-        tls_cert,
-        suite,
-        &transcript,
-    );
+    let cert_verify =
+        build_certificate_verify(reality_cert.as_deref(), tls_cert, suite, &transcript);
     transcript.extend_from_slice(&cert_verify);
     let server_fin = finished(20, suite, &server_finished_key, &transcript);
     transcript.extend_from_slice(&server_fin);

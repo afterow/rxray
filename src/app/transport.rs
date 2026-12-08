@@ -246,9 +246,7 @@ pub(crate) async fn dial_h2_conn(
                 }
                 None => Default::default(),
             };
-            Transport::Tls(
-                tls13::connect_policy(tcp, &server_name, None, &policy, alpn).await?,
-            )
+            Transport::Tls(tls13::connect_policy(tcp, &server_name, None, &policy, alpn).await?)
         }
         "" => Transport::Tcp(tcp),
         other => {
@@ -836,8 +834,15 @@ pub(crate) async fn open_transport_inner(
                 addr,
                 kcp_cfg_from(ss.kcp_settings.as_ref()),
                 via,
-                &finalmask_udp::layers_from_chain(&ss.finalmask.as_ref().map(|f| f.udp.clone()).unwrap_or_default())
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("finalmask.udp: {e}")))?,
+                &finalmask_udp::layers_from_chain(
+                    &ss.finalmask
+                        .as_ref()
+                        .map(|f| f.udp.clone())
+                        .unwrap_or_default(),
+                )
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("finalmask.udp: {e}"))
+                })?,
             )
             .await?,
         ))
@@ -897,15 +902,17 @@ pub(crate) async fn open_transport_inner(
                 )
                 .await?
             }
-            _ => http3::connect(
-                addr,
-                &server_name,
-                &xcfg,
-                pin.as_deref(),
-                via,
-                ss.quic_params.as_ref(),
-            )
-            .await?,
+            _ => {
+                http3::connect(
+                    addr,
+                    &server_name,
+                    &xcfg,
+                    pin.as_deref(),
+                    via,
+                    ss.quic_params.as_ref(),
+                )
+                .await?
+            }
         };
         Transport::H2(Box::new(s3))
     } else {
@@ -984,8 +991,7 @@ pub(crate) async fn open_transport_inner(
                     .as_ref()
                     .map(|t| t.alpn.clone())
                     .unwrap_or_default();
-                let tls =
-                    tls13::connect_policy(base, &server_name, None, &policy, alpn).await?;
+                let tls = tls13::connect_policy(base, &server_name, None, &policy, alpn).await?;
                 Transport::Tls(tls)
             }
             // 官方把 `""` 与 `"none"` 都当明文：只有私网/回环/私有域名才允许，
