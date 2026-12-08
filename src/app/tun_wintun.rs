@@ -483,6 +483,28 @@ fn flush_dns_cache() {
         .output();
 }
 
+/// 官方 `dnsOutsideTUN`：DNS 地址不在 gateway/路由覆盖范围内时，查询会被
+/// WFP 的 systemDNS 规则挡掉，启动阶段打 warning 提醒配置有问题。
+fn warn_dns_outside(tun: &config::TunInbound) {
+    let prefixes: Vec<super::tun_wfp::Prefix> = tun
+        .gateway
+        .iter()
+        .chain(tun.auto_system_routing_table.iter())
+        .filter_map(|r| super::tun_wfp::Prefix::parse(r))
+        .collect();
+    for raw in &tun.dns {
+        let Ok(ip) = raw.parse::<std::net::IpAddr>() else { continue };
+        if !prefixes.iter().any(|p| p.contains(ip)) {
+            log_line(
+                LogLevel::Warning,
+                &format!(
+                    "transport/internet/tun: DNS {ip} is in neither gateway nor autoSystemRoutingTable; WFP will block it"
+                ),
+            );
+        }
+    }
+}
+
 /// Windows 的 tun 任务：适配器与系统配置的生命周期都挂在返回的 future 上。
 pub(crate) async fn start(
     ctx: Arc<Ctx>,
@@ -507,12 +529,14 @@ pub(crate) async fn start(
     let wfp: Option<WfpGuard> = if tun.auto_system_wfp_block_leak.is_empty() {
         None
     } else {
-        Some(install(
+        let guard = install(
             &tun.auto_system_wfp_block_leak,
             dev.luid,
             route4,
             route6,
-        )?)
+        )?;
+        warn_dns_outside(&tun);
+        Some(guard)
     };
     log_line(
         LogLevel::Info,
