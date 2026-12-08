@@ -1923,6 +1923,14 @@ fn from_final_mask_one(v: &Value, tcp: bool) -> Result<Value, String> {
             Ok(mask_json("xicmp", s))
         }
         "xray.transport.internet.finalmask.udphop.Config" => from_udphop_mask(&obj),
+        "xray.transport.internet.finalmask.xmc.Config" => from_xmc_mask(&obj),
+        "xray.transport.internet.finalmask.header.custom.TCPConfig" => from_custom_header_tcp(&obj),
+        "xray.transport.internet.finalmask.header.custom.UDPConfig" => {
+            from_custom_header_udp(&obj, false)
+        }
+        "xray.transport.internet.finalmask.header.custom.UDPStandaloneConfig" => {
+            from_custom_header_udp(&obj, true)
+        }
         "xray.transport.internet.finalmask.realm.Config" => from_realm_mask(&obj),
         "xray.transport.internet.finalmask.xdns.Config" => from_xdns_mask(&obj),
         "xray.transport.internet.finalmask.noise.Config" => from_noise_mask(&obj),
@@ -2244,6 +2252,186 @@ fn from_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         }
     }
     Ok(mask_json("noise", s))
+}
+
+// —— finalmask 的 header-custom 反向：TCP 嵌套序列 / UDP 单序列 / 表达式树。
+
+fn from_custom_transform(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "transform")?;
+    let mut m = Map::new();
+    if let Some(op) = obj
+        .get("op")
+        .and_then(|x| x.as_str())
+        .filter(|x| !x.is_empty())
+    {
+        m.insert("op".into(), json!(op));
+    }
+    if let Some(arr) = obj.get("args").and_then(|x| x.as_array()) {
+        let mut args = Vec::new();
+        for a in arr {
+            args.push(from_custom_transform_arg(a)?);
+        }
+        if !args.is_empty() {
+            m.insert("args".into(), Value::Array(args));
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn from_custom_transform_arg(v: &Value) -> Result<Value, String> {
+    let val = v.get("Value").ok_or("transform arg 缺少 Value")?;
+    let vo = val.as_object().ok_or("transform arg 的 Value 必须是对象")?;
+    if let Some(bytes) = vo.get("Bytes") {
+        let raw = bytes_of(Some(bytes)).ok_or("transform arg 的 Bytes 必须是数组")?;
+        let mut m = Map::new();
+        m.insert(
+            "bytes".into(),
+            Value::Array(raw.iter().map(|b| json!(b)).collect()),
+        );
+        return Ok(Value::Object(m));
+    }
+    for key in ["U64", "Var", "Metadata"] {
+        if let Some(x) = vo.get(key) {
+            let mut m = Map::new();
+            let json_key = match key {
+                "U64" => "u64",
+                "Var" => "reuse",
+                _ => "metadata",
+            };
+            m.insert(json_key.into(), x.clone());
+            return Ok(Value::Object(m));
+        }
+    }
+    if let Some(expr) = vo.get("Expr") {
+        let mut m = Map::new();
+        m.insert("transform".into(), from_custom_transform(expr)?);
+        return Ok(Value::Object(m));
+    }
+    Err("transform arg 的取值类型不认识".into())
+}
+
+fn from_custom_item(v: &Value, tcp: bool) -> Result<Value, String> {
+    let obj = body(v, "custom item")?;
+    let all = Value::Object(obj.clone());
+    let mut m = Map::new();
+    let dmin = i64_of(&all, "delayMin").unwrap_or(0);
+    let dmax = i64_of(&all, "delayMax").unwrap_or(0);
+    if tcp && (dmin != 0 || dmax != 0) {
+        m.insert("delay".into(), json!(range_str(dmin, dmax)));
+    }
+    if let Some(r) = i64_of(&all, "rand").filter(|n| *n != 0) {
+        m.insert("rand".into(), json!(r));
+    }
+    let rmin = i64_of(&all, "randMin").unwrap_or(0);
+    let rmax = i64_of(&all, "randMax").unwrap_or(255);
+    if rmin != 0 || rmax != 255 {
+        m.insert("randRange".into(), json!(range_str(rmin, rmax)));
+    }
+    if let Some(p) = obj.get("packet") {
+        let raw = bytes_of(Some(p)).ok_or("custom item 的 packet 必须是数组")?;
+        if !raw.is_empty() {
+            m.insert(
+                "packet".into(),
+                Value::Array(raw.iter().map(|b| json!(b)).collect()),
+            );
+        }
+    }
+    if let Some(s) = str_of(&all, "save").filter(|x| !x.is_empty()) {
+        m.insert("capture".into(), json!(s));
+    }
+    if let Some(s) = str_of(&all, "var").filter(|x| !x.is_empty()) {
+        m.insert("reuse".into(), json!(s));
+    }
+    if let Some(t) = obj.get("expr").filter(|x| !x.is_null()) {
+        m.insert("transform".into(), from_custom_transform(t)?);
+    }
+    Ok(Value::Object(m))
+}
+
+fn from_custom_header_tcp(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut s = Map::new();
+    for key in ["clients", "servers", "errors"] {
+        let Some(arr) = obj.get(key).and_then(|x| x.as_array()) else {
+            continue;
+        };
+        let mut seqs = Vec::new();
+        for seq in arr {
+            let sobj = body(seq, "TCPSequence")?;
+            let mut items = Vec::new();
+            if let Some(list) = sobj.get("sequence").and_then(|x| x.as_array()) {
+                for it in list {
+                    items.push(from_custom_item(it, true)?);
+                }
+            }
+            seqs.push(Value::Array(items));
+        }
+        s.insert(key.to_string(), Value::Array(seqs));
+    }
+    Ok(mask_json("header-custom", s))
+}
+
+fn from_custom_header_udp(obj: &Map<String, Value>, standalone: bool) -> Result<Value, String> {
+    let mut s = Map::new();
+    if standalone {
+        s.insert("mode".into(), json!("standalone"));
+    }
+    for key in ["client", "server"] {
+        let Some(arr) = obj.get(key).and_then(|x| x.as_array()) else {
+            continue;
+        };
+        let mut items = Vec::new();
+        for it in arr {
+            items.push(from_custom_item(it, false)?);
+        }
+        s.insert(key.to_string(), Value::Array(items));
+    }
+    Ok(mask_json("header-custom", s))
+}
+
+// —— finalmask 的 xmc 反向：profiles 里的 uuid 从 16 字节还原成标准文本。
+
+fn from_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut s = Map::new();
+    if let Some(p) = str_of(&all, "password").filter(|x| !x.is_empty()) {
+        s.insert("password".into(), json!(p));
+    }
+    if let Some(h) = str_of(&all, "hostname").filter(|x| !x.is_empty()) {
+        s.insert("hostname".into(), json!(h));
+    }
+    let mut profiles = Vec::new();
+    if let Some(arr) = obj.get("profiles").and_then(|x| x.as_array()) {
+        for p in arr {
+            let pobj = body(p, "xmc profile")?;
+            let pv = Value::Object(pobj.clone());
+            let mut m = Map::new();
+            if let Some(u) = str_of(&pv, "username") {
+                m.insert("username".into(), json!(u));
+            }
+            if let Some(uuid) = pobj.get("uuid") {
+                let raw = bytes_of(Some(uuid)).ok_or("xmc profile 的 uuid 必须是数组")?;
+                if raw.len() != 16 {
+                    return Err("xmc profile 的 uuid 长度不是 16".into());
+                }
+                let text = format!(
+                    "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                    raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]
+                );
+                m.insert("uuid".into(), json!(text));
+            }
+            for key in ["texturesValue", "texturesSignature"] {
+                if let Some(x) = str_of(&pv, key).filter(|x| !x.is_empty()) {
+                    m.insert(key.into(), json!(x));
+                }
+            }
+            profiles.push(Value::Object(m));
+        }
+    }
+    if !profiles.is_empty() {
+        s.insert("profiles".into(), Value::Array(profiles));
+    }
+    Ok(mask_json("xmc", s))
 }
 
 /// `xray.transport.internet.QuicParams`：JSON 侧挂在 `finalmask.quicParams` 下。
