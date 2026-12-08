@@ -944,8 +944,20 @@ impl TunInbound {
 
 /// 官方 `GetAvailableTunName`：在 `utun10`-`utun1024` 里随机挑一个系统里不存在的。
 fn available_tun_name() -> Option<String> {
-    use std::collections::HashSet;
-    let used: HashSet<String> = std::fs::read_dir("/sys/class/net")
+    #[cfg(windows)]
+    {
+        // Windows 没有 `/sys/class/net`；官方用 net.Interfaces 查重，这里给一个
+        // 稳定前缀加随机下标的默认名，Wintun 打开已存在的同名适配器时复用。
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(0);
+        return Some(format!("rxray_tun{}", seed % 64));
+    }
+    #[cfg(not(windows))]
+    {
+        use std::collections::HashSet;
+        let used: HashSet<String> = std::fs::read_dir("/sys/class/net")
         .ok()?
         .filter_map(|e| e.ok())
         .filter_map(|e| e.file_name().into_string().ok())
@@ -965,6 +977,7 @@ fn available_tun_name() -> Option<String> {
         }
     }
     None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
