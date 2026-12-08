@@ -302,6 +302,36 @@ fn ipv6_disabled() -> bool {
         .unwrap_or(false)
 }
 
+/// 当前 Windows 构建号；读不到时返回 0，按新系统处理。
+fn windows_build() -> u32 {
+    let out = match Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "/v",
+            "CurrentBuildNumber",
+        ])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return 0,
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|t| t.chars().all(|c| c.is_ascii_digit()) && !t.is_empty())
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0)
+}
+
+/// 官方 `dnsClientUsesAnyPort`：用户是否给 `windnsclient` 指定了端口；
+/// 指定了端口说明 DNS Client 会查非 53，旧系统也不能删这条规则。
+fn dns_client_any_port(leaks: &[String]) -> bool {
+    leaks.iter().any(|l| {
+        let Some(rest) = l.strip_prefix("windnsclient") else { return false };
+        rest.starts_with('/')
+    })
+}
+
 fn is_not_found(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     m.contains("not found")
@@ -529,12 +559,18 @@ pub(crate) async fn start(
     let wfp: Option<WfpGuard> = if tun.auto_system_wfp_block_leak.is_empty() {
         None
     } else {
-        let guard = install(
-            &tun.auto_system_wfp_block_leak,
-            dev.luid,
-            route4,
-            route6,
-        )?;
+        let mut leaks = tun.auto_system_wfp_block_leak.clone();
+        // Windows 11 / Server 2022 之前 DNS Client 只查 53，`windnsclient`
+        // 单独那条规则没有意义（`dns` 已覆盖 53）；用户显式给了端口时保留。
+        let build = windows_build();
+        if build > 0 && build < 22000 && !dns_client_any_port(&leaks) {
+            leaks.retain(|l| !l.starts_with("windnsclient"));
+            log_line(
+                LogLevel::Info,
+                "transport/internet/tun: windnsclient skipped on pre-Windows 11",
+            );
+        }
+        let guard = install(&leaks, dev.luid, route4, route6)?;
         warn_dns_outside(&tun);
         Some(guard)
     };
