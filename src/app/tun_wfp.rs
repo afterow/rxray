@@ -49,6 +49,22 @@ impl Prefix {
         self.addr.is_ipv6()
     }
 
+    /// `FWP_V4_ADDR_AND_MASK` 的 `(addr, mask)`，主机字节序。
+    pub(crate) fn v4_addr_mask(self) -> Option<(u32, u32)> {
+        match self.addr {
+            IpAddr::V4(a) => Some((u32::from(a), v4_mask(self.bits))),
+            _ => None,
+        }
+    }
+
+    /// `FWP_V6_ADDR_AND_MASK` 的 `(addr, prefixLength)`。
+    pub(crate) fn v6_addr_mask(self) -> Option<([u8; 16], u8)> {
+        match self.addr {
+            IpAddr::V6(a) => Some((a.octets(), self.bits)),
+            _ => None,
+        }
+    }
+
     fn contains(self, addr: IpAddr) -> bool {
         match (self.addr, addr) {
             (IpAddr::V4(net), IpAddr::V4(a)) => {
