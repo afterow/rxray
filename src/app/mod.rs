@@ -33,6 +33,9 @@ pub(crate) mod wginbound;
 /// `tun` 入站：TUN 设备读写循环，与 wireguard 共用 L3 数据面。
 #[cfg(unix)]
 pub(crate) mod tuninbound;
+
+/// Windows WFP 规则规划（纯逻辑，Windows 后端拿到 LUID 后消费）。
+pub(crate) mod tun_wfp;
 #[cfg(windows)]
 #[path = "tuninbound_windows.rs"]
 pub(crate) mod tuninbound;
