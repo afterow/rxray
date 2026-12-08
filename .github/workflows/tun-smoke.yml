@@ -40,14 +40,17 @@ jobs:
           cat > /tmp/tun.json <<'JSON'
           {
             "log": {"loglevel": "debug"},
-            "inbounds": [{"tag": "tun-in", "protocol": "tun", "settings": {"name": "xray0", "mtu": 1500}}],
+            "inbounds": [{"tag": "tun-in", "protocol": "tun", "settings": {
+              "name": "xray0", "mtu": 1500,
+              "gateway": ["10.10.0.1/24"],
+              "autoSystemRoutingTable": ["1.1.1.1/32"],
+              "autoOutboundsInterface": "auto"
+            }}],
             "outbounds": [{"tag": "direct", "protocol": "freedom"}]
           }
           JSON
 
           sudo ip tuntap del dev xray0 mode tun 2>/dev/null || true
-          sudo ip rule del lookup 100 2>/dev/null || true
-          sudo ip rule del not uidrange 0-0 lookup 100 2>/dev/null || true
 
           sudo nohup ./target/debug/rxray -c /tmp/tun.json > /tmp/xray.log 2>&1 &
           for i in $(seq 1 40); do
@@ -55,22 +58,15 @@ jobs:
             sleep 0.5
           done
 
-          echo "=== 设备 ==="
+          echo "=== 设备 / 系统键 ==="
           ip link show xray0 || { echo "TUN_DEVICE_MISSING"; tail -30 /tmp/xray.log; exit 1; }
-          sudo ip link set xray0 up
-          sudo ip addr add 10.10.0.1/24 dev xray0 || true
-
-          # 用 uidrange 规则分流（路由查表时就生效，不像 mangle MARK 那样要等
-          # OUTPUT 钩子，本地出包会先查完表才打 mark，会自环）：
-          #   - 非 root（curl / 客户端）→ table 100 → 打进 tun
-          #   - root（rxray 自己的 freedom 出站）→ main → 走 eth0 真出去
-          sudo ip route add 1.1.1.1/32 dev xray0 table 100
-          sudo ip rule add not uidrange 0-0 lookup 100 priority 101
-          ip rule show || true
+          # 以下三项全部由 rxray 的 TunSystem 写入，工作流不再手工 ip link/ip addr/ip route。
+          ip link show xray0 | grep -q "UP" || { echo "TUN_LINK_NOT_UP"; tail -30 /tmp/xray.log; exit 1; }
+          sudo ip addr show xray0 | grep -q "10.10.0.1/24" || { echo "TUN_GATEWAY_MISSING"; tail -30 /tmp/xray.log; exit 1; }
+          sudo ip route show 1.1.1.1/32 | grep -q "dev xray0" || { echo "TUN_ROUTE_MISSING"; tail -30 /tmp/xray.log; exit 1; }
 
           echo "=== 路由 ==="
           ip route get 1.1.1.1 || true
-          sudo ip route get 1.1.1.1 || true
 
           ip link show xray0
           sudo iptables -t mangle -S || true
@@ -96,6 +92,26 @@ jobs:
             exit 1
           fi
           echo "TUN_TCP_OK"
+
+      - name: TUN cleanup on exit
+        run: |
+          sudo pkill -TERM -f 'target/debug/rxray' 2>/dev/null || true
+          for i in $(seq 1 20); do
+            pidof rxray >/dev/null 2>&1 || break
+            sleep 0.5
+          done
+          # 有序退出后 TunSystem::drop 应把地址和路由收回；接口随之消失。
+          if sudo ip addr show xray0 2>/dev/null | grep -q "10.10.0.1/24"; then
+            echo "TUN_GATEWAY_NOT_REMOVED"
+            tail -30 /tmp/xray.log
+            exit 1
+          fi
+          if sudo ip route show 1.1.1.1/32 2>/dev/null | grep -q "dev xray0"; then
+            echo "TUN_ROUTE_NOT_REMOVED"
+            tail -30 /tmp/xray.log
+            exit 1
+          fi
+          echo "TUN_CLEANUP_OK"
 
       - name: Cleanup
         if: always()

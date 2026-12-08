@@ -417,6 +417,66 @@ fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
 /// `system_dialer.go:73-100`：`interface` 失败包成 `BindError` 让拨号整体失败（否则配置写了
 /// 个不存在的网卡会静默走默认路由），`mark` 失败只记日志。
 #[cfg(target_os = "linux")]
+/// `tun` 的 `autoOutboundsInterface`：进程级默认出站网卡（官方
+/// `internet.RegisterDialerController` 的等价物）。显式 `sockopt.interface`
+/// 优先；没有时所有出站 socket 都 `SO_BINDTODEVICE` 到它，避免系统路由把
+/// 出站流量再灌回 tun 形成自环。
+static OUTBOUND_INTERFACE: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn outbound_interface_slot() -> &'static std::sync::RwLock<Option<String>> {
+    OUTBOUND_INTERFACE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+pub(crate) fn set_outbound_interface(name: Option<String>) {
+    let slot = outbound_interface_slot();
+    let mut g = slot.write().unwrap_or_else(|e| e.into_inner());
+    *g = name.filter(|s| !s.is_empty());
+}
+
+pub(crate) fn global_outbound_interface() -> Option<String> {
+    outbound_interface_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn effective_interface(opts: &Sockopt) -> Option<String> {
+    opts.interface
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(global_outbound_interface)
+}
+
+fn set_bind_device(fd: i32, dev: &str) -> io::Result<()> {
+    let bytes = dev.as_bytes();
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            bytes.as_ptr() as *const libc::c_void,
+            bytes.len() as libc::c_uint,
+        )
+    };
+    if rc != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("sockopt interface {dev}: {e} (needs CAP_NET_ADMIN)"),
+        ));
+    }
+    Ok(())
+}
+
+/// 给已经 bind 过的裸 socket（udphop 这种自己建 socket 的路径）补上全局网卡。
+pub(crate) fn apply_global_interface_fd(fd: i32) -> io::Result<()> {
+    match global_outbound_interface() {
+        Some(dev) => set_bind_device(fd, &dev),
+        None => Ok(()),
+    }
+}
+
 fn apply_mark_and_dev(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let fd = sock.as_raw_fd();
@@ -442,41 +502,61 @@ fn apply_mark_and_dev(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> 
             eprintln!("rxray: sockopt mark {mark}: {e} (needs CAP_NET_ADMIN)");
         }
     }
-    if let Some(dev) = opts.interface.as_deref().filter(|d| !d.is_empty()) {
-        let bytes = dev.as_bytes();
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                bytes.as_ptr() as *const libc::c_void,
-                bytes.len() as libc::c_uint,
-            )
-        };
-        if rc != 0 {
-            let e = io::Error::last_os_error();
-            return Err(io::Error::new(
-                e.kind(),
-                format!("sockopt interface {dev}: {e} (needs CAP_NET_ADMIN)"),
-            ));
-        }
+    if let Some(dev) = effective_interface(opts) {
+        set_bind_device(fd, &dev)?;
     }
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn apply_inbound_mark(sock: &socket2::Socket, opts: &Sockopt) {
+    use std::os::fd::AsRawFd;
+    if let Some(mark) = opts.mark {
+        let v: u32 = mark;
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                &v as *const u32 as *const libc::c_void,
+                std::mem::size_of::<u32>() as libc::c_uint,
+            )
+        };
+        if rc != 0 {
+            eprintln!(
+                "rxray: sockopt mark {mark}: {} (needs CAP_NET_ADMIN)",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// udp socket 只吃 `mark` / `interface`（tcp 专属项在 dgram socket 上设会 ENOPROTOOPT）。
 #[cfg(target_os = "linux")]
-pub(crate) fn apply_udp_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
+pub(crate) fn apply_udp_options(
+    sock: &socket2::Socket,
+    opts: &Sockopt,
+    outbound: bool,
+) -> io::Result<()> {
     // UDP 这条路径同时被出站 h3 和入站 quic listener 使用，没法区分两套致命语义；
     // 按官方 inbound 的宽松口径处理（失败只记日志），避免坏选项把监听/拨号直接打死。
     if let Err(e) = apply_custom_sockopt(sock, "udp", opts) {
         eprintln!("rxray: sockopt customSockopt(udp): {e}");
     }
-    apply_mark_and_dev(sock, opts)
+    if outbound {
+        apply_mark_and_dev(sock, opts)?;
+    } else {
+        apply_inbound_mark(sock, opts);
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn apply_udp_options(_sock: &socket2::Socket, _opts: &Sockopt) -> io::Result<()> {
+pub(crate) fn apply_udp_options(
+    _sock: &socket2::Socket,
+    _opts: &Sockopt,
+    _outbound: bool,
+) -> io::Result<()> {
     Ok(())
 }
 
@@ -693,8 +773,8 @@ fn bind_udp_impl(
             eprintln!("rxray: sockopt v6only(udp): {}", io::Error::last_os_error());
         }
     }
+    apply_udp_options(&sock, opts, !inbound)?;
     let _ = inbound;
-    apply_udp_options(&sock, opts)?;
     sock.bind(&addr.into())?;
     sock.set_nonblocking(true)?;
     Ok(sock.into())
