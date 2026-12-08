@@ -3277,9 +3277,11 @@ fn from_fallback(v: &Value) -> Result<Value, String> {
             m.insert("dest".into(), json!(dest));
         }
     }
+    // `type:"unix"` 在 JSON 侧是合法写法（`dest` 给路径或 `@` 抽象名），原样回填。
+    // `type:"serve"` 不写：官方在 `dest == "serve-ws-none"` 时会自动补成 serve。
     if let Some(kind) = v.get("type").and_then(|x| x.as_str()) {
-        if kind == "unix" {
-            return Err("fallback 的 unix 目标暂不支持运行期转换".into());
+        if !kind.is_empty() && kind != "serve" {
+            m.insert("type".into(), json!(kind));
         }
     }
     if let Some(xver) = u64_of(v, "xver") {
