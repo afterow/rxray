@@ -49,6 +49,9 @@ fn check(status: u32, what: &str) -> Result<(), String> {
 /// 持有 engine handle；`Drop` 关闭动态会话，规则随之删除。
 pub(crate) struct WfpGuard(HANDLE);
 
+// SAFETY: engine handle 只在 `Drop` 里关闭一次，随 tun 任务整体迁移线程。
+unsafe impl Send for WfpGuard {}
+
 impl Drop for WfpGuard {
     fn drop(&mut self) {
         unsafe { FwpmEngineClose0(self.0) };
