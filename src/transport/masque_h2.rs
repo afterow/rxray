@@ -431,12 +431,20 @@ impl MasqueH2 {
         s: &MasqueClientSettings,
         via: Option<std::net::IpAddr>,
     ) -> io::Result<Self> {
-        // 官方 `redirect()` 对 UDP 也成立（走 `ConnectionOutputMultiUDP`）；rxray 的 h3
-        // 目前只支持直拨，链式 UDP 还没接，明确报错而不是静默忽略。
-        if let Some(tag) = s.dialer_proxy_tag.as_deref() {
+        // 官方 `redirect()` 对 UDP 也成立：挂着 `dialerProxy` 时整条 QUIC 走那个出站。
+        // 目前只接 SOCKS 出站的 `UDP ASSOCIATE`（官方 `internet.UDPDialer` 同样如此），
+        // HTTP 代理没有 UDP 承载，保持显式报错。
+        if let (Some(tag), None) = (s.dialer_proxy_tag.as_deref(), s.dialer_hop.as_ref()) {
             return Err(io::Error::other(format!(
-                "masque/h3: dialerProxy \"{tag}\" is not supported yet"
+                "masque/h3: dialerProxy \"{tag}\" has no usable outbound handler"
             )));
+        }
+        if let (Some(tag), Some(hop)) = (s.dialer_proxy_tag.as_deref(), s.dialer_hop.as_ref()) {
+            if hop.kind != crate::sockopt::DialerHopKind::Socks {
+                return Err(io::Error::other(format!(
+                    "masque/h3: dialerProxy \"{tag}\" is not a socks outbound (UDP ASSOCIATE required)"
+                )));
+            }
         }
         let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
         // 官方 h3：`quicParams.keepAlivePeriod` → `config.keepAlivePeriod()` → quic-go 缺省 10s；
@@ -446,6 +454,7 @@ impl MasqueH2 {
             Some(v) if v > 0 => Some(std::time::Duration::from_secs(v as u64)),
             Some(_) => None,
         };
+        let proxied = s.dialer_proxy_tag.is_some() && s.dialer_hop.is_some();
         let cfg = crate::http3::masque_client_config(
             s.pin,
             &s.policy,
@@ -454,7 +463,7 @@ impl MasqueH2 {
             h3_keep,
             s.quic.as_ref(),
             // 挂了 finalmask / sockopt 的 QUIC socket 拿不到真实 MTU，这里显式抬初始 MTU。
-            if s.udp_layers.is_empty() && !s.sockopt_active() && via.is_none() {
+            if s.udp_layers.is_empty() && !s.sockopt_active() && via.is_none() && !proxied {
                 None
             } else {
                 Some(1500)
@@ -479,7 +488,7 @@ impl MasqueH2 {
         // 所以 salamander / noise / sudoku 这些 udp 链层对 masque 的 QUIC 同样生效。
         // 没有 udp 链时仍走原生 `Endpoint::client`：真 socket 才能做 DPLPMTUD，
         // 换成 `AsyncUdpSocket` 包装后 quinn 探不到 MTU，会退到 1280 让隧道包长不足。
-        let custom = !s.udp_layers.is_empty() || s.sockopt_active() || via.is_some();
+        let custom = !s.udp_layers.is_empty() || s.sockopt_active() || via.is_some() || proxied;
         let mut econf = quinn::EndpointConfig::default();
         if s.warp {
             // 官方 `tr.ConnectionIDLength = 20`（QuicParams 之外的 Cloudflare 要求）。
@@ -488,7 +497,31 @@ impl MasqueH2 {
                     as Box<dyn quinn::ConnectionIdGenerator>
             });
         }
-        let mut ep = if !custom {
+        let mut ep = if proxied {
+            let hop = s
+                .dialer_hop
+                .as_ref()
+                .ok_or_else(|| io::Error::other("masque/h3: missing dialerProxy hop"))?;
+            let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
+                crate::transport::socks_udp::connect(hop, dest).await?;
+            let raw = if s.udp_layers.is_empty() {
+                raw
+            } else {
+                let dest_info = crate::finalmask_udp::WrapDest {
+                    ip: Some(dest.ip()),
+                    is_domain: false,
+                };
+                crate::finalmask_udp::wrap_layers(raw, &s.udp_layers, true, dest_info)
+                    .await
+                    .map_err(|e| io::Error::other(format!("masque/h3: finalmask: {e}")))?
+            };
+            quinn::Endpoint::new_with_abstract_socket(
+                econf,
+                None,
+                raw,
+                std::sync::Arc::new(quinn::TokioRuntime),
+            )?
+        } else if !custom {
             let sock = std::net::UdpSocket::bind(bind)?;
             // IPv6 通配时尽量放开双栈（与 `Endpoint::client` 同语义，失败不影响使用）。
             #[cfg(all(unix, not(target_os = "linux")))]
