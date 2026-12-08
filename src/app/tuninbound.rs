@@ -4,8 +4,9 @@
 //! 栈产出的回包写回设备。两者的差别只在「包从哪来」——TUN 是内核路由进来的，
 //! WireGuard 是 UDP 解密出来的。
 //!
-//! 说明：本模块只创建**设备**并收发报文，不配置地址/路由（官方 `proxy/tun`
-//! 同样只 NewTun，地址与路由由用户侧 `ip` / `wg-quick` 一类工具负责）。
+//! 系统侧：按官方 `LinuxTun.Start` 的顺序设 MTU、拉起链路、加 `gateway` 地址、
+//! 按 `autoSystemRoutingTable` 加 metric 1 路由，退出时逆序回收。DNS 接管
+//! （`autoSystemDnsToGateway`）涉及官方 `verifyDNSRouting` 的路由探测，尚未实现。
 
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
@@ -83,6 +84,159 @@ impl TunDevice {
     }
 }
 
+/// 系统命令执行器；单测用假实现记录命令，生产走 `ip`。
+trait SystemRunner: Send + Sync {
+    fn run(&self, program: &str, args: &[String]) -> Result<(), String>;
+}
+
+struct CommandRunner;
+
+impl SystemRunner for CommandRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<(), String> {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|e| format!("{program}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{program} {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// TUN 的系统侧配置（官方 `LinuxTun.Start/Close` 的 `ip link` / 地址 / 路由部分）。
+/// 申请顺序：MTU → up → 地址 → 路由；`Drop` 按相反顺序回收。
+struct TunSystem {
+    iface: String,
+    runner: Arc<dyn SystemRunner>,
+    addrs: Vec<String>,
+    routes: Vec<String>,
+}
+
+impl TunSystem {
+    fn apply(runner: Arc<dyn SystemRunner>, tun: &config::TunInbound) -> Result<Self, String> {
+        let mut s = TunSystem {
+            iface: tun.name.clone(),
+            runner,
+            addrs: Vec::new(),
+            routes: Vec::new(),
+        };
+        if let Err(e) = s.configure(tun) {
+            s.revert();
+            return Err(e);
+        }
+        Ok(s)
+    }
+
+    fn configure(&mut self, tun: &config::TunInbound) -> Result<(), String> {
+        let r = self.runner.clone();
+        r.run(
+            "ip",
+            &[
+                "link".into(),
+                "set".into(),
+                "dev".into(),
+                self.iface.clone(),
+                "mtu".into(),
+                tun.mtu.to_string(),
+            ],
+        )?;
+        r.run(
+            "ip",
+            &["link".into(), "set".into(), "dev".into(), self.iface.clone(), "up".into()],
+        )?;
+        for addr in &tun.gateway {
+            r.run(
+                "ip",
+                &["addr".into(), "add".into(), addr.clone(), "dev".into(), self.iface.clone()],
+            )?;
+            self.addrs.push(addr.clone());
+        }
+        for cidr in &tun.auto_system_routing_table {
+            let masked = mask_cidr(cidr)?;
+            r.run(
+                "ip",
+                &[
+                    "route".into(),
+                    "add".into(),
+                    masked.clone(),
+                    "dev".into(),
+                    self.iface.clone(),
+                    "metric".into(),
+                    "1".into(),
+                ],
+            )
+            .map_err(|e| format!("failed to add system route {cidr}: {e}"))?;
+            self.routes.push(masked);
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self) {
+        let r = self.runner.clone();
+        for cidr in self.routes.drain(..).rev() {
+            let _ = r.run(
+                "ip",
+                &[
+                    "route".into(),
+                    "del".into(),
+                    cidr,
+                    "dev".into(),
+                    self.iface.clone(),
+                    "metric".into(),
+                    "1".into(),
+                ],
+            );
+        }
+        for addr in self.addrs.drain(..).rev() {
+            let _ = r.run(
+                "ip",
+                &["addr".into(), "del".into(), addr, "dev".into(), self.iface.clone()],
+            );
+        }
+        let _ = r.run(
+            "ip",
+            &["link".into(), "set".into(), "dev".into(), self.iface.clone(), "down".into()],
+        );
+    }
+}
+
+impl Drop for TunSystem {
+    fn drop(&mut self) {
+        self.revert();
+    }
+}
+
+/// 官方 `netip.ParsePrefix(...).Masked()`：路由按掩码后的前缀写入。
+fn mask_cidr(cidr: &str) -> Result<String, String> {
+    use std::net::IpAddr;
+    let (addr, bits) = cidr
+        .split_once('/')
+        .ok_or_else(|| format!("invalid system route {cidr}"))?;
+    let ip: IpAddr = addr.parse().map_err(|_| format!("invalid system route {cidr}"))?;
+    let bits: u32 = bits.parse().map_err(|_| format!("invalid system route {cidr}"))?;
+    match ip {
+        IpAddr::V4(v) => {
+            if bits > 32 {
+                return Err(format!("invalid system route {cidr}"));
+            }
+            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+            Ok(format!("{}/{}", std::net::Ipv4Addr::from(v.to_bits() & mask), bits))
+        }
+        IpAddr::V6(v) => {
+            if bits > 128 {
+                return Err(format!("invalid system route {cidr}"));
+            }
+            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+            Ok(format!("{}/{}", std::net::Ipv6Addr::from(v.to_bits() & mask), bits))
+        }
+    }
+}
+
 /// 启动 `tun` 入站。设备创建失败直接返回错误（官方 `Handler.Init` 同样直接失败）。
 pub(crate) async fn start(
     ctx: Arc<Ctx>,
@@ -90,6 +244,7 @@ pub(crate) async fn start(
     tag: &str,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let dev = TunDevice::open(&tun.name, tun.mtu as usize)?;
+    let sys = TunSystem::apply(Arc::new(CommandRunner), &tun)?;
     let name = dev.name.clone();
     log_line(
         LogLevel::Info,
@@ -103,6 +258,7 @@ pub(crate) async fn start(
         if let Err(e) = run(ctx, dev, tag).await {
             eprintln!("rxray: tun inbound: {e}");
         }
+        drop(sys);
     }))
 }
 
@@ -207,5 +363,70 @@ mod tests {
         }
         let e = TunDevice::open("xray0", 1500).unwrap_err();
         assert!(e.contains("/dev/net/tun"), "{e}");
+    }
+
+    struct FakeRunner {
+        calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+        fail_at: Option<usize>,
+    }
+
+    impl SystemRunner for FakeRunner {
+        fn run(&self, program: &str, args: &[String]) -> Result<(), String> {
+            let mut g = self.calls.lock().unwrap();
+            g.push((program.to_string(), args.to_vec()));
+            if self.fail_at == Some(g.len() - 1) {
+                return Err("boom".to_string());
+            }
+            Ok(())
+        }
+    }
+
+    fn tun_with(gateway: &[&str], routes: &[&str]) -> config::TunInbound {
+        config::TunInbound {
+            name: "utun99".into(),
+            desc: "Wintun".into(),
+            mtu: 1500,
+            gateway: gateway.iter().map(|s| s.to_string()).collect(),
+            dns: Vec::new(),
+            user_level: 0,
+            auto_system_routing_table: routes.iter().map(|s| s.to_string()).collect(),
+            auto_outbounds_interface: None,
+            auto_system_dns_to_gateway: false,
+            auto_system_wfp_block_leak: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn applies_addresses_and_routes_in_order() {
+        let fake = Arc::new(FakeRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+            fail_at: None,
+        });
+        let t = tun_with(&["198.18.0.1/15"], &["1.2.3.4/24"]);
+        let sys = TunSystem::apply(fake.clone(), &t).unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        let first: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(first.iter().filter(|p| **p == "ip").count(), 4);
+        assert!(calls.iter().any(|(p, a)| p == "ip"
+            && a[0] == "addr" && a[1] == "add" && a[2] == "198.18.0.1/15"));
+        assert!(calls.iter().any(|(p, a)| p == "ip"
+            && a[0] == "route" && a[1] == "add" && a[2] == "1.2.3.0/24"));
+        drop(sys);
+        let after = fake.calls.lock().unwrap().clone();
+        assert!(after.iter().any(|(p, a)| p == "ip" && a[0] == "route" && a[1] == "del"));
+        assert!(after.iter().any(|(p, a)| p == "ip" && a[0] == "addr" && a[1] == "del"));
+    }
+
+    #[test]
+    fn rolls_back_on_route_failure() {
+        let fake = Arc::new(FakeRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+            fail_at: Some(3),
+        });
+        let t = tun_with(&["198.18.0.1/15"], &["1.2.3.4/24"]);
+        assert!(TunSystem::apply(fake.clone(), &t).is_err());
+        let calls = fake.calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|(p, a)| p == "ip" && a[0] == "addr" && a[1] == "del"));
+        assert!(calls.iter().any(|(p, a)| p == "ip" && a[0] == "link" && a[4] == "down"));
     }
 }
