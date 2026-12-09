@@ -1,0 +1,73 @@
+# 工程备注
+
+README 放不下、但踩过一次就不想再踩第二次的东西。按主题归档，不是教程。
+
+## e2e 并行时端口怎么隔开
+
+`testenv/run_e2e.py -j N` 会把用例分片并发跑，端口冲突靠三层机制挡住，各管一类问题。
+
+**第一层：分片窗口，管「现取端口」。** 多数用例的 `free_port()` 是「`bind(..., 0)` 拿个号 → 关掉 → 稍后再 bind」，内核会把刚释放的端口优先分给下一个进程，四路并行时两条用例经常撞在同一个号上。跑器给每片注入 `E2E_PORT_BASE` / `E2E_PORT_SPAN`（从 27000 起、每片 350 个），`testenv/e2e_site/sitecustomize.py` 前置进 `PYTHONPATH` 后接管 `bind(..., 0)`，端口只在本片窗口里取。窗口内的分配用 `$TMPDIR` 下的文件游标加 `flock`，同一条用例起的几个 python 子进程也不会互相踩。不注入这两个变量时行为完全不变。
+
+**第二层：端口指纹，管「写死端口」。** 还有一批用例的端口是常量。跑器启动时把每条用例的固定端口集合扫出来（常量、五位数实参、`E2E_PORTS` 区间），集合有交集的用例不同时跑，其余照常并行——两百多条里一百四十条完全不冲突，平均冲突度 1.34，并行度基本没损失。
+
+**第三层：把固定端口搬出内核临时端口池。** 原来有一批用例把端口写死在 32xxx–39xxx，正好落在 `ip_local_port_range`（32768–60999）里，并发一多 bind 就撞上某个已存在连接的源端口，报 `Address already in use`，串行复跑又好了，很容易被当成代码问题。现在这 363 个端口全部搬到 **12346–12708**，用例端口一律小于 32768，不用再动 `sysctl`。
+
+层与层之间还有两处容易漏的：
+
+- `free_port(start, span)` 这种「从固定起点往后扫」的写法，`bind(..., 0)` 的窗口接管对它无效，各分片会扫到同一批端口。注入 `E2E_PORT_BASE` 时这些调用改走 `bind(..., 0)`，落回本片窗口；串行时保持原逻辑。
+- 起进程后的固定 `sleep(1.5)` 在四路并行下不够，官方二进制起慢一点就变成「连不上」，症状和端口撞车一模一样（并行 FAIL、串行 PASS）。`testenv/e2e/_wait.py` 改成读 `/proc/net/{tcp,udp}` 看端口有没有进 LISTEN / 已绑定，不建立连接，所以不会往被测进程的访问日志里多写行、影响断言。
+
+跑器仍保留「并行阶段失败就串行复跑一次」的兜底，但日志分开写：并行阶段 `<name>.log`、复跑 `<name>.retry.log`，避免复跑的重复输出把真失败覆盖掉、只看得到一片 PASS。
+
+`testenv/e2e` 下另有 16 个文件不参与用例调度：`dns_outbound` / `dns_server` / `tls_www` / `_ipv6_required` / `_local_ip` 是被 import 的公共模块；`fbprobe` / `fbtest` / `udp_echo` / `udp_echo_delay` / `udp_probe` / `vmess_replay` / `vmess_tee` / `ss_udp_reuse` / `xhttp_limits` 是需要外部 rig 或命令行参数的探针；`bisect_debug` / `cli_contract` 是交互式排查工具。
+
+## 自环冒烟的两个坑
+
+改 `smoke_loopback.py` 之前先看这两条，都踩过。
+
+1. **`curl` 不能加 `--noproxy '*'`。** 那是「所有主机都不用代理」，会把 `-x socks5h://…` 一起绕过去，请求直接打在本地 http.server 上，于是全部用例假阳性通过。脚本统一用 `--noproxy ''` 强制走代理。
+2. **服务端 freedom 默认阻断私有地址。** 跟官方 `getDefaultFinalRule` 一致，relay 到 `127.0.0.1` 会被 blackhole 30–90 秒。自环配置必须显式给 `finalRules: [{"action": "allow", "ip": ["127.0.0.0/8", …]}]`，脚本里是 `SELF_LOOP_ALLOW`。
+
+## 流量统计口径
+
+入站和出站分开算：入站含协议握手/请求/成功应答字节，出站记 transport 层真实字节。
+
+六类入站都已和官方对齐：socks、http、vless（明文请求头 26 字节计入上行）、vmess（从 16 字节 authID 起算）、trojan（56 字节 hex 密码 + 命令与地址，IPv4 目标合计 68）、shadowsocks（socket 上的原始字节，salt、长度字段、AEAD tag、2022 的随机 padding 全算）。对应 e2e 在 `testenv/e2e/*_inbound_stats_e2e.py`。
+
+出站口径的关键是「实时」：官方在 dispatcher 的 `getLink` 上套 `SizeStatWriter`，长连接期间 `api statsquery` 就能看到数值。rxray 早先是连接结束时一次性入库、只算明文 payload，导致三类代理出站全记 0。现在 vmess / shadowsocks 把 `stats::outbound_meter` 包在拨号拿到的 socket 上（写算 uplink、读算 downlink，每块立即入库），trojan / vless 的明文请求头长度确定，直接补记。判据是守恒：出站上行等于服务端入站上行。官方自身因为上行走 `CopyRawConn` 的 splice 反而常记 0，这点和官方自查一致。
+
+有几个特例值得单独记住：
+
+- **ss-2022 首包 padding。** 官方 `WriteTCPRequest` 在首批载荷不足 900 字节时，往可变头塞 `IntN(900)+1` 字节全零填充。rxray 原来填 16–63 字节随机内容，长度分布和内容都不对，首包长度指纹因此不同。现在按官方取值，一条 5 字节回环上行落在 74–973。
+- **ss-2022 UDP 的 padding 只对 DNS 填。** `ClientUDPSession.EncodePacket` 只在目标端口 53 且载荷不足 900 时填充，其余目标恒为 0，服务端回包字段也恒为 0。
+- **VLESS Encryption 出站的 meter 要包在握手之前。** 记录层跑在后台 pump 里，对外只有一条明文 duplex；按明文记账会少算几 KB 的 ML-KEM 768 握手和每条记录的 5+16 字节开销。
+- **socks UDP ASSOCIATE 分两层。** 入站在 UDP socket 上计（含 socks UDP 头 10 字节，控制连接的握手也记在同一条入站），出站只计载荷（dispatcher 的 udp link 已经剥掉头）。多包逐包累加，计数跟着逐包路由走。
+
+## API 与动态用户
+
+`adi` 是真的会起监听：官方 `handlerServer.AddInbound` 把 handler 交给 inbound manager 后立刻 `Start()`，端口当场可连。实现上把 `run` 里的入站监听循环抽成 `spawn_inbound_listeners(...)`，`run` 和 api 两侧共用；`rmi` 会 abort 对应任务、端口真释放，同 tag 可以重新 `adi`。两个易错点：`adi` 的参数是**文件**（`stdin:` 也行）不是 JSON 字符串，`--server` 必须排在位置参数前（Go `flag` 遇首个位置参数即停）；pb 里入站用户字段叫 `users`、配置文件里叫 `clients`，解析时要吐回 `clients`，否则带用户的入站起来就报 `no valid clients`。
+
+`adu` / `rmu` 对 vless、vmess、trojan 是真生效的，不是只改快照。做法是把入站的用户表（`Arc<RwLock<Vec<_>>>`）登记进进程级注册表，监听循环每接一条连接取一次快照，读锁不跨 `await`。
+
+这带来一个必须分清的语义：`lsi` 读 handler 的静态 `ProxySettings`，`adu` 之后**看不到**新用户；`inbounduser` / `inboundusercount` 读 validator，**能**看到。两者共用一个快照就会串味。
+
+几个照抄官方的细节：
+
+- vless / trojan / vmess 的错误前缀按 typed 名精确到 `proxy/vless:`、`proxy/trojan:`、`proxy/vmess/inbound:`（vmess 在 inbound 层）。
+- vmess 的 `is_user_manager()` 认的是 `inbound.Config` 里的 `user`（重复字段），不是 `proxySettings.users`，只认后者会一直回 `proxy is not a UserManager`。
+- `inbounduser` 对 vmess 吐的是 `vmess.MemoryAccount.ToProto()` 的形状：`securitySettings.type` 已经被 `GetSecurityType()` 归一过（`auto` / `none` / `zero` 都落到具体算法），`testsEnabled` 也不是原文透传（`AuthenticatedLength` 后固定补 `|`）。
+- trojan 的 `GetAll` / `GetCount` 遍历 email map，所以没有 email 的用户既不出现在 `inbounduser` 里、也不计数——这点和 vless 的 users map 不同。
+- 同 password 换 email 按 key 覆盖整条用户，原来的 level 一并丢，与官方一致。
+
+`lsi` / `lso` / `lsrules` 与 `convert pb` 曾经因为一处校验过早返回而整片回 `{}`：`ApiState::from_raw` 靠 `build_config` 生成快照，任何一个字段校验失败就整体早退，连 `bi`、`inboundusercount` 都跟着报错。现在三处补齐：freedom 的 `fragment` / `noises` 在 pb 里实现；`dokodemo-door` 不写 `network` 时补 `[TCP]` 缺省；官方结构里已删的键（http 的 `timeout`、socks 的 `clients`）按 Go `json.Unmarshal` 的做法忽略，不再当「未实现」报错。
+
+`api router test`（`RoutingService/TestRoute`）直接调 `router.PickRoute`：命中规则回显上下文并带 `OutboundTag`，命中 `balancerTag` 时 `OutboundTag` 是轮转选出的成员，一条都没命中返回 status 2 加 `common: not enough information for making a decision`。`FieldSelectors` 按前缀匹配字段名（`ip` 会同时选中 ip_source / ip_target / ip_local）。因为官方的 `routing.Context` 里 `TargetDomain` 和 `TargetIPs` 是两份独立字段，Router 另开了 `route_with_rule_ip`：普通连接路径两者同源、行为不变，只有 `TestRoute` 这种只带上下文的调用分别指定。
+
+## 其余几处容易记错的
+
+- **observatory 的 dead 行前缀分两层。** 官方 `http.Client` 走 `persistConn`：请求已写出、之后读响应失败，错误前面带 `net/http: HTTP/1.x transport connection broken: `；请求根本没写出去，就是裸的 `io: read/write on closed pipe`。rxray 原来两种都报裸文案，CI 上 masque 的 CONNECT-IP 隧道建立失败就少一层前缀。官方自身这条链是竞态的，所以用例比对时把这层前缀归一化。
+- **DNS 报文的 OPT。** `clientIp` 非空时挂 ECS（IPv4 /24、IPv6 /96）。DoH（`https://` 与 `h2c://`）额外挂一条 EDNS0 padding（code 0xc，长度 `RandBetween(100, 300)` 即 100–299，数据全零），UDP / TCP / DoQ 三条上游的 padding 恒为 0——官方也只有 DoH 填。有意保留的差异是 DoH 的 ClientHello 没复刻 uTLS `HelloChrome_Auto` 指纹。
+- **`policy.levels` 的 TCP 超时故意不生效。** 字段都能解析并按官方 `SessionDefault()` 取缺省（60s / 300s / 1s / 1s / 512KB），但数据面只用 `connIdle`（socks UDP 关联空闲回收）。官方把这些值交给 `signal.CancelAfterInactivity`，而取消 context 打断不了阻塞读，实测 `connIdle: 1` 下静置 2.5s 照样收发；多做一层「静置就断」反而不一致。
+- **masque 出站隧道内 MTU 固定 1280**，和官方 connect-ip 客户端一致。服务端 `masqueSettings.mtu` 下限也是 1280，本端发不出超过它的包，所以不依赖对端回 ICMP PTB（smoltcp 不做 PMTUD）。
+- **`dokodemo-door` 的 `followRedirect`** 只解析、运行期不生效。官方会把它翻成 `receiverSettings.receiveOriginalDestination`，再给监听 socket 上 `IP_TRANSPARENT` + `SO_ORIGINAL_DST`；无 root 时官方只打一条 `failed to set IP_TRANSPARENT` 然后照常监听。要补得等透明代理整套环境。
+- **`testenv/run.sh up` 那套几百个实例的大测试台需要多 GB 内存**，本机可用内存小的时候跑不动，日常回归用 `testenv/run_e2e.py` 就够。DoH / DoQ 两条用例另需 `pip install -r testenv/requirements-e2e.txt`（`h2` 与 `aioquic`），缺包时打印 SKIP 并以 0 退出，不会把 e2e 卡红。
