@@ -1,0 +1,52 @@
+name: Windows ICMP
+
+# xicmp 的 Windows 后端（`src/net/xicmp/os_windows.rs`）在 Linux 上只能验到编译，
+# raw ICMP 的真实收发必须回到 Windows。这里手动触发：windows runner 是管理员上下文，
+# `SOCK_RAW + IPPROTO_ICMP` 可用；单机把 masque 的 QUIC socket 挂在 xicmp 上跑一遍，
+# 顺带验证「Windows raw 收 IPv4 带 IP 头、要剥」这条实现假设。
+#
+# 私有仓库 windows runner 按 2 倍计费，只做手动触发，不进日常回归。
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-icmp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  icmp:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-msvc
+
+      - name: cargo build --bin rxray
+        run: cargo build --bin rxray
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 跑 xicmp 单机冒烟
+        shell: pwsh
+        run: |
+          $env:RUST_BACKTRACE = "1"
+          python testenv/windows/xicmp_smoke.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 上传进程日志
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: windows-icmp-logs
+          path: |
+            ${{ runner.temp }}/windows-xicmp-*.log
+          if-no-files-found: ignore
+          retention-days: 7
