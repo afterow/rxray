@@ -21,6 +21,13 @@ README 放不下、但踩过一次就不想再踩第二次的东西。按主题�
 
 `testenv/e2e` 下另有 16 个文件不参与用例调度：`dns_outbound` / `dns_server` / `tls_www` / `_ipv6_required` / `_local_ip` 是被 import 的公共模块；`fbprobe` / `fbtest` / `udp_echo` / `udp_echo_delay` / `udp_probe` / `vmess_replay` / `vmess_tee` / `ss_udp_reuse` / `xhttp_limits` 是需要外部 rig 或命令行参数的探针；`bisect_debug` / `cli_contract` 是交互式排查工具。
 
+## 提权起的子进程必须按配置路径补刀
+
+用 `sudo -n <bin>` 起被测进程时，`proc.terminate()` 只打到 `sudo` 本身，真正的 `rxray` 会留成孤儿
+继续占着端口。症状极具欺骗性：改完配置（比如把 xicmp 的 `ips` 改成不可达地址）再跑还是全绿，
+因为客户端连到的是上一轮遗留的服务端。`masque_finalmask.py` 的 xicmp 段为此在 `finally` 里按
+配置路径 `sudo pkill -9 -f <cfg>`，路径每次唯一，补完再 `ps` 确认没有残留。
+
 ## 自环冒烟的两个坑
 
 改 `smoke_loopback.py` 之前先看这两条，都踩过。
