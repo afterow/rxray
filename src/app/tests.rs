@@ -3238,8 +3238,9 @@ infra/conf: VLESS settings: please add/set \"decryption\":\"none\""
 fn alter_inbound_user_table_semantics_match_official() {
     // 官方 `Validator.Add`：email 非空且已存在 → `User <email> already exists.`；
     // `Validator.Del`：email 空 → `Email must not be empty.`，找不到 → `User <email> not found.`
-    let table: crate::proto::vless_server::UserTable =
-        std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
+    let table: crate::proto::vless_server::UserTable = std::sync::Arc::new(std::sync::RwLock::new(
+        crate::proto::vless_server::UserIndex::new(),
+    ));
     let user = serde_json::json!({
         "email": "a",
         "level": 3,
@@ -3290,8 +3291,9 @@ fn trojan_alter_user_table_semantics_match_official() {
     // 官方 `trojan.Validator`：`Add` 只在 email 非空且重复时报 `User <email> already exists.`，
     // email 为空照存；`Del` 空 email 报 `Email must not be empty.`、找不到报 not found；
     // `GetAll`/`GetCount` 遍历 email map，所以 **没有 email 的用户不出现也不计数**。
-    let table: crate::proto::trojan_server::TrojanUserTable =
-        std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
+    let table: crate::proto::trojan_server::TrojanUserTable = std::sync::Arc::new(
+        std::sync::RwLock::new(crate::proto::trojan_server::UserIndex::new()),
+    );
     let user = serde_json::json!({
         "email": "a",
         "level": 2,
@@ -3330,12 +3332,15 @@ fn trojan_alter_user_table_semantics_match_official() {
     let tag = "trojan-alter-test-table";
     crate::obs::api::register_trojan_user_table(tag, table);
     let users = crate::obs::api::trojan_users_pb(tag).unwrap();
-    // p1 被 email=c 覆盖过一次，只剩 a(已删?) 不删 —— 这里 a 还在：覆盖只发生在同 password 上。
-    assert_eq!(users.len(), 1, "{users:?}");
-    assert_eq!(users[0]["email"], "c");
-    assert_eq!(users[0]["account"]["password"], "p1");
-    // 覆盖是整条 MemoryUser 换掉：`same_pw` 没带 level，所以原来的 level 2 也没了。
-    assert!(users[0].get("level").is_none());
+    // 官方 `GetAll` 走 email 索引：a 与 c 都还在（p9 没 email 不出现），
+    // 覆盖只发生在认证表上 —— 所以 a 仍是原来的 level 2，c 是覆盖后的那条。
+    assert_eq!(users.len(), 2, "{users:?}");
+    assert_eq!(users[0]["email"], "a");
+    assert_eq!(users[0]["level"], 2);
+    assert_eq!(users[1]["email"], "c");
+    assert_eq!(users[1]["account"]["password"], "p1");
+    // 覆盖是整条 MemoryUser 换掉：`same_pw` 没带 level，所以 c 没有 level。
+    assert!(users[1].get("level").is_none());
 }
 
 #[test]
@@ -3345,33 +3350,38 @@ fn vmess_inbound_user_pb_matches_official_account_shape() {
     // - `securitySettings.type` 在解析时就按 `GetSecurityType()` 归一过（auto/none/zero
     //   都变成具体算法，x86_64 上即 AES128_GCM）；
     // - `testsEnabled` 按两个布尔重拼，`AuthenticatedLength` 后面固定带 `|`。
-    let table: crate::proto::vless_server::UserTable =
-        std::sync::Arc::new(std::sync::RwLock::new(vec![
-            crate::proto::vless_server::VlessUser {
-                uuid: [1u8; 16],
-                email: "auto".into(),
-                level: 0,
-                security: Some("auto".into()),
-                experiments: None,
-                reverse: None,
-            },
-            crate::proto::vless_server::VlessUser {
-                uuid: [2u8; 16],
-                email: "chacha".into(),
-                level: 0,
-                security: Some("chacha20-poly1305".into()),
-                experiments: None,
-                reverse: None,
-            },
-            crate::proto::vless_server::VlessUser {
-                uuid: [3u8; 16],
-                email: "exp".into(),
-                level: 7,
-                security: None,
-                experiments: Some("AuthenticatedLength|NoTerminationSignal".into()),
-                reverse: None,
-            },
-        ]));
+    let table: crate::proto::vless_server::UserTable = std::sync::Arc::new(std::sync::RwLock::new(
+        crate::proto::vless_server::UserIndex::from_users(
+            vec![
+                crate::proto::vless_server::VlessUser {
+                    uuid: [1u8; 16],
+                    email: "auto".into(),
+                    level: 0,
+                    security: Some("auto".into()),
+                    experiments: None,
+                    reverse: None,
+                },
+                crate::proto::vless_server::VlessUser {
+                    uuid: [2u8; 16],
+                    email: "chacha".into(),
+                    level: 0,
+                    security: Some("chacha20-poly1305".into()),
+                    experiments: None,
+                    reverse: None,
+                },
+                crate::proto::vless_server::VlessUser {
+                    uuid: [3u8; 16],
+                    email: "exp".into(),
+                    level: 7,
+                    security: None,
+                    experiments: Some("AuthenticatedLength|NoTerminationSignal".into()),
+                    reverse: None,
+                },
+            ],
+            |u| crate::proto::vless_server::user_key(&u.uuid),
+        )
+        .unwrap(),
+    ));
     let tag = "vmess-alter-test-table";
     crate::obs::api::register_vless_user_table(tag, table);
     crate::obs::api::register_user_table_proto(tag, true);
@@ -3401,16 +3411,20 @@ fn vmess_inbound_user_pb_matches_official_account_shape() {
     // 同一个表挂到 vless 名下时应回到 vless account 形状（不带 securitySettings）。
     let vtag = "vless-alter-test-table";
     let table2: crate::proto::vless_server::UserTable =
-        std::sync::Arc::new(std::sync::RwLock::new(vec![
-            crate::proto::vless_server::VlessUser {
-                uuid: [9u8; 16],
-                email: "v".into(),
-                level: 0,
-                security: None,
-                experiments: None,
-                reverse: None,
-            },
-        ]));
+        std::sync::Arc::new(std::sync::RwLock::new(
+            crate::proto::vless_server::UserIndex::from_users(
+                vec![crate::proto::vless_server::VlessUser {
+                    uuid: [9u8; 16],
+                    email: "v".into(),
+                    level: 0,
+                    security: None,
+                    experiments: None,
+                    reverse: None,
+                }],
+                |u| crate::proto::vless_server::user_key(&u.uuid),
+            )
+            .unwrap(),
+        ));
     crate::obs::api::register_vless_user_table(vtag, table2);
     let vusers = crate::obs::api::vless_users_pb(vtag).unwrap();
     assert_eq!(

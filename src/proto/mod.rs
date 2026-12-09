@@ -25,6 +25,7 @@ pub(crate) mod ss_udp;
 pub(crate) mod trojan;
 pub(crate) mod trojan_server;
 pub(crate) mod udp;
+pub(crate) mod user_index;
 pub(crate) mod vision;
 pub(crate) mod vless;
 pub(crate) mod vless_enc;
