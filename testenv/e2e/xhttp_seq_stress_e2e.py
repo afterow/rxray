@@ -57,8 +57,22 @@ def _find_rxray():
     return os.path.abspath(os.path.join(ROOT, "..", "target", "debug", "rxray"))
 
 
+def _find_official():
+    """官方二进制：CI 把它解到 `testenv/bin/xray`，本地可能用环境变量指到别处。
+
+    原来这里写死 `/home/user/rxray/testenv/bin/xray`，只有本机能命中；runner 上
+    checkout 在 `/home/runner/work/...`，于是官方对照每次都被 SKIP 掉（`e2e-logs`
+    里那条 `SKIP 官方二进制不存在` 就是这么来的）。
+    """
+    for name in ("XRAY_OFFICIAL_BIN", "XRAY_BIN"):
+        v = os.environ.get(name)
+        if v:
+            return os.path.abspath(v)
+    return os.path.abspath(os.path.join(ROOT, "bin", "xray"))
+
+
 RXRAY_BIN = _find_rxray()
-OFFICIAL_BIN = os.environ.get("XRAY_BIN") or "/home/user/rxray/testenv/bin/xray"
+OFFICIAL_BIN = _find_official()
 # 本仓库 testenv/bin 为空，geoip/asset 统一用官方目录（本用例 freedom 直连，不依赖 geoip）。
 ASSET_DIR = "/home/user/rxray/testenv/bin"
 if not os.path.isdir(ASSET_DIR):
