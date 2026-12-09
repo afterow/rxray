@@ -44,8 +44,13 @@ def run(binpath, cfg):
     p = subprocess.run([binpath, "run", "-test", "-c", f.name], capture_output=True, text=True)
     os.unlink(f.name)
     out = (p.stdout + p.stderr).strip().splitlines()
-    last = (out[-1] if out else "").replace(f.name, "<cfg>")
-    return p.returncode, last
+    lines = [l.replace(f.name, "<cfg>") for l in out]
+    # 官方在报错行之外还会异步打 DNS 解析日志（`run 48278893628` 上最后一行是
+    # `sub.long.example.com. 22`，把真正的结论行挤到了前面），所以从后往前找结论行。
+    for l in reversed(lines):
+        if "Failed to start" in l or "Configuration OK" in l:
+            return p.returncode, l
+    return p.returncode, (lines[-1] if lines else "")
 
 
 def compare(label, cfg):
