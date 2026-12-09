@@ -236,7 +236,8 @@ def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, ne
         time.sleep(1.0)
         data = fetch(cli_socks, "127.0.0.1", WEB, needle_file)
         check(f"[{name}] 经 finalmask 的 masque 取回正文", needle_file in data,
-              f"data={data[:80]!r} srv={tail_file(srv_log_path)!r}")
+              f"data={data[:80]!r} srv={tail_file(srv_log_path)!r} "
+              f"cli={tail_file(cli_log_path)!r}")
         if udp:
             try:
                 reply = udp_echo(cli_socks, UECHO, needle)
@@ -278,6 +279,70 @@ def have_root_raw():
     return r.returncode == 0
 
 
+# ICMP 自环探针：raw 收一条 dgram 发出的 echo request、回一条带标记的 reply。
+# ICMP 隧道在单机上的前提就是这条路径通；hosted runner 与容器的 netns 行为不一样，
+# 先探一次，探不通就整段 SKIP 并打出明细，而不是把环境限制记成实现失败。
+ICMP_PROBE = r"""
+import socket, struct, threading
+
+def cksum(b):
+    if len(b) % 2:
+        b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    s = (s >> 16) + (s & 0xffff)
+    s += (s >> 16)
+    return (~s) & 0xffff
+
+seen = {}
+
+def srv():
+    r = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    r.settimeout(4)
+    while True:
+        pkt, peer = r.recvfrom(4096)
+        ihl = (pkt[0] & 0x0f) * 4
+        icmp = pkt[ihl:]
+        if icmp[0] != 8:
+            continue
+        seen["req"] = True
+        h = struct.pack("!BBHHH", 0, 0, 0, struct.unpack("!H", icmp[4:6])[0],
+                        struct.unpack("!H", icmp[6:8])[0])
+        p = bytearray(h + b"PROBE-REPLY" + icmp[8:])
+        p[2:4] = struct.pack("!H", cksum(bytes(p)))
+        r.sendto(bytes(p), peer)
+        return
+
+threading.Thread(target=srv, daemon=True).start()
+c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+c.settimeout(4)
+p = bytearray(struct.pack("!BBHHH", 8, 0, 0, 0, 1) + b"hello")
+p[2:4] = struct.pack("!H", cksum(bytes(p)))
+c.sendto(bytes(p), ("127.0.0.1", 0))
+ok = False
+try:
+    while True:
+        d, _ = c.recvfrom(4096)
+        if d[8:].startswith(b"PROBE-REPLY"):
+            ok = True
+            break
+except OSError:
+    pass
+print("OK" if (ok and seen.get("req")) else "FAIL req=%s reply=%s" % (seen.get("req"), ok))
+"""
+
+
+def icmp_loop_ok():
+    try:
+        r = subprocess.run(["sudo", "-n", "python3", "-c", ICMP_PROBE],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"  探针跑不起来: {e}")
+        return False
+    out = (r.stdout + r.stderr).strip().replace("\n", " ")[:200]
+    print(f"  ICMP 自环探针: rc={r.returncode} {out}")
+    return out.startswith("OK")
+
+
 def main():
     d = tempfile.mkdtemp()
     open(os.path.join(d, "index.html"), "w").write("masque-finalmask-probe\n")
@@ -308,7 +373,9 @@ def main():
                  alpn="h2", tcp_srv=FRAGMENT, tcp_cli=FRAGMENT)
         print("== E. 两端 xicmp ==")
         if not have_root_raw():
-            print("  SKIP [E] xicmp 服务端要 CAP_NET_RAW，sudo 不可用")
+            print("  SKIP [E] xicmp 两端都要提权，sudo 不可用")
+        elif not icmp_loop_ok():
+            print("  SKIP [E] 这台机器的 ICMP 自环不通（raw 收不到 dgram 发的 echo）")
         else:
             # 两端都提权：服务端恒 raw（CAP_NET_RAW），客户端 dgram 走 ping socket ——
             # runner 的 `net.ipv4.ping_group_range` 默认 `1 0`（不覆盖普通用户），
