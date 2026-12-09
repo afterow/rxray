@@ -86,9 +86,10 @@ class DoQServer(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.bufs = {}
+        self.done = set()
 
     def quic_event_received(self, event):
-        if isinstance(event, StreamDataReceived):
+        if isinstance(event, StreamDataReceived) and event.stream_id not in self.done:
             buf = self.bufs.get(event.stream_id, b"") + event.data
             self.bufs[event.stream_id] = buf
             if len(buf) < 2:
@@ -97,6 +98,7 @@ class DoQServer(QuicConnectionProtocol):
             if len(buf) < 2 + n:
                 return
             query = buf[2:2 + n]
+            self.done.add(event.stream_id)
             HITS.append(len(query))
             reply = dns_reply(query)
             framed = len(reply).to_bytes(2, "big") + reply
