@@ -19,6 +19,7 @@
 """
 import argparse
 import glob
+import json
 import os
 import re
 import signal
@@ -30,6 +31,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 E2E = os.path.join(ROOT, "testenv", "e2e")
 LOG_DIR = os.path.join(ROOT, "testenv", "artifacts", "e2e-logs")
+# 上次 CI 各用例的耗时（秒），只用于并行时的调度顺序。
+TIMINGS = os.path.join(ROOT, "testenv", "e2e_timings.json")
 # 并行时的端口隔离：每个分片一条互不重叠的窗口，子进程里的 `bind(..., 0)` 被
 # `e2e_site/sitecustomize.py` 改写为「只在本文窗口内探测」。
 # 起点 27000 是因为用例里的硬编码端口与 `# E2E_PORTS` 声明都落在 19300–26800。
@@ -206,6 +209,14 @@ def main() -> int:
     args = ap.parse_args()
 
     names = collect()
+    # 最长优先（LPT）：并行时先派慢用例，分片才不会被三条 80 秒的用例拖住尾巴。
+    # 没有记录的用例按名字排在后面。耗时表是从 CI 日志里抓的，过期了也只是调度差一点。
+    try:
+        with open(TIMINGS) as f:
+            timings = json.load(f)
+    except (OSError, ValueError):
+        timings = {}
+    names.sort(key=lambda n: (-timings.get(n, 0.0), n))
     if args.only:
         subs = [x.strip() for x in args.only.split(",") if x.strip()]
         names = [n for n in names if any(sub in n for sub in subs)]

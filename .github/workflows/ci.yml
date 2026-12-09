@@ -195,11 +195,11 @@ jobs:
       - name: 准备 system-hosts e2e 条目
         run: printf '127.0.0.2\taccounts.feishu.cn\n' | sudo tee -a /etc/hosts >/dev/null
 
-      - name: 跑完整 e2e（六路并行）
+      - name: 跑完整 e2e（十路并行，最长优先调度）
         run: |
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
               -u ALL_PROXY -u all_proxy \
-              python3 testenv/run_e2e.py -j 6 --timeout 240
+              python3 testenv/run_e2e.py -j 10 --timeout 240
 
       - name: 上传 e2e 日志作为 artifact
         if: always()
