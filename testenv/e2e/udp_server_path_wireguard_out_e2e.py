@@ -263,8 +263,16 @@ def main():
         print(f"缺少 {BIN}，先 cargo build")
         return 1
     if not os.path.exists(GO_PEER):
-        print(f"缺少 {GO_PEER}（可从 /home/user/rxray/testenv/bin 复制，或 go build testenv/wg_interop）")
-        return 1
+        # 对端是 Go 小程序，缺了现构。不能指望 `wireguard_outbound.py` 先跑完替我们建：
+        # 并行跑时谁先谁后不定，早先这里直接 return 1，runner 上就出现过「首轮失败、重试才过」。
+        print(f"[0] 构建 wireguard-go 对端 -> {GO_PEER}")
+        os.makedirs(os.path.dirname(GO_PEER), exist_ok=True)
+        r = subprocess.run(["go", "build", "-o", GO_PEER, "."],
+                           cwd=os.path.join(ROOT, "wg_interop"),
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"构建 wireguard 对端失败：{r.stderr.strip()}")
+            return 1
     if not os.path.exists(OFFICIAL):
         print(f"缺少官方对照二进制 {OFFICIAL}")
         return 1
