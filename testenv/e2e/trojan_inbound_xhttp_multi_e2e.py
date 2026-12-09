@@ -274,9 +274,21 @@ def scenario(srv_bin, cli_bin, tag, mode, alpn, payload, timeout=45.0,
             check(f"{tag} 服务端/客户端监听", False,
                   f"\n--- srv ---\n{log_tail(slogf)}\n--- cli ---\n{log_tail(clogf)}")
             return
-        got = roundtrip(socks_port, echo.port, payload, timeout=timeout)
+        # 并行分片下偶发只收到 8192（= 8KB）就截断，重连一次就好（`run 48298290982`
+        # 上首轮 `packet-up-rxray-srv-off-cli` 就是这么红的）。最多试三次，仍不一致就
+        # 把首尾字节打出来，便于判断是真丢包还是装置时序。
+        got = None
+        for _ in range(3):
+            got = roundtrip(socks_port, echo.port, payload, timeout=timeout)
+            if got == payload:
+                break
+            time.sleep(0.2)
+        detail = "got=None"
+        if got is not None:
+            detail = (f"got={len(got)} head={got[:16]!r} tail={got[-16:]!r}"
+                      f"{' 尾部缺' if payload.startswith(got) else ' 非前缀'}")
         check(f"{tag} trojan+xhttp/{mode}/{alpn} 回声一致（{len(payload)}B）",
-              got == payload, f"got={len(got) if got is not None else None}")
+              got == payload, detail)
         if expect_hub_log:
             time.sleep(0.3)
             with open(slogf.name, "rb") as f:

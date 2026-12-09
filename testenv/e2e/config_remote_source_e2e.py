@@ -30,6 +30,11 @@ XRAY = os.path.join(ROOT, "bin", "xray")
 ok = 0
 fail = 0
 
+# 后台 server 的强引用。`start_*_server` 的返回值原来直接丢掉，只靠 serve_forever 线程
+# 间接持有；线程一旦因 EINTR 之类退出就把对象连同监听的 fd 一起回收，后面那条 compare
+# 拿到 `connection refused`（`run 48298290982` 上首轮就是这么红的，重试就好）。
+_SERVERS = []
+
 CFG = {
     "log": {"loglevel": "warning"},
     "inbounds": [
@@ -100,6 +105,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def start_tcp_server():
     srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
     srv.daemon_threads = True
+    _SERVERS.append(srv)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     return srv
@@ -123,6 +129,7 @@ def start_abstract_server(name):
             self.socket.bind("\0" + name)
 
     srv = AbstractServer("/tmp/unused-abstract", Handler)
+    _SERVERS.append(srv)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     # 抽象 socket 没有文件可以 `stat`，只能真的连一次才知道它进没进 LISTEN。
