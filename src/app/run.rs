@@ -1366,15 +1366,27 @@ pub(crate) async fn spawn_inbound_listeners(
                         let r = if client_psks.is_empty() {
                             ss2022_udp::serve(listen.clone(), m, password.clone(), udp_ctx_2022)
                         } else {
-                            let users: Vec<(String, String)> = client_users
-                                .iter()
-                                .map(|u| (u.0.clone(), u.1.clone()))
-                                .collect();
-                            ss2022_udp::serve_multi(
+                            // 用户表从控制面口径现取：`api inbounduser add/remove` 之后
+                            // 无需重启进程，下一个 UDP 包即按新表鉴权。
+                            let table = ss_users.clone();
+                            let key_len = m.key_len();
+                            let src: ss2022_udp::SsUsersSource = std::sync::Arc::new(move || {
+                                shadowsocks::snapshot(&table)
+                                    .entries
+                                    .into_iter()
+                                    .filter_map(|u| {
+                                        ss2022_udp::psk_of(&u.password)
+                                            .ok()
+                                            .filter(|k| k.len() == key_len)
+                                            .map(|k| (k, u.email))
+                                    })
+                                    .collect()
+                            });
+                            ss2022_udp::serve_multi_dynamic(
                                 listen.clone(),
                                 m,
-                                &password,
-                                &users,
+                                password.clone(),
+                                src,
                                 udp_ctx_2022,
                             )
                         };
