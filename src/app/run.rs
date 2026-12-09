@@ -1240,6 +1240,7 @@ pub(crate) async fn spawn_inbound_listeners(
                     (addr.clone(), port, port_map.clone()),
                     tag.clone(),
                     udp_mask,
+                    follow_redirect,
                 ));
                 log_udp_listening(&listen);
             }
