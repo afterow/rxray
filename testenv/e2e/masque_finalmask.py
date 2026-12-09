@@ -193,9 +193,12 @@ def udp_echo(socks_port, dport, payload):
 
 FRAGMENT = [{"type": "fragment", "settings": {"lengths": ["10-20"], "interval": "1-1", "maxSplit": "2-1"}}]
 SALAMANDER = [{"type": "salamander", "settings": {"password": "masque-psk-9"}}]
-# xicmp 服务端在 Linux 恒用 raw socket（`OsIcmp::bind(false, true, ..)`），要 CAP_NET_RAW。
-# 客户端走 dgram（非特权 ping socket），所以只有服务端需要提权。
-XICMP = [{"type": "xicmp", "settings": {"dgram": True, "ips": ["127.0.0.1"]}}]
+# 两端都用 raw：Linux 上服务端恒 raw（`OsIcmp::bind(false, true, ..)`），客户端这里也显式
+# `dgram: false`。hosted runner 的 `net.ipv4.ping_group_range` 是 `1 0`，非特权 ping socket
+# 起不来（连 sudo 下面的 root 都不行），而两端都提权后 raw 一定能建。
+# 非特权的 dgram 路径由 `net::xicmp::os::tests::dgram_loopback_kernel_echo` 兜（gates 里会开
+# ping_group_range），这里只管隧道本身通不通。
+XICMP = [{"type": "xicmp", "settings": {"dgram": False, "ips": ["127.0.0.1"]}}]
 NOISE = [{"type": "noise", "settings": {"reset": "1-1", "noise": [{"type": "hex", "packet": "abababababababab", "delay": "0-0"}]}}]
 
 
@@ -313,7 +316,8 @@ def srv():
         return
 
 threading.Thread(target=srv, daemon=True).start()
-c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+# 客户端也用 raw（两端同一种 socket，与用例里的 xicmp 配置一致）
+c = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
 c.settimeout(4)
 p = bytearray(struct.pack("!BBHHH", 8, 0, 0, 0, 1) + b"hello")
 p[2:4] = struct.pack("!H", cksum(bytes(p)))
@@ -322,7 +326,9 @@ ok = False
 try:
     while True:
         d, _ = c.recvfrom(4096)
-        if d[8:].startswith(b"PROBE-REPLY"):
+        ihl = (d[0] & 0x0f) * 4 if d and (d[0] >> 4) == 4 else 0
+        d = d[ihl:]  # raw 收 IPv4 带 IP 头
+        if len(d) > 8 and d[8:].startswith(b"PROBE-REPLY"):
             ok = True
             break
 except OSError:
