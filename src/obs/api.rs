@@ -1508,8 +1508,11 @@ fn apply_shadowsocks_add_user(
         return Err("Email must not be empty.".to_string());
     }
     let account = user.get("account").cloned().unwrap_or(Value::Null);
+    // ss-2022 的 `Account` 字段是 `key`（`confpb` 的 `Shadowsocks2022Account`），
+    // 老 cipher 才是 `password`；两种都认，避免 `adu` 在 2022 上被误判成缺口令。
     let password = account
         .get("password")
+        .or_else(|| account.get("key"))
         .and_then(|p| p.as_str())
         .or_else(|| user.get("password").and_then(|p| p.as_str()))
         .unwrap_or("")
@@ -2107,11 +2110,21 @@ mod tests {
         assert!(
             apply_shadowsocks_add_user(&table, &json!({"account": {"password": "psk-c"}})).is_err()
         );
+        // ss-2022 的 Account 字段是 `key`（`adu` 走 confpb 出来的就是这个形状）。
+        apply_shadowsocks_add_user(
+            &table,
+            &json!({"email": "k@x", "account": {"key": "psk-2022"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::proto::shadowsocks::snapshot(&table).entries[2].password,
+            "psk-2022"
+        );
         // 缺口令要拒。
         assert!(apply_shadowsocks_add_user(&table, &json!({"email": "c@x"})).is_err());
 
         apply_shadowsocks_remove_user(&table, "b@x").unwrap();
-        assert_eq!(crate::proto::shadowsocks::snapshot(&table).entries.len(), 1);
+        assert_eq!(crate::proto::shadowsocks::snapshot(&table).entries.len(), 2);
         assert!(apply_shadowsocks_remove_user(&table, "b@x").is_err());
         assert!(apply_shadowsocks_remove_user(&table, "").is_err());
     }

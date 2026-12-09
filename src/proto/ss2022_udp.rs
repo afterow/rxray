@@ -38,7 +38,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn psk_of(password: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn psk_of(password: &str) -> io::Result<Vec<u8>> {
     crate::ss2022::decode_psk(password)
 }
 
@@ -380,15 +380,12 @@ struct ServerSession {
     client: Arc<std::sync::Mutex<SocketAddr>>,
     window: Window,
     last: Instant,
-    /// 多用户形态下该会话首次命中的 user 下标（单用户恒为 0）。
-    user: usize,
+    /// 多用户形态下该会话首次命中的 user PSK（单用户为 None）。
+    user_psk: Option<Vec<u8>>,
 }
 
-/// 多用户（EIH）UDP 的密钥表：`master` 解 16 字节加密头与 EIH 块，`users` 按 pskHash 反查。
-pub struct MultiKeys {
-    pub master: Vec<u8>,
-    pub users: Vec<(Vec<u8>, String)>,
-}
+/// 多用户（EIH）UDP 的在线用户表读取器：每次解包现取一次，便于控制面热加人。
+pub type SsUsersSource = Arc<dyn Fn() -> Vec<(Vec<u8>, String)> + Send + Sync>;
 
 /// 只解 16 字节加密头（AES 方法），返回 `(session_id, packet_id, raw_header)`。
 fn peek_aes_header(key: &[u8], packet: &[u8]) -> io::Result<([u8; 8], u64, [u8; 16])> {
@@ -408,38 +405,41 @@ fn peek_aes_header(key: &[u8], packet: &[u8]) -> io::Result<([u8; 8], u64, [u8; 
 }
 
 /// 多用户入包：头与 EIH 都用 master 解（官方 `inbound_multi.go` 的 `udpMasterCipher`），
-/// body 用查到的 user PSK 派生 session subkey。`known_user` 非空时不再解 EIH（一个会话一个身份）。
+/// body 用查到的 user PSK 派生 session subkey。`known_psk` 非空时不再解 EIH（一个会话一个身份），
+/// 即便该用户在控制面被删，已建立的会话仍按原 PSK 继续（官方 `sessionItem.UserPSK` 同义）。
 pub fn open_packet_multi(
     method: Method,
-    keys: &MultiKeys,
-    known_user: Option<usize>,
+    master: &[u8],
+    users: &[(Vec<u8>, String)],
+    known_psk: Option<&[u8]>,
     packet: &[u8],
-) -> io::Result<([u8; 8], u64, Vec<u8>, usize)> {
+) -> io::Result<([u8; 8], u64, Vec<u8>, Vec<u8>)> {
     if method == Method::ChaCha20Poly1305 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "ss2022 udp: multi-user requires an aes method",
         ));
     }
-    let (sid, pid, raw) = peek_aes_header(&keys.master, packet)?;
+    let (sid, pid, raw) = peek_aes_header(master, packet)?;
     if packet.len() < 32 + 16 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "ss2022 udp: short packet",
         ));
     }
-    let uid = match known_user {
-        Some(i) if i < keys.users.len() => i,
-        _ => {
+    let user_key = match known_psk {
+        Some(k) => k.to_vec(),
+        None => {
             let mut h = [0u8; 16];
             h.copy_from_slice(&packet[16..32]);
-            aes_block_decrypt(&keys.master, &mut h);
+            aes_block_decrypt(master, &mut h);
             for k in 0..16 {
                 h[k] ^= raw[k];
             }
-            keys.users
+            users
                 .iter()
-                .position(|(u, _)| crate::ss2022::psk_hash(u) == h)
+                .find(|(u, _)| crate::ss2022::psk_hash(u) == h)
+                .map(|(u, _)| u.clone())
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -448,7 +448,7 @@ pub fn open_packet_multi(
                 })?
         }
     };
-    let key = subkey_of(&keys.users[uid].0, &sid, method);
+    let key = subkey_of(&user_key, &sid, method);
     let mut body = packet[32..].to_vec();
     let nonce = {
         let mut n = [0u8; 12];
@@ -459,7 +459,7 @@ pub fn open_packet_multi(
         .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut body)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: bad tag"))?
         .to_vec();
-    Ok((sid, pid, plain, uid))
+    Ok((sid, pid, plain, user_key))
 }
 
 /// 多用户服务端入口（官方 `MultiUserInbound.processUDP`）。
@@ -488,17 +488,29 @@ pub fn serve_multi(
         }
         list.push((k, email.clone()));
     }
-    let users = list;
-    serve_inner(
-        listen,
-        method,
-        master_psk,
-        Some(MultiKeys {
-            master: psk_of(master)?,
-            users,
-        }),
-        udp,
-    )
+    let list = list;
+    let src: SsUsersSource = Arc::new(move || list.clone());
+    let master_src = master_psk.clone();
+    serve_inner(listen, method, master_psk, Some((master_src, src)), udp)
+}
+
+/// 多用户服务端入口（用户表从 `users` 现取）：控制面加人/删人后立即对 UDP 生效。
+pub fn serve_multi_dynamic(
+    listen: String,
+    method: Method,
+    master: String,
+    users: SsUsersSource,
+    udp: Option<crate::trojan_server::UdpRouteCtx>,
+) -> io::Result<()> {
+    let master_psk = psk_of(&master)?;
+    if master_psk.len() != method.key_len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shadowsocks-2022 multi-user udp: master key length does not match the method",
+        ));
+    }
+    let src = master_psk.clone();
+    serve_inner(listen, method, master_psk, Some((src, users)), udp)
 }
 
 /// 服务端：一个 UDP 监听，每个客户端会话一个对外套接字。
@@ -515,7 +527,7 @@ fn serve_inner(
     listen: String,
     method: Method,
     base_psk: Vec<u8>,
-    multi: Option<MultiKeys>,
+    multi: Option<(Vec<u8>, SsUsersSource)>,
     udp: Option<crate::trojan_server::UdpRouteCtx>,
 ) -> io::Result<()> {
     let psk = Arc::new(base_psk);
@@ -540,14 +552,16 @@ fn serve_inner(
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let (sid, pid, body, uid) = match &multi {
-                Some(keys) => {
-                    let known = match peek_aes_header(&keys.master, &buf[..n]) {
-                        Ok((sid, _, _)) => sessions.get(&sid).map(|s| s.user),
+            let (sid, pid, body, user_psk) = match &multi {
+                Some((master, users)) => {
+                    let known = match peek_aes_header(master, &buf[..n]) {
+                        Ok((sid, _, _)) => sessions.get(&sid).and_then(|s| s.user_psk.clone()),
                         Err(_) => continue,
                     };
-                    match open_packet_multi(method, keys, known, &buf[..n]) {
-                        Ok((sid, pid, body, uid)) => (sid, pid, body, Some(uid)),
+                    // 每包重读一次用户表：控制面加人/删人后无需重启 UDP 监听。
+                    let users = users();
+                    match open_packet_multi(method, master, &users, known.as_deref(), &buf[..n]) {
+                        Ok((sid, pid, body, key)) => (sid, pid, body, Some(key)),
                         Err(_) => continue, // stay silent: never confirm a probe
                     }
                 }
@@ -581,11 +595,9 @@ fn serve_inner(
                     let client_addr = Arc::new(std::sync::Mutex::new(peer));
                     let client_addr2 = client_addr.clone();
                     // 多用户：该会话的回包用命中的 user PSK（官方 `sessionItem.UserPSK`）。
-                    let psk = match (&multi, uid) {
-                        (Some(keys), Some(i)) if i < keys.users.len() => {
-                            Arc::new(keys.users[i].0.clone())
-                        }
-                        _ => psk.clone(),
+                    let psk = match user_psk.clone() {
+                        Some(p) => Arc::new(p),
+                        None => psk.clone(),
                     };
                     let mut server_sid = [0u8; 8];
                     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_sid);
@@ -617,7 +629,7 @@ fn serve_inner(
                             client: client_addr.clone(),
                             window: Window::default(),
                             last: Instant::now(),
-                            user: uid.unwrap_or(0),
+                            user_psk,
                         },
                     );
                     sessions.get_mut(&sid).unwrap()
@@ -896,10 +908,7 @@ mod tests {
         let master = vec![7u8; 16];
         let u1 = vec![0xA1u8; 16];
         let u2 = vec![0xB2u8; 16];
-        let mk = MultiKeys {
-            master: master.clone(),
-            users: vec![(u1, "u1".to_string()), (u2.clone(), "u2".to_string())],
-        };
+        let users = vec![(u1, "u1".to_string()), (u2.clone(), "u2".to_string())];
         let pkt = encode_multi(
             &master,
             &u2,
@@ -910,16 +919,20 @@ mod tests {
             b"ping",
             Method::Aes128Gcm,
         );
-        let (sid, pid, plain, uid) = open_packet_multi(Method::Aes128Gcm, &mk, None, &pkt).unwrap();
-        assert_eq!((sid, pid, uid), ([3u8; 8], 11, 1));
+        let (sid, pid, plain, key) =
+            open_packet_multi(Method::Aes128Gcm, &master, &users, None, &pkt).unwrap();
+        assert_eq!((sid, pid), ([3u8; 8], 11));
+        assert_eq!(key, vec![0xB2u8; 16], "命中 u2 的 PSK");
         let (h, p, body) = parse_client_body(&plain).unwrap();
         assert_eq!(
             (h.as_str(), p, body.as_slice()),
             ("10.0.0.9", 5353, &b"ping"[..])
         );
         // 会话定身份后只解一层（不解 EIH），结果一致。
-        let (_, _, _, uid2) = open_packet_multi(Method::Aes128Gcm, &mk, Some(1), &pkt).unwrap();
-        assert_eq!(uid2, 1);
+        // 已知 PSK 时不再解 EIH：即便传一个不在表里的 key，也按它解（会话粘住身份）。
+        let (_, _, _, key2) =
+            open_packet_multi(Method::Aes128Gcm, &master, &users, Some(&u2), &pkt).unwrap();
+        assert_eq!(key2, u2);
     }
 
     #[test]
@@ -927,10 +940,7 @@ mod tests {
         let master = vec![7u8; 16];
         let u1 = vec![0xA1u8; 16];
         let stranger = vec![0xEEu8; 16];
-        let mk = MultiKeys {
-            master: master.clone(),
-            users: vec![(u1, "u1".to_string())],
-        };
+        let users = vec![(u1, "u1".to_string())];
         let pkt = encode_multi(
             &master,
             &stranger,
@@ -941,10 +951,11 @@ mod tests {
             b"x",
             Method::Aes128Gcm,
         );
-        let err = open_packet_multi(Method::Aes128Gcm, &mk, None, &pkt).unwrap_err();
+        let err = open_packet_multi(Method::Aes128Gcm, &master, &users, None, &pkt).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         // 官方在配置期就拒绝 chacha 方法的多用户 UDP。
-        let err = open_packet_multi(Method::ChaCha20Poly1305, &mk, None, &pkt).unwrap_err();
+        let err =
+            open_packet_multi(Method::ChaCha20Poly1305, &master, &users, None, &pkt).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
