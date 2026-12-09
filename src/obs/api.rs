@@ -392,27 +392,61 @@ fn trojan_user_table(tag: &str) -> Option<crate::proto::trojan_server::TrojanUse
         .cloned()
 }
 
+/// `shadowsocks` 入站的运行期用户表。官方 `MemoryValidator` 也是 `UserManager`，
+/// `adu`/`rmu` 改完当场生效；`multi` 表示配置里写了 `clients`（ss-2022 多用户形态），
+/// 单用户形态加用户会改变鉴权路径，所以直接拒绝而不是静默接受。
+static SS_USER_TABLES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, crate::proto::shadowsocks::UserTable>>,
+> = std::sync::OnceLock::new();
+
+pub fn register_shadowsocks_user_table(
+    tag: &str,
+    table: crate::proto::shadowsocks::UserTable,
+) {
+    SS_USER_TABLES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(tag.to_string(), table);
+}
+
+fn shadowsocks_user_table(tag: &str) -> Option<crate::proto::shadowsocks::UserTable> {
+    SS_USER_TABLES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(tag)
+        .cloned()
+}
+
 /// 当前进程里真正接了运行期用户表的入站（官方 `proxy.UserManager` 的实现者）。
 pub(crate) enum LiveTable {
     Vless(crate::proto::vless_server::UserTable),
     Trojan(crate::proto::trojan_server::TrojanUserTable),
+    Shadowsocks(crate::proto::shadowsocks::UserTable),
 }
 
 pub(crate) fn live_user_table(tag: &str) -> Option<LiveTable> {
     if let Some(t) = vless_user_table(tag) {
         return Some(LiveTable::Vless(t));
     }
-    trojan_user_table(tag).map(LiveTable::Trojan)
+    if let Some(t) = trojan_user_table(tag) {
+        return Some(LiveTable::Trojan(t));
+    }
+    shadowsocks_user_table(tag).map(LiveTable::Shadowsocks)
 }
 
 fn live_users_pb(tag: &str) -> Option<Vec<Value>> {
-    vless_users_pb(tag).or_else(|| trojan_users_pb(tag))
+    vless_users_pb(tag)
+        .or_else(|| trojan_users_pb(tag))
+        .or_else(|| shadowsocks_users_pb(tag))
 }
 
 fn live_add_user(table: &LiveTable, user: &Value) -> Result<(), String> {
     match table {
         LiveTable::Vless(t) => apply_vless_add_user(t, user),
         LiveTable::Trojan(t) => apply_trojan_add_user(t, user),
+        LiveTable::Shadowsocks(t) => apply_shadowsocks_add_user(t, user),
     }
 }
 
@@ -420,6 +454,7 @@ fn live_remove_user(table: &LiveTable, email: &str) -> Result<(), String> {
     match table {
         LiveTable::Vless(t) => apply_vless_remove_user(t, email),
         LiveTable::Trojan(t) => apply_trojan_remove_user(t, email),
+        LiveTable::Shadowsocks(t) => apply_shadowsocks_remove_user(t, email),
     }
 }
 
@@ -1427,6 +1462,106 @@ pub(crate) fn apply_vless_remove_user(
     }
 }
 
+/// `shadowsocks` 的 `GetInboundUsers`：`account` 里回填口令与 cipherType
+/// （ss-2022 的 typed message 没有 cipherType，这里就不写）。
+fn shadowsocks_users_pb(tag: &str) -> Option<Vec<Value>> {
+    let table = shadowsocks_user_table(tag)?;
+    let snap = crate::proto::shadowsocks::snapshot(&table);
+    Some(
+        snap.entries
+            .iter()
+            .map(|u| {
+                let mut m = serde_json::Map::new();
+                if !u.email.is_empty() {
+                    m.insert("email".into(), json!(u.email));
+                }
+                if u.level != 0 {
+                    m.insert("level".into(), json!(u.level));
+                }
+                let mut acc = serde_json::Map::new();
+                acc.insert(
+                    "_TypedMessage_".into(),
+                    json!("xray.proxy.shadowsocks.Account"),
+                );
+                acc.insert("password".into(), json!(u.password));
+                if snap.cipher != "UNKNOWN" {
+                    acc.insert("cipherType".into(), json!(snap.cipher));
+                }
+                m.insert("account".into(), Value::Object(acc));
+                Value::Object(m)
+            })
+            .collect(),
+    )
+}
+
+/// `AddUserOperation` 落到 shadowsocks 运行期表。单用户形态（配置里没写 `clients`）
+/// 加人会把鉴权从「单口令」变成「多口令」，ss-2022 还会改变 EIH 解析路径，
+/// 官方同样没有这个入口，所以明确拒绝，不静默接受。
+fn apply_shadowsocks_add_user(
+    table: &crate::proto::shadowsocks::UserTable,
+    user: &Value,
+) -> Result<(), String> {
+    let email = user
+        .get("email")
+        .and_then(|e| e.as_str())
+        .unwrap_or("")
+        .to_string();
+    if email.is_empty() {
+        return Err("Email must not be empty.".to_string());
+    }
+    let account = user.get("account").cloned().unwrap_or(Value::Null);
+    let password = account
+        .get("password")
+        .and_then(|p| p.as_str())
+        .or_else(|| user.get("password").and_then(|p| p.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if password.is_empty() {
+        return Err("Shadowsocks password is not specified.".to_string());
+    }
+    let level = user.get("level").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
+    let mut guard = table.write().unwrap_or_else(|e| e.into_inner());
+    if !guard.multi {
+        return Err(
+            "shadowsocks: 单用户形态不支持运行期加用户，请配置 clients".to_string(),
+        );
+    }
+    if guard
+        .entries
+        .iter()
+        .any(|u| u.email.eq_ignore_ascii_case(&email))
+    {
+        return Err(format!("User {email} already exists."));
+    }
+    guard.entries.push(crate::proto::shadowsocks::UserEntry {
+        password,
+        email,
+        level,
+    });
+    Ok(())
+}
+
+fn apply_shadowsocks_remove_user(
+    table: &crate::proto::shadowsocks::UserTable,
+    email: &str,
+) -> Result<(), String> {
+    if email.is_empty() {
+        return Err("Email must not be empty.".to_string());
+    }
+    let mut guard = table.write().unwrap_or_else(|e| e.into_inner());
+    match guard
+        .entries
+        .iter()
+        .position(|u| u.email.eq_ignore_ascii_case(email))
+    {
+        Some(i) => {
+            guard.entries.remove(i);
+            Ok(())
+        }
+        None => Err(format!("User {email} not found.")),
+    }
+}
+
 /// trojan 的 `GetInboundUsers`：官方 `trojan.Validator.GetAll` 只遍历 email map，
 /// 所以 **email 为空的用户既不出现也不计数**（与 vless 的 users map 语义不同）。
 pub(crate) fn trojan_users_pb(tag: &str) -> Option<Vec<Value>> {
@@ -1933,5 +2068,66 @@ mod tests {
         let (name, reset) = decode_request(&out);
         assert_eq!(name, "outbound>>>proxy>>>traffic>>>uplink");
         assert!(reset);
+    }
+
+    fn ss_table(multi: bool, entries: Vec<(&str, &str, u32)>) -> crate::proto::shadowsocks::UserTable {
+        crate::proto::shadowsocks::new_user_table(
+            "AES_128_GCM".to_string(),
+            multi,
+            entries
+                .into_iter()
+                .map(
+                    |(password, email, level)| crate::proto::shadowsocks::UserEntry {
+                        password: password.to_string(),
+                        email: email.to_string(),
+                        level,
+                    },
+                )
+                .collect(),
+        )
+    }
+
+    /// 多用户形态：加人后表里多一条，重名报错，删人后立刻消失。
+    #[test]
+    fn shadowsocks_add_and_remove_user() {
+        let table = ss_table(true, vec![("psk-a", "a@x", 0)]);
+        apply_shadowsocks_add_user(
+            &table,
+            &json!({"email": "b@x", "level": 1, "account": {"password": "psk-b"}}),
+        )
+        .unwrap();
+        let snap = crate::proto::shadowsocks::snapshot(&table);
+        assert_eq!(snap.entries.len(), 2);
+        assert_eq!(snap.entries[1].password, "psk-b");
+        assert_eq!(snap.entries[1].level, 1);
+        // 重名与空 email 都要拒。
+        assert!(apply_shadowsocks_add_user(
+            &table,
+            &json!({"email": "b@x", "account": {"password": "psk-c"}})
+        )
+        .is_err());
+        assert!(
+            apply_shadowsocks_add_user(&table, &json!({"account": {"password": "psk-c"}})).is_err()
+        );
+        // 缺口令要拒。
+        assert!(apply_shadowsocks_add_user(&table, &json!({"email": "c@x"})).is_err());
+
+        apply_shadowsocks_remove_user(&table, "b@x").unwrap();
+        assert_eq!(crate::proto::shadowsocks::snapshot(&table).entries.len(), 1);
+        assert!(apply_shadowsocks_remove_user(&table, "b@x").is_err());
+        assert!(apply_shadowsocks_remove_user(&table, "").is_err());
+    }
+
+    /// 单用户形态：拒绝运行期加人（否则鉴权路径会从单口令变成多口令）。
+    #[test]
+    fn shadowsocks_rejects_add_on_single_user_form() {
+        let table = ss_table(false, vec![("master", "only@x", 0)]);
+        let err = apply_shadowsocks_add_user(
+            &table,
+            &json!({"email": "b@x", "account": {"password": "psk-b"}}),
+        )
+        .unwrap_err();
+        assert!(err.contains("单用户形态"), "{err}");
+        assert_eq!(crate::proto::shadowsocks::snapshot(&table).entries.len(), 1);
     }
 }
