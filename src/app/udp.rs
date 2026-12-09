@@ -858,6 +858,7 @@ pub(crate) fn spawn_dokodemo_udp(
     ),
     inbound_tag: String,
     filter: Option<std::sync::Arc<maskfilter::MaskFilter>>,
+    follow_redirect: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let socket = match tokio::net::UdpSocket::bind(&listen).await {
@@ -868,17 +869,35 @@ pub(crate) fn spawn_dokodemo_udp(
             }
         };
         let local = socket.local_addr().ok();
-        let mut sessions: std::collections::HashMap<std::net::SocketAddr, DokoSession> =
+        // `followRedirect: true` 的 UDP：让内核随每个包带上 REDIRECT 之前的原始目的地址
+        // （官方是传输层 TPROXY/redirect 填 context，等价）。IPv4 才有这个选项，
+        // 拿不到就退回普通 `recv_from`。
+        let want_orig =
+            follow_redirect && crate::net::origdst::enable_udp_orig_dst(&socket).is_ok();
+        // 会话按「来源 + 原始目的」区分：同一来源重定向到不同目标时各自一个会话。
+        type DokoKey = (std::net::SocketAddr, Option<String>);
+        let mut sessions: std::collections::HashMap<DokoKey, DokoSession> =
             std::collections::HashMap::new();
         let mut buf = vec![0u8; 65536];
         loop {
-            let (n, peer) = match socket.recv_from(&mut buf).await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("rxray: dokodemo udp recv: {e}");
-                    continue;
+            let (n, peer, orig) = if want_orig {
+                match crate::net::origdst::recv_with_orig_dst(&socket, &mut buf).await {
+                    Ok((n, p, o)) => (n, p, o),
+                    Err(e) => {
+                        eprintln!("rxray: dokodemo udp recv: {e}");
+                        continue;
+                    }
+                }
+            } else {
+                match socket.recv_from(&mut buf).await {
+                    Ok((n, p)) => (n, p, None),
+                    Err(e) => {
+                        eprintln!("rxray: dokodemo udp recv: {e}");
+                        continue;
+                    }
                 }
             };
+            let key: DokoKey = (peer, orig.map(|a| a.to_string()));
             // 官方 `filter` 包的 `PacketConn.ReadFrom` 会按来源直接丢包；
             // dokodemo UDP 在数据面同样先过一遍，丢弃的报文连会话都不建。
             if let Some(f) = filter.as_ref() {
@@ -886,7 +905,7 @@ pub(crate) fn spawn_dokodemo_udp(
                     continue;
                 }
             }
-            if !sessions.contains_key(&peer) {
+            if !sessions.contains_key(&key) {
                 // 官方 UDP 与 TCP 共用 `DokodemoDoor.Process`：每个来源（PacketConn）一次
                 // `processing connection from: <peer>` + `received request for <peer>`，同 ctx id。
                 let sid = crate::session::new_id();
@@ -901,12 +920,14 @@ pub(crate) fn spawn_dokodemo_udp(
                 );
                 // 官方 dokodemo-door 的 UDP 也走 routing：命中 direct/freedom 就自己发包，
                 // 命中代理出站才交给 vless 的 XUDP 隧道。
-                let Some((host, port)) = dokodemo_target(&dest.0, dest.1, local, dest.2.as_ref())
+                let Some((host, port)) = orig
+                    .map(|o| (o.ip().to_string(), o.port()))
+                    .or_else(|| dokodemo_target(&dest.0, dest.1, local, dest.2.as_ref()))
                 else {
                     continue;
                 };
                 let mut req = socks::Request {
-                    host,
+                    host: host.clone(),
                     port,
                     cmd: 3,
                     socks4: false,
@@ -941,7 +962,7 @@ pub(crate) fn spawn_dokodemo_udp(
                     crate::session::log_info(
                         sid,
                         &udp_dispatcher_line(
-                            &format!("udp:{}:{}", dest.0, dest.1),
+                            &format!("udp:{}:{}", host, port),
                             &doko_out_tag,
                             rule_tag.as_deref(),
                         ),
@@ -952,7 +973,7 @@ pub(crate) fn spawn_dokodemo_udp(
                         &log_timestamp(),
                         // 官方 dokodemo UDP 的 access 源地址是裸 `<peer>`（socks UDP 才带 `udp:` 前缀）。
                         &peer_text,
-                        &format!("udp:{}:{}", dest.0, dest.1),
+                        &format!("udp:{}:{}", host, port),
                         Some(&udp_access_detour(&inbound_tag, &out_tag, hit)),
                         None,
                     );
@@ -1000,7 +1021,7 @@ pub(crate) fn spawn_dokodemo_udp(
                         crate::LogLevel::Debug,
                         &format!(
                             "[{sid}] transport/internet: dialing to udp:{}:{}",
-                            dest.0, dest.1
+                            host, port
                         ),
                     );
                     // 官方 freedom 的 UDP 走 `net.ListenUDP("udp", nil)`，local endpoint 是 `[::]:<port>`
@@ -1029,7 +1050,7 @@ pub(crate) fn spawn_dokodemo_udp(
                         sid,
                         &format!(
                             "proxy/freedom: connection opened to udp:{}:{}, local endpoint {local_ep}, remote endpoint {dest_addr}",
-                            dest.0, dest.1
+                            host, port
                         ),
                     );
                     let sock = std::sync::Arc::new(sock);
@@ -1057,8 +1078,8 @@ pub(crate) fn spawn_dokodemo_udp(
                             }
                         }
                     });
-                    sessions.insert(peer, DokoSession::Direct(tx));
-                    if let Some(c) = sessions.get(&peer) {
+                    sessions.insert(key.clone(), DokoSession::Direct(tx));
+                    if let Some(c) = sessions.get(&key) {
                         c.send(buf[..n].to_vec());
                     }
                     continue;
@@ -1077,7 +1098,7 @@ pub(crate) fn spawn_dokodemo_udp(
                     let ss = p.ss.clone().unwrap_or_default();
                     log_outbound_tcp_dial(sid, &chosen.server, &ss);
                 }
-                let out = match open_udp_outbound(&p, &dest.0, dest.1, &inbound_tag, None).await {
+                let out = match open_udp_outbound(&p, &host, port, &inbound_tag, None).await {
                     Ok(o) => o,
                     Err(e) => {
                         eprintln!("rxray: dokodemo udp outbound: {e}");
@@ -1097,7 +1118,7 @@ pub(crate) fn spawn_dokodemo_udp(
                     Some(s) => format!("UDP:{s}"),
                     None => chosen.server.clone(),
                 };
-                log_tunneling_request(sid, pkg, &format!("udp:{}:{}", dest.0, dest.1), &via_text);
+                log_tunneling_request(sid, pkg, &format!("udp:{}:{}", host, port), &via_text);
                 let Some(local) = local else { continue };
                 let (tx, mut rx, _) = out.into_parts();
                 let sock = socket.clone();
@@ -1106,9 +1127,12 @@ pub(crate) fn spawn_dokodemo_udp(
                         let _ = sock.send_to(&d, peer).await;
                     }
                 });
-                sessions.insert(peer, DokoSession::Proxy(udp::Client::from_tx(tx, local)));
+                sessions.insert(
+                    key.clone(),
+                    DokoSession::Proxy(udp::Client::from_tx(tx, local)),
+                );
             }
-            if let Some(c) = sessions.get(&peer) {
+            if let Some(c) = sessions.get(&key) {
                 c.send(buf[..n].to_vec());
             }
         }
