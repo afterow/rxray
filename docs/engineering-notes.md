@@ -156,3 +156,15 @@ client `[packet HC][rand 2]`、server `[packet SR][rand 3]`。只跑一次 PASS 
 
 把客户端的 server 序列 `rand` 改成 4（服务端仍发 5 字节前缀、客户端按 6 字节剥），两条断言必须
 FAIL（正文空、UDP 超时）。这一步做过，失败才落定「数据真经过前缀层」。
+
+## 写死的绝对路径会让用例在 CI 上「静默 SKIP」
+
+`xhttp_seq_stress_e2e.py` 里官方二进制是 `os.environ.get("XRAY_BIN") or
+"/home/user/rxray/testenv/bin/xray"`：本机恰好命中，runner 上 checkout 在
+`/home/runner/work/...`，于是官方对照每次都走 `SKIP 官方二进制不存在` 分支 —— 用例整体仍然
+PASS（只跑了 rxray 一侧），回归报告里看不出来。这类「跑了但少跑一半」最麻烦：不红、不报错，
+只是覆盖少了。
+
+改法与其它用例统一：先认 `XRAY_OFFICIAL_BIN`、再认 `XRAY_BIN`，都没有就用
+`<仓库>/testenv/bin/xray`（CI 的下载步骤就解在这里）。本地没有官方二进制时，把 `XRAY_BIN`
+指到任一份官方构建即可，36 条断言（rxray 18 + 官方 18）全跑。
