@@ -51,21 +51,33 @@ pub fn original_dst(_fd: i32) -> std::io::Result<SocketAddr> {
     ))
 }
 
-/// Linux 的 `IP_RECVORIGDSTADDR`（内核头里是 20，glibc 不导出）。
+/// Linux 的 `IP_RECVORIGDSTADDR`（内核头里是 20，`libc` 在 linux_like 下不保证导出）。
 #[cfg(target_os = "linux")]
 const IP_RECVORIGDSTADDR: libc::c_int = 20;
 
+/// Linux 的 `IPV6_RECVORIGDSTADDR`（`<linux/in6.h>` 里是 74）。
+#[cfg(target_os = "linux")]
+const IPV6_RECVORIGDSTADDR: libc::c_int = 74;
+
 /// 在 UDP 监听 socket 上打开「随包带原始目的地址」。`followRedirect` 的 UDP 路径用。
+///
+/// 按监听地址的族选选项：IPv4 socket 走 `IP_RECVORIGDSTADDR`，IPv6 socket 走
+/// `IPV6_RECVORIGDSTADDR`。双栈 socket（`::` 且 `v6only` 关）只有 IPv6 那条生效，
+/// IPv4 映射地址的包拿不到辅助数据 —— 与官方 `IPV6_TRANSPARENT` 的那个 socket 一致。
 #[cfg(target_os = "linux")]
 pub fn enable_udp_orig_dst(socket: &tokio::net::UdpSocket) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
+    let (level, opt) = match socket.local_addr() {
+        Ok(a) if a.is_ipv6() => (libc::SOL_IPV6, IPV6_RECVORIGDSTADDR),
+        _ => (libc::SOL_IP, IP_RECVORIGDSTADDR),
+    };
     let on: libc::c_int = 1;
     let ret = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
-            libc::SOL_IP,
-            IP_RECVORIGDSTADDR,
+            level,
+            opt,
             &on as *const libc::c_int as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -84,10 +96,10 @@ pub fn enable_udp_orig_dst(_socket: &tokio::net::UdpSocket) -> std::io::Result<(
     ))
 }
 
-/// 读一个 UDP 包，同时取出 `IP_ORIGDSTADDR` 辅助数据（REDIRECT 之前的原始目的地址）。
+/// 读一个 UDP 包，同时取出原始目的地址辅助数据（REDIRECT 之前的地址）。
 ///
-/// 只在 IPv4 socket 上有意义：dokodemo 的 UDP 重定向场景就是 IPv4。拿不到辅助数据时
-/// `orig` 为 `None`，调用方按「没有重定向」处理。
+/// IPv4 走 `IP_ORIGDSTADDR`、IPv6 走 `IPV6_ORIGDSTADDR`，族从 `msg_name` 判。拿不到
+/// 辅助数据时 `orig` 为 `None`，调用方按「没有重定向」处理。
 #[cfg(target_os = "linux")]
 pub async fn recv_with_orig_dst(
     socket: &tokio::net::UdpSocket,
@@ -113,18 +125,16 @@ fn recvmsg_one(
     fd: std::os::fd::RawFd,
     buf: &mut [u8],
 ) -> std::io::Result<(usize, SocketAddr, Option<SocketAddr>)> {
-    use std::net::{Ipv4Addr, SocketAddrV4};
-
-    let mut src: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut src: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut libc::c_void,
         iov_len: buf.len(),
     };
-    // 一条 IPv4 的 `IP_ORIGDSTADDR` 是 16 字节 `sockaddr_in`，128 字节足够放多条 cmsg。
+    // IPv6 的 `IPV6_ORIGDSTADDR` 是 28 字节，留着放多条 cmsg 的余量。
     let mut cmsg = [0u8; 128];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = &mut src as *mut libc::sockaddr_in as *mut libc::c_void;
-    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    msg.msg_name = &mut src as *mut libc::sockaddr_storage as *mut libc::c_void;
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg.as_mut_ptr() as *mut libc::c_void;
@@ -134,33 +144,90 @@ fn recvmsg_one(
     if n < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let peer = SocketAddr::V4(SocketAddrV4::new(
-        Ipv4Addr::from(u32::from_be(src.sin_addr.s_addr)),
-        u16::from_be(src.sin_port),
-    ));
+    let peer = sockaddr_to_socketaddr(&src).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "unknown address family")
+    })?;
 
     let mut orig = None;
     let mut c = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     while !c.is_null() {
         let h = unsafe { &*c };
-        if h.cmsg_level == libc::SOL_IP && h.cmsg_type == IP_RECVORIGDSTADDR {
-            let mut dst: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    libc::CMSG_DATA(c),
-                    &mut dst as *mut libc::sockaddr_in as *mut u8,
-                    std::mem::size_of::<libc::sockaddr_in>(),
-                );
-            }
-            orig = Some(SocketAddr::V4(SocketAddrV4::new(
-                Ipv4Addr::from(u32::from_be(dst.sin_addr.s_addr)),
-                u16::from_be(dst.sin_port),
-            )));
+        let dlen = h.cmsg_len as usize - unsafe { libc::CMSG_LEN(0) } as usize;
+        let data = unsafe { std::slice::from_raw_parts(libc::CMSG_DATA(c), dlen) };
+        if let Some(a) = cmsg_orig_dst(h.cmsg_level, h.cmsg_type, data) {
+            orig = Some(a);
             break;
         }
         c = unsafe { libc::CMSG_NXTHDR(&msg, c) };
     }
     Ok((n as usize, peer, orig))
+}
+
+/// `sockaddr_storage` → `SocketAddr`（只认 AF_INET / AF_INET6）。
+#[cfg(target_os = "linux")]
+fn sockaddr_to_socketaddr(ss: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+    match ss.ss_family as libc::c_int {
+        libc::AF_INET => {
+            let a = unsafe { &*(ss as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
+                u16::from_be(a.sin_port),
+            )))
+        }
+        libc::AF_INET6 => {
+            let a = unsafe { &*(ss as *const libc::sockaddr_storage as *const libc::sockaddr_in6) };
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(a.sin6_addr.s6_addr),
+                u16::from_be(a.sin6_port),
+                u32::from_be(a.sin6_flowinfo),
+                a.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// 解析一条 `cmsg` 是否是「原始目的地址」，是就转成 `SocketAddr`。
+///
+/// 单独拆出来是为了能脱离内核填数据做单测：本机的内核连 IPv4 的辅助数据都不填，
+/// IPv6 更不一定，真跑不了的路径至少要把「字节怎么解」锁住。
+#[cfg(target_os = "linux")]
+fn cmsg_orig_dst(level: libc::c_int, ty: libc::c_int, data: &[u8]) -> Option<SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+    if level == libc::SOL_IP && ty == IP_RECVORIGDSTADDR && data.len() >= 16 {
+        let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                &mut a as *mut libc::sockaddr_in as *mut u8,
+                16,
+            );
+        }
+        return Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
+            u16::from_be(a.sin_port),
+        )));
+    }
+    if level == libc::SOL_IPV6 && ty == IPV6_RECVORIGDSTADDR && data.len() >= 28 {
+        let mut a: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                &mut a as *mut libc::sockaddr_in6 as *mut u8,
+                28,
+            );
+        }
+        return Some(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::from(a.sin6_addr.s6_addr),
+            u16::from_be(a.sin6_port),
+            u32::from_be(a.sin6_flowinfo),
+            a.sin6_scope_id,
+        )));
+    }
+    None
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -172,4 +239,88 @@ pub async fn recv_with_orig_dst(
         std::io::ErrorKind::Unsupported,
         "IP_RECVORIGDSTADDR is only available on Linux",
     ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    fn v4(ip: [u8; 4], port: u16) -> Vec<u8> {
+        // sockaddr_in：family(2) port(2, 网络序) addr(4) 其余 8 字节补零。
+        let mut b = vec![0u8; 16];
+        b[0..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+        b[2..4].copy_from_slice(&port.to_be_bytes());
+        b[4..8].copy_from_slice(&ip);
+        b
+    }
+
+    fn v6(ip: [u8; 16], port: u16, flowinfo: u32, scope: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 28];
+        b[0..2].copy_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
+        b[2..4].copy_from_slice(&port.to_be_bytes());
+        b[4..8].copy_from_slice(&flowinfo.to_be_bytes());
+        b[8..24].copy_from_slice(&ip);
+        b[24..28].copy_from_slice(&scope.to_ne_bytes());
+        b
+    }
+
+    #[test]
+    fn cmsg_orig_dst_v4() {
+        let d = v4([192, 0, 2, 1], 8080);
+        let got = cmsg_orig_dst(libc::SOL_IP, IP_RECVORIGDSTADDR, &d);
+        assert_eq!(got, Some("192.0.2.1:8080".parse::<SocketAddr>().unwrap()));
+        // 别的选项、短的、别的层都不认。
+        assert_eq!(cmsg_orig_dst(libc::SOL_IP, 99, &d), None);
+        assert_eq!(cmsg_orig_dst(libc::SOL_IP, IP_RECVORIGDSTADDR, &d[..15]), None);
+        assert_eq!(cmsg_orig_dst(libc::SOL_IPV6, IPV6_RECVORIGDSTADDR, &d), None);
+    }
+
+    #[test]
+    fn cmsg_orig_dst_v6() {
+        let mut ip = [0u8; 16];
+        ip[15] = 1; // ::1
+        let d = v6(ip, 53, 0, 0);
+        let got = cmsg_orig_dst(libc::SOL_IPV6, IPV6_RECVORIGDSTADDR, &d);
+        assert_eq!(got, Some("[::1]:53".parse::<SocketAddr>().unwrap()));
+        // 链路本地地址带 scope，别把它丢了。
+        let mut ll = [0u8; 16];
+        ll[0] = 0xfe;
+        ll[1] = 0x80;
+        ll[15] = 0x02;
+        let got = cmsg_orig_dst(libc::SOL_IPV6, IPV6_RECVORIGDSTADDR, &v6(ll, 443, 0, 3));
+        assert_eq!(got, Some("[fe80::2%3]:443".parse::<SocketAddr>().unwrap()));
+        // IPv6 cmsg 只有 16 字节（IPv4 的长度）不认。
+        assert_eq!(
+            cmsg_orig_dst(libc::SOL_IPV6, IPV6_RECVORIGDSTADDR, &d[..16]),
+            None
+        );
+    }
+
+    #[test]
+    fn sockaddr_storage_roundtrip() {
+        let mut ss4: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        ss4.ss_family = libc::AF_INET as u16;
+        let a4 = unsafe { &mut *(&mut ss4 as *mut _ as *mut libc::sockaddr_in) };
+        a4.sin_addr.s_addr = u32::from_ne_bytes([10, 0, 0, 7]);
+        a4.sin_port = 1234u16.to_be();
+        assert_eq!(
+            sockaddr_to_socketaddr(&ss4),
+            Some("10.0.0.7:1234".parse::<SocketAddr>().unwrap())
+        );
+
+        let mut ss6: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        ss6.ss_family = libc::AF_INET6 as u16;
+        let a6 = unsafe { &mut *(&mut ss6 as *mut _ as *mut libc::sockaddr_in6) };
+        a6.sin6_addr.s6_addr[15] = 1;
+        a6.sin6_port = 80u16.to_be();
+        assert_eq!(
+            sockaddr_to_socketaddr(&ss6),
+            Some("[::1]:80".parse::<SocketAddr>().unwrap())
+        );
+
+        let mut none: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        none.ss_family = 0;
+        assert_eq!(sockaddr_to_socketaddr(&none), None);
+    }
 }
