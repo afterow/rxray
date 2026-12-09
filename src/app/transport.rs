@@ -450,7 +450,11 @@ pub(crate) fn decide_xhttp_version(ss: &config::StreamSettings) -> &'static str 
 /// 此时必须降级到 HTTP/1.1，否则 h2 preface 无人应答、连接挂到超时。
 pub(crate) fn native_tls_h2(security: &str, negotiated: Option<&str>) -> bool {
     match security {
-        "tls" | "reality" => negotiated == Some("h2"),
+        // 普通 TLS：本端不发 ALPN 扩展时 Go 服务端按 HTTP/1.1 处理，必须看协商结果。
+        "tls" => negotiated == Some("h2"),
+        // REALITY 的握手走 `tls13::connect`，本端从来不发 ALPN 扩展（REALITY 也不协商 ALPN，
+        // 与官方一致），所以这里没有协商值可看，沿用配置意图。
+        "reality" => true,
         // 没有 TLS 层（或 h3 由 QUIC 负责）时不存在 ALPN 协商，沿用配置意图。
         _ => true,
     }
