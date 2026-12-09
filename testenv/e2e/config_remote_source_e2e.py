@@ -125,7 +125,21 @@ def start_abstract_server(name):
     srv = AbstractServer("/tmp/unused-abstract", Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
-    return srv
+    # 抽象 socket 没有文件可以 `stat`，只能真的连一次才知道它进没进 LISTEN。
+    # 少了这一步，runner 上出现过 rxray 比 server 先跑到、拿到 `connection refused`
+    # 的首轮失败（重试就好），是装置竞态不是实现差异。
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.2)
+        try:
+            probe.connect("\0" + name)
+            return srv
+        except OSError:
+            time.sleep(0.02)
+        finally:
+            probe.close()
+    raise RuntimeError("abstract socket 没进 LISTEN")
 
 
 def run(binpath, target, env_extra=None):
