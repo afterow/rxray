@@ -1228,6 +1228,7 @@ pub(crate) async fn spawn_inbound_listeners(
             // 此时目标地址取连接本地地址（`127.0.0.1` / `::1`），端口取监听端口；
             // `portMap` 命中还能再改写一次。详见 `dokodemo_target`。
             let port_map = settings.port_map.clone();
+            let follow_redirect = settings.follow_redirect.unwrap_or(false);
             let network = settings.network.clone().unwrap_or_else(|| "tcp".into());
             if network.contains("udp") {
                 let udp_mask = maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new);
@@ -1267,10 +1268,23 @@ pub(crate) async fn spawn_inbound_listeners(
                                             &format!("proxy/dokodemo: received request for {text}"),
                                         );
                                     }
-                                    let local = c.local_addr().ok();
-                                    let Some((host, port)) =
-                                        crate::app::udp::dokodemo_target(&addr, port, local, port_map.as_ref())
-                                    else {
+                                    // `followRedirect: true`：目标取 iptables REDIRECT 之前的原始目的地址
+                                    // （官方从 context 的 outbound target 取，等价）。取不到就断开 ——
+                                    // 官方在没有 outbound target、也没有 TLS SNI 时报 `unable to get destination`。
+                                    let target = if follow_redirect {
+                                        use std::os::fd::AsRawFd;
+                                        crate::net::origdst::original_dst(c.as_raw_fd())
+                                            .ok()
+                                            .map(|dst| (dst.ip().to_string(), dst.port()))
+                                    } else {
+                                        crate::app::udp::dokodemo_target(
+                                            &addr,
+                                            port,
+                                            c.local_addr().ok(),
+                                            port_map.as_ref(),
+                                        )
+                                    };
+                                    let Some((host, port)) = target else {
                                         continue;
                                     };
                                     let req = socks::Request { host, port, cmd: 1, socks4: false };
