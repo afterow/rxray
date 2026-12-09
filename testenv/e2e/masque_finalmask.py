@@ -199,12 +199,22 @@ XICMP = [{"type": "xicmp", "settings": {"dgram": True, "ips": ["127.0.0.1"]}}]
 NOISE = [{"type": "noise", "settings": {"reset": "1-1", "noise": [{"type": "hex", "packet": "abababababababab", "delay": "0-0"}]}}]
 
 
+def tail_file(path, n=500):
+    try:
+        with open(path, "rb") as f:
+            return f.read()[-n:].decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
 def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, needle, needle_file,
              udp=False, alpn="h3", tcp_srv=None, tcp_cli=None, srv_prefix=None, cli_prefix=None):
     # 子进程日志落到文件：启动失败时（例如端口被并行分片抢走）能直接看到原因，
     # 而不是只有一句「client socks 监听」超时。
-    srv_log = open(f"/tmp/masque_finalmask-{name}-srv.log", "wb")
-    cli_log = open(f"/tmp/masque_finalmask-{name}-cli.log", "wb")
+    srv_log_path = f"/tmp/masque_finalmask-{name}-srv.log"
+    cli_log_path = f"/tmp/masque_finalmask-{name}-cli.log"
+    srv_log = open(srv_log_path, "wb")
+    cli_log = open(cli_log_path, "wb")
     srv_cfg = write_cfg(server_cfg(srv_port, mask_srv, alpn, tcp_srv))
     srv_cmd = list(srv_prefix or []) + [srv_exe, "run", "-c", srv_cfg]
     srv = subprocess.Popen(srv_cmd, stdout=srv_log, stderr=subprocess.STDOUT)
@@ -225,7 +235,8 @@ def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, ne
             return
         time.sleep(1.0)
         data = fetch(cli_socks, "127.0.0.1", WEB, needle_file)
-        check(f"[{name}] 经 finalmask 的 masque 取回正文", needle_file in data, f"data={data[:80]!r}")
+        check(f"[{name}] 经 finalmask 的 masque 取回正文", needle_file in data,
+              f"data={data[:80]!r} srv={tail_file(srv_log_path)!r}")
         if udp:
             try:
                 reply = udp_echo(cli_socks, UECHO, needle)
@@ -254,13 +265,17 @@ def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, ne
 
 
 def have_root_raw():
-    """xicmp 服务端要 raw socket；容器里普通用户没有 CAP_NET_RAW，只能借 sudo。"""
+    """xicmp 两端都要提权：服务端 raw socket（CAP_NET_RAW），客户端避开 ping_group_range。"""
     if os.geteuid() == 0:
         return True
     try:
-        return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
-    except OSError:
+        r = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True)
+    except OSError as e:
+        print(f"  sudo 不可用: {e}")
         return False
+    if r.returncode != 0:
+        print(f"  sudo -n true 失败 rc={r.returncode}: {r.stderr.strip()[:200]}")
+    return r.returncode == 0
 
 
 def main():

@@ -1,0 +1,61 @@
+name: E2E One
+# 只跑一条（或几条）e2e 用例：改完某个用例要等 26 分钟的完整 e2e 才能知道结果，
+# 迭代一次太贵。这里手动触发、指定文件名子串，只编 debug 二进制 + 跑命中的用例。
+# 全量回归仍以 ci.yml 为准（含官方二进制与 geo 数据准备）。
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: '只跑文件名含该子串的用例（逗号分隔可给多个）'
+        required: true
+        default: 'masque_finalmask'
+      jobs:
+        description: '并行分片数'
+        required: false
+        default: '1'
+
+concurrency:
+  group: e2e-one-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}
+
+      # 整条 e2e 的 python 依赖，避免命中的用例 import 失败
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: testenv/requirements-e2e.txt
+
+      - name: 安装 e2e 的 python 依赖
+        run: python3 -m pip install --quiet -r testenv/requirements-e2e.txt
+
+      - name: cargo build (debug)
+        run: cargo build --bin rxray
+
+      - name: 跑命中的用例
+        run: |
+          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+              -u ALL_PROXY -u all_proxy \
+              python3 testenv/run_e2e.py --only "${{ inputs.only }}" \
+                  -j "${{ inputs.jobs }}" --no-retry-serial
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: e2e-one-logs
+          path: testenv/artifacts/e2e-logs/
+          retention-days: 7
