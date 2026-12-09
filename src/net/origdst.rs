@@ -272,8 +272,14 @@ mod tests {
         assert_eq!(got, Some("192.0.2.1:8080".parse::<SocketAddr>().unwrap()));
         // 别的选项、短的、别的层都不认。
         assert_eq!(cmsg_orig_dst(libc::SOL_IP, 99, &d), None);
-        assert_eq!(cmsg_orig_dst(libc::SOL_IP, IP_RECVORIGDSTADDR, &d[..15]), None);
-        assert_eq!(cmsg_orig_dst(libc::SOL_IPV6, IPV6_RECVORIGDSTADDR, &d), None);
+        assert_eq!(
+            cmsg_orig_dst(libc::SOL_IP, IP_RECVORIGDSTADDR, &d[..15]),
+            None
+        );
+        assert_eq!(
+            cmsg_orig_dst(libc::SOL_IPV6, IPV6_RECVORIGDSTADDR, &d),
+            None
+        );
     }
 
     #[test]
