@@ -118,9 +118,11 @@ jobs:
           path: target/release/rxray
           retention-days: 7
 
-  # ── 完整 e2e（两路并行，约 20 min）────────────────────────────────────
-  # runner 只有 2 核，六分片会把用例挤到超时/串包；两路并行与本地验证口径一致，
-  # 长用例仍会被队列自然摊开，不再额外加压。
+  # ── 完整 e2e（六路并行，约 10 min）────────────────────────────────────
+  # 6 分片挤 2 核：本地（同样 2 核）实测 550s 全绿、零 FAIL。端口隔离的两层
+  # （分片窗口 + 固定端口指纹）已经够用；之前记的「六分片会挤到超时/串包」是
+  # 这两层做完之前的结论，已作废。单条超时抬到 240s，免得 CPU 竞争把慢用例
+  # 记成超时。
   e2e:
     needs: gates
     runs-on: ubuntu-latest
@@ -193,11 +195,11 @@ jobs:
       - name: 准备 system-hosts e2e 条目
         run: printf '127.0.0.2\taccounts.feishu.cn\n' | sudo tee -a /etc/hosts >/dev/null
 
-      - name: 跑完整 e2e（两路并行）
+      - name: 跑完整 e2e（六路并行）
         run: |
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
               -u ALL_PROXY -u all_proxy \
-              python3 testenv/run_e2e.py -j 2
+              python3 testenv/run_e2e.py -j 6 --timeout 240
 
       - name: 上传 e2e 日志作为 artifact
         if: always()
