@@ -197,9 +197,17 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
     }
     // 运行期可增删的用户表：`xray api adu/rmu` 改的就是这一份，监听循环每接一条连接取快照。
     // 装表与官方 `infra/conf` 同一步：email 重复直接让入站起不来（同 UUID 不报错，后写覆盖认证）。
+    // vmess 的列表带空 email 的用户（官方 `GetUsers` 读的是 TimedUserValidator 的切片）。
+    let policy = if is_vmess {
+        vless_server::IndexPolicy::Append
+    } else {
+        vless_server::IndexPolicy::UniqueEmail
+    };
     let users: vless_server::UserTable = std::sync::Arc::new(std::sync::RwLock::new(
-        vless_server::UserIndex::from_users(users_vec, |u| vless_server::user_key(&u.uuid))
-            .map_err(|e| format!("failed to initiate user > {e}"))?,
+        vless_server::UserIndex::from_users_with(policy, users_vec, |u| {
+            vless_server::user_key(&u.uuid)
+        })
+        .map_err(|e| format!("failed to initiate user > {e}"))?,
     ));
     crate::obs::api::register_vless_user_table(
         &inbound.tag.clone().unwrap_or_default(),

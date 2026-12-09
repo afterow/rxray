@@ -55,7 +55,7 @@ pub fn user_key(uuid: &[u8; 16]) -> String {
 pub type UserTable = crate::proto::user_index::UserTable<VlessUser>;
 
 /// 装表用的索引类型（`from_users` 要它才能带上自定义键）。
-pub(crate) use crate::proto::user_index::UserIndex;
+pub(crate) use crate::proto::user_index::{IndexPolicy, UserIndex};
 
 /// 每接一条连接取一次认证快照：读锁不跨 `await`，改表也不会影响正在跑的连接。
 pub fn snapshot(users: &UserTable) -> Vec<VlessUser> {
