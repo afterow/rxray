@@ -127,6 +127,35 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // TLS 层的 SNI / ALPN：官方 `fallback()` 优先按 name、再按 alpn 选 fallback（批次 381）。
     tls_meta: Option<(&str, Option<&str>)>,
 ) -> io::Result<()> {
+    // 官方 #7545：给这条连接一个取消占位，`rmu` / `rmi` 时整条 future 被丢掉。
+    let slot = crate::obs::conn_slot::ConnSlot::new(inbound_tag);
+    let cancelled = slot.clone();
+    crate::obs::conn_slot::SLOT
+        .scope(slot, async move {
+            tokio::select! {
+                r = serve_inner(
+                    stream, users, peer, local, router, inbound_tag, tcp, fallbacks, tls_meta,
+                ) => r,
+                _ = cancelled.killed() => Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "connection ends > context canceled",
+                )),
+            }
+        })
+        .await
+}
+
+async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: S,
+    users: &TrojanUserTable,
+    peer: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
+    router: Option<std::sync::Arc<UdpRouter>>,
+    inbound_tag: &str,
+    tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
+    fallbacks: &[crate::config::Fallback],
+    tls_meta: Option<(&str, Option<&str>)>,
+) -> io::Result<()> {
     let sid = crate::session::new_id();
     let table = snapshot(users);
     let users = table.as_slice();
@@ -250,6 +279,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             "trojan: bad password",
         ));
     };
+    // 官方 #7545：把这条连接绑到用户身上，`rmu` / `rmi` 时整条连接被取消。
+    crate::obs::conn_slot::bind_current(&email);
     // `statsUserOnline`：与 vless/vmess 同口径。
     let _online = if crate::stats::tracks_online(level) && !email.is_empty() {
         crate::stats::OnlineGuard::new(&email, &peer.map(|p| p.to_string()).unwrap_or_default())

@@ -537,6 +537,8 @@ impl ApiState {
 
     /// 停掉 `adi` 起的监听；返回是否确实停过（配置里原本就有的入站返回 false）。
     fn stop_dynamic(&self, tag: &str) -> bool {
+        // 官方 #7545：`RemoveInbound` 取消入站 ctx，该入站在跑的连接一起结束。
+        crate::obs::conn_slot::close_tag(tag);
         let handles = self
             .dynamic
             .lock()
@@ -1015,9 +1017,15 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             .unwrap_or("")
                             .to_string();
                         if let Some(table) = live_table.as_ref() {
-                            if let Err(e) = live_remove_user(table, &email) {
-                                status = 2;
-                                err = format!("proxy/{proto}: {e}");
+                            match live_remove_user(table, &email) {
+                                Ok(()) => {
+                                    // 官方 #7545：删掉用户就把他的连接一起结束。
+                                    crate::obs::conn_slot::close_user(&tag, &email)
+                                }
+                                Err(e) => {
+                                    status = 2;
+                                    err = format!("proxy/{proto}: {e}");
+                                }
                             }
                         } else {
                             let existed = d.inbounds[pos]

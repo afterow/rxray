@@ -6,6 +6,7 @@
 
 pub(crate) mod api;
 pub(crate) mod api_cli;
+pub(crate) mod conn_slot;
 pub(crate) mod logsink;
 pub(crate) mod metrics;
 pub(crate) mod stats;
