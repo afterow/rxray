@@ -34,6 +34,8 @@ UUID_B = "11111111-2222-3333-4444-555555555555"
 # 索引，同一 UUID 挂多个用户时删掉其中一条会把共用 cmdkey 的另一条一并踢掉；那是另一条边
 # 界（rxray 目前按 email 只删一条），本轮不在这里断言。
 UUID_C = "22222222-3333-4444-5555-666666666666"
+# 第三个用户：官方 vmess 的删人是「拿最后一条填坑」，三个以上才看得出顺序变化。
+UUID_D = "33333333-4444-5555-6666-777777777777"
 
 ok = 0
 fail = 0
@@ -160,7 +162,8 @@ def run_case(binary, name, echo_port):
                 "port": vmess_port,
                 "protocol": "vmess",
                 # 第一个用户带 experiments，顺带验证 `testsEnabled` 的透传；
-                # 第二个用户没 email、security=chacha20：验证 email 可不填、算法能区分。
+                # 第二个用户没 email、security=chacha20：验证 email 可不填、算法能区分；
+                # 第三个用户只为了让 `rmu` 之后的交换删除顺序可见。
                 "settings": {
                     "clients": [
                         {
@@ -169,6 +172,8 @@ def run_case(binary, name, echo_port):
                             "experiments": "AuthenticatedLength",
                         },
                         {"id": UUID_C, "security": "chacha20-poly1305"},
+                        # 第三个用户排在后面：`rmu a` 之后官方拿它填坑，顺序会变。
+                        {"id": UUID_D, "email": "c"},
                     ]
                 },
                 "streamSettings": {"network": "tcp"},
@@ -292,6 +297,8 @@ def run_case(binary, name, echo_port):
         res["rmu_rc"] = rc
         res["rmu_out"] = out.strip()
         res["after_rm"] = (through(UUID_A, "a3"), through(UUID_B, "b3"))
+        rc, out, _err = api("inbounduser", "-tag=v")
+        res["inuser_after_rm"] = (rc, out.strip())
 
         rc, out, _err = api("rmu", "-tag=v", "zzz")
         res["rm_missing"] = (rc, out.strip())
@@ -347,8 +354,8 @@ def main():
             side["after_rm"],
         )
         check(
-            f"{tag}: adu 后 lsi 仍是启动时的两个用户（静态 ProxySettings）",
-            side["lsi_emails"] == ["", "a"],
+            f"{tag}: adu 后 lsi 仍是启动时的三个用户（静态 ProxySettings）",
+            side["lsi_emails"] == ["", "a", "c"],
             side["lsi_emails"],
         )
 
@@ -394,6 +401,15 @@ def main():
         official["count"] == rxray["count"],
         f"{official['count']!r} vs {rxray['count']!r}",
     )
+
+    print("== rmu 之后的列表顺序与官方一致")
+    try:
+        ua2 = json.loads(official["inuser_after_rm"][1])["users"]
+        ub2 = json.loads(rxray["inuser_after_rm"][1])["users"]
+    except ValueError:
+        ua2, ub2 = official["inuser_after_rm"][1], rxray["inuser_after_rm"][1]
+    # 官方 `TimedUserValidator.Remove` 拿最后一条填坑，删第一个人之后顺序会翻过来。
+    check("rmu 之后 inbounduser 逐字一致（含交换删除的顺序）", ua2 == ub2, f"{ua2!r} vs {ub2!r}")
 
     print("== 错误路径与官方逐字一致")
     check(

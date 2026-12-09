@@ -136,7 +136,13 @@ impl<U: Clone + HasEmail> UserIndex<U> {
             .iter()
             .position(|(e, _, _)| *e == lc)
             .ok_or_else(|| format!("User {email} not found."))?;
-        let (_, key, _) = self.emails.remove(pos);
+        // 官方 vmess 的切片删除是「拿最后一条填坑」，顺序会变（`GetUsers` 逐字可比的点）。
+        // vless/trojan 读的是 Go map，顺序本来就随机，稳定删除即可。
+        let (_, key, _) = if self.policy == IndexPolicy::Append {
+            self.emails.swap_remove(pos)
+        } else {
+            self.emails.remove(pos)
+        };
         self.auth.retain(|(k, _)| *k != key);
         Ok(())
     }
@@ -264,6 +270,18 @@ mod tests {
         assert!(index.auth().iter().all(|u| u.key != "k1"));
         assert_eq!(index.auth().len(), 1);
         assert!(index.remove("a").is_err());
+    }
+
+    #[test]
+    fn vmess_removal_swaps_in_the_last_entry() {
+        // 官方 vmess `Remove` 用最后一条填坑：删第一条之后顺序是 c、b，不是 b、c。
+        let mut index = UserIndex::with_policy(IndexPolicy::Append);
+        insert(&mut index, mk("k1", "a", 0)).unwrap();
+        insert(&mut index, mk("k2", "b", 0)).unwrap();
+        insert(&mut index, mk("k3", "c", 0)).unwrap();
+        index.remove("a").unwrap();
+        let emails: Vec<&str> = index.all().into_iter().map(|u| u.email).collect();
+        assert_eq!(emails, vec!["c", "b"]);
     }
 
     #[test]
