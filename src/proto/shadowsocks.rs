@@ -374,10 +374,7 @@ pub fn new_user_table(cipher: String, multi: bool, entries: Vec<UserEntry>) -> U
 
 /// 读一份快照再放锁，避免把读锁跨 `await` 持有。
 pub fn snapshot(table: &UserTable) -> Users {
-    table
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    table.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// 配置里的 legacy method 字符串 → protobuf 的 `CipherType` 枚举名。
