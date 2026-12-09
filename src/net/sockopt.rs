@@ -835,6 +835,30 @@ pub async fn resolve_direct_addr(host: &str, port: u16, opts: &Sockopt) -> io::R
     })
 }
 
+/// 非阻塞 `connect` 的「进行中」判定。
+///
+/// Unix 上报 `EINPROGRESS` / `EWOULDBLOCK` / `EALREADY`；Windows 的 winsock 对非阻塞
+/// connect 报 `WSAEWOULDBLOCK`(10035) / `WSAEINPROGRESS`(10036) / `WSAEALREADY`(10037)，
+/// 数值与 libc 常量毫无关系。早期实现直接拿 libc 的数字比较，于是在 Windows 上把
+/// 「连接正在进行」当成硬失败抛出（现象：`dial tcp <host>:<port>: os error 10035`，
+/// 出站永远建不起来）。
+fn connect_in_progress(e: &io::Error) -> bool {
+    if let Some(code) = e.raw_os_error() {
+        #[cfg(windows)]
+        const PENDING: [i32; 3] = [
+            10035, // WSAEWOULDBLOCK
+            10036, // WSAEINPROGRESS
+            10037, // WSAEALREADY
+        ];
+        #[cfg(not(windows))]
+        const PENDING: [i32; 3] = [libc::EINPROGRESS, libc::EWOULDBLOCK, libc::EALREADY];
+        if PENDING.contains(&code) {
+            return true;
+        }
+    }
+    e.kind() == io::ErrorKind::WouldBlock
+}
+
 /// 只要一份 `sockopt` 的版本：masque 这类传输自己保存了 `streamSettings.sockopt`，
 /// 没有整份 `StreamSettings` 可用（官方 `masque/dialer.go` 走的是 `DialSystem(ctx, dest, SocketSettings)`）。
 pub async fn dial_tcp_opts(
@@ -912,8 +936,7 @@ pub async fn dial_tcp_opts(
     // （批次 451：observatory 探活打到 10.255.255.1 后整个进程不再响应）。
     sock.set_nonblocking(true)?;
     if let Err(e) = sock.connect(&addr.into()) {
-        let code = e.raw_os_error().unwrap_or(0);
-        if code != libc::EINPROGRESS && code != libc::EWOULDBLOCK && code != libc::EALREADY {
+        if !connect_in_progress(&e) {
             return Err(e);
         }
         let stream = TcpStream::from_std(std::net::TcpStream::from(sock))?;
@@ -1086,6 +1109,23 @@ mod tests {
         .unwrap();
         assert!(he.races());
         assert!(he.prioritize_ipv6);
+    }
+
+    /// 非阻塞 connect 的「进行中」判定必须覆盖各平台真实错误码：
+    /// Windows 上是 10035（WSAEWOULDBLOCK），不是 Unix 的 EINPROGRESS。
+    #[test]
+    fn connect_in_progress_covers_platform_codes() {
+        #[cfg(windows)]
+        let pending = [10035, 10036, 10037];
+        #[cfg(not(windows))]
+        let pending = [libc::EINPROGRESS, libc::EWOULDBLOCK, libc::EALREADY];
+        for code in pending {
+            let e = io::Error::from_raw_os_error(code);
+            assert!(connect_in_progress(&e), "code {code} 应视为连接进行中");
+        }
+        // 真正的失败码不能被吞掉，否则错误会被延迟到 SO_ERROR 才暴露。
+        assert!(!connect_in_progress(&io::Error::from_raw_os_error(61)));
+        assert!(!connect_in_progress(&io::Error::from(io::ErrorKind::ConnectionRefused)));
     }
 
     #[test]
