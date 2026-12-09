@@ -16,6 +16,12 @@
 //!    `inboundusercount` 还算他，只是登录不通（官方 `Del` 只删了 `email.Load(le)` 这一个 key）；
 //! 4. email 为空的用户根本进不了索引，所以 `GetAll` 看不到、`GetCount` 不计数
 //!    （官方实测：一个空 email 用户 + 一个带 email 用户，count 是 1）。
+//!
+//! vmess 的表是另一套：`inbound.Handler` 一边用 `usersByEmail` 挡 email 重复，一边把用户
+//! append 进 `TimedUserValidator` 的**有序切片**（`GetUsers` / `GetCount` 读的是这条切片），
+//! 所以空 email 的用户**照样出现**在 `inbounduser` 里、也照样计数；`Remove(email)` 只拿走
+//! 第一条匹配的人，并把 uuid 派生的 cmdkey 从 AEAD 解码器里摘掉 —— 同 cmdkey 的另一个人
+//! 于是连带失效。这些差异用 [`IndexPolicy::Append`] 表达。
 
 use std::sync::{Arc, RwLock};
 
@@ -24,9 +30,21 @@ pub(crate) trait HasEmail {
     fn email(&self) -> String;
 }
 
+/// 两种表结构的行为差异（vless/trojan 与 vmess 不同）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexPolicy {
+    /// vless / trojan 的 `MemoryValidator`：email 非空且重复就报错，认证表同键覆盖，
+    /// 空 email 不进索引。
+    UniqueEmail,
+    /// vmess 的 `TimedUserValidator`：空 email 也进列表（`GetUsers` 看得到、计数也带它），
+    /// `Remove` 只拿走第一条匹配的人。
+    Append,
+}
+
 /// 官方 `users` + `email` 两张表。
 #[derive(Debug)]
 pub(crate) struct UserIndex<U: Clone + HasEmail> {
+    policy: IndexPolicy,
     /// 认证表（官方 `users sync.Map`）：`(键, 用户)`，同键后写覆盖。
     auth: Vec<(String, U)>,
     /// email 索引（官方 `email sync.Map`）：`(小写 email, 认证键, 用户)`。
@@ -45,7 +63,12 @@ impl<U: Clone + HasEmail> Default for UserIndex<U> {
 
 impl<U: Clone + HasEmail> UserIndex<U> {
     pub(crate) fn new() -> Self {
+        Self::with_policy(IndexPolicy::UniqueEmail)
+    }
+
+    pub(crate) fn with_policy(policy: IndexPolicy) -> Self {
         UserIndex {
+            policy,
             auth: Vec::new(),
             emails: Vec::new(),
         }
@@ -58,7 +81,19 @@ impl<U: Clone + HasEmail> UserIndex<U> {
         I: IntoIterator<Item = U>,
         F: Fn(&U) -> String,
     {
-        let mut index = Self::new();
+        Self::from_users_with(IndexPolicy::UniqueEmail, users, key_of)
+    }
+
+    pub(crate) fn from_users_with<I, F>(
+        policy: IndexPolicy,
+        users: I,
+        key_of: F,
+    ) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = U>,
+        F: Fn(&U) -> String,
+    {
+        let mut index = Self::with_policy(policy);
         for user in users {
             let key = key_of(&user);
             index.add(user, key)?;
@@ -71,12 +106,15 @@ impl<U: Clone + HasEmail> UserIndex<U> {
     pub(crate) fn add(&mut self, user: U, key: String) -> Result<(), String> {
         let email = user.email();
         let lc = email.to_ascii_lowercase();
+        // 两边都拦 email 重复（官方 vmess 的 `usersByEmail.Add` 同样报这句）。
         if !lc.is_empty() && self.emails.iter().any(|(e, _, _)| *e == lc) {
             return Err(format!("User {email} already exists."));
         }
-        if !lc.is_empty() {
+        // vless/trojan 的空 email 不进索引；vmess 的切片里照样有一条（`GetUsers` 能看到、计数）。
+        if !lc.is_empty() || self.policy == IndexPolicy::Append {
             self.emails.push((lc, key.clone(), user.clone()));
         }
+        // 认证表：同键后写覆盖（官方 vmess 的 aead holder 也是按 cmdkey 覆盖）。
         match self.auth.iter_mut().find(|(k, _)| *k == key) {
             Some(slot) => slot.1 = user,
             None => self.auth.push((key, user)),
@@ -86,7 +124,8 @@ impl<U: Clone + HasEmail> UserIndex<U> {
 
     /// 官方 `Validator.Del`：email 空报 `Email must not be empty.`，索引里没有报
     /// `User <email> not found.`；删掉该 email 与它对应的认证键（同键的其它人连带失效，
-    /// 但留在索引里）。
+    /// 但留在索引里）。vmess 的表是切片，`Remove` 同样只拿走第一条匹配的人，
+    /// 顺带把同 cmdkey 的认证项清掉。
     pub(crate) fn remove(&mut self, email: &str) -> Result<(), String> {
         if email.is_empty() {
             return Err("Email must not be empty.".to_string());
@@ -206,6 +245,25 @@ mod tests {
         );
         assert_eq!(index.remove("").unwrap_err(), "Email must not be empty.");
         assert_eq!(index.remove("zz").unwrap_err(), "User zz not found.");
+    }
+
+    #[test]
+    fn vmess_counts_empty_email_and_kills_shared_key() {
+        // 官方 vmess：空 email 的用户也在 `GetUsers` / `GetCount` 里；同 cmdkey 的两个人
+        // 只覆盖认证，`Remove` 拿走一条后同键的另一条连带失效。
+        let mut index = UserIndex::with_policy(IndexPolicy::Append);
+        insert(&mut index, mk("k1", "a", 0)).unwrap();
+        insert(&mut index, mk("k2", "", 0)).unwrap();
+        insert(&mut index, mk("k1", "b", 1)).unwrap();
+        assert_eq!(index.count(), 3, "空 email 也算一条");
+        assert_eq!(index.all().len(), 3);
+        assert_eq!(index.auth().len(), 2, "同键覆盖，认证表只剩两条");
+        assert_eq!(index.auth()[0].email, "b");
+        index.remove("a").unwrap();
+        assert_eq!(index.count(), 2);
+        assert!(index.auth().iter().all(|u| u.key != "k1"));
+        assert_eq!(index.auth().len(), 1);
+        assert!(index.remove("a").is_err());
     }
 
     #[test]
