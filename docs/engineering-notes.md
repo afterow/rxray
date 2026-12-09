@@ -131,3 +131,28 @@ workflow 再补 `PYTHONIOENCODING=utf-8`，两边都写，任一处漏了都不�
 
 IPv6 的回环只有 `::1` 一个地址，做不了 IPv4 那种「127.0.0.2 当被重定向的原目的」，
 e2e 里把原目的和回声服务放在 `::1` 的两个端口上，靠 `--dport` 区分。
+
+## UDP 的 followRedirect 在两台「看起来该行」的内核上都不填辅助数据
+
+`IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR` 不是设了选项就一定有的：它要 netfilter 的 REDIRECT 路径
+把原目的写进 skb，内核版本和容器里的 netns 都可能不做。实测两处：
+
+- 本地 VM：`iptables -t nat` 与 `ip6tables -t nat` 都打不开（缺 `CAP_NET_ADMIN`），只能 SKIP；
+- GitHub ubuntu runner：nat 表能用、TCP 的 `SO_ORIGINAL_DST` 正常，但 UDP 探针 `recvmsg` 读到的
+  28 字节 cmsg 里是**监听地址本身**（`::1` + `lp`），不是被 REDIRECT 掉的原目的。
+
+所以「官方自己跑也超时」不是实现问题，是内核不回填。判断办法是段前探针：自己开一个 socket、设选项、
+用同一条 iptables 规则、`recvmsg` 解 cmsg 比对原目的，拿不到就整段 SKIP。这样在会填的内核上这段
+e2e 自动生效，不会因为环境差异把平台限制记成实现失败。
+
+顺带一条：IPv4 与 IPv6 是两套独立开关，本机就是「IPv4 不填、IPv6 填」，runner 是两个都不填 ——
+分族各探一次，别互相推断。
+
+## header-custom 的 UDP 段要用「两端不一致」做否定实验
+
+`masque_finalmask.py` 的 F 段给两端 QUIC socket 挂 `header-custom`（prefix 模式），序列分别是
+client `[packet HC][rand 2]`、server `[packet SR][rand 3]`。只跑一次 PASS 说明不了问题：
+如果实现是空操作，两侧都「加了个空前缀」，照样能通。
+
+把客户端的 server 序列 `rand` 改成 4（服务端仍发 5 字节前缀、客户端按 6 字节剥），两条断言必须
+FAIL（正文空、UDP 超时）。这一步做过，失败才落定「数据真经过前缀层」。
