@@ -286,6 +286,29 @@ def scenario_xhttp(playwright):
         echo_close()
 
 
+def resolve_chrome():
+    """优先 `CHROME_BIN` / `/usr/local/bin/chromium`，否则问 playwright 自己装在哪。
+
+    CI 上用 `python -m playwright install chromium` 装到 `~/.cache/ms-playwright`，
+    与系统 chromium 不在一处；不做这步就得在 workflow 里手动拼 `CHROME_BIN` 路径。
+    """
+    global CHROME
+    if os.path.exists(CHROME):
+        return True
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            cand = p.chromium.executable_path
+    except Exception:
+        return False
+    if cand and os.path.exists(cand):
+        CHROME = cand
+        print(f"  chromium 由 playwright 提供：{CHROME}")
+        return True
+    return False
+
+
 def main():
     if not os.path.exists(BIN):
         print(f"  FAIL 找不到 rxray 二进制：{BIN}")
@@ -295,7 +318,7 @@ def main():
     except Exception as e:
         print(f"  SKIP 缺少 playwright（{e}）")
         return 0
-    if not os.path.exists(CHROME):
+    if not resolve_chrome():
         print(f"  SKIP 找不到 chromium（{CHROME}），可用 CHROME_BIN 指定")
         return 0
 

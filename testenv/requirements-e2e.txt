@@ -1,7 +1,9 @@
 # e2e 用例的 python 依赖（CI 与本地共用）
 #
-# 只有两条用例需要额外包：DoH(h2c) 要 `h2`，DoQ 要 `aioquic`；缺包时它们打印 SKIP
-# 并以 0 退出。此前 CI 直接把包名写在 `pip install` 里，没有清单文件，`setup-python`
+# 需要额外包的用例：DoH(h2c) 要 `h2`，DoQ 要 `aioquic`，browser dialer 要 `playwright`；
+# 缺包时它们打印 SKIP 并以 0 退出。此前 CI 直接把包名写在 `pip install` 里，没有清单文件，`setup-python`
 # 的 `cache: 'pip'` 找不到钥匙（cache-dependency-path）会直接失败，所以单独放一份。
 h2>=4.1
 aioquic>=1.0
+# 浏览器拨号器那条用例要真 Chrome；缺包时它 SKIP 并以 0 退出。
+playwright>=1.56
