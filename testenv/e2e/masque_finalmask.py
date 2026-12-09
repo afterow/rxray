@@ -50,6 +50,8 @@ M_H2 = 25848
 UP_H2 = 25849
 M_XICMP = 25860
 UP_XICMP = 25861
+M_HDR = 25870
+UP_HDR = 25871
 
 ok = 0
 fail = 0
@@ -349,6 +351,15 @@ def icmp_loop_ok():
     return out.startswith("OK")
 
 
+# header-custom 的 UDP 侧（prefix 模式）：客户端每包前缀 client 序列、服务端剥掉；
+# 服务端回包前缀 server 序列、客户端剥掉。两侧序列长度必须各自固定，`rand` 是定长随机。
+HDR_CUSTOM = [{"type": "header-custom", "settings": {
+    "mode": "prefix",
+    "client": [{"packet": [0x48, 0x43]}, {"rand": 2}],
+    "server": [{"packet": [0x53, 0x52]}, {"rand": 3}],
+}}]
+
+
 def main():
     d = tempfile.mkdtemp()
     open(os.path.join(d, "index.html"), "w").write("masque-finalmask-probe\n")
@@ -389,6 +400,9 @@ def main():
             run_pair("E", BIN, BIN, M_XICMP, UP_XICMP, XICMP, XICMP, b"xicmp",
                      b"masque-finalmask-probe", udp=True,
                      srv_prefix=["sudo", "-n"], cli_prefix=["sudo", "-n"])
+        print("== F. 两端 header-custom（udp 包级前缀） ==")
+        run_pair("F", BIN, BIN, M_HDR, UP_HDR, HDR_CUSTOM, HDR_CUSTOM, b"hdr-custom",
+                 b"masque-finalmask-probe", udp=True)
     finally:
         jet.shutdown()
         echo.close()
