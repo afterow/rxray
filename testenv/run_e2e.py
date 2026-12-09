@@ -194,6 +194,13 @@ def main() -> int:
     ap.add_argument("--list", action="store_true", help="只列用例不执行")
     ap.add_argument("--timeout", type=int, default=150, help="单条用例超时（秒）")
     ap.add_argument(
+        "--min-cases",
+        type=int,
+        default=0,
+        help="用例数下限：低于它直接失败。防的是 collect 被改坏（glob 失效、共享模块误判）"
+        "导致只跑几条、报告照样全绿",
+    )
+    ap.add_argument(
         "-j",
         "--jobs",
         type=int,
@@ -223,6 +230,11 @@ def main() -> int:
     if args.list:
         print("\n".join(names))
         return 0
+    # `--only` 是单条调试用的，不参与下限检查；全量跑低于基线说明用例被「吃掉」了。
+    if args.min_cases and not args.only and len(names) < args.min_cases:
+        print(f"用例数 {len(names)} 少于基线 {args.min_cases}：collect 可能坏了（被误当共享模块、"
+              f"或文件名改了），拒绝在没有全量覆盖的情况下报绿")
+        return 1
 
     os.makedirs(LOG_DIR, exist_ok=True)
     env = dict(os.environ)
