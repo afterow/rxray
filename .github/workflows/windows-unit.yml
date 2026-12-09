@@ -1,0 +1,44 @@
+name: Windows Unit
+
+# 在真 Windows 上跑「不碰网络、不碰特权」的那批单测。
+#
+# `windows-check.yml` 只做 mingw 交叉 check：能证明编得过，证明不了跑得对。
+# 而 Windows 专属代码里恰恰有一批纯字节解析的测试从来没在 Windows 上执行过
+# —— `net/proctable.rs` 解 `GetExtendedTcpTable` 的行、`icmp::strip_ipv4_header`
+# 剥 IP 头、`hdr_custom_conf` 解配置。这些在 Linux 上跑不代表在 Windows 上跑
+# 也成立（结构体布局、`usize` 宽度、字节序的假设都靠平台）。
+#
+# 只跑这几个模块的过滤测试，不跑全量：全量里有依赖 unix socket / root / 临时
+# 目录权限的用例。Windows runner 按 2 倍分钟计费，所以只手动触发。
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-unit:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-windows-unit
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/') }}
+
+      - name: 进程表字节解析
+        run: cargo test --bin rxray -- proctable
+
+      - name: ICMP 剥头与报文编解码
+        run: |
+          cargo test --bin rxray -- strip_ipv4_header
+          cargo test --bin rxray -- xicmp::icmp::tests
+
+      - name: header-custom 配置解析
+        run: cargo test --bin rxray -- hdr_custom_conf
