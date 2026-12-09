@@ -17,6 +17,7 @@ pub(crate) mod geoip;
 pub(crate) mod geosite;
 pub(crate) mod inbound_stack;
 pub(crate) mod lua_geodata;
+pub(crate) mod origdst;
 pub(crate) mod resolv;
 pub(crate) mod route;
 pub(crate) mod route_script;

@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""`dokodemo-door` 的 `followRedirect`：目标取 iptables REDIRECT 之前的原始目的地址。
+
+官方走传输层：`transport/internet/tcp` 的 `tcpRedirect` 在 accept 后
+`getsockopt(SO_ORIGINAL_DST)`，把结果塞进 `session.ContextWithOutbound`，
+`proxy/dokodemo/dokodemo.go:113-121` 再从 context 取出当目标；取不到（既没有
+outbound target 也没有 TLS SNI）就报 `unable to get destination`。
+
+rxray 直接在 dokodemo 的 accept 之后取一次。没装 NAT 规则时内核返回
+`ENOENT`，也就是「取不到」，与官方行为对齐。
+
+验证方式：把 `127.0.0.2:<tp>` 的 TCP 用 `nat OUTPUT REDIRECT` 重定向到 dokodemo 的
+监听端口，客户端连原地址，看回声能不能回来；rxray 自己拨号原地址时要绕开这条规则，
+所以按 uid 区分（rxray 用 root 跑，规则只匹配客户端 uid）。
+
+需要 sudo 建 NAT 规则，拿不到就 SKIP（不判失败）。
+
+# E2E_PORTS: 23321-23349
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+TESTENV = os.path.join(ROOT, "testenv")
+OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(TESTENV, "bin", "xray")
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "target", "debug", "rxray")
+ASSET = os.path.join(TESTENV, "bin")
+
+PREFIX = b"ECHO:"
+TARGET_IP = "127.0.0.2"
+
+ok = 0
+fail = 0
+
+
+def check(name, cond, detail=""):
+    global ok, fail
+    if cond:
+        ok += 1
+        print(f"  PASS {name}")
+    else:
+        fail += 1
+        print(f"  FAIL {name} {detail}")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def can_sudo():
+    return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+
+
+def nat_ok():
+    r = subprocess.run(["sudo", "-n", "iptables", "-t", "nat", "-L", "-n"], capture_output=True)
+    return r.returncode == 0
+
+
+class Echo(threading.Thread):
+    def __init__(self, port):
+        super().__init__(daemon=True)
+        self.port = port
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind((TARGET_IP, port))
+        self.srv.listen(8)
+        self.srv.settimeout(20)
+        self.start()
+
+    def run(self):
+        try:
+            while True:
+                c, _ = self.srv.accept()
+                threading.Thread(target=self.handle, args=(c,), daemon=True).start()
+        except OSError:
+            pass
+
+    def handle(self, c):
+        try:
+            c.settimeout(8)
+            d = c.recv(4096)
+            c.sendall(PREFIX + d)
+            c.close()
+        except OSError:
+            pass
+
+
+def _rule(args):
+    # `-w` 等 xtables 锁：e2e 是并行跑的，两个用例可能同时改 nat 表。
+    return subprocess.run(["sudo", "-n", "iptables", "-w", "5", "-t", "nat"] + args,
+                          capture_output=True)
+
+
+def add_rule(tp, lp, client_uid):
+    r = _rule(["-A", "OUTPUT", "-p", "tcp", "-d", TARGET_IP, "--dport", str(tp),
+               "-m", "owner", "--uid-owner", str(client_uid),
+               "-j", "REDIRECT", "--to-ports", str(lp)])
+    return r.returncode == 0, (r.stderr or b"").decode(errors="replace")
+
+
+def del_rule(tp, lp, client_uid):
+    _rule(["-D", "OUTPUT", "-p", "tcp", "-d", TARGET_IP, "--dport", str(tp),
+           "-m", "owner", "--uid-owner", str(client_uid),
+           "-j", "REDIRECT", "--to-ports", str(lp)])
+
+
+CLIENT_SRC = r'''
+import socket, sys
+s = socket.socket(); s.settimeout(6)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+    s.sendall(b"HI")
+    sys.stdout.write(repr(s.recv(256)))
+except OSError as e:
+    sys.stdout.write(repr(e))
+'''
+
+
+def client_via(ip, port, as_uid=None):
+    if as_uid is None:
+        s = socket.socket()
+        s.settimeout(6)
+        try:
+            s.connect((ip, port))
+            s.sendall(b"HI")
+            return s.recv(256)
+        except OSError as e:
+            return repr(e).encode()
+        finally:
+            s.close()
+    d = tempfile.mkdtemp(prefix="doko-client-")
+    p = os.path.join(d, "c.py")
+    open(p, "w").write(CLIENT_SRC)
+    r = subprocess.run(["sudo", "-n", "setpriv", f"--reuid={as_uid}", f"--regid={as_uid}",
+                        "--clear-groups", sys.executable, p, ip, str(port)],
+                       capture_output=True, text=True, timeout=30)
+    return (r.stdout or r.stderr).encode()
+
+
+def start(binary, cfg, as_root):
+    d = tempfile.mkdtemp(prefix="doko-redirect-")
+    path = os.path.join(d, "c.json")
+    json.dump(cfg, open(path, "w"))
+    os.chmod(d, 0o755)
+    os.chmod(path, 0o644)
+    # 用 `sh -c exec` 让 sudo 当前台父进程，SIGTERM 会转发给 rxray。
+    cmd = ["sudo", "-n", "sh", "-c", f'exec {binary} run -c {path}'] if as_root \
+        else [binary, "run", "-c", path]
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env={**os.environ, "XRAY_LOCATION_ASSET": ASSET}), path
+
+
+def trial(binary, as_root, client_uid):
+    tp = free_port()
+    lp = free_port()
+    Echo(tp)
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "dk", "listen": "127.0.0.1", "port": lp,
+                      "protocol": "dokodemo-door",
+                      "settings": {"followRedirect": True, "network": "tcp"}}],
+        "outbounds": [{"protocol": "freedom"}],
+    }
+    good, err = add_rule(tp, lp, client_uid)
+    if not good:
+        print(f"SKIP: 加 NAT 规则失败：{err.strip()}")
+        raise SystemExit(0)
+    p, cfg_path = start(binary, cfg, as_root)
+    time.sleep(1.8)
+    try:
+        return client_via(TARGET_IP, tp,
+                          as_uid=(None if as_root else client_uid))
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        # sudo 起的那条可能还留着子进程，按配置文件路径补一刀。
+        subprocess.run(["sudo", "-n", "pkill", "-f", cfg_path], capture_output=True)
+        del_rule(tp, lp, client_uid)
+
+
+def main():
+    if not can_sudo():
+        print("SKIP: 没有免密 sudo，建不了 NAT 规则")
+        raise SystemExit(0)
+    if not nat_ok():
+        print("SKIP: iptables nat 表不可用（可能在容器里）")
+        raise SystemExit(0)
+
+    uid = os.getuid()
+    if uid == 0:
+        # 自己是 root：把客户端降到 nobody，规则只匹配 nobody，rxray 仍用 root。
+        client_uid = 65534
+    else:
+        # 普通用户：rxray 用 sudo 起（root），规则匹配自己。
+        client_uid = uid
+    as_root = uid != 0
+    ref = trial(OFFICIAL, as_root, client_uid)
+    mine = trial(RXRAY, as_root, client_uid)
+    check("官方 followRedirect 取到原始目的并回声", ref == PREFIX + b"HI", f"{ref!r}")
+    check("rxray 与官方一致", mine == ref, f"{mine!r} vs {ref!r}")
+    print(f"RESULT ok={ok} fail={fail}")
+    raise SystemExit(0 if fail == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()
