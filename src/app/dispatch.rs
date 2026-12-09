@@ -742,7 +742,41 @@ where
     Ok(Box::new(plain))
 }
 
+/// 入站连接的外壳：给这条连接建一个取消占位，`rmu` / `rmi` 时整条 future 被丢掉
+/// （官方 #7545 用取消用户 ctx 达到同样效果）。
 pub(crate) async fn proxy_serve<S>(
+    kind: ProxyKind,
+    stream: S,
+    users: &vless_server::UserTable,
+    peer: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
+    udp_ctx: Option<trojan_server::UdpRouteCtx>,
+    http_obfs: bool,
+    tcp_ctx: Option<(std::sync::Arc<Ctx>, String)>,
+) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let tag = tcp_ctx.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+    let slot = crate::obs::conn_slot::ConnSlot::new(&tag);
+    let cancelled = slot.clone();
+    crate::obs::conn_slot::SLOT
+        .scope(slot, async move {
+            tokio::select! {
+                r = proxy_serve_inner(
+                    kind, stream, users, peer, local, udp_ctx, http_obfs, tcp_ctx,
+                ) => r,
+                // 官方取消 ctx 之后连接直接结束，这里给一条能落到日志的原因。
+                _ = cancelled.killed() => Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "connection ends > context canceled",
+                )),
+            }
+        })
+        .await
+}
+
+async fn proxy_serve_inner<S>(
     kind: ProxyKind,
     stream: S,
     users: &vless_server::UserTable,

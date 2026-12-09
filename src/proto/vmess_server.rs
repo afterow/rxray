@@ -87,6 +87,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
         }
     };
+    // 官方 #7545：把这条连接绑到用户身上，`rmu` / `rmi` 时整条连接被取消。
+    crate::obs::conn_slot::bind_current(&email);
     // `statsUserOnline`：与 vless 一样按连接生命周期登记。
     let _online = if crate::stats::tracks_online(level) && !email.is_empty() {
         crate::stats::OnlineGuard::new(&email, &peer.map(|p| p.to_string()).unwrap_or_default())

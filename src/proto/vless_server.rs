@@ -915,6 +915,8 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // 目标为 26 字节），由 `read_request` 累加后传进来。
     hdr_len: u64,
 ) -> io::Result<()> {
+    // 官方 #7545：把这条连接绑到用户身上，`rmu` / `rmi` 时整条连接被取消。
+    crate::obs::conn_slot::bind_current(&req.email);
     // `statsUserOnline`：连上即登记该 IP，连接结束（任何路径返回）时移除。
     let _online = if crate::stats::tracks_online(req.level) && !req.email.is_empty() {
         crate::stats::OnlineGuard::new(&req.email, &peer.map(|p| p.to_string()).unwrap_or_default())
