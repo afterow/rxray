@@ -445,6 +445,17 @@ pub(crate) fn decide_xhttp_version(ss: &config::StreamSettings) -> &'static str 
     }
 }
 
+/// `decide_xhttp_version` 给出的是**配置意图**，真正用不用 h2 还得看握手结果：
+/// 配置没写 `alpn` 时本端不发 ALPN 扩展，Go 服务端按 HTTP/1.1 处理，
+/// 此时必须降级到 HTTP/1.1，否则 h2 preface 无人应答、连接挂到超时。
+pub(crate) fn native_tls_h2(security: &str, negotiated: Option<&str>) -> bool {
+    match security {
+        "tls" | "reality" => negotiated == Some("h2"),
+        // 没有 TLS 层（或 h3 由 QUIC 负责）时不存在 ALPN 协商，沿用配置意图。
+        _ => true,
+    }
+}
+
 pub(crate) async fn open_xhttp_h2_xmux(
     server: &str,
     ss: &StreamSettings,
@@ -1032,8 +1043,16 @@ pub(crate) async fn open_transport_inner(
             ));
         } else if network == "xhttp" {
             let session = xhttp::random_session();
-            // 传输跑在 TLS/REALITY 上时就切到 HTTP/2。
-            let use_h2 = decide_xhttp_version(ss) == "2";
+            // 传输跑在 TLS/REALITY 上时就切到 HTTP/2——但要不要用 h2 取决于**握手实际协商出的
+            // ALPN**。配置里不写 `tlsSettings.alpn` 时本端不发 ALPN 扩展，Go 服务端按 HTTP/1.1
+            // 处理；此时若仍按 h2 发 preface，服务端不会回帧，连接一路挂到超时（实测同一份
+            // 配置官方 204 / rxray 超时）。官方 `splithttp` 的判定同样是「谈成 h2 才用 h2」。
+            let negotiated_alpn = match &stream {
+                Transport::Tls(t) => t.alpn().map(|a| a.to_string()),
+                _ => None,
+            };
+            let use_h2 = decide_xhttp_version(ss) == "2"
+                && native_tls_h2(security.as_str(), negotiated_alpn.as_deref());
             let use_xmux = use_h2
                 && ss
                     .xhttp_settings
