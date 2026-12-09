@@ -1001,6 +1001,30 @@ pub async fn connect_policy<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     .await
 }
 
+/// 同 [`connect_policy`]，但 ClientHello 用 Chrome（uTLS `HelloChrome_Auto`）指纹。
+/// 官方 `app/dns` 的 DoH 走 uTLS，抓下来的 hello 带 GREASE 套件/扩展与 Chrome 曲线顺序；
+/// 这里给 DoH 拨号用，免得它在 TLS 层留下「非浏览器」的特征。
+pub async fn connect_policy_chrome<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    sni: &str,
+    reality: Option<RealityClient>,
+    policy: &crate::peer_verify::TlsClientPolicy,
+    alpn: Vec<String>,
+) -> io::Result<Tls13Stream> {
+    handshake(
+        stream,
+        sni,
+        reality,
+        None,
+        false,
+        &alpn,
+        Some(policy),
+        true,
+        None,
+    )
+    .await
+}
+
 /// 带 ALPN 的握手：`alpn` 为空时与 `connect` 完全一致（不下发 extension 16）。
 /// masque 的 HTTP/2 出站走这条路径，`alpn = ["h2"]`。
 pub async fn connect_with_alpn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
