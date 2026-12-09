@@ -198,11 +198,15 @@ def start(binary, cfg, as_root):
     json.dump(cfg, open(path, "w"))
     os.chmod(d, 0o755)
     os.chmod(path, 0o644)
+    log_path = os.path.join(d, "log.txt")
+    log = open(log_path, "wb")
     # 用 `sh -c exec` 让 sudo 当前台父进程，SIGTERM 会转发给 rxray。
     cmd = ["sudo", "-n", "sh", "-c", f'exec {binary} run -c {path}'] if as_root \
         else [binary, "run", "-c", path]
-    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            env={**os.environ, "XRAY_LOCATION_ASSET": ASSET}), path
+    p = subprocess.Popen(cmd, stdout=log, stderr=log,
+                         env={**os.environ, "XRAY_LOCATION_ASSET": ASSET})
+    p._log = log  # 让 trial 里统一关
+    return p, path, log_path
 
 
 def trial(binary, proto, as_root, client_uid):
@@ -223,10 +227,10 @@ def trial(binary, proto, as_root, client_uid):
     if not good:
         print(f"SKIP: 加 NAT 规则失败：{err.strip()}")
         raise SystemExit(0)
-    p, cfg_path = start(binary, cfg, as_root)
+    p, cfg_path, log_path = start(binary, cfg, as_root)
     time.sleep(1.8)
     try:
-        return client_via(proto, tp, as_uid=(None if as_root else client_uid))
+        return client_via(proto, tp, as_uid=(None if as_root else client_uid)), log_path
     finally:
         p.terminate()
         try:
@@ -234,7 +238,40 @@ def trial(binary, proto, as_root, client_uid):
         except subprocess.TimeoutExpired:
             p.kill()
         subprocess.run(["sudo", "-n", "pkill", "-f", cfg_path], capture_output=True)
+        p._log.close()
         del_rule(proto, tp, lp, client_uid)
+
+
+def probe_udp_redirect(client_uid, as_root):
+    """不经 xray，只验 `OUTPUT -p udp -j REDIRECT` 在本机是否生效。
+
+    返回客户端收到的字节；`None` 表示规则都加不上。探针不通说明是内核/conntrack
+    环境问题，此时 UDP 段没法验，整段 SKIP，不能把环境问题记成实现问题。
+    """
+    tp = free_port(socket.SOCK_DGRAM)
+    lp = free_port(socket.SOCK_DGRAM)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", lp))
+    srv.settimeout(8)
+    good, _ = add_rule("udp", tp, lp, client_uid)
+    if not good:
+        srv.close()
+        return None
+    try:
+        def once():
+            try:
+                d, peer = srv.recvfrom(2048)
+                srv.sendto(b"PROBE:" + d, peer)
+            except OSError:
+                pass
+        t = threading.Thread(target=once, daemon=True)
+        t.start()
+        got = client_via("udp", tp, as_uid=(None if as_root else client_uid))
+        t.join(2)
+        return got
+    finally:
+        srv.close()
+        del_rule("udp", tp, lp, client_uid)
 
 
 def main():
@@ -256,11 +293,20 @@ def main():
         as_root = True
 
     for proto in ("tcp", "udp"):
-        ref = trial(OFFICIAL, proto, as_root, client_uid)
-        mine = trial(RXRAY, proto, as_root, client_uid)
+        if proto == "udp":
+            got = probe_udp_redirect(client_uid, as_root)
+            if got != b"PROBE:HI":
+                print(f"SKIP: udp OUTPUT REDIRECT 在本机不生效（探针 {got!r}），UDP 段没法验")
+                continue
+        ref, ref_log = trial(OFFICIAL, proto, as_root, client_uid)
+        mine, _ = trial(RXRAY, proto, as_root, client_uid)
         check(f"{proto}: 官方 followRedirect 取到原始目的并回声",
               ref == PREFIX + b"HI", f"{ref!r}")
         check(f"{proto}: rxray 与官方一致", mine == ref, f"{mine!r} vs {ref!r}")
+        if ref != PREFIX + b"HI":
+            print(f"  --- 官方日志（{proto}）---")
+            print(open(ref_log, errors="replace").read()[-1200:])
+            print("  ---")
     print(f"RESULT ok={ok} fail={fail}")
     raise SystemExit(0 if fail == 0 else 1)
 
