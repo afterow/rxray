@@ -3650,3 +3650,93 @@ infra/conf: Metrics must have a tag or listen address."
         }
     }
 }
+
+#[cfg(test)]
+mod dokodemo_target_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+
+    fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn sa(s: &str) -> Option<SocketAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    /// 官方 `dokodemo.go:85-110`：address 空 → 目标取本地 IP；port 0 → 取本地端口。
+    #[test]
+    fn empty_address_falls_back_to_local() {
+        let t = crate::app::udp::dokodemo_target;
+        assert_eq!(
+            t("", 0, sa("127.0.0.1:12345"), None),
+            Some(("127.0.0.1".to_string(), 12345))
+        );
+        assert_eq!(
+            t("", 8080, sa("127.0.0.1:12345"), None),
+            Some(("127.0.0.1".to_string(), 8080))
+        );
+        // 空串与全空白同官方 `dest.Address == nil`。
+        assert_eq!(
+            t("   ", 8080, sa("127.0.0.1:12345"), None),
+            Some(("127.0.0.1".to_string(), 8080))
+        );
+        // IPv6 本地地址回落 `::1`。
+        assert_eq!(
+            t("", 8080, sa("[::1]:12345"), None),
+            Some(("::1".to_string(), 8080))
+        );
+        // 拿不到本地地址时官方用 `localhost`。
+        assert_eq!(
+            t("", 8080, None, None),
+            Some(("localhost".to_string(), 8080))
+        );
+    }
+
+    /// 写了 address 就不再回落，port 仍是 0 时取本地端口。
+    #[test]
+    fn explicit_address_is_kept() {
+        let t = crate::app::udp::dokodemo_target;
+        assert_eq!(
+            t("example.com", 443, sa("127.0.0.1:12345"), None),
+            Some(("example.com".to_string(), 443))
+        );
+        assert_eq!(
+            t("example.com", 0, sa("127.0.0.1:12345"), None),
+            Some(("example.com".to_string(), 12345))
+        );
+    }
+
+    /// `portMap[<本地端口>]` 命中覆盖；官方是「host 非空才改、port 能解析才改」。
+    #[test]
+    fn port_map_overrides() {
+        let t = crate::app::udp::dokodemo_target;
+        let m = map(&[("12345", "10.0.0.1:9999")]);
+        assert_eq!(
+            t("", 0, sa("127.0.0.1:12345"), Some(&m)),
+            Some(("10.0.0.1".to_string(), 9999))
+        );
+        // 只写 host（冒号后为空）→ 只改 host。
+        let m = map(&[("12345", "10.0.0.1:")]);
+        assert_eq!(
+            t("", 8080, sa("127.0.0.1:12345"), Some(&m)),
+            Some(("10.0.0.1".to_string(), 8080))
+        );
+        // 只写 port → 只改 port。
+        let m = map(&[("12345", ":7777")]);
+        assert_eq!(
+            t("svc", 0, sa("127.0.0.1:12345"), Some(&m)),
+            Some(("svc".to_string(), 7777))
+        );
+        // 本地端口不命中 → 不动。
+        let m = map(&[("22222", "10.0.0.1:9999")]);
+        assert_eq!(
+            t("", 8080, sa("127.0.0.1:12345"), Some(&m)),
+            Some(("127.0.0.1".to_string(), 8080))
+        );
+    }
+}
