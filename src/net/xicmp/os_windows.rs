@@ -69,9 +69,7 @@ impl OsIcmp {
         // IPv4 / IPv6 都要开，任一失败并起来报（官方 `errors.Combine`）。
         let (v4, v6) = match (v4, v6) {
             (Ok(a), Ok(b)) => (a, b),
-            (Err(e), Err(f)) => {
-                return Err(io::Error::other(format!("{e}; {f}{}", hint(dgram))))
-            }
+            (Err(e), Err(f)) => return Err(io::Error::other(format!("{e}; {f}{}", hint(dgram)))),
             (Err(e), _) => return Err(io::Error::other(format!("{e}{}", hint(dgram)))),
             (_, Err(f)) => return Err(io::Error::other(format!("{f}{}", hint(dgram)))),
         };
