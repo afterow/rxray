@@ -109,6 +109,23 @@ pub fn would_drop(len: usize, overhead: usize) -> bool {
     len + overhead > UDPSIZE
 }
 
+/// raw IPv4 socket 收到的报文带 IP 头，剥掉它只留 ICMP 部分。
+///
+/// Linux 与 Windows 的 raw 收包都带 IPv4 头（IPv6 raw 不带），官方
+/// `golang.org/x/net/icmp` 内部也是这么剥的。头长度取首字节低 4 位（单位 4 字节），
+/// 小于 20 或超过报文长度都算坏包。返回 `false` 表示这包不能用。
+pub fn strip_ipv4_header(buf: &mut Vec<u8>) -> bool {
+    let Some(&vihl) = buf.first() else {
+        return false;
+    };
+    let ihl = (vihl & 0x0f) as usize * 4;
+    if ihl < 20 || ihl > buf.len() {
+        return false;
+    }
+    buf.drain(..ihl);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +187,36 @@ mod tests {
         assert_eq!(addr_to_client_id("fd01::1".parse().unwrap()), None);
         assert_eq!(addr_to_client_id("fd00:0:1::1".parse().unwrap()), None);
         assert_eq!(addr_to_client_id("1.2.3.4".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn strip_ipv4_header_cuts_ihl() {
+        // 20 字节标准头 + 8 字节 echo 头 + 正文。
+        let mut raw = vec![0x45u8; 20];
+        raw.extend_from_slice(&marshal(V4_ECHO, 7, 1, b"hi", true));
+        assert!(strip_ipv4_header(&mut raw));
+        assert_eq!(raw.len(), HDR_LEN + 2);
+        assert_eq!(raw[0], V4_ECHO);
+        // 带选项：IHL=6（24 字节）。
+        let mut opt = vec![0u8; 24];
+        opt[0] = 0x46;
+        opt.extend_from_slice(&marshal(V4_ECHO_REPLY, 7, 1, b"", true));
+        assert!(strip_ipv4_header(&mut opt));
+        assert_eq!(opt.len(), HDR_LEN);
+    }
+
+    #[test]
+    fn strip_ipv4_header_rejects_bad_ihl() {
+        // 空包。
+        assert!(!strip_ipv4_header(&mut Vec::new()));
+        // IHL=1（4 字节）小于最小头。
+        let mut tiny = vec![0u8; 28];
+        tiny[0] = 0x41;
+        assert!(!strip_ipv4_header(&mut tiny));
+        // IHL 超过报文长度。
+        let mut long = vec![0u8; 20];
+        long[0] = 0x4f;
+        assert!(!strip_ipv4_header(&mut long));
     }
 
     #[test]
