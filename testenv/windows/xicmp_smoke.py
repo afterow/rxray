@@ -74,6 +74,62 @@ def wait_port(port, timeout=30):
     return False
 
 
+def cksum(b):
+    if len(b) % 2:
+        b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    s = (s >> 16) + (s & 0xFFFF)
+    s += s >> 16
+    return (~s) & 0xFFFF
+
+
+def raw4_ok():
+    try:
+        socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP).close()
+        return True
+    except OSError:
+        return False
+
+
+def icmp_self_echo_reach_raw():
+    """本机往 127.0.0.1 发的 echo request，会不会出现在 raw socket 上。
+
+    探针（run 48317648686）实测：发 type=8 之后，raw 只收到内核生成的
+    type=0（reply），request 本身没有出现 —— Windows 在 ICMP 层就把
+    loopback 的 echo 消费掉了，raw 看不到。只有这道门开了，"同机两个
+    rxray 各持 raw 当隧道两端"才成立，所以先探再决定要不要跑隧道断言。
+    """
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    except OSError:
+        return False
+    ident = 0x5252
+    pkt = bytearray(struct.pack("!BBHHH", 8, 0, 0, ident, 1) + b"selfecho")
+    pkt[2:4] = struct.pack("!H", cksum(bytes(pkt)))
+    try:
+        s.sendto(bytes(pkt), ("127.0.0.1", 0))
+    except OSError:
+        s.close()
+        return False
+    s.settimeout(0.3)
+    seen = False
+    end = time.time() + 2.0
+    while time.time() < end:
+        try:
+            data, _ = s.recvfrom(4096)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        # 带 IP 头时按 IHL 剥掉（Windows 目前都给），不带就直接当 ICMP。
+        icmp = data[(data[0] & 0x0F) * 4:] if data and data[0] >> 4 == 4 else data
+        if len(icmp) >= 8 and icmp[0] == 8 and struct.unpack("!H", icmp[4:6])[0] == ident:
+            seen = True
+            break
+    s.close()
+    return seen
+
+
 XICMP = [{"type": "xicmp", "settings": {"dgram": False, "ips": ["127.0.0.1"]}}]
 
 
@@ -186,6 +242,14 @@ def main():
     if not os.path.exists(BIN):
         print(f"  FAIL 找不到 {BIN}")
         return 1
+
+    check("Windows 上能建 raw ICMP socket", raw4_ok())
+    if not icmp_self_echo_reach_raw():
+        print("  SKIP 单机不可验收：Windows 不把 loopback 的 echo request 分发给 raw")
+        print("       （icmp_probe 实测只有内核回的 type=0，没有我们自己发的 type=8）")
+        print("       隧道两端必须分处两台机器，见 docs/未完成项.md")
+        print(f"RESULT ok={ok} fail={fail}")
+        return 0
 
     d = tempfile.mkdtemp()
     open(os.path.join(d, "index.html"), "w").write("windows-xicmp-probe\n")
