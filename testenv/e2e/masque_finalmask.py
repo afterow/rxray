@@ -10,7 +10,9 @@ hysteria 上接了这条链，masque 上是「配置期通过、运行期裸连�
 A. 无 mask 基线：证明改动没破坏原路径；
 B. 两端 salamander → TCP 正文 + UDP datagram 往返；
 C. 两端 noise → TCP 正文（证明 noise 也能挂在 masque 的 QUIC socket 上）；
-D. h2（TCP）两端 `fragment` → TCP 正文（官方 `FinalMask.DialTCP` 那条链）。
+D. h2（TCP）两端 `fragment` → TCP 正文（官方 `FinalMask.DialTCP` 那条链）；
+E. 两端 `xicmp` → ICMP echo 隧道里的 TCP 正文 + UDP 往返（服务端要 CAP_NET_RAW，
+   借 sudo 起；拿不到就 SKIP）。
 """
 
 import functools
@@ -35,7 +37,7 @@ PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 # 端口固定在内核临时端口范围（12346-60999）之外：CI 上并行分片里有大量用例用
 # `free_port()`（bind 0 拿临时端口），固定端口落在该范围就会被抢走，表现为
 # 「client socks 监听」25s 超时（串行重试时其它分片仍在跑，照样会撞）。
-# E2E_PORTS: 25840-25849
+# E2E_PORTS: 25840-25849, 25860-25861
 M_IN = 25840
 UP_RX = 25841
 WEB = 25842
@@ -46,6 +48,8 @@ UP_NOISE = 25846
 UECHO = 25847
 M_H2 = 25848
 UP_H2 = 25849
+M_XICMP = 25860
+UP_XICMP = 25861
 
 ok = 0
 fail = 0
@@ -189,19 +193,23 @@ def udp_echo(socks_port, dport, payload):
 
 FRAGMENT = [{"type": "fragment", "settings": {"lengths": ["10-20"], "interval": "1-1", "maxSplit": "2-1"}}]
 SALAMANDER = [{"type": "salamander", "settings": {"password": "masque-psk-9"}}]
+# xicmp 服务端在 Linux 恒用 raw socket（`OsIcmp::bind(false, true, ..)`），要 CAP_NET_RAW。
+# 客户端走 dgram（非特权 ping socket），所以只有服务端需要提权。
+XICMP = [{"type": "xicmp", "settings": {"dgram": True, "ips": ["127.0.0.1"]}}]
 NOISE = [{"type": "noise", "settings": {"reset": "1-1", "noise": [{"type": "hex", "packet": "abababababababab", "delay": "0-0"}]}}]
 
 
 def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, needle, needle_file,
-             udp=False, alpn="h3", tcp_srv=None, tcp_cli=None):
+             udp=False, alpn="h3", tcp_srv=None, tcp_cli=None, srv_prefix=None, cli_prefix=None):
     # 子进程日志落到文件：启动失败时（例如端口被并行分片抢走）能直接看到原因，
     # 而不是只有一句「client socks 监听」超时。
     srv_log = open(f"/tmp/masque_finalmask-{name}-srv.log", "wb")
     cli_log = open(f"/tmp/masque_finalmask-{name}-cli.log", "wb")
-    srv = subprocess.Popen([srv_exe, "run", "-c", write_cfg(server_cfg(srv_port, mask_srv, alpn, tcp_srv))],
-                           stdout=srv_log, stderr=subprocess.STDOUT)
-    cli = subprocess.Popen([cli_exe, "run", "-c", write_cfg(
-        rxray_client_cfg(cli_socks, srv_port, mask_cli, alpn, tcp_cli))],
+    srv_cfg = write_cfg(server_cfg(srv_port, mask_srv, alpn, tcp_srv))
+    srv_cmd = list(srv_prefix or []) + [srv_exe, "run", "-c", srv_cfg]
+    srv = subprocess.Popen(srv_cmd, stdout=srv_log, stderr=subprocess.STDOUT)
+    cli_cfg = write_cfg(rxray_client_cfg(cli_socks, srv_port, mask_cli, alpn, tcp_cli))
+    cli = subprocess.Popen(list(cli_prefix or []) + [cli_exe, "run", "-c", cli_cfg],
                            stdout=cli_log, stderr=subprocess.STDOUT)
     try:
         if not wait_port(cli_socks):
@@ -231,12 +239,28 @@ def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, ne
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        # 提权起的服务端：`terminate()` 只打到 sudo 本身，rxray 会留成孤儿继续占端口，
+        # 下一次运行就会连到这个旧进程上（表现为「配置改了也照样 PASS」的假绿）。
+        # 按配置路径补一刀，路径每次唯一。
+        for prefix, path in ((srv_prefix, srv_cfg), (cli_prefix, cli_cfg)):
+            if prefix:
+                subprocess.run([*prefix, "pkill", "-9", "-f", path], capture_output=True)
         for f in (cli_log, srv_log):
             try:
                 f.close()
             except OSError:
                 pass
         time.sleep(0.3)
+
+
+def have_root_raw():
+    """xicmp 服务端要 raw socket；容器里普通用户没有 CAP_NET_RAW，只能借 sudo。"""
+    if os.geteuid() == 0:
+        return True
+    try:
+        return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    except OSError:
+        return False
 
 
 def main():
@@ -267,6 +291,16 @@ def main():
         print("== D. h2 两端 fragment（tcp 链） ==")
         run_pair("D", BIN, BIN, M_H2, UP_H2, [], [], b"fragment", b"masque-finalmask-probe",
                  alpn="h2", tcp_srv=FRAGMENT, tcp_cli=FRAGMENT)
+        print("== E. 两端 xicmp ==")
+        if not have_root_raw():
+            print("  SKIP [E] xicmp 服务端要 CAP_NET_RAW，sudo 不可用")
+        else:
+            # 两端都提权：服务端恒 raw（CAP_NET_RAW），客户端 dgram 走 ping socket ——
+            # runner 的 `net.ipv4.ping_group_range` 默认 `1 0`（不覆盖普通用户），
+            # root 下两条路都不用额外 sysctl。
+            run_pair("E", BIN, BIN, M_XICMP, UP_XICMP, XICMP, XICMP, b"xicmp",
+                     b"masque-finalmask-probe", udp=True,
+                     srv_prefix=["sudo", "-n"], cli_prefix=["sudo", "-n"])
     finally:
         jet.shutdown()
         echo.close()
