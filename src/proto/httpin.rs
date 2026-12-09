@@ -105,16 +105,20 @@ impl Handler {
         {
             let mut head = Vec::new();
             let mut buf = [0u8; 1024];
-            loop {
-                let n = s.read(&mut buf).await?;
-                if n == 0 {
-                    break;
+            // 官方 `proxy/http`：读请求头前设 `Handshake`（level 0）读超时。
+            crate::app::policy::handshake_read(async {
+                loop {
+                    let n = s.read(&mut buf).await?;
+                    if n == 0 {
+                        break Ok(());
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                    if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 16 * 1024 {
+                        break Ok(());
+                    }
                 }
-                head.extend_from_slice(&buf[..n]);
-                if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 16 * 1024 {
-                    break;
-                }
-            }
+            })
+            .await?;
             // mixed 回退复用 main.rs mixed 臂提前分配的 conn_sid（D1/D9 同源）；
             // 纯 http / standalone 回退传 None，这里照旧新分配。
             let sid = fallback_sid.unwrap_or_else(crate::session::new_id);

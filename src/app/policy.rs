@@ -8,8 +8,9 @@
 //!
 //! 配置里 `policy.levels.<level>` 写了哪个字段就覆盖哪个，其余取默认。
 //!
-//! 数据面只接入了 `connIdle`（socks 出站 UDP 关联的空闲回收）。入站/出站 TCP
-//! 隧道**不做**超时：官方虽把这些值交给 `signal.CancelAfterInactivity`，但取消的
+//! 数据面接入了 `connIdle`（socks 出站 UDP 关联的空闲回收）与 `handshake`
+//! （vless / trojan / http / shadowsocks 入站读请求头的读超时，见 `handshake_read`）。
+//! `uplinkOnly` / `downlinkOnly` 还没接。入站/出站 TCP 隧道**不做** connIdle 超时：官方虽把这些值交给 `signal.CancelAfterInactivity`，但取消的
 //! context 打断不了阻塞中的 `io.Reader.Read`，实测官方在 `connIdle: 1` 下静置 2.5s
 //! 后照样收发（`testenv/e2e/policy_conn_idle_e2e.py` 有官方对照），所以再做一个
 //! 「静置就断」的超时反而是与官方不一致的行为。
@@ -106,6 +107,35 @@ pub(crate) fn timeouts(level: u32) -> Timeouts {
         .get()
         .and_then(|m| m.get(&level).copied())
         .unwrap_or_default()
+}
+
+/// 官方 `proxy/vless/inbound`、`proxy/trojan/server`、`proxy/shadowsocks`、
+/// `proxy/http` 在读请求头之前都会 `conn.SetReadDeadline(now + Handshake)`，
+/// 也就是「握手阶段的总时长」（超时后连接直接断，access log 记 `i/o timeout`）。
+///
+/// 实测官方 26.11.9：`policy.levels.0.handshake: 1` 时，vless / trojan / http /
+/// shadowsocks 的入站「连上不发字节」都会在 1.0s 后被服务端关闭；socks 入站不受
+/// 影响（官方 socks 服务端没有这道 deadline），rxray 照此只给前四个协议加。
+/// 另外用 `handshake: 60` + `levels.1.handshake: 1` + 用户 `level: 1` 实测，
+/// 官方仍是 60s 才断 —— 说明握手期用的是 **level 0**（认证前还拿不到用户 level），
+/// 所以这里固定取 `timeouts(0).handshake`。
+pub(crate) fn handshake_timeout() -> Duration {
+    timeouts(0).handshake
+}
+
+/// 把「握手阶段的一次读」套上 `handshake` 预算：超时返回与 Go `SetReadDeadline`
+/// 同文案的 `i/o timeout`。
+pub(crate) async fn handshake_read<F, T>(fut: F) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    match tokio::time::timeout(handshake_timeout(), fut).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "i/o timeout",
+        )),
+    }
 }
 
 /// 官方 `proxy/dns` 的 `Init`：

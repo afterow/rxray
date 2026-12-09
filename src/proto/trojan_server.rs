@@ -133,31 +133,35 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // 避免分两次写的合法客户端被误判成非 trojan（rxray 客户端即如此）。
     let mut first = vec![0u8; 2048];
     let mut n = 0usize;
-    loop {
-        let r = if n == 0 {
-            stream.read(&mut first).await
-        } else {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(100),
-                stream.read(&mut first[n..]),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => break,
-            }
-        };
-        match r {
-            Ok(0) => break,
-            Ok(k) => {
-                n += k;
-                if n >= 58 {
-                    break;
+    // 官方 `proxy/trojan/server.go`：首包读取受 `Handshake`（level 0）读超时约束。
+    crate::app::policy::handshake_read(async {
+        loop {
+            let r = if n == 0 {
+                stream.read(&mut first).await
+            } else {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    stream.read(&mut first[n..]),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => break Ok(()),
                 }
+            };
+            match r {
+                Ok(0) => break Ok(()),
+                Ok(k) => {
+                    n += k;
+                    if n >= 58 {
+                        break Ok(());
+                    }
+                }
+                Err(e) => break Err(e),
             }
-            Err(e) => return Err(e),
         }
-    }
+    })
+    .await?;
     crate::session::log_info(sid, &format!("proxy/trojan: firstLen = {n}"));
     if n < 58 || first[56] != b'\r' {
         rejected("proxy/trojan: not trojan protocol");
