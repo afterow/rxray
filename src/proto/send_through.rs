@@ -112,9 +112,20 @@ pub fn wildcard_for(remote: SocketAddr) -> SocketAddr {
     }
 }
 
-/// TCP 拨号并按 `sendThrough` 绑源地址。`via` 为 `None` 时直接 `connect`，
-/// 保持此前「字符串目标交给系统解析」的行为。
+/// TCP 拨号并按 `sendThrough` 绑源地址。
+///
+/// `via` 是 `sendThrough` 的源地址；进程级的出站网卡（tun 的 `autoOutboundsInterface`）
+/// 也要在这次拨号上生效 —— 否则系统路由把流量灌进 tun 之后，出站 socket 又按路由绕回 tun，
+/// 形成自环。有全局网卡时统一走 `sockopt::dial_tcp_opts`（它内部 `apply_mark_and_dev`
+/// 会读全局网卡并把 `via` bind 上），没有时保持原来的系统解析 + `connect`。
 pub async fn tcp_connect(to: &str, via: Option<IpAddr>) -> std::io::Result<tokio::net::TcpStream> {
+    if crate::sockopt::global_outbound_interface().is_some() {
+        if let Some((host, port)) = to.rsplit_once(':') {
+            if let Ok(port) = port.parse::<u16>() {
+                return crate::sockopt::dial_tcp_opts(host, port, &Default::default(), via).await;
+            }
+        }
+    }
     let Some(via) = via else {
         return tokio::net::TcpStream::connect(to).await;
     };
