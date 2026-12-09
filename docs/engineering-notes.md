@@ -116,3 +116,18 @@ raw 就打印 SKIP 退出——把平台限制和实现失败分开，免得下�
 顺带一条写 Windows 侧冒烟的坑：pwsh 的 codepage 不是 UTF-8，脚本里第一条中文 `print` 就抛
 `UnicodeEncodeError`（第一次跑就是这么红的）。脚本自己 `reconfigure(encoding="utf-8")`，
 workflow 再补 `PYTHONIOENCODING=utf-8`，两边都写，任一处漏了都不会再红。
+
+## IPv4 与 IPv6 的原始目的辅助数据是两套开关
+
+`followRedirect` 的 UDP 依赖内核把「REDIRECT 之前的地址」塞进 cmsg：IPv4 是 `IP_RECVORIGDSTADDR`
+(SOL_IP/20)，IPv6 是 `IPV6_RECVORIGDSTADDR` (SOL_IPV6/74)。两者**没有包含关系**，同一台机器经常
+只填一边——这台 VM 就是 IPv4 的 cmsg 一次都没出现，IPv6 反而每个包都带（28 字节 `sockaddr_in6`，
+`family=0x000a`、端口网络序、`::1` 在 `data[8:24]`）。
+
+所以判断「这台机器能不能验」必须分族各探一次，不能拿 IPv4 的结论推断 IPv6；同理 socket 选项也要
+按监听地址的族去设，双栈 socket 只有 IPv6 那条生效（IPv4 映射地址的包拿不到辅助数据）。
+解析侧把 `sockaddr_in` / `sockaddr_in6` 的分支拆成独立函数、用构造字节做单测，这样内核不给数据的
+机器上也能把「字节怎么解」锁住——本机的 IPv4 段就只能靠这个。
+
+IPv6 的回环只有 `::1` 一个地址，做不了 IPv4 那种「127.0.0.2 当被重定向的原目的」，
+e2e 里把原目的和回声服务放在 `::1` 的两个端口上，靠 `--dport` 区分。
