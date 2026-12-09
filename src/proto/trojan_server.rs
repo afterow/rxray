@@ -115,7 +115,7 @@ async fn fallback_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    mut stream: S,
+    stream: S,
     users: &TrojanUserTable,
     peer: Option<std::net::SocketAddr>,
     // 入站连接本地侧地址：官方 `routing.Context` 的 local IP/port（批次 350）。
@@ -136,8 +136,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 r = serve_inner(
                     stream, users, peer, local, router, inbound_tag, tcp, fallbacks, tls_meta,
                 ) => r,
-                _ = cancelled.killed() => Err(io::Error::new(
-                    io::ErrorKind::Other,
+                _ = cancelled.killed() => Err(io::Error::other(
                     "connection ends > context canceled",
                 )),
             }
