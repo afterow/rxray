@@ -21,6 +21,16 @@ README 放不下、但踩过一次就不想再踩第二次的东西。按主题�
 
 `testenv/e2e` 下另有 16 个文件不参与用例调度：`dns_outbound` / `dns_server` / `tls_www` / `_ipv6_required` / `_local_ip` 是被 import 的公共模块；`fbprobe` / `fbtest` / `udp_echo` / `udp_echo_delay` / `udp_probe` / `vmess_replay` / `vmess_tee` / `ss_udp_reuse` / `xhttp_limits` 是需要外部 rig 或命令行参数的探针；`bisect_debug` / `cli_contract` 是交互式排查工具。
 
+## 两条统计/时序型断言的假失败
+
+- `ss2022_padding_e2e.py` 的「平均上行接近均匀分布期望」：padLen 在 `[1,900]` 均匀，
+  单条 uplink 的 sd ≈ 260，12 个样本时均值的 sd ≈ 75，原来的「350..700」只有 ±2.3σ，
+  几百条用例反复跑迟早越界（`run 48278893628` 上是 `avg=703`）。样本提到 24、区间放宽到
+  「330..720」，仍能挡住早先 `16..63` 的错误分布。
+- `xdns_quic_config_e2e.py` 对拍只取 `-test` 输出的最后一行，而官方会在这之后异步打一条
+  DNS 解析日志（`sub.long.example.com. 22`），把结论行挤掉。改成从后往前找
+  `Failed to start` / `Configuration OK`。
+
 ## 提权起的子进程必须按配置路径补刀
 
 用 `sudo -n <bin>` 起被测进程时，`proc.terminate()` 只打到 `sudo` 本身，真正的 `rxray` 会留成孤儿
