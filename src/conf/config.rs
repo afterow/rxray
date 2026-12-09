@@ -827,6 +827,9 @@ pub struct InSettings {
     /// `jsonspan` 的 Build 期检查报官方文案，这里宽松丢弃（批次 322）。
     #[serde(default, deserialize_with = "de_lenient_string")]
     pub network: Option<String>,
+    /// 官方 `DokodemoConfig.PortMap map[string]string`：键是本地端口，值是 `host:port`。
+    #[serde(default, rename = "portMap")]
+    pub port_map: Option<std::collections::HashMap<String, String>>,
     #[serde(default, rename = "followRedirect")]
     pub follow_redirect: Option<bool>,
     #[serde(default)]
