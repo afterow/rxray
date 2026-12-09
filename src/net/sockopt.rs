@@ -1125,7 +1125,9 @@ mod tests {
         }
         // 真正的失败码不能被吞掉，否则错误会被延迟到 SO_ERROR 才暴露。
         assert!(!connect_in_progress(&io::Error::from_raw_os_error(61)));
-        assert!(!connect_in_progress(&io::Error::from(io::ErrorKind::ConnectionRefused)));
+        assert!(!connect_in_progress(&io::Error::from(
+            io::ErrorKind::ConnectionRefused
+        )));
     }
 
     #[test]
