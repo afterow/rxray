@@ -144,6 +144,43 @@ def collect() -> list:
     return sorted(names)
 
 
+# 允许静默 SKIP 的文案前缀。其余一律视为「覆盖少了一块」，在 CI 上直接红。
+#
+# 背景：`xhttp_seq_stress_e2e.py` 把官方二进制路径写死成 `/home/user/rxray/...`，
+# runner 上必然走 `SKIP 官方二进制不存在`，用例整体仍 PASS —— 报告里看不出来，
+# 实际只验证了一半。所以把「SKIP」当成一种覆盖缺口来审计：白名单是已经查清、
+# 且在当前环境确实验不了的那几条（都是内核/权限层面的），其余新增或意外的 SKIP
+# 会让 CI 失败。
+SKIP_ALLOWED = (
+    # dokodemo UDP followRedirect：内核在 REDIRECT 后不回填原始目的辅助数据
+    "SKIP: udp 原始目的辅助数据拿不到",
+    "SKIP: udp6 原始目的辅助数据拿不到",
+    # 本机开发环境缺能力（CI runner 上不会出现）
+    "SKIP: 没有免密 sudo",
+    "SKIP: iptables nat 表不可用",
+    "SKIP: ip6tables nat 表不可用",
+)
+
+
+def audit_skips(names: list) -> list:
+    """收集本次运行日志里「不在白名单」的 SKIP 行。"""
+    hits = []
+    for name in names:
+        for suffix in (".log", ".retry.log"):
+            path = os.path.join(LOG_DIR, name + suffix)
+            if not os.path.exists(path):
+                continue
+            with open(path, errors="replace") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s.startswith("SKIP"):
+                        continue
+                    if s.startswith(SKIP_ALLOWED):
+                        continue
+                    hits.append((name, s[:200]))
+    return hits
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -302,6 +339,17 @@ def main() -> int:
         print("失败用例：" + ", ".join(f"{k}(rc={v})" for k, v in failed.items()))
         print(f"日志在 {LOG_DIR}")
         return 1
+
+    # 全绿之后再查一遍「有没有用例其实没跑全」。
+    skips = audit_skips(names)
+    if skips:
+        print(f"\n有 {len(skips)} 条不在白名单内的 SKIP（覆盖缺口）：")
+        for n, s in skips:
+            print(f"  {n}: {s}")
+        if os.environ.get("CI"):
+            print("CI 下视为失败：要么让它真跑，要么把原因写进 SKIP_ALLOWED。")
+            return 1
+        print("（本地环境不判失败；CI 上会红）")
     return 0
 
 
