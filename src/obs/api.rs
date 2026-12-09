@@ -399,10 +399,7 @@ static SS_USER_TABLES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, crate::proto::shadowsocks::UserTable>>,
 > = std::sync::OnceLock::new();
 
-pub fn register_shadowsocks_user_table(
-    tag: &str,
-    table: crate::proto::shadowsocks::UserTable,
-) {
+pub fn register_shadowsocks_user_table(tag: &str, table: crate::proto::shadowsocks::UserTable) {
     SS_USER_TABLES
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
@@ -1442,6 +1439,10 @@ pub(crate) fn apply_vless_add_user(
 
 /// `RemoveUserOperation`：官方 `Validator.Del`，email 为空报 `Email must not be empty.`，
 /// 找不到报 `User <email> not found.`。
+///
+/// 官方表按 UUID 存、email 只是索引，所以一个 email 只可能对应一个人；rxray 的表是
+/// `Vec`，历史配置里可能留下同 email（甚至同 UUID）的多条。这里按 email 删干净，
+/// 否则 `rmu` 之后同名的旧条目还会继续鉴权通过。
 pub(crate) fn apply_vless_remove_user(
     table: &crate::proto::vless_server::UserTable,
     email: &str,
@@ -1450,15 +1451,12 @@ pub(crate) fn apply_vless_remove_user(
         return Err("Email must not be empty.".to_string());
     }
     let mut list = table.write().unwrap_or_else(|e| e.into_inner());
-    match list
-        .iter()
-        .position(|u| u.email.eq_ignore_ascii_case(email))
-    {
-        Some(i) => {
-            list.remove(i);
-            Ok(())
-        }
-        None => Err(format!("User {email} not found.")),
+    let before = list.len();
+    list.retain(|u| !u.email.eq_ignore_ascii_case(email));
+    if list.len() == before {
+        Err(format!("User {email} not found."))
+    } else {
+        Ok(())
     }
 }
 
@@ -1522,9 +1520,7 @@ fn apply_shadowsocks_add_user(
     let level = user.get("level").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
     let mut guard = table.write().unwrap_or_else(|e| e.into_inner());
     if !guard.multi {
-        return Err(
-            "shadowsocks: 单用户形态不支持运行期加用户，请配置 clients".to_string(),
-        );
+        return Err("shadowsocks: 单用户形态不支持运行期加用户，请配置 clients".to_string());
     }
     if guard
         .entries
@@ -1632,15 +1628,14 @@ pub(crate) fn apply_trojan_remove_user(
         return Err("Email must not be empty.".to_string());
     }
     let mut list = table.write().unwrap_or_else(|e| e.into_inner());
-    match list
-        .iter()
-        .position(|u| u.email.eq_ignore_ascii_case(email))
-    {
-        Some(i) => {
-            list.remove(i);
-            Ok(())
-        }
-        None => Err(format!("User {email} not found.")),
+    // 与 vless 同一口径：官方按 email 索引只可能有一个人，rxray 的 `Vec` 里可能
+    // 留了同名的旧条目，删干净才不会「删了还能登录」。
+    let before = list.len();
+    list.retain(|u| !u.email.eq_ignore_ascii_case(email));
+    if list.len() == before {
+        Err(format!("User {email} not found."))
+    } else {
+        Ok(())
     }
 }
 
@@ -2070,7 +2065,10 @@ mod tests {
         assert!(reset);
     }
 
-    fn ss_table(multi: bool, entries: Vec<(&str, &str, u32)>) -> crate::proto::shadowsocks::UserTable {
+    fn ss_table(
+        multi: bool,
+        entries: Vec<(&str, &str, u32)>,
+    ) -> crate::proto::shadowsocks::UserTable {
         crate::proto::shadowsocks::new_user_table(
             "AES_128_GCM".to_string(),
             multi,
@@ -2129,5 +2127,33 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("单用户形态"), "{err}");
         assert_eq!(crate::proto::shadowsocks::snapshot(&table).entries.len(), 1);
+    }
+
+    /// 同名多条（历史配置留下的）要一次删干净，否则 `rmu` 之后旧条目还能登录。
+    #[test]
+    fn vless_remove_user_deletes_every_duplicate_email() {
+        let mk = |uuid: u8| crate::proto::vless_server::VlessUser {
+            uuid: [uuid; 16],
+            email: "dup@x".to_string(),
+            level: 0,
+            security: None,
+            experiments: None,
+            reverse: None,
+        };
+        let table: crate::proto::vless_server::UserTable =
+            std::sync::Arc::new(std::sync::RwLock::new(vec![
+                mk(1),
+                mk(2),
+                crate::proto::vless_server::VlessUser {
+                    email: "other@x".to_string(),
+                    ..mk(3)
+                },
+            ]));
+        apply_vless_remove_user(&table, "DUP@x").unwrap();
+        let list = table.read().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].email, "other@x");
+        drop(list);
+        assert!(apply_vless_remove_user(&table, "dup@x").is_err());
     }
 }
