@@ -1305,6 +1305,32 @@ pub(crate) async fn spawn_inbound_listeners(
                 })
                 .collect();
             let client_psks: Vec<String> = client_users.iter().map(|u| u.0.clone()).collect();
+            // 运行期用户表：多用户形态放 `clients`，单密码形态放一条合成账号
+            // （`settings.email`/`level`），这样 `api inbounduser` 在两种形态下都能列出人。
+            let mut ss_entries: Vec<shadowsocks::UserEntry> = client_users
+                .iter()
+                .map(|(psk, email, level)| shadowsocks::UserEntry {
+                    password: psk.clone(),
+                    email: email.clone(),
+                    level: *level,
+                })
+                .collect();
+            if ss_entries.is_empty() {
+                ss_entries.push(shadowsocks::UserEntry {
+                    password: password.clone(),
+                    email: ss_email.clone(),
+                    level: ss_level,
+                });
+            }
+            let ss_cipher = settings
+                .method
+                .as_deref()
+                .map(shadowsocks::cipher_type_name)
+                .unwrap_or("UNKNOWN")
+                .to_string();
+            let ss_users =
+                shadowsocks::new_user_table(ss_cipher, !client_users.is_empty(), ss_entries);
+            crate::obs::api::register_shadowsocks_user_table(&tag, ss_users.clone());
             if password.is_empty() {
                 eprintln!("rxray: shadowsocks {listen}: missing settings.password");
                 return Ok(out);
@@ -1389,8 +1415,7 @@ pub(crate) async fn spawn_inbound_listeners(
                                 let ctx = ctx.clone();
                                 let tag = tag.clone();
                                 let password = password.clone();
-                                let client_psks = client_psks.clone();
-                                let client_users = client_users.clone();
+                                let ss_users = ss_users.clone();
                                 let ss_email = ss_email.clone();
                                 let salt_filter = salt_filter.clone();
                                 tokio::spawn(async move {
@@ -1407,6 +1432,10 @@ pub(crate) async fn spawn_inbound_listeners(
                                         ss_down.clone(),
                                     );
                                     let mut c = shadowsocks::CountingStream::new(c, ss_up, ss_down);
+                                    // 每连接读一次用户表：`api adu`/`rmu` 改完，下一个连接就生效。
+                                    let ss_snap = shadowsocks::snapshot(&ss_users);
+                                    let ss_psks: Vec<String> =
+                                        ss_snap.entries.iter().map(|u| u.password.clone()).collect();
                                     // 官方 `proxy/shadowsocks/protocol.go:59`：`ReadTCPSession` 先读满 50 字节，
                                     // 读不满 → `failed to read 50 bytes > <err>`；user 匹配不上 →
                                     // `failed to match an user > proxy/shadowsocks: Not Found`；
@@ -1431,7 +1460,9 @@ pub(crate) async fn spawn_inbound_listeners(
                                         }
                                         let inner = match why {
                                             Some(e) => Some(format!("proxy/shadowsocks: failed to read 50 bytes > {e}")),
-                                            None if !shadowsocks::user_matches(*m, &password, &head) => Some(
+                                            None if !ss_psks
+                                                .iter()
+                                                .any(|p| shadowsocks::user_matches(*m, p, &head)) => Some(
                                                 "proxy/shadowsocks: failed to match an user > proxy/shadowsocks: Not Found"
                                                     .to_string(),
                                             ),
@@ -1466,10 +1497,11 @@ pub(crate) async fn spawn_inbound_listeners(
                                         SsMethod::Legacy(m) => {
                                             SsStream::Legacy(shadowsocks::server(c, m, &password).await)
                                         }
-                                        SsMethod::V2022(m) => match if client_psks.is_empty() {
-                                            ss2022::server(c, m, &password)
+                                        SsMethod::V2022(m) => match if ss_snap.multi && !ss_psks.is_empty()
+                                        {
+                                            ss2022::server_multi(c, m, &password, &ss_psks)
                                         } else {
-                                            ss2022::server_multi(c, m, &password, &client_psks)
+                                            ss2022::server(c, m, &password)
                                         } {
                                             Ok(io) => SsStream::V2022(io),
                                             Err(e) => {
@@ -1488,9 +1520,10 @@ pub(crate) async fn spawn_inbound_listeners(
                                     // 多用户形态用 EIH 反查命中的 clients[i]。
                                     let (email, level) = match &io {
                                         SsStream::V2022(s) => match s.chosen_user {
-                                            Some(i) => client_users
+                                            Some(i) => ss_snap
+                                                .entries
                                                 .get(i)
-                                                .map(|u| (u.1.clone(), u.2))
+                                                .map(|u| (u.email.clone(), u.level))
                                                 .unwrap_or((ss_email.clone(), ss_level)),
                                             None => (ss_email.clone(), ss_level),
                                         },
@@ -1529,7 +1562,7 @@ pub(crate) async fn spawn_inbound_listeners(
                                             };
                                             // 官方多用户形态（`inbound_multi.go`）在这条 info 末尾多打
                                             // ` for user <email>`；单用户形态没有（`inbound.go`）。
-                                            let user_suffix = if !client_psks.is_empty() && !email.is_empty() {
+                                            let user_suffix = if ss_snap.multi && !email.is_empty() {
                                                 format!(" for user {email}")
                                             } else {
                                                 String::new()

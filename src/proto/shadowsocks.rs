@@ -338,6 +338,62 @@ pub fn open_udp(method: Method, password: &str, packet: &[u8]) -> Option<Vec<u8>
 /// 服务端构造（线上行为完全相同，保留以便阅读）。
 pub type ServerIo<S> = SsIo<S>;
 
+/// 入站用户表的一项。`password` 在 ss-2022 多用户形态下是用户 PSK，
+/// 在 legacy 与单用户形态下就是登录口令。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserEntry {
+    pub password: String,
+    pub email: String,
+    pub level: u32,
+}
+
+/// 用户表内容：`cipher` 是这个入站的加密方法（`GetInboundUsers` 要回填
+/// `account.cipherType`），`multi` 表示配置里写了 `clients`（ss-2022 多用户形态），
+/// `entries` 是全部账号。
+#[derive(Clone, Debug, Default)]
+pub struct Users {
+    pub cipher: String,
+    pub multi: bool,
+    pub entries: Vec<UserEntry>,
+}
+
+/// 入站运行期用户表：`api adu` / `api rmu` 改的就是它。
+///
+/// 官方 `proxy/shadowsocks` 的 `MemoryValidator` 是 `UserManager`，改完当场生效；
+/// rxray 早先把口令拷进监听循环，`adu` 只改了 API 快照、实际连不上。
+/// 监听循环每接一个连接读一次这张表，`adu` 加的口令下一连接就能用。
+pub type UserTable = std::sync::Arc<std::sync::RwLock<Users>>;
+
+pub fn new_user_table(cipher: String, multi: bool, entries: Vec<UserEntry>) -> UserTable {
+    std::sync::Arc::new(std::sync::RwLock::new(Users {
+        cipher,
+        multi,
+        entries,
+    }))
+}
+
+/// 读一份快照再放锁，避免把读锁跨 `await` 持有。
+pub fn snapshot(table: &UserTable) -> Users {
+    table
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 配置里的 legacy method 字符串 → protobuf 的 `CipherType` 枚举名。
+/// ss-2022 走另一套 typed message（`shadowsocks_2022.ServerConfig`），没有这个字段，
+/// 所以这里返回 `UNKNOWN`。
+pub fn cipher_type_name(text: &str) -> &'static str {
+    match text.to_lowercase().as_str() {
+        "aes-128-gcm" | "aead_aes_128_gcm" => "AES_128_GCM",
+        "aes-256-gcm" | "aead_aes_256_gcm" => "AES_256_GCM",
+        "chacha20-poly1305" | "aead_chacha20_poly1305" | "chacha20-ietf-poly1305" => {
+            "CHACHA20_POLY1305"
+        }
+        _ => "UNKNOWN",
+    }
+}
+
 /// 服务端侧：同一类型，收到的 salt 在首次读取时惰性读入。
 /// 官方 `proxy/shadowsocks/protocol.go` 的 `Validator.Get` 单用户版本：
 /// 前 `key_len` 字节是 salt，随后 `2+16` 字节是带 tag 的长度帧；能解开即该用户存在，
