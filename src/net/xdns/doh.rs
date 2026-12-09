@@ -388,7 +388,7 @@ async fn dial_one(
     let tls = match dialer {
         Some(f) => {
             let stream = f(host.to_string(), addr.port(), true).await?;
-            crate::tls13::connect_policy(
+            crate::tls13::connect_policy_chrome(
                 stream,
                 host,
                 None,
@@ -400,7 +400,7 @@ async fn dial_one(
         None => {
             let tcp = tokio::net::TcpStream::connect(addr).await?;
             let _ = tcp.set_nodelay(true);
-            crate::tls13::connect_policy(
+            crate::tls13::connect_policy_chrome(
                 tcp,
                 host,
                 None,
@@ -453,9 +453,14 @@ async fn dial_h1_one(
         if plain {
             return Ok(BufReader::new(Box::new(stream) as Box<dyn H1Io>));
         }
-        let tls =
-            crate::tls13::connect_policy(stream, host, None, policy, vec!["http/1.1".to_string()])
-                .await?;
+        let tls = crate::tls13::connect_policy_chrome(
+            stream,
+            host,
+            None,
+            policy,
+            vec!["http/1.1".to_string()],
+        )
+        .await?;
         return Ok(BufReader::new(Box::new(tls)));
     }
     let tcp = tokio::net::TcpStream::connect(addr).await?;
@@ -464,7 +469,8 @@ async fn dial_h1_one(
         return Ok(BufReader::new(Box::new(tcp)));
     }
     let stream =
-        crate::tls13::connect_policy(tcp, host, None, policy, vec!["http/1.1".to_string()]).await?;
+        crate::tls13::connect_policy_chrome(tcp, host, None, policy, vec!["http/1.1".to_string()])
+            .await?;
     Ok(BufReader::new(Box::new(stream)))
 }
 
