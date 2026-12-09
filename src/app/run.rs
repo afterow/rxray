@@ -1457,19 +1457,28 @@ pub(crate) async fn spawn_inbound_listeners(
                                         let mut head = [0u8; 50];
                                         let mut got = 0usize;
                                         let mut why: Option<String> = None;
+                                        // 官方读这 50 字节时带着 `Handshake`（level 0）读超时：
+                                        // 超时表现为 `failed to read 50 bytes > i/o timeout`，之后照旧
+                                        // drain 残留并记 rejected，所以这里不直接 `?`，而是填 `why`。
+                                        let hs = crate::app::policy::handshake_timeout();
                                         while got < head.len() {
-                                            match c.read(&mut head[got..]).await {
-                                                Ok(0) => {
+                                            match tokio::time::timeout(hs, c.read(&mut head[got..])).await {
+                                                Ok(Ok(0)) => {
                                                     why = Some(if got == 0 { "EOF" } else { "unexpected EOF" }.to_string());
                                                     break;
                                                 }
-                                                Ok(n) => got += n,
-                                                Err(e) => {
+                                                Ok(Ok(n)) => got += n,
+                                                Ok(Err(e)) => {
                                                     why = Some(e.to_string());
+                                                    break;
+                                                }
+                                                Err(_) => {
+                                                    why = Some("i/o timeout".to_string());
                                                     break;
                                                 }
                                             }
                                         }
+                                        let handshake_timed_out = why.as_deref() == Some("i/o timeout");
                                         let inner = match why {
                                             Some(e) => Some(format!("proxy/shadowsocks: failed to read 50 bytes > {e}")),
                                             None if !ss_psks
@@ -1482,7 +1491,14 @@ pub(crate) async fn spawn_inbound_listeners(
                                         };
                                         if let Some(inner) = inner {
                                             let mut d = crate::drain::Drainer::new(got);
-                                            let res = d.drain(&mut c).await;
+                                            // 官方这里 drain 也受同一个读 deadline 约束：握手已超时，
+                                            // deadline 早就到了，drain 立即失败（等于不读）。照着来，
+                                            // 否则空闲连接会卡在 drain 的 read 上不释放。
+                                            let res = if handshake_timed_out {
+                                                Ok(())
+                                            } else {
+                                                d.drain(&mut c).await
+                                            };
                                             let msg = crate::drain::with_error(res, &inner);
                                             let peer_str = ss_peer.to_string();
                                             crate::logsink::write_access_status(
@@ -1527,7 +1543,11 @@ pub(crate) async fn spawn_inbound_listeners(
                                     if let SsStream::V2022(ref mut s) = io {
                                         s.set_salt_filter(salt_filter.clone());
                                     }
-                                    let header = io.read_request_header().await;
+                                    // 官方 `proxy/shadowsocks`：请求头读取受 `Handshake`（level 0）读超时约束。
+                                    let header = crate::app::policy::handshake_read(
+                                        io.read_request_header(),
+                                    )
+                                    .await;
                                     // user 统计：单密码形态用 settings.email/level，
                                     // 多用户形态用 EIH 反查命中的 clients[i]。
                                     let (email, level) = match &io {

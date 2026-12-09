@@ -298,13 +298,17 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     // 官方 `proxy/vless/inbound/inbound.go:286`：先 `first.ReadFrom(connection)` 读一个可读块，
     // 打 `firstLen = <n>`，再把首包塞回 reader 继续解析（`buf.MultiBuffer`）。
     let mut first = vec![0u8; 2048];
-    let n = loop {
-        match stream.read(&mut first).await {
-            Ok(k) => break k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+    // 官方 `proxy/vless/inbound`：读首包前设 `Handshake` 读超时（level 0）。
+    let n = crate::app::policy::handshake_read(async {
+        loop {
+            match stream.read(&mut first).await {
+                Ok(k) => break Ok(k),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            }
         }
-    };
+    })
+    .await?;
     if n > 0 {
         // 官方这一行出现在 `received request` 之前（同一 ctx id）。
         crate::session::log_info(sid, &format!("proxy/vless/inbound: firstLen = {n}"));
@@ -314,49 +318,50 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         pos: 0,
         inner: stream,
     };
-    let (req, hdr_len) = match read_request(&mut stream, users).await {
-        Ok(r) => r,
-        Err(e) => {
-            // 官方 `proxy/vless/inbound/inbound.go:517`：读请求失败写 rejected
-            // （From 用 `connection.RemoteAddr()`，无 `tcp:` 前缀；Reason 是带包名的错误文本）。
-            let msg = e.to_string();
-            // 官方 `proxy/vless/inbound/inbound.go`：`errors.New("invalid request from ", source).Base(err)`。
-            // 只有「连 version 都没读到」是裸错误（实测 `connection ends > EOF`），不套这一层。
-            let (wrapped, has_pkg) = if msg == "EOF" {
-                (msg.clone(), false)
-            } else {
-                match peer {
-                    Some(p) => (format!("invalid request from {p} > {msg}"), true),
-                    None => (msg.clone(), false),
+    let (req, hdr_len) =
+        match crate::app::policy::handshake_read(read_request(&mut stream, users)).await {
+            Ok(r) => r,
+            Err(e) => {
+                // 官方 `proxy/vless/inbound/inbound.go:517`：读请求失败写 rejected
+                // （From 用 `connection.RemoteAddr()`，无 `tcp:` 前缀；Reason 是带包名的错误文本）。
+                let msg = e.to_string();
+                // 官方 `proxy/vless/inbound/inbound.go`：`errors.New("invalid request from ", source).Base(err)`。
+                // 只有「连 version 都没读到」是裸错误（实测 `connection ends > EOF`），不套这一层。
+                let (wrapped, has_pkg) = if msg == "EOF" {
+                    (msg.clone(), false)
+                } else {
+                    match peer {
+                        Some(p) => (format!("invalid request from {p} > {msg}"), true),
+                        None => (msg.clone(), false),
+                    }
+                };
+                if let Some(p) = peer {
+                    let reason = if msg.starts_with("proxy/vless/encoding: ") {
+                        Some(msg.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        crate::logsink::write_access_status(
+                            &crate::log_timestamp(),
+                            &p.to_string(),
+                            "rejected",
+                            "",
+                            None,
+                            Some(&reason),
+                            None,
+                        );
+                    }
                 }
-            };
-            if let Some(p) = peer {
-                let reason = if msg.starts_with("proxy/vless/encoding: ") {
-                    Some(msg.clone())
+                let pkg = if has_pkg {
+                    Some("proxy/vless/inbound")
                 } else {
                     None
                 };
-                if let Some(reason) = reason {
-                    crate::logsink::write_access_status(
-                        &crate::log_timestamp(),
-                        &p.to_string(),
-                        "rejected",
-                        "",
-                        None,
-                        Some(&reason),
-                        None,
-                    );
-                }
+                crate::log_inbound_connection_end(pkg, &wrapped);
+                return Err(io::Error::new(e.kind(), wrapped));
             }
-            let pkg = if has_pkg {
-                Some("proxy/vless/inbound")
-            } else {
-                None
-            };
-            crate::log_inbound_connection_end(pkg, &wrapped);
-            return Err(io::Error::new(e.kind(), wrapped));
-        }
-    };
+        };
     handle_request(stream, req, peer, local, udp, tcp, sid, hdr_len).await
 }
 
