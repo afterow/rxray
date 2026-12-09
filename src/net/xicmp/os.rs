@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
 
-use super::icmp::{parse, HDR_LEN, UDPSIZE};
+use super::icmp::{parse, strip_ipv4_header, HDR_LEN, UDPSIZE};
 use super::link::{Frame, IcmpIo, Inbox, SrcIo};
 
 /// 一次发送请求。`src` 为 `Some` 时用 `IP_PKTINFO`/`IPV6_PKTINFO` 指定源地址
@@ -342,7 +342,7 @@ fn recv_one(
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut n = n as usize;
+    let n = n as usize;
     let mut data = buf[..n].to_vec();
 
     // 源/目的地址。
@@ -370,19 +370,11 @@ fn recv_one(
         }
     }
 
-    // raw IPv4：剥掉 IP 头（首字节低 4 位是 IHL，单位 4 字节）。
-    if !v6 && !dgram {
-        if n < 20 {
-            return Ok(None);
-        }
-        let ihl = (data[0] & 0x0f) as usize * 4;
-        if ihl < 20 || ihl > n {
-            return Ok(None);
-        }
-        data.drain(..ihl);
-        n -= ihl;
+    // raw IPv4 收到的报文带 IP 头，剥掉（Windows 后端共用同一段逻辑）。
+    if !v6 && !dgram && !strip_ipv4_header(&mut data) {
+        return Ok(None);
     }
-    if n < HDR_LEN {
+    if data.len() < HDR_LEN {
         return Ok(None);
     }
     Ok(Some((data, src, dst)))
