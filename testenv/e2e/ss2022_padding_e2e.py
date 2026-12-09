@@ -41,7 +41,11 @@ PAYLOAD = b"hello"
 SS_METHOD = "2022-blake3-aes-128-gcm"
 SS_KEY = base64.b64encode(b"0123456789abcdef").decode()
 
-SAMPLES = 12
+# padLen ∈ [1,900] 均匀 → 单条 uplink 的 sd ≈ 260，均值 sd ≈ 260/√SAMPLES。
+# 12 个样本时 sd≈75，「350..700」只有 ±2.3σ，几百条用例反复跑必然偶发越界
+# （`run 48278893628` 上出现过 avg=703）。24 个样本把 sd 压到 53，区间放宽到
+# 「330..720」（≈±3.7σ），仍能挡住早先「16..63」那个错误分布（均值 112）。
+SAMPLES = 24
 UP_MIN = 74   # 73 + padLen(1)
 UP_MAX = 973  # 73 + padLen(900)
 # 首批载荷（socks 侧读到的 0~15 字节）会并进可变头，两侧都会偶发越界几字节，
@@ -302,7 +306,7 @@ def sample(proto_label, client_bin, ports, echo_port, strict):
             avg = sum(outs) / len(outs)
             check(
                 f"{proto_label} 平均上行接近均匀分布期望（约 523）",
-                350 <= avg <= 700,
+                330 <= avg <= 720,
                 f"avg={avg:.0f}",
             )
         return outs, ins
