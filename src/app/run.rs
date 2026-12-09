@@ -1224,10 +1224,10 @@ pub(crate) async fn spawn_inbound_listeners(
             // 官方 `dokodemo-door` 的 `settings.port` 可省略（`infra/conf` 里是
             // `*PortList`，缺省即目标端口 0）。最典型的就是 API 入站：
             // `{"address":"127.0.0.1"}` —— 只给地址，端口靠路由规则里的 tag 分发。
-            if addr.is_empty() {
-                eprintln!("rxray: {} {listen}: missing settings.address", inb.protocol);
-                return Ok(out);
-            }
+            // 官方 `proxy/dokodemo/dokodemo.go:85-110`：`settings.address` 可以不写。
+            // 此时目标地址取连接本地地址（`127.0.0.1` / `::1`），端口取监听端口；
+            // `portMap` 命中还能再改写一次。详见 `dokodemo_target`。
+            let port_map = settings.port_map.clone();
             let network = settings.network.clone().unwrap_or_else(|| "tcp".into());
             if network.contains("udp") {
                 let udp_mask = maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new);
@@ -1236,7 +1236,7 @@ pub(crate) async fn spawn_inbound_listeners(
                 out.push(spawn_dokodemo_udp(
                     ctx.clone(),
                     listen.clone(),
-                    (addr.clone(), port),
+                    (addr.clone(), port, port_map.clone()),
                     tag.clone(),
                     udp_mask,
                 ));
@@ -1267,7 +1267,13 @@ pub(crate) async fn spawn_inbound_listeners(
                                             &format!("proxy/dokodemo: received request for {text}"),
                                         );
                                     }
-                                    let req = socks::Request { host: addr.clone(), port, cmd: 1, socks4: false };
+                                    let local = c.local_addr().ok();
+                                    let Some((host, port)) =
+                                        crate::app::udp::dokodemo_target(&addr, port, local, port_map.as_ref())
+                                    else {
+                                        continue;
+                                    };
+                                    let req = socks::Request { host, port, cmd: 1, socks4: false };
                                     ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None, false, Some(sid), false);
                                 }
                                 Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),

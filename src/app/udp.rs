@@ -799,10 +799,63 @@ impl DokoSession {
     }
 }
 
+/// 官方 `proxy/dokodemo/dokodemo.go:79-110` 的目标回落（TCP/UDP 共用）：
+///
+/// - `settings.address` 为空 → 取连接本地地址的 IP（IPv4 用 `127.0.0.1`、IPv6 用 `::1`，
+///   拿不到本地地址时用 `localhost`）；
+/// - `settings.port` 为 0 → 取本地端口（也就是监听端口）；
+/// - `settings.portMap["<本地端口>"] = "host:port"` 命中时再覆盖一次（空 host 或空 port 的部分不改）。
+///
+/// 官方 `FollowRedirect` 为 true 时走另一条路（context 里的 outbound target / TLS SNI），
+/// 不在这里处理。
+pub(crate) fn dokodemo_target(
+    address: &str,
+    port: u16,
+    local: Option<std::net::SocketAddr>,
+    port_map: Option<&std::collections::HashMap<String, String>>,
+) -> Option<(String, u16)> {
+    let mut host = if address.trim().is_empty() {
+        None
+    } else {
+        Some(address.to_string())
+    };
+    let mut p = port;
+    if host.is_none() {
+        host = Some(match local {
+            Some(a) if a.is_ipv4() => "127.0.0.1".to_string(),
+            Some(_) => "::1".to_string(),
+            None => "localhost".to_string(),
+        });
+    }
+    if p == 0 {
+        if let Some(a) = local {
+            p = a.port();
+        }
+    }
+    if let (Some(map), Some(lp)) = (port_map, local.map(|a| a.port().to_string())) {
+        if let Some(v) = map.get(&lp) {
+            if let Some((h, pp)) = v.rsplit_once(':') {
+                let h = h.trim_start_matches('[').trim_end_matches(']');
+                if !h.is_empty() {
+                    host = Some(h.to_string());
+                }
+                if let Ok(n) = pp.parse::<u16>() {
+                    p = n;
+                }
+            }
+        }
+    }
+    host.map(|h| (h, p))
+}
+
 pub(crate) fn spawn_dokodemo_udp(
     ctx: std::sync::Arc<Ctx>,
     listen: String,
-    dest: (String, u16),
+    dest: (
+        String,
+        u16,
+        Option<std::collections::HashMap<String, String>>,
+    ),
     inbound_tag: String,
     filter: Option<std::sync::Arc<maskfilter::MaskFilter>>,
 ) -> tokio::task::JoinHandle<()> {
@@ -848,9 +901,13 @@ pub(crate) fn spawn_dokodemo_udp(
                 );
                 // 官方 dokodemo-door 的 UDP 也走 routing：命中 direct/freedom 就自己发包，
                 // 命中代理出站才交给 vless 的 XUDP 隧道。
+                let Some((host, port)) = dokodemo_target(&dest.0, dest.1, local, dest.2.as_ref())
+                else {
+                    continue;
+                };
                 let mut req = socks::Request {
-                    host: dest.0.clone(),
-                    port: dest.1,
+                    host,
+                    port,
                     cmd: 3,
                     socks4: false,
                 };
