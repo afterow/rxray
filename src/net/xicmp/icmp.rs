@@ -206,6 +206,26 @@ mod tests {
     }
 
     #[test]
+    fn strip_ipv4_header_windows_loopback_reply() {
+        // Windows runner 上 raw socket 真实抓到的包（windows-icmp 工作流的
+        // icmp_probe，run 48317648686，发到 127.0.0.1 后内核回的 reply）：
+        // 总长 33 = 20 头 + 8 头 + "probe"，TTL=128，IHL=5。
+        let raw: [u8; 33] = [
+            0x45, 0x00, 0x00, 0x21, 0x1d, 0x28, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x7f, 0x00,
+            0x00, 0x01, 0x7f, 0x00, 0x00, 0x01, // IPv4 头
+            0x00, 0x00, 0xa8, 0xf5, 0x12, 0x34, 0x00, 0x01, // ICMP echo reply 头
+            b'p', b'r', b'o', b'b', b'e',
+        ];
+        let mut buf = raw.to_vec();
+        assert!(strip_ipv4_header(&mut buf));
+        assert_eq!(buf.len(), 13);
+        let (e, data) = parse(&buf, true).expect("剥头后应能解析");
+        assert_eq!(e.ty, V4_ECHO_REPLY);
+        assert_eq!(e.id, 0x1234);
+        assert_eq!(data, b"probe");
+    }
+
+    #[test]
     fn strip_ipv4_header_rejects_bad_ihl() {
         // 空包。
         assert!(!strip_ipv4_header(&mut Vec::new()));

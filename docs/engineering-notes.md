@@ -93,3 +93,26 @@ CI 的 e2e 现在是 **6 分片挤 2 核**（`run_e2e.py -j 6 --timeout 240`）�
 - **masque 出站隧道内 MTU 固定 1280**，和官方 connect-ip 客户端一致。服务端 `masqueSettings.mtu` 下限也是 1280，本端发不出超过它的包，所以不依赖对端回 ICMP PTB（smoltcp 不做 PMTUD）。
 - **`dokodemo-door` 的 `followRedirect`** 只解析、运行期不生效。官方会把它翻成 `receiverSettings.receiveOriginalDestination`，再给监听 socket 上 `IP_TRANSPARENT` + `SO_ORIGINAL_DST`；无 root 时官方只打一条 `failed to set IP_TRANSPARENT` 然后照常监听。要补得等透明代理整套环境。
 - **`testenv/run.sh up` 那套几百个实例的大测试台需要多 GB 内存**，本机可用内存小的时候跑不动，日常回归用 `testenv/run_e2e.py` 就够。DoH / DoQ 两条用例另需 `pip install -r testenv/requirements-e2e.txt`（`h2` 与 `aioquic`），缺包时打印 SKIP 并以 0 退出，不会把 e2e 卡红。
+
+## Windows 的 raw ICMP：单机不是「两端」
+
+给 xicmp 写 Windows 后端时最容易错的一步是想当然：以为 Linux 上能做的「同机两个 rxray 各持
+raw socket 当隧道两端」，Windows 上照搬就行。实测（`.github/workflows/windows-icmp.yml` 里的
+`testenv/windows/icmp_probe.py`，`run 48317648686`）刚好相反：
+
+- 建 socket、发送都没问题：`IsUserAnAdmin()` 为真，`SOCK_RAW + IPPROTO_ICMP` 一次成功，
+  `sendto` 到 `127.0.0.1` 发 13 字节回 13。
+- 收也收得到，但收到的不是自己发的那条：raw 上唯一拿到的是内核替他回的 `type=0`，
+  我们自己发的 `type=8` 一次都没出现。Windows 在 ICMP 层就把 loopback 的 echo 消费掉了
+  （这正是它在单机上 `ping 127.0.0.1` 立刻有回应的原因），raw 分发拿不到请求。
+- 收到的包**带** 20 字节 IPv4 头，首字节 `0x45`、TTL 128、总长 33，与 Linux 一致，
+  `strip_ipv4_header` 剥完能正常解析。这组真实字节已经固化成单测，跑在 Linux 的 gates 里。
+
+所以「Windows 上 xicmp 通不通」这件事，单机在原理上就验不了：服务端 raw 收不到客户端发来的
+请求，隧道根本不会建立。冒烟脚本先做同一条自环探针（`icmp_self_echo_reach_raw`），request 到不了
+raw 就打印 SKIP 退出——把平台限制和实现失败分开，免得下一个人又对着 `TimeoutError` 猜实现。
+真验收要两台机器。
+
+顺带一条写 Windows 侧冒烟的坑：pwsh 的 codepage 不是 UTF-8，脚本里第一条中文 `print` 就抛
+`UnicodeEncodeError`（第一次跑就是这么红的）。脚本自己 `reconfigure(encoding="utf-8")`，
+workflow 再补 `PYTHONIOENCODING=utf-8`，两边都写，任一处漏了都不会再红。
