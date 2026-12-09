@@ -34,6 +34,12 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: ICMP 自环取证（不依赖 rxray）
+        shell: pwsh
+        run: |
+          $env:PYTHONIOENCODING = "utf-8"
+          python testenv/windows/icmp_probe.py
+
       - name: 跑 xicmp 单机冒烟
         shell: pwsh
         run: |
