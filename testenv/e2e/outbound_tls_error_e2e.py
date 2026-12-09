@@ -6,7 +6,7 @@
 | 场景 | 官方文本（`> proxy/vless/outbound: …` 之后） |
 | --- | --- |
 | 对端回明文（`HTTP/1.1 400 …`） | `common/retry: [tls: first record does not look like a TLS handshake] > common/retry: all retry attempts failed` |
-| 对端连上就关 | `common/retry: [EOF] > common/retry: all retry attempts failed` |
+| 对端连上就关 | `common/retry: [EOF] > common/retry: all retry attempts failed`（官方偶尔给 `[read tcp …: read: connection reset by peer EOF]`，两种都认） |
 | 对端证书不受信（自签） | `common/retry: [transport/internet/tls: peer cert is invalid (against root CAs and verifyPeerCertByName)] > common/retry: all retry attempts failed` |
 
 rxray 原来三处都不同：明文报 `tls: record too large`（先算长度再判 type）、
@@ -146,6 +146,20 @@ WANT = {
 }
 
 
+def official_close_ok(line):
+    """官方「对端连上就关」这一格有两种写法。
+
+    Go 侧读到的是 FIN 还是 RST 取决时序：干净关闭给 `[EOF]`，带未读数据被复位时
+    会给 `[read tcp 127.0.0.1:x->127.0.0.1:y: read: connection reset by peer EOF]`。
+    rxray 自己固定收敛成 `[EOF]`，所以只对官方放宽。
+    """
+    tail = " > common/retry: all retry attempts failed"
+    if line == WANT["close"]:
+        return True
+    return (line.startswith(OUT + "common/retry: [read tcp 127.0.0.1:")
+            and line.endswith("read: connection reset by peer EOF]" + tail))
+
+
 def main():
     for i, (kind, port) in enumerate(CASES.items()):
         inport = BASE_IN + i
@@ -153,7 +167,9 @@ def main():
         b, b_err = run_case(RXRAY, kind, port + 100, inport + 100)
         check(f"官方: {kind} 只打 1 行", len(a) == 1, f"got={a}")
         check(f"rxray: {kind} 只打 1 行", len(b) == 1, f"got={b}")
-        check(f"官方: {kind} 文本", a == [WANT[kind]], f"\nwant={WANT[kind]}\ngot={a}")
+        official_ok = official_close_ok(a[0]) if kind == "close" else a == [WANT[kind]]
+        check(f"官方: {kind} 文本", len(a) == 1 and official_ok,
+              f"\nwant={WANT[kind]}\ngot={a}")
         check(f"rxray: {kind} 文本", b == [WANT[kind]], f"\nwant={WANT[kind]}\ngot={b}")
         check(f"rxray: {kind} 无 stderr", "rxray:" not in b_err, f"stderr={b_err[-200:]}")
     print(f"RESULT ok={ok} fail={fail}")
