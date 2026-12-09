@@ -42,6 +42,23 @@ jobs:
       - name: 安装 e2e 的 python 依赖
         run: python3 -m pip install --quiet -r testenv/requirements-e2e.txt
 
+      # 浏览器拨号器那条用例要真 Chrome：用 playwright 自带的 chromium（约 120MB）。
+      # 缓存后每次只做校验；未命中时 `--with-deps` 顺带补 libnss3 这类系统库。
+      - name: 缓存 playwright 的 chromium
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ms-playwright-${{ runner.os }}-${{ hashFiles('testenv/requirements-e2e.txt') }}
+
+      - name: 装 chromium
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            python3 -m playwright install chromium
+          else
+            python3 -m playwright install --with-deps chromium
+          fi
+
       - name: cargo build (debug)
         run: cargo build --bin rxray
 
