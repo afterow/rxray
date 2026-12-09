@@ -169,12 +169,16 @@ def tcp_echo(port):
             c, _ = srv.accept()
 
             def h(c=c):
+                # 前缀只发一次：xdrive 按分片投递，同一路数据可能分多次 write 到达，
+                # 每段都加前缀会让「完整回声」的长度随分片数变化（CI 上就多出 10 字节）。
                 try:
+                    first = True
                     while True:
                         d = c.recv(65536)
                         if not d:
                             break
-                        c.sendall(b"echo:" + d)
+                        c.sendall((b"echo:" if first else b"") + d)
+                        first = False
                 except OSError:
                     pass
 
