@@ -767,8 +767,7 @@ where
                     kind, stream, users, peer, local, udp_ctx, http_obfs, tcp_ctx,
                 ) => r,
                 // 官方取消 ctx 之后连接直接结束，这里给一条能落到日志的原因。
-                _ = cancelled.killed() => Err(io::Error::new(
-                    io::ErrorKind::Other,
+                _ = cancelled.killed() => Err(io::Error::other(
                     "connection ends > context canceled",
                 )),
             }
