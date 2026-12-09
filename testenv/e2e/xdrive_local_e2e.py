@@ -66,12 +66,16 @@ def tcp_echo(port):
             c, _ = srv.accept()
 
             def h(c=c):
+                # 只给第一段补前缀：xdrive 会把大载荷拆成多段投递，每段都补就会多出
+                # `echo:` 的 5 字节 × 段数，长度对不上（历史假失败就是这里）。
+                first = True
                 try:
                     while True:
                         d = c.recv(65536)
                         if not d:
                             break
-                        c.sendall(b"echo:" + d)
+                        c.sendall((b"echo:" + d) if first else d)
+                        first = False
                 except OSError:
                     pass
 
