@@ -114,7 +114,7 @@ CI 只在打 `v*` tag 或手动触发时跑，push 不触发——私有仓库�
 - wireguard 出站的用例需要先在 `testenv/wg_interop` 里 `go build` 一个对端出来，缺了会直接失败，这不是实现的问题。
 - masque 出站隧道内的 MTU 固定 1280，跟官方 connect-ip 客户端一样；服务端的 MTU 下限也是 1280，所以本端不会发出超过它的包，也就不依赖对端回 ICMP PTB。
 - `api adu/rmu` 对 vless、vmess、trojan、shadowsocks 真的生效（shadowsocks 含 UDP 侧的热更新，加人下一个包就通、删人下一个包被丢）。http 与 socks 没有运行期用户表，只改 API 快照。
-- 同一个 UUID 挂多个用户时，删掉其中一个的语义还没跟官方对齐：官方会连带失效，rxray 只删一条。同 UUID 换 email 的覆盖语义两侧都没有入口。
+- 入站用户表按官方的两张 `sync.Map` 复刻（vless/vmess 的键是 `ProcessUUID` 后的 UUID，trojan 是口令的 sha224）：同一个 UUID 挂两个 email 时，认证落在后加的那条上，`rmu` 删掉任一个会让这个 UUID 整条失效，另一个人仍留在 email 索引里被 `inbounduser` 看到、`inboundusercount` 仍算他——官方 26.11.9 实测就是这个行为。只在这两个字节上不同的 UUID（`ProcessUUID` 清掉版本/变体位）视为同一个人，两种写法都能登录。
 - `dokodemo-door` 的 `followRedirect` 在 TCP 上完整可用；UDP 侧代码与 `cmsg` 单测都齐了，但要内核在 `REDIRECT` 后回填 `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR`，托管 runner 与本机都只给到监听地址本身，所以那个 e2e 段会 SKIP。
 - `tun` 的数据面已经接了（Linux 与 Windows 都是），运行时要 `/dev/net/tun` 和 root；`xdrive` 默认打真实 S3 / GDrive，CI 里用进程内的假服务。
 - xicmp 在 Windows 上只能建 raw、发出去、剥 IP 头解包，无法单机自测：Windows 在 ICMP 层就消费掉 loopback 的 echo request，服务端 raw 收不到，真验收要两台机器。
@@ -148,7 +148,7 @@ vendor/     锁住的依赖，支持离线构建
 - [x] vless / vmess / trojan / shadowsocks 的动态用户，以及 `RoutingService/TestRoute`
 - [x] tun 与 xdrive 的数据面（Linux / Windows，含系统路由、DNS 接管、WFP 防泄漏）
 - [x] `policy.levels` 的 `connIdle` 与 `handshake` 落到数据面
-- [ ] 同 UUID 多用户的删除语义
+- [x] 同 UUID / 同口令多用户的覆盖与删除语义（后写覆盖认证、删一个连带整个键失效）
 - [ ] 真机验收：xicmp 两端 Windows、tun DNS 接 `systemd-resolved`、WireGuard 的 `warp` 端点
 - [ ] 跟进官方 master 的增量（基线仍钉在 v26.11.9，迁不迁在评估）
 

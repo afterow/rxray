@@ -24,18 +24,47 @@ pub struct Request {
 }
 
 pub use crate::stats::InboundUser as VlessUser;
+
+impl crate::proto::user_index::HasEmail for VlessUser {
+    fn email(&self) -> String {
+        self.email.clone()
+    }
+}
+
+/// 官方 `uuid.ProcessUUID`：把 UUID 里的版本/变体位（第 6、7 字节）清零再当认证键。
+/// 所以只在这两个字节上不同的两个 UUID，在官方看来是同一个用户 —— 认证表只留一条，
+/// 两种写法都能登录（26.11.9 实测）：
+/// `11111111-1111-1234-…` 与 `11111111-1111-0000-…` 互相等价。
+pub fn process_uuid(mut id: [u8; 16]) -> [u8; 16] {
+    id[6] = 0;
+    id[7] = 0;
+    id
+}
+
+/// 官方的认证键：`ProcessUUID` 之后的 UUID。
+pub fn user_key(uuid: &[u8; 16]) -> String {
+    hex::encode(process_uuid(*uuid))
+}
+
 /// 运行期可增删的 VLESS 用户表。官方 `xray api adu/rmu`（`AlterInbound` 的
 /// `AddUserOperation`/`RemoveUserOperation`）直接改 validator，所以新加的用户当场能登录、
 /// 被删的当场失效；rxray 早先只改 API 快照，监听循环用的还是启动时那份 `Vec`。
-pub type UserTable = std::sync::Arc<std::sync::RwLock<Vec<VlessUser>>>;
+///
+/// 表本身是官方的两张 `sync.Map`（认证表 + email 索引），语义见 `proto::user_index`：
+/// 同 UUID 后写覆盖认证、删任一 email 连带整个 UUID 失效。
+pub type UserTable = crate::proto::user_index::UserTable<VlessUser>;
 
-/// 每接一条连接取一次快照：读锁不跨 `await`，改表也不会影响正在跑的连接。
+/// 装表用的索引类型（`from_users` 要它才能带上自定义键）。
+pub(crate) use crate::proto::user_index::UserIndex;
+
+/// 每接一条连接取一次认证快照：读锁不跨 `await`，改表也不会影响正在跑的连接。
 pub fn snapshot(users: &UserTable) -> Vec<VlessUser> {
-    users.read().unwrap_or_else(|e| e.into_inner()).clone()
+    users.read().unwrap_or_else(|e| e.into_inner()).auth()
 }
 
 fn find_user<'a>(users: &'a [VlessUser], id: &[u8]) -> Option<&'a VlessUser> {
-    users.iter().find(|u| u.uuid[..] == id[..])
+    let want = process_uuid(id.try_into().ok()?);
+    users.iter().find(|u| process_uuid(u.uuid) == want)
 }
 
 pub async fn read_request<S: AsyncRead + Unpin>(

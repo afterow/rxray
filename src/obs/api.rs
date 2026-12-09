@@ -1327,7 +1327,9 @@ fn rule_tag_of(v: &Value) -> String {
 pub(crate) fn vless_users_pb(tag: &str) -> Option<Vec<Value>> {
     let table = vless_user_table(tag)?;
     let is_vmess = user_table_is_vmess(tag);
-    let list = table.read().unwrap_or_else(|e| e.into_inner());
+    // 官方 `GetAll` 遍历的是 email 索引：没有 email 的用户不出现，连带失效（认证表里已经
+    // 没有）的人也照样出现。
+    let list = table.read().unwrap_or_else(|e| e.into_inner()).all();
     Some(
         list.iter()
             .map(|u| {
@@ -1414,10 +1416,7 @@ pub(crate) fn apply_vless_add_user(
         .and_then(|t| t.as_str())
         .filter(|t| !t.is_empty())
         .map(|t| t.to_string());
-    let mut list = table.write().unwrap_or_else(|e| e.into_inner());
-    if !email.is_empty() && list.iter().any(|u| u.email.eq_ignore_ascii_case(&email)) {
-        return Err(format!("User {email} already exists."));
-    }
+    let mut table = table.write().unwrap_or_else(|e| e.into_inner());
     // `adu` 下发的 account 里也可以带 `reverse.tag`（官方 `xray.proxy.vless.Reverse`），
     // 带了的用户当场就能建反向通道，与启动配置里的用户同构。
     let reverse = account
@@ -1426,38 +1425,35 @@ pub(crate) fn apply_vless_add_user(
         .and_then(|t| t.as_str())
         .filter(|t| !t.is_empty())
         .map(|t| t.to_string());
-    list.push(crate::proto::vless_server::VlessUser {
-        uuid,
-        email,
-        level,
-        security,
-        experiments,
-        reverse,
-    });
-    Ok(())
+    // email 重复 → `User <email> already exists.`；同 UUID 不报错，官方 `users.Store`
+    // 是覆盖语义（认证落到后加的这条，另一个 email 仍留在 email 索引里）。
+    table.add(
+        crate::proto::vless_server::VlessUser {
+            uuid,
+            email,
+            level,
+            security,
+            experiments,
+            reverse,
+        },
+        crate::proto::vless_server::user_key(&uuid),
+    )
 }
 
 /// `RemoveUserOperation`：官方 `Validator.Del`，email 为空报 `Email must not be empty.`，
 /// 找不到报 `User <email> not found.`。
 ///
-/// 官方表按 UUID 存、email 只是索引，所以一个 email 只可能对应一个人；rxray 的表是
-/// `Vec`，历史配置里可能留下同 email（甚至同 UUID）的多条。这里按 email 删干净，
-/// 否则 `rmu` 之后同名的旧条目还会继续鉴权通过。
+/// 删的是「这个 email + 它所在的认证键」：同一个 UUID 挂了两个 email 时，删掉其中任一个，
+/// 这个 UUID 在官方那边就整条失效（`users.Delete(key)`），另一个人只是从认证表里没了，
+/// 仍留在 email 索引里被 `inbounduser` / `inboundusercount` 看到。
 pub(crate) fn apply_vless_remove_user(
     table: &crate::proto::vless_server::UserTable,
     email: &str,
 ) -> Result<(), String> {
-    if email.is_empty() {
-        return Err("Email must not be empty.".to_string());
-    }
-    let mut list = table.write().unwrap_or_else(|e| e.into_inner());
-    let before = list.len();
-    list.retain(|u| !u.email.eq_ignore_ascii_case(email));
-    if list.len() == before {
-        Err(format!("User {email} not found."))
-    } else {
-        Ok(())
-    }
+    table
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(email)
 }
 
 /// `shadowsocks` 的 `GetInboundUsers`：`account` 里回填口令与 cipherType
@@ -1565,10 +1561,11 @@ fn apply_shadowsocks_remove_user(
 /// 所以 **email 为空的用户既不出现也不计数**（与 vless 的 users map 语义不同）。
 pub(crate) fn trojan_users_pb(tag: &str) -> Option<Vec<Value>> {
     let table = trojan_user_table(tag)?;
-    let list = table.read().unwrap_or_else(|e| e.into_inner());
+    // 官方 `trojan.Validator.GetAll` 遍历 email map：空 email 的用户不出现也不计数，
+    // 同口令换 email 被覆盖掉的那个人**仍在**（`Add` 只覆盖认证表，不动 email 索引）。
+    let list = table.read().unwrap_or_else(|e| e.into_inner()).all();
     Some(
         list.iter()
-            .filter(|u| !u.email.is_empty())
             .map(|u| {
                 let mut m = serde_json::Map::new();
                 m.insert("email".into(), json!(u.email));
@@ -1608,38 +1605,31 @@ pub(crate) fn apply_trojan_add_user(
         .ok_or_else(|| "failed to parse user > trojan 用户缺少 password".to_string())?
         .to_string();
     let level = user.get("level").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
-    let mut list = table.write().unwrap_or_else(|e| e.into_inner());
-    if !email.is_empty() && list.iter().any(|u| u.email.eq_ignore_ascii_case(&email)) {
-        return Err(format!("User {email} already exists."));
-    }
-    list.retain(|u| u.password != password);
-    list.push(crate::proto::trojan_server::TrojanUser {
-        password,
-        email,
-        level,
-    });
-    Ok(())
+    // email 重复 → `User <email> already exists.`；同口令换 email 不报错，官方
+    // `users.Store(key)` 覆盖认证，旧 email 仍留在 email 索引里。
+    table.write().unwrap_or_else(|e| e.into_inner()).add(
+        crate::proto::trojan_server::TrojanUser {
+            email,
+            level,
+            password: password.clone(),
+        },
+        crate::proto::trojan_server::user_key(&password),
+    )
 }
 
 /// `RemoveUserOperation`：官方 `trojan.Validator.Del`，email 为空报
 /// `Email must not be empty.`，找不到报 `User <email> not found.`。
+///
+/// 删的是 email + 它所在的口令键：同一个口令挂两个 email 时，删掉任一个，这个口令就整条失效，
+/// 另一个人留在 email 索引里（官方 `Del` 只 `email.Delete(le)` + `users.Delete(key)`）。
 pub(crate) fn apply_trojan_remove_user(
     table: &crate::proto::trojan_server::TrojanUserTable,
     email: &str,
 ) -> Result<(), String> {
-    if email.is_empty() {
-        return Err("Email must not be empty.".to_string());
-    }
-    let mut list = table.write().unwrap_or_else(|e| e.into_inner());
-    // 与 vless 同一口径：官方按 email 索引只可能有一个人，rxray 的 `Vec` 里可能
-    // 留了同名的旧条目，删干净才不会「删了还能登录」。
-    let before = list.len();
-    list.retain(|u| !u.email.eq_ignore_ascii_case(email));
-    if list.len() == before {
-        Err(format!("User {email} not found."))
-    } else {
-        Ok(())
-    }
+    table
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(email)
 }
 
 fn is_user_manager(inbound: &Value) -> bool {
@@ -2142,31 +2132,32 @@ mod tests {
         assert_eq!(crate::proto::shadowsocks::snapshot(&table).entries.len(), 1);
     }
 
-    /// 同名多条（历史配置留下的）要一次删干净，否则 `rmu` 之后旧条目还能登录。
+    /// 同 UUID 挂两个 email：`rmu` 删掉其中一个，另一个连带失效（官方 `Del` 删的是 UUID 键），
+    /// 但仍留在 email 索引里被 `GetInboundUsers` 看到 —— 26.11.9 官方二进制实测如此。
     #[test]
-    fn vless_remove_user_deletes_every_duplicate_email() {
-        let mk = |uuid: u8| crate::proto::vless_server::VlessUser {
-            uuid: [uuid; 16],
-            email: "dup@x".to_string(),
+    fn vless_remove_user_kills_the_whole_uuid() {
+        let mk = |email: &str| crate::proto::vless_server::VlessUser {
+            uuid: [7u8; 16],
+            email: email.to_string(),
             level: 0,
             security: None,
             experiments: None,
             reverse: None,
         };
         let table: crate::proto::vless_server::UserTable =
-            std::sync::Arc::new(std::sync::RwLock::new(vec![
-                mk(1),
-                mk(2),
-                crate::proto::vless_server::VlessUser {
-                    email: "other@x".to_string(),
-                    ..mk(3)
-                },
-            ]));
-        apply_vless_remove_user(&table, "DUP@x").unwrap();
-        let list = table.read().unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].email, "other@x");
-        drop(list);
-        assert!(apply_vless_remove_user(&table, "dup@x").is_err());
+            std::sync::Arc::new(std::sync::RwLock::new(
+                crate::proto::vless_server::UserIndex::from_users(
+                    vec![mk("a@x"), mk("b@x")],
+                    |u| crate::proto::vless_server::user_key(&u.uuid),
+                )
+                .unwrap(),
+            ));
+        apply_vless_remove_user(&table, "A@x").unwrap();
+        let guard = table.read().unwrap();
+        assert!(guard.auth().is_empty(), "同 UUID 的另一个用户要连带失效");
+        assert_eq!(guard.count(), 1, "b@x 仍在 email 索引里");
+        assert!(guard.by_email("b@x").is_some());
+        drop(guard);
+        assert!(apply_vless_remove_user(&table, "a@x").is_err());
     }
 }

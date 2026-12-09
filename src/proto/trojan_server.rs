@@ -18,11 +18,29 @@ pub struct TrojanUser {
     pub level: u32,
 }
 
+impl crate::proto::user_index::HasEmail for TrojanUser {
+    fn email(&self) -> String {
+        self.email.clone()
+    }
+}
+
+/// 官方的认证键：口令的 sha224（hex，小写）。`trojan.Validator` 的 `users` 表就是这个键。
+pub fn user_key(password: &str) -> String {
+    let mut h = Sha224::new();
+    h.update(password.as_bytes());
+    hex::encode(h.finalize())
+}
+
 /// 运行期可增删的 trojan 用户表：`xray api adu/rmu` 改的是 validator，与 vless 同一套做法。
-pub type TrojanUserTable = std::sync::Arc<std::sync::RwLock<Vec<TrojanUser>>>;
+/// 同样分认证表与 email 索引两张：同口令换 email 时后写覆盖认证，删任一 email 让整个口令失效，
+/// 另一个人仍留在索引里（见 `proto::user_index`）。
+pub type TrojanUserTable = crate::proto::user_index::UserTable<TrojanUser>;
+
+/// 装表用的索引类型（`from_users` 要它才能带上自定义键）。
+pub(crate) use crate::proto::user_index::UserIndex;
 
 pub fn snapshot(users: &TrojanUserTable) -> Vec<TrojanUser> {
-    users.read().unwrap_or_else(|e| e.into_inner()).clone()
+    users.read().unwrap_or_else(|e| e.into_inner()).auth()
 }
 
 /// 官方 `proxy/trojan/server.go::handleConnection` 正常收尾的文案（`task.Run` 返回
