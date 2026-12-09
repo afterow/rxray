@@ -1273,10 +1273,7 @@ pub(crate) async fn spawn_inbound_listeners(
                                     // （官方从 context 的 outbound target 取，等价）。取不到就断开 ——
                                     // 官方在没有 outbound target、也没有 TLS SNI 时报 `unable to get destination`。
                                     let target = if follow_redirect {
-                                        use std::os::fd::AsRawFd;
-                                        crate::net::origdst::original_dst(c.as_raw_fd())
-                                            .ok()
-                                            .map(|dst| (dst.ip().to_string(), dst.port()))
+                                        orig_dst_target(&c)
                                     } else {
                                         crate::app::udp::dokodemo_target(
                                             &addr,
@@ -2147,4 +2144,20 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         other => eprintln!("rxray: inbound protocol '{other}' not implemented, skip {listen}"),
     }
     Ok(out)
+}
+
+/// `followRedirect` 的 TCP 目标：Linux 上取 `SO_ORIGINAL_DST`，其它平台按「取不到」处理
+/// （官方也只在 Linux 装了这个传输层钩子）。单独抽出来是因为 `as_raw_fd` 是 unix 专属，
+/// 内联在分支里会让 Windows 编译不过。
+#[cfg(target_os = "linux")]
+fn orig_dst_target(c: &tokio::net::TcpStream) -> Option<(String, u16)> {
+    use std::os::fd::AsRawFd;
+    crate::net::origdst::original_dst(c.as_raw_fd())
+        .ok()
+        .map(|dst| (dst.ip().to_string(), dst.port()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn orig_dst_target(_c: &tokio::net::TcpStream) -> Option<(String, u16)> {
+    None
 }

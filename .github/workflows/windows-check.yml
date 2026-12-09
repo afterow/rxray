@@ -1,0 +1,48 @@
+name: Windows Check
+
+# 只干一件事：证明 Windows 目标还编得过。
+#
+# 平时开发在 Linux，`#[cfg(windows)]` 的代码根本进不了编译器；`dokodemo` 的
+# `followRedirect` 就曾在分支里直接写 `use std::os::fd::AsRawFd`，Windows 那半边一直坏着，
+# 直到本地装 mingw 交叉 check 才露出来。所以单独拉一个工作流，手动触发一次即可。
+#
+# 用 ubuntu + mingw 交叉 check，而不是 windows runner：私有仓库 Windows 机器按 2 倍分钟计费，
+# 这里只关心「符号和 API 用法对不对」，windows-sys 在 msvc 与 gnu 下没有差异；
+# 真正产出 MSVC 安装包的是 ci.yml 里 tag 触发的 release-build。
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  windows-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable + windows-gnu target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-windows
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/') }}
+
+      # `ring` 这类依赖带 C 代码，交叉编译要 mingw 的 gcc。
+      - name: Install mingw-w64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: cargo check (x86_64-pc-windows-gnu)
+        run: cargo check --target x86_64-pc-windows-gnu
+
+      - name: cargo clippy (x86_64-pc-windows-gnu)
+        run: cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
