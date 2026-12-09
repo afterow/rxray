@@ -42,6 +42,12 @@ UP_RX = 25961
 WEB = 25962
 UECHO = 25963
 
+# Windows 控制台默认不是 UTF-8（runner 上 pwsh 的 codepage 会让中文 print 直接抛
+# UnicodeEncodeError，第一次跑就是这么红的）。这里自己把输出流改 UTF-8，不依赖 shell 设置。
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 ok = 0
 fail = 0
 
