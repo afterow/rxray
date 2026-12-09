@@ -17,7 +17,7 @@ rxray 把 Xray-core 的可观察行为用 Rust 重新实现了一遍：同一份
 
 对齐基线是官方 v26.11.9。判断「做完了」的标准是和官方逐字对齐，不是「看起来能跑」——每次改动都拿官方二进制做双侧对拍。
 
-现在还是 alpha：协议、传输、路由这些主干能用了，边角仍有缺口（见「已知限制」）。适合塞进自己的 Rust 应用，或者在没有 Go 运行时的环境里跑代理；不建议直接替掉生产环境的官方内核。
+现在还是 alpha：协议、传输、路由这些主干已经和官方对齐，剩下的缺口集中在必须真机或缺凭据才能验收的几项（见「已知限制」）。适合塞进自己的 Rust 应用，或者在没有 Go 运行时的环境里跑代理；不建议直接替掉生产环境的官方内核。
 
 ## 能做什么
 
@@ -28,6 +28,8 @@ rxray 把 Xray-core 的可观察行为用 Rust 重新实现了一遍：同一份
 **安全层**：自己写的 TLS 1.3 客户端与服务端、REALITY 双端（session_id 密封、time window、shortId、证书 HMAC 校验）、Vision 的 padding、X25519MLKEM768 混合 key share。
 
 **内核**：routing.rules 的全套匹配条件与 balancer、DNS（UDP / TCP / DoH / DoQ / fakedns / hosts / script）、Mux、流量统计、observatory，以及 api 子命令和 `-test` / `-dump` / `convert` 那套配置工具。
+
+**透明与隧道**：tun 入站（Linux / Windows，含系统路由、DNS 接管与 Windows WFP 防泄漏）、xdrive（S3 / GDrive 承载）、xicmp 与 header-custom 这类包级伪装。
 
 ## 上手
 
@@ -101,7 +103,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | 与官方互通 | `python3 testenv/smoke_interop.py` |
 | 端到端 | `python3 testenv/run_e2e.py -j 6` |
 
-前四项提交前在本机跑一遍。端到端两百多条用例，六路并行八分钟左右，串行要四十多分钟，日常只跑跟改动相关的那几条。
+前四项提交前在本机跑一遍。端到端 275 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 12 路并行 4 分半（实测 266～270 秒），串行要四十多分钟，日常只跑跟改动相关的那几条。
 
 CI 只在打 `v*` tag 或手动触发时跑，push 不触发——私有仓库按分钟计费，一次全量十几分钟，每个提交都跑扛不住。要全量回归就去 Actions 里手动起一次。
 
@@ -111,10 +113,11 @@ CI 只在打 `v*` tag 或手动触发时跑，push 不触发——私有仓库�
 
 - wireguard 出站的用例需要先在 `testenv/wg_interop` 里 `go build` 一个对端出来，缺了会直接失败，这不是实现的问题。
 - masque 出站隧道内的 MTU 固定 1280，跟官方 connect-ip 客户端一样；服务端的 MTU 下限也是 1280，所以本端不会发出超过它的包，也就不依赖对端回 ICMP PTB。
-- `api adu/rmu` 对 vless、vmess、trojan 入站是真的生效的；shadowsocks 还停在「只改 API 快照」的老路上，命令回成功但监听侧不变。
-- 同一个 UUID 挂多个用户时，删掉其中一个的语义还没跟官方对齐：官方会连带失效，rxray 只删一条。
-- `dokodemo-door` 的 `followRedirect` 只解析、运行期不生效，透明代理那套要 root 和 iptables，暂缓。
-- `tun` 的用户态数据面要 `/dev/net/tun`，`xdrive` 要 Google 凭据，两者都还没接上。
+- `api adu/rmu` 对 vless、vmess、trojan、shadowsocks 真的生效（shadowsocks 含 UDP 侧的热更新，加人下一个包就通、删人下一个包被丢）。http 与 socks 没有运行期用户表，只改 API 快照。
+- 同一个 UUID 挂多个用户时，删掉其中一个的语义还没跟官方对齐：官方会连带失效，rxray 只删一条。同 UUID 换 email 的覆盖语义两侧都没有入口。
+- `dokodemo-door` 的 `followRedirect` 在 TCP 上完整可用；UDP 侧代码与 `cmsg` 单测都齐了，但要内核在 `REDIRECT` 后回填 `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR`，托管 runner 与本机都只给到监听地址本身，所以那个 e2e 段会 SKIP。
+- `tun` 的数据面已经接了（Linux 与 Windows 都是），运行时要 `/dev/net/tun` 和 root；`xdrive` 默认打真实 S3 / GDrive，CI 里用进程内的假服务。
+- xicmp 在 Windows 上只能建 raw、发出去、剥 IP 头解包，无法单机自测：Windows 在 ICMP 层就消费掉 loopback 的 echo request，服务端 raw 收不到，真验收要两台机器。
 
 ## 仓库结构
 
@@ -142,11 +145,12 @@ vendor/     锁住的依赖，支持离线构建
 - [x] 传输矩阵、TLS 1.3 / REALITY、Vision、Mux、UDP、Hysteria、MASQUE
 - [x] socks 出站的原生 UDP ASSOCIATE
 - [x] 六类入站与出站 transport 层的流量统计
-- [x] vless / vmess / trojan 的动态用户，以及 `RoutingService/TestRoute`
-- [ ] shadowsocks 的动态用户、同 UUID 多用户的删除语义
-- [ ] `policy.levels` 其余超时字段落到数据面
-- [ ] tun 与 xdrive 的数据面
-- [ ] 跟进官方 master 的增量
+- [x] vless / vmess / trojan / shadowsocks 的动态用户，以及 `RoutingService/TestRoute`
+- [x] tun 与 xdrive 的数据面（Linux / Windows，含系统路由、DNS 接管、WFP 防泄漏）
+- [x] `policy.levels` 的 `connIdle` 与 `handshake` 落到数据面
+- [ ] 同 UUID 多用户的删除语义
+- [ ] 真机验收：xicmp 两端 Windows、tun DNS 接 `systemd-resolved`、WireGuard 的 `warp` 端点
+- [ ] 跟进官方 master 的增量（基线仍钉在 v26.11.9，迁不迁在评估）
 
 ## 上游与许可
 
