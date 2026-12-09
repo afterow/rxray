@@ -23,6 +23,7 @@ rxray：
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -243,32 +244,48 @@ def trial(binary, proto, as_root, client_uid):
 
 
 def probe_udp_redirect(client_uid, as_root):
-    """不经 xray，只验 `OUTPUT -p udp -j REDIRECT` 在本机是否生效。
+    """验这台机器到底给不给 UDP 的原始目的辅助数据。
 
-    返回客户端收到的字节；`None` 表示规则都加不上。探针不通说明是内核/conntrack
-    环境问题，此时 UDP 段没法验，整段 SKIP，不能把环境问题记成实现问题。
+    只看「包有没有被重定向到 lp」是不够的：包到了、`IP_ORIGDSTADDR` 却没填，正是
+    GitHub runner 上的情况（官方日志里 `accepted udp:127.0.0.1:<lp>`，拿到的是自己的
+    监听地址）。所以这里直接 `recvmsg` 读 cmsg，把 `IP_ORIGDSTADDR` 解出来比对。
+
+    返回 `(原目的, 探针端口)`；取不到或没这个选项时返回 `(None, port)`。
     """
     tp = free_port(socket.SOCK_DGRAM)
     lp = free_port(socket.SOCK_DGRAM)
     srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        srv.setsockopt(socket.SOL_IP, getattr(socket, "IP_RECVORIGDSTADDR", 20), 1)
+    except OSError:
+        srv.close()
+        return None, tp
     srv.bind(("127.0.0.1", lp))
     srv.settimeout(8)
     good, _ = add_rule("udp", tp, lp, client_uid)
     if not good:
         srv.close()
-        return None
+        return None, tp
+    seen = {}
+
+    def once():
+        try:
+            _d, anc, _fl, _peer = srv.recvmsg(2048, socket.CMSG_SPACE(32))
+            for lvl, typ, data in anc:
+                if lvl != socket.SOL_IP or typ != 20 or len(data) < 8:
+                    continue
+                # `struct sockaddr_in`：family/port 各 2 字节，addr 4 字节。
+                port = struct.unpack("!H", data[2:4])[0]
+                seen["orig"] = (socket.inet_ntoa(data[4:8]), port)
+        except OSError:
+            pass
+
     try:
-        def once():
-            try:
-                d, peer = srv.recvfrom(2048)
-                srv.sendto(b"PROBE:" + d, peer)
-            except OSError:
-                pass
         t = threading.Thread(target=once, daemon=True)
         t.start()
-        got = client_via("udp", tp, as_uid=(None if as_root else client_uid))
+        client_via("udp", tp, as_uid=(None if as_root else client_uid))
         t.join(2)
-        return got
+        return seen.get("orig"), tp
     finally:
         srv.close()
         del_rule("udp", tp, lp, client_uid)
@@ -294,9 +311,10 @@ def main():
 
     for proto in ("tcp", "udp"):
         if proto == "udp":
-            got = probe_udp_redirect(client_uid, as_root)
-            if got != b"PROBE:HI":
-                print(f"SKIP: udp OUTPUT REDIRECT 在本机不生效（探针 {got!r}），UDP 段没法验")
+            orig, probe_tp = probe_udp_redirect(client_uid, as_root)
+            if orig != (TARGET_IP, probe_tp):
+                print(f"SKIP: udp 原始目的辅助数据拿不到（探针读到 {orig!r}，"
+                      f"期望 {(TARGET_IP, probe_tp)!r}），这台机器验不了 UDP 段")
                 continue
         ref, ref_log = trial(OFFICIAL, proto, as_root, client_uid)
         mine, _ = trial(RXRAY, proto, as_root, client_uid)
