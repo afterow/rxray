@@ -57,6 +57,16 @@ JSON 与 protobuf 互转：
 
 另外还有 `version`、`api`、`uuid`、`x25519`、`tls cert|hash|ping|ech`。
 
+### 可选构建特性
+
+默认构建用 ring 做 TLS 密码学后端。QUIC/h3/masque/hysteria 服务端（rustls 栈）要额外支持 ML-KEM 混合组 `X25519MLKEM768`(0x11ec) 与 `SecP256r1MLKEM768`(0x11eb) 时，启用可选 feature：
+
+```bash
+cargo build --release --features rustls-aws-lc-rs
+```
+
+该 feature 不进默认构建与发版产物；aws-lc-rs 同样不含纯 P-521(0x0019) 与 `SecP384r1MLKEM1024`(0x11ed)，这两组在 QUIC 栈上仍会被过滤并告警（自研 TCP TLS 栈不受此限，已支持全部七组）。详见 [docs/未完成项.md](docs/未完成项.md) 第十二节。
+
 ### 一份最小配置
 
 SOCKS 入站，VLESS + REALITY 出站：
@@ -103,7 +113,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | 与官方互通 | `python3 testenv/smoke_interop.py` |
 | 端到端 | `python3 testenv/run_e2e.py -j 6` |
 
-前四项提交前在本机跑一遍。端到端 275 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 12 路并行 4 分半（实测 266～270 秒），串行要四十多分钟，日常只跑跟改动相关的那几条。
+前四项提交前在本机跑一遍。端到端 280 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
 
 CI 只在打 `v*` tag 或手动触发时跑，push 不触发——私有仓库按分钟计费，一次全量十几分钟，每个提交都跑扛不住。要全量回归就去 Actions 里手动起一次。
 
