@@ -131,8 +131,13 @@ impl VirtualAddressSpace {
         }
     }
 
+    /// 现存最新一条的绝对索引（1 起算；空表为 0）。
+    ///
+    /// 不能用 `inserted - dropped`：那算出来的是「现存条数」，在发生过驱逐之后
+    /// 会比最新一条的绝对索引小、指向前一条，encoder 拿它当 base 就会把最后一条
+    /// 当成 post-base 0 —— 换算自洽但 base 语义已经不是「最后确认的位置」。
     pub fn largest_ref(&self) -> usize {
-        self.inserted - self.dropped
+        self.inserted
     }
 
     pub fn total_inserted(&self) -> usize {
