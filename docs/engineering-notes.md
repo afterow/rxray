@@ -408,3 +408,28 @@ CARGO_PROFILE_RELEASE_DEBUG=false CARGO_BUILD_JOBS=1 cargo build --release --job
 - 官方 ss UDP 服务端在本机 4GB 无 swap 下偶发跑不通（CI 同用例 PASS）；`--both` 时
   readiness 失败会在结果里报 ERROR，rxray-only（默认）不受影响。
 - hysteria / wireguard 等加密 UDP 链未量；真实高 BDP 与公网丢包场景仍需 CI runner 或 tc/netem。
+
+### 进程内异步并发基准（`--async-concurrency N`，2026-12-10 建）
+
+`python3 testenv/tools/throughput_bench.py --async-concurrency 32 --conc-size-mb 4 --both`
+
+curl 并发模式每连接起一个 curl 子进程，32 并发时子进程调度开销主导（两边都 ~85 MB/s）。
+`--async-concurrency` 改用 asyncio 原生 SOCKS5 客户端（无认证握手 + 按 Content-Length 收满即停），
+N 个协程共用一个代理进程，量代理本身的高并发表现。本机 2 核 4GB，单独跑（排除先后顺序）：
+
+| 实现 | 聚合吞吐 | 中位 | p95 | p99 | 错误 |
+| --- | --- | --- | --- | --- | --- |
+| rxray-a32 | 227.3 MB/s | 431.9 ms | 539.4 ms | 562.1 ms | 0 |
+| official-a32 | 85.0 MB/s | 1116.4 ms | 1501.1 ms | 1502.8 ms | 0 |
+
+`--both` 连跑三轮方向一致（rxray 125–196 MB/s、official 67–86 MB/s，噪声大但 rxray 聚合与尾延迟都更优）。
+
+**实现坑（别再踩）**：异步客户端**必须按 Content-Length 收满就停，不能读到 EOF**。
+官方 socks 全双工中继在上游关闭后不一定立刻关客户端方向，读到 EOF 会多等约 1s 空闲超时
+（表现为 official-a8 中位 1026ms、聚合仅 15.5 MB/s；改成长度截断后立刻回到 222 MB/s）。
+curl 靠 Content-Length 提前结束，所以旧 curl 模式没暴露这个问题。
+
+**口径限制**：asyncio 客户端与 python ThreadingHTTPServer 在同一进程，GIL + 2 核是共同瓶颈，
+VM 噪声大（rxray 三轮 125–227），这组数字只作本机相对回归，**不能外推公网或 CI runner**；
+要下结论需在更大机器/CI runner 复跑。当前无错误、无丢包，且 TCP 数据面静态审计无白捡优化，
+不据此改动数据面代码。

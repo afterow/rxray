@@ -13,6 +13,7 @@
 3. `--both`：同一套配置分别跑 rxray 与官方 26.11.9，直接对比。
 4. `--udp`：dokodemo-door UDP 入站 → freedom → 本地 UDP echo，量 UDP 包率/吞吐/丢包与停等 RTT。
 5. `--udp-chain`：dokodemo UDP → ss 加密隧道 → freedom → UDP echo，量加密 UDP 链路基线（默认 rxray-only）。
+6. `--async-concurrency N`：进程内 asyncio SOCKS5 客户端并发下载，替代每连接 curl，量高并发下代理本身的表现。
 
 用法：
   python3 testenv/tools/throughput_bench.py --both --size-mb 64 --rounds 3
@@ -24,6 +25,7 @@
 """
 
 import argparse
+import asyncio
 import functools
 import json
 import os
@@ -349,6 +351,139 @@ def run_concurrent(label: str, binary: str, concurrency: int, file_mb: int,
         logf.close()
 
 
+async def _socks5_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                          host: str, port: int) -> None:
+    """最小 SOCKS5 客户端握手（无认证），CONNECT 到 host:port。"""
+    writer.write(b"\x05\x01\x00")
+    await writer.drain()
+    resp = await reader.readexactly(2)
+    if resp != b"\x05\x00":
+        raise RuntimeError(f"socks 方法协商失败: {resp!r}")
+    req = b"\x05\x01\x00\x01" + socket.inet_aton(host) + port.to_bytes(2, "big")
+    writer.write(req)
+    await writer.drain()
+    head = await reader.readexactly(4)
+    if head[1] != 0:
+        raise RuntimeError(f"socks CONNECT 被拒 rep={head[1]}")
+    atyp = head[3]
+    if atyp == 1:  # IPv4
+        await reader.readexactly(4 + 2)
+    elif atyp == 3:  # 域名
+        ln = (await reader.readexactly(1))[0]
+        await reader.readexactly(ln + 2)
+    elif atyp == 4:  # IPv6
+        await reader.readexactly(16 + 2)
+    else:
+        raise RuntimeError(f"未知 SOCKS atyp={atyp}")
+
+
+async def _async_download_one(socks_port: int, http_port: int, path: str) -> tuple[float, int, str | None]:
+    """经 socks 代理下载一个文件，返回 (耗时ms, 收到 body 字节数, 错误)。
+
+    必须按 Content-Length 收满就停：不能读到 EOF——官方 socks 全双工中继在上游
+    关闭后不一定立刻关客户端方向，读到 EOF 会多等约 1s 空闲超时（curl 靠长度提前结束）。
+    """
+    t0 = time.monotonic()
+    reader, writer = await asyncio.open_connection("127.0.0.1", socks_port)
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    try:
+        await _socks5_connect(reader, writer, "127.0.0.1", http_port)
+        req = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\n"
+               "Connection: close\r\n\r\n").encode()
+        writer.write(req)
+        await writer.drain()
+        status = await reader.readline()
+        if not status:
+            raise RuntimeError("代理返回空响应")
+        content_length = None
+        while True:
+            line = await reader.readline()
+            if line in (b"\r\n", b""):
+                break
+            if line.lower().startswith(b"content-length:"):
+                content_length = int(line.split(b":", 1)[1].strip())
+        body = 0
+        while content_length is None or body < content_length:
+            need = 65536 if content_length is None else min(65536, content_length - body)
+            chunk = await reader.read(need)
+            if not chunk:
+                break
+            body += len(chunk)
+        return (time.monotonic() - t0) * 1000, body, None
+    except Exception as e:
+        return (time.monotonic() - t0) * 1000, 0, repr(e)[:120]
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+def run_async_concurrent(label: str, binary: str, concurrency: int, file_mb: int,
+                         http_port: int, socks_port: int, d: str) -> dict:
+    """进程内 asyncio 并发：N 个协程共用一个代理进程，没有每连接 curl 子进程开销。
+
+    用来把高并发数字从 curl 进程调度噪声里解放出来，量代理本身的连接/转发能力。
+    """
+    if not os.path.exists(binary):
+        return {"label": label, "error": f"二进制不存在: {binary}"}
+    cfg = os.path.join(d, f"cfg-async-{label}.json")
+    write_proxy_config(cfg, socks_port)
+    logf = open(os.path.join(d, f"proxy-async-{label}.log"), "wb")
+    p = subprocess.Popen([binary, "run", "-c", cfg], stdout=logf, stderr=subprocess.STDOUT)
+    try:
+        if not wait_tcp_listen(socks_port, timeout=20.0):
+            raise RuntimeError(f"{label} socks 端口未监听，见 {logf.name}")
+        path = "/conc.bin"
+
+        async def run_all():
+            # 预热一次，避免把代理启动/首连接算进窗口。
+            await _async_download_one(socks_port, http_port, path)
+            t0 = time.monotonic()
+            results = await asyncio.gather(*[
+                _async_download_one(socks_port, http_port, path) for _ in range(concurrency)
+            ])
+            return time.monotonic() - t0, results
+
+        wall, results = asyncio.run(run_all())
+        lat = [r[0] for r in results if r[2] is None]
+        errors = [r[2] for r in results if r[2] is not None]
+        total_bytes = sum(r[1] for r in results if r[2] is None)
+        lat_sorted = sorted(lat)
+        p95 = lat_sorted[int(len(lat_sorted) * 0.95) - 1] if lat_sorted else -1
+        p99 = lat_sorted[min(len(lat_sorted) - 1, int(len(lat_sorted) * 0.99))] if lat_sorted else -1
+        return {
+            "label": f"{label}-a{concurrency}",
+            "agg_mbps": total_bytes / wall / (1024 * 1024),
+            "median_ms": statistics.median(lat) if lat else -1,
+            "p95_ms": p95,
+            "p99_ms": p99,
+            "errors": len(errors),
+            "error_sample": errors[0] if errors else "",
+        }
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        logf.close()
+
+
+def print_conc_table(conc: list) -> None:
+    print(f"\n{'label':<14}{'聚合 MB/s':>12}{'中位 ms':>10}{'p95 ms':>9}{'p99 ms':>9}{'错误':>6}")
+    for r in conc:
+        if "error" in r:
+            print(f"{r['label']:<14} ERROR: {r['error']}")
+            continue
+        print(f"{r['label']:<14}{r['agg_mbps']:>12.1f}{r['median_ms']:>10.1f}"
+              f"{r['p95_ms']:>9.1f}{r['p99_ms']:>9.1f}{r['errors']:>6}"
+              + (f"  样例: {r['error_sample']}" if r["errors"] else ""))
+
+
 def start_udp_echo(port: int):
     """起一个原样回显的 UDP 服务端，返回 (socket, stop_event)。"""
     stop = threading.Event()
@@ -633,8 +768,10 @@ def main() -> int:
     ap.add_argument("--size-mb", type=int, default=64)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--latency-n", type=int, default=20)
-    ap.add_argument("--concurrency", type=int, default=0, help="并发连接数（>0 时跑并发基准）")
+    ap.add_argument("--concurrency", type=int, default=0, help="并发连接数（>0 时跑 curl 子进程并发基准）")
     ap.add_argument("--conc-size-mb", type=int, default=4, help="并发基准每条连接下载的 MB")
+    ap.add_argument("--async-concurrency", type=int, default=0,
+                    help="进程内 asyncio 并发数（>0 时跑无 curl 子进程的并发基准）")
     ap.add_argument("--udp", action="store_true", help="跑 UDP 数据面基准（dokodemo→freedom→echo）")
     ap.add_argument("--udp-chain", action="store_true",
                     help="跑 UDP 加密链基准（dokodemo→ss 隧道→freedom→echo，rxray-only）")
@@ -676,12 +813,30 @@ def main() -> int:
             print(f"\n临时目录（含代理日志）: {d}")
             return 0
         make_files(d, args.size_mb)
-        if args.concurrency > 0:
+        if args.concurrency > 0 or args.async_concurrency > 0:
             with open(os.path.join(d, "conc.bin"), "wb") as f:
                 f.truncate(args.conc_size_mb * 1024 * 1024)
         http_port = free_port(28100)
         httpd = start_http_server(d, http_port)
         time.sleep(0.5)
+        if args.async_concurrency > 0:
+            results = []
+            if args.both:
+                results.append(run_async_concurrent("rxray", RXRAY, args.async_concurrency,
+                                                    args.conc_size_mb, http_port,
+                                                    free_port(29000), d))
+                results.append(run_async_concurrent("official", OFFICIAL, args.async_concurrency,
+                                                   args.conc_size_mb, http_port,
+                                                   free_port(29001), d))
+            else:
+                results.append(run_async_concurrent(args.label, args.binary, args.async_concurrency,
+                                                   args.conc_size_mb, http_port,
+                                                   free_port(29000), d))
+            httpd.shutdown()
+            httpd.server_close()
+            print_conc_table(results)
+            print(f"\n临时目录（含代理日志）: {d}")
+            return 0
         results = []
         try:
             if args.direct:
@@ -735,14 +890,7 @@ def main() -> int:
                   f"{r['latency_p95_ms']:>9.2f}")
         conc = [r for r in results if "agg_mbps" in r]
         if conc:
-            print(f"\n{'label':<14}{'聚合 MB/s':>12}{'中位 ms':>10}{'p95 ms':>9}{'p99 ms':>9}{'错误':>6}")
-            for r in conc:
-                if "error" in r:
-                    print(f"{r['label']:<14} ERROR: {r['error']}")
-                    continue
-                print(f"{r['label']:<14}{r['agg_mbps']:>12.1f}{r['median_ms']:>10.1f}"
-                      f"{r['p95_ms']:>9.1f}{r['p99_ms']:>9.1f}{r['errors']:>6}"
-                      + (f"  样例: {r['error_sample']}" if r["errors"] else ""))
+            print_conc_table(conc)
         print(f"\n临时目录（含代理日志）: {d}")
         return 0
     finally:
