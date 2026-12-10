@@ -238,11 +238,14 @@ Socks5 UDP 查询 `err timed out`——默认 6s 读不到回包）。省下来�
 | `dns_script_e2e` | 运行期 Socks5 UDP 查询 `err timed out` | 那条查询超时 6s → 20s |
 | `routing_script_lua_e2e` | `FindProcess` 场景 `Connection reset by peer`，脚本一行日志没打 | 该场景改成最多重连 4 次（无「必须一条连接」语义） |
 | `log_target_e2e` | `Info 行数 official=1 rxray=5` | 断言失败时打印双方独有的 Info 行 + 当次 `E2E_JOBS`；根因待复现 |
-| `observatory_proxy_dead_e2e` | `ss 双端 dead 行: off=1 rx=0` | 未处理；rxray 少打一行，串行必过 |
-| `vmess_drain_e2e` | `RESULT FAIL 4` | 未处理；drain 日志的行数断言，串行必过 |
+| `observatory_proxy_dead_e2e` | `ss 双端 dead 行: off=1 rx=0` | 探测窗口 5s 太短，并行时首次探测被推迟到窗口外；放到 15s/20s（出现即 break，只在真没出现时耗满） |
+| `vmess_drain_e2e` | 两侧文本一个 `drained connection`、一个 `unable to drain > EOF` | **不是时序**：drain 字节数是随机 seed 决定（55～3384），固定发 200 字节踩在区间中间，两侧本来就会各掷一次硬币；拆成「发 4 KB 必读满」和「发 32 字节就关必 EOF」两个确定性场景 |
 
 判断口径：**并行挂、串行过，且失败点是「日志行数 / 连接时序」的，先按 flaky 处理**；但只要
-串行也挂，就是实现问题，不能记到这张表里。`run_e2e.py` 的串行复跑就是干这个的，所以复跑通过
+串行也挂，就是实现问题，不能记到这张表里。还有一种更隐蔽的：用例自己依赖了随机量
+（`vmess_drain` 的 drain 长度、`ss2022_udp_dns_padding` 的填充长度），两侧各随机一次再比对
+文本，串行能过只是因为概率上没撞上。detail 里出现「文本/行数不一致」而不是「超时/连不上」时，
+先怀疑这一种，别急着多跑几次「确认稳定」。`run_e2e.py` 的串行复跑就是干这个的，所以复跑通过
 的用例不会让 CI 红，只会把总时长拖到 200s 上下。
 
 要减少这一类，方向是让用例等「期望的日志行出现」再收尾（而不是固定 `sleep` 后读），
