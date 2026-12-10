@@ -190,7 +190,9 @@ def signature(stdout, files):
         for name, body in files.items():
             if " accepted " in body:
                 dst = f"file:{name}"
-    info = len([l for l in stdout.splitlines() if "[Info]" in l and not NOISE.match(l)])
+    # 返回行本身而不是计数：并行时偶尔出现「Info 行数 official=1 rxray=5」这种
+    # RETRY-PASS，只有数字看不出多出来的是哪几行，定位不了。
+    info = [l for l in stdout.splitlines() if "[Info]" in l and not NOISE.match(l)]
     return dst, sorted(files), info
 
 
@@ -201,7 +203,13 @@ def main():
         r = signature(*run("rxray", sec))
         check(f"{name} access 目标", o[0] == r[0], f"official={o[0]} rxray={r[0]}")
         check(f"{name} 新增文件集合", o[1] == r[1], f"official={o[1]} rxray={r[1]}")
-        check(f"{name} Info 行数", o[2] == r[2], f"official={o[2]} rxray={r[2]}")
+        same = len(o[2]) == len(r[2])
+        detail = f"official={len(o[2])} rxray={len(r[2])}"
+        if not same:
+            only_r = [l.strip() for l in r[2] if l not in o[2]][:4]
+            only_o = [l.strip() for l in o[2] if l not in r[2]][:4]
+            detail += f"; rxray 多出={only_r} 官方多出={only_o}"
+        check(f"{name} Info 行数", same, detail)
 
     total = len(CASES) * 3
     print(f"RESULT ok={ok} fail={fail} total={total}")
