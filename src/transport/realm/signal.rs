@@ -820,6 +820,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec!["h2".into()],
+            curve_groups: Vec::new(),
             trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         };
@@ -946,6 +947,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec!["http/1.1".into()],
+            curve_groups: Vec::new(),
             trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         });
@@ -1037,6 +1039,7 @@ mod tests {
                 xhttp_h2: false,
                 grpc: None,
                 alpn: vec![],
+                curve_groups: Vec::new(),
                 trusted_xff: Vec::new(),
                 tcp_masks: Vec::new(),
             });

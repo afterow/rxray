@@ -318,6 +318,12 @@ pub(crate) async fn run_trojan_server(
                 .as_ref()
                 .map(|t| t.alpn.clone())
                 .unwrap_or_default(),
+            curve_groups: ss
+                .tls_settings
+                .as_ref()
+                .map(|t| crate::transport::peer_verify::resolve_curve_names(&t.curve_preferences))
+                .transpose()?
+                .unwrap_or_default(),
         }))
     } else {
         None
