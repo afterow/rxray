@@ -34,6 +34,8 @@ pub(crate) mod quic_params;
 pub(crate) mod quinn_migrate;
 pub(crate) mod raw_http_obfs;
 pub(crate) mod realm;
+#[cfg(feature = "rustls-p521")]
+pub(crate) mod rustls_p521;
 pub(crate) mod socks_udp;
 pub(crate) mod sudoku;
 pub(crate) mod sudoku_stream;
