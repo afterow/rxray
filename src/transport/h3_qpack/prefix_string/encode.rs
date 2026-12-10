@@ -67,7 +67,18 @@ impl HuffmanEncoder {
         Ok(())
     }
 
-    fn ends(self) -> Result<Vec<u8>, Error> {
+    fn ends(mut self) -> Result<Vec<u8>, Error> {
+        // `ensure_free_space` 会先把 buffer 填到「这一轮写入可能够到的字节」为止，
+        // 多出来的尾部字节是填充值 255。它不会被真正写过，但直接返回就会让编码结果
+        // 比实际用到的位数多出一整个字节——长度前缀跟着变大，接收方严格一点的实现
+        // （或我们自己新加的「填充不得超过 7 位」校验）就会把这条流判成非法。
+        // 按已写入的比特数裁到实际用到的字节数。
+        // `forwards` 把 bit/byte 停在「本段起点」，真正的末尾还要加上本段位宽。
+        let bits = self.buffer_pos.byte as usize * 8
+            + self.buffer_pos.bit as usize
+            + self.buffer_pos.count as usize;
+        let used = bits.div_ceil(8);
+        self.buffer.truncate(used);
         Ok(self.buffer)
     }
 }
