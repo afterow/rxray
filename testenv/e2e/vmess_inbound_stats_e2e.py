@@ -240,8 +240,16 @@ def run_side(server_bin, label, vport, aport, sport, echo_port):
         check(f"{label} 客户端 socks 已监听", wait_port(sport), "端口未就绪")
         got = socks_roundtrip(sport, echo_port)
         check(f"{label} 回显 payload 正确", got.endswith(PAYLOAD), f"got={got[:16]!r}")
-        time.sleep(1.0)
-        rows, err = statsquery(server_bin, aport, "inbound>>>vmess-in")
+        # 计数是异步累加的：并行（2 核抢）时 1s 可能还没落账，断言就会读到 -1/0。
+        # 这里按「uplink 出现正数」轮询，最多 8s，读到就往下走。
+        rows, err, up = None, "", -1
+        for _ in range(40):
+            rows, err = statsquery(server_bin, aport, "inbound>>>vmess-in")
+            if rows:
+                up = rows.get("inbound>>>vmess-in>>>traffic>>>uplink", -1)
+                if up > 0:
+                    break
+            time.sleep(0.2)
         check(f"{label} statsquery 成功", rows is not None, err)
         rows = rows or {}
         up = rows.get("inbound>>>vmess-in>>>traffic>>>uplink", -1)
