@@ -1797,6 +1797,13 @@ pub(crate) async fn spawn_inbound_listeners(
                 .map(|c| c.build_chain)
                 .unwrap_or(false);
             let key_h3 = key_file.clone();
+            // MASQUE over h3 走 rustls/QUIC 栈，曲线偏好解析后透传（ring 能力内组）。
+            let curve_h3 = ss
+                .tls_settings
+                .as_ref()
+                .map(|t| crate::transport::peer_verify::resolve_curve_names(&t.curve_preferences))
+                .transpose()?
+                .unwrap_or_default();
             if h2 {
                 // 官方 `hub.go` 的 serverVersions：alpn 含 h2 才开 TCP/h2 监听。
                 let params = std::sync::Arc::new(tls13_server::RealityServerParams {
@@ -1948,6 +1955,7 @@ pub(crate) async fn spawn_inbound_listeners(
                         filter_h3,
                         cert_usage_h3.as_deref(),
                         cert_chain_h3,
+                        &curve_h3,
                     )
                     .await
                     {

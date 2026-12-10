@@ -345,6 +345,9 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
             .first()
             .map(|c| c.build_chain)
             .unwrap_or(false);
+        // QUIC/h3 服务端走 rustls 栈，曲线偏好解析后透传给 rustls_server_config（ring 能力内组）。
+        let curve_groups_h3 =
+            crate::transport::peer_verify::resolve_curve_names(&tls.curve_preferences)?;
         let addr: std::net::SocketAddr = listen
             .parse()
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
@@ -391,6 +394,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                 ss.quic_params.as_ref(),
                 cert_usage.as_deref(),
                 cert_build_chain,
+                &curve_groups_h3,
             )
             .await
             .map_err(|e| format!("h3 serve {listen}: {e}"))?;
@@ -431,6 +435,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
             ss.quic_params.as_ref(),
             cert_usage.as_deref(),
             cert_build_chain,
+            &curve_groups_h3,
         )
         .await
         .map_err(|e| format!("h3 serve {listen}: {e}"))?;
@@ -479,6 +484,9 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                 .first()
                 .map(|c| c.build_chain)
                 .unwrap_or(false),
+            curve_groups: crate::transport::peer_verify::resolve_curve_names(
+                &tls.curve_preferences,
+            )?,
             udp_layers: ss
                 .finalmask
                 .as_ref()

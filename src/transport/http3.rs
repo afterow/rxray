@@ -478,13 +478,20 @@ pub async fn serve<F, Fut>(
     quic: Option<&crate::config::QuicParams>,
     usage: Option<&str>,
     build_chain: bool,
+    curve_groups: &[u16],
 ) -> io::Result<()>
 where
     F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let tls =
-        crate::tls_cert::rustls_server_config(cert_path, key_path, usage, build_chain, &["h3"])?;
+    let tls = crate::tls_cert::rustls_server_config(
+        cert_path,
+        key_path,
+        usage,
+        build_chain,
+        &["h3"],
+        curve_groups,
+    )?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -917,8 +924,9 @@ pub(crate) fn server_config(
     key_path: &str,
     alpn: &[&str],
     quic: Option<&crate::config::QuicParams>,
+    curve_groups: &[u16],
 ) -> io::Result<quinn::ServerConfig> {
-    server_config_with_cert(cert_path, key_path, alpn, quic, None, false)
+    server_config_with_cert(cert_path, key_path, alpn, quic, None, false, curve_groups)
 }
 
 /// 同 `server_config`，额外接入 `AUTHORITY_ISSUE` 的按 SNI 签发。
@@ -929,8 +937,16 @@ pub(crate) fn server_config_with_cert(
     quic: Option<&crate::config::QuicParams>,
     usage: Option<&str>,
     build_chain: bool,
+    curve_groups: &[u16],
 ) -> io::Result<quinn::ServerConfig> {
-    let tls = crate::tls_cert::rustls_server_config(cert_path, key_path, usage, build_chain, alpn)?;
+    let tls = crate::tls_cert::rustls_server_config(
+        cert_path,
+        key_path,
+        usage,
+        build_chain,
+        alpn,
+        curve_groups,
+    )?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -954,9 +970,17 @@ fn build_server_endpoint(
     quic: Option<&crate::config::QuicParams>,
     usage: Option<&str>,
     build_chain: bool,
+    curve_groups: &[u16],
 ) -> io::Result<quinn::Endpoint> {
-    let server_cfg =
-        server_config_with_cert(cert_path, key_path, &["h3"], quic, usage, build_chain)?;
+    let server_cfg = server_config_with_cert(
+        cert_path,
+        key_path,
+        &["h3"],
+        quic,
+        usage,
+        build_chain,
+        curve_groups,
+    )?;
     quinn::Endpoint::server(server_cfg, addr)
 }
 
@@ -972,12 +996,21 @@ pub async fn serve_hub<F, Fut>(
     quic: Option<&crate::config::QuicParams>,
     usage: Option<&str>,
     build_chain: bool,
+    curve_groups: &[u16],
 ) -> io::Result<()>
 where
     F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let endpoint = build_server_endpoint(addr, cert_path, key_path, quic, usage, build_chain)?;
+    let endpoint = build_server_endpoint(
+        addr,
+        cert_path,
+        key_path,
+        quic,
+        usage,
+        build_chain,
+        curve_groups,
+    )?;
     loop {
         let Some(connecting) = endpoint.accept().await else {
             break;
@@ -1381,13 +1414,13 @@ mod masque_quic_tests {
         let cert = concat!(env!("CARGO_MANIFEST_DIR"), "/testenv/certs/h3.crt");
         let key = concat!(env!("CARGO_MANIFEST_DIR"), "/testenv/certs/h3.key");
         // 无 quicParams 与显式 quicParams 都应能构造服务端配置（含 max_concurrent_streams）。
-        assert!(server_config(cert, key, &["h3"], None).is_ok());
+        assert!(server_config(cert, key, &["h3"], None, &[]).is_ok());
         let q = QuicParams {
             max_idle_timeout: Some(30),
             keep_alive_period: Some(10),
             max_incoming_streams: Some(100),
             ..QuicParams::default()
         };
-        assert!(server_config(cert, key, &["h3"], Some(&q)).is_ok());
+        assert!(server_config(cert, key, &["h3"], Some(&q), &[]).is_ok());
     }
 }

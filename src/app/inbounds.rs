@@ -407,6 +407,13 @@ pub(crate) async fn run_trojan_server(
                 .map(|s| s.trusted_x_forwarded_for.clone())
                 .unwrap_or_default(),
         );
+        // QUIC/h3 服务端走 rustls 栈，曲线偏好解析后透传（ring 能力内组）。
+        let curve_groups_h3 = crate::transport::peer_verify::resolve_curve_names(
+            &ss.tls_settings
+                .as_ref()
+                .map(|t| t.curve_preferences.clone())
+                .unwrap_or_default(),
+        )?;
         return match xhttp_hub.clone() {
             Some(hub) => crate::transport::http3::serve_hub(
                 addr,
@@ -418,6 +425,7 @@ pub(crate) async fn run_trojan_server(
                 ss.quic_params.as_ref(),
                 cert_usage.as_deref(),
                 cert_build_chain,
+                &curve_groups_h3,
             )
             .await
             .map_err(|e| format!("trojan h3 serve {listen}: {e}")),
@@ -430,6 +438,7 @@ pub(crate) async fn run_trojan_server(
                 ss.quic_params.as_ref(),
                 cert_usage.as_deref(),
                 cert_build_chain,
+                &curve_groups_h3,
             )
             .await
             .map_err(|e| format!("trojan h3 serve {listen}: {e}")),
@@ -933,6 +942,7 @@ pub(crate) fn hysteria_inbound_settings(
         key_file,
         cert_usage: first_cert.and_then(|c| c.usage.clone()),
         cert_build_chain: first_cert.map(|c| c.build_chain).unwrap_or(false),
+        curve_groups: crate::transport::peer_verify::resolve_curve_names(&tls.curve_preferences)?,
         udp_layers,
         cc,
         quic: quic_params,
@@ -994,6 +1004,7 @@ fn hysteria_transport_settings(
             .first()
             .map(|c| c.build_chain)
             .unwrap_or(false),
+        curve_groups: crate::transport::peer_verify::resolve_curve_names(&tls.curve_preferences)?,
         udp_layers: ss
             .finalmask
             .as_ref()

@@ -277,17 +277,84 @@ impl ServerCert {
     }
 }
 
+/// ring provider 原生支持的 TLS 组 ID（与 `peer_verify::resolve_curve_names` 词表一致）。
+const RING_KX_X25519: u16 = 0x001d;
+const RING_KX_P256: u16 = 0x0017;
+const RING_KX_P384: u16 = 0x0018;
+
+/// 把已解析的曲线组 ID 映射到 ring provider 的 `SupportedKxGroup`，**保序、去重、过滤**。
+///
+/// ring 0.17 仅支持 X25519/P-256/P-384；P-521（0x0019）与 ML-KEM 混合组
+/// （0x11ec/0x11eb/0x11ed）在 ring 下没有对应实现，会被过滤掉并由调用方告警。
+fn ring_kx_groups_for_preferences(
+    preferences: &[u16],
+) -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+    use rustls::crypto::ring::kx_group;
+    let mut out: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
+    for id in preferences {
+        let group: &'static dyn rustls::crypto::SupportedKxGroup = match *id {
+            RING_KX_X25519 => kx_group::X25519,
+            RING_KX_P256 => kx_group::SECP256R1,
+            RING_KX_P384 => kx_group::SECP384R1,
+            _ => continue,
+        };
+        // 同一 trait object 指针去重，避免偏好里重复写同一曲线。
+        if !out.iter().any(|g| std::ptr::eq(*g, group)) {
+            out.push(group);
+        }
+    }
+    out
+}
+
 /// 建 QUIC/h3 用的 rustls 服务端配置；`usage` 为 AUTHORITY_ISSUE 时按 SNI 现场签叶证书，
 /// 否则等价于原来的 `with_single_cert`。
+///
+/// `curve_groups` 是已解析的 TLS 组 ID（来自 `TlsSettings.curve_preferences`）。
+/// 非空时按服务端偏好顺序定制 ring provider 的 `kx_groups`（rustls 服务端按该顺序与
+/// 客户端求交集）；ring 不支持的组被忽略并告警，若过滤后为空则回退 ring 默认组，保证
+/// QUIC/h3/masque/hysteria 入站零回归。P-521 与 ML-KEM 混合组需 aws-lc-rs provider，
+/// 不在本方案（ring MVP）覆盖范围内。
 pub fn rustls_server_config(
     cert_path: &str,
     key_path: &str,
     usage: Option<&str>,
     build_chain: bool,
     alpn: &[&str],
+    curve_groups: &[u16],
 ) -> io::Result<rustls::ServerConfig> {
     let base = ServerCert::load_with_usage(cert_path, key_path, usage, build_chain)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let ring_provider = rustls::crypto::ring::default_provider();
+    let provider: Arc<rustls::crypto::CryptoProvider> = if curve_groups.is_empty() {
+        Arc::new(ring_provider)
+    } else {
+        let kx_groups = ring_kx_groups_for_preferences(curve_groups);
+        if kx_groups.is_empty() {
+            eprintln!(
+                "[tls] rustls/QUIC 服务端 curvePreferences={curve_groups:?} 均不被 ring provider 支持（P-521/ML-KEM 混合组需 aws-lc-rs），回退 ring 默认组"
+            );
+            Arc::new(ring_provider)
+        } else {
+            let supported: Vec<u16> = curve_groups
+                .iter()
+                .copied()
+                .filter(|id| matches!(*id, RING_KX_X25519 | RING_KX_P256 | RING_KX_P384))
+                .collect();
+            let unsupported: Vec<u16> = curve_groups
+                .iter()
+                .copied()
+                .filter(|id| !matches!(*id, RING_KX_X25519 | RING_KX_P256 | RING_KX_P384))
+                .collect();
+            if !unsupported.is_empty() {
+                eprintln!(
+                    "[tls] rustls/QUIC 服务端 ring provider 忽略不支持的曲线 {unsupported:?}（P-521/ML-KEM 混合组需 aws-lc-rs），实际按 {supported:?} 顺序选组"
+                );
+            }
+            Arc::new(rustls::crypto::CryptoProvider {
+                kx_groups,
+                ..ring_provider
+            })
+        }
+    };
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::other(format!("tls: provider: {e}")))?
@@ -331,4 +398,34 @@ pub fn rustls_server_config(
     };
     cfg.alpn_protocols = alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ring_kx_groups_for_preferences;
+
+    #[test]
+    fn ring_kx_groups_maps_supported_ids_in_order() {
+        // 服务端偏好顺序：P-256 → X25519 → P-384，映射后保持该顺序。
+        let groups = ring_kx_groups_for_preferences(&[0x0017, 0x001d, 0x0018]);
+        let names: Vec<u16> = groups.iter().map(|g| u16::from(g.name())).collect();
+        assert_eq!(names, vec![0x0017, 0x001d, 0x0018]);
+    }
+
+    #[test]
+    fn ring_kx_groups_dedup_and_filter_unsupported() {
+        // 重复 P-256 去重；P-521(0x0019) 与 ML-KEM 混合组(0x11ec/0x11eb/0x11ed) 被过滤。
+        let groups = ring_kx_groups_for_preferences(&[
+            0x0017, 0x0017, 0x0019, 0x11ec, 0x11eb, 0x11ed, 0x001d,
+        ]);
+        let names: Vec<u16> = groups.iter().map(|g| u16::from(g.name())).collect();
+        assert_eq!(names, vec![0x0017, 0x001d]);
+    }
+
+    #[test]
+    fn ring_kx_groups_empty_for_unsupported_only() {
+        // 只配 ring 不支持的组时返回空，由调用方回退默认 provider。
+        assert!(ring_kx_groups_for_preferences(&[0x0019, 0x11ed]).is_empty());
+        assert!(ring_kx_groups_for_preferences(&[]).is_empty());
+    }
 }
