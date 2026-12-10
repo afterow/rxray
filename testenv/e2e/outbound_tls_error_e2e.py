@@ -164,17 +164,20 @@ WANT = {
 
 
 def official_close_ok(line):
-    """官方「对端连上就关」这一格有两种写法。
+    """官方「对端连上就关」这一格的写法取决于时序，不能逐字比。
 
-    Go 侧读到的是 FIN 还是 RST 取决时序：干净关闭给 `[EOF]`，带未读数据被复位时
-    会给 `[read tcp 127.0.0.1:x->127.0.0.1:y: read: connection reset by peer EOF]`。
-    rxray 自己固定收敛成 `[EOF]`，所以只对官方放宽。
+    实测至少三种：
+    - `[EOF]`（干净 FIN）
+    - `[EOF read tcp a->b: read: connection reset by peer EOF]`（末次读被 RST）
+    - `[EOF read tcp a->b: … EOF read tcp c->d: …]`（retry 窗口里试了两次，
+      两次的底层错误被拼在一起——出现次数取决于对端关得多快，纯时序）
+
+    结构是 `[EOF` + 若干 wrapped error + `]`，所以按首尾判定。rxray 自己固定
+    收敛成 `[EOF]`，只对官方放宽。
     """
-    tail = " > common/retry: all retry attempts failed"
-    if line == WANT["close"]:
-        return True
-    return (line.startswith(OUT + "common/retry: [read tcp 127.0.0.1:")
-            and line.endswith("read: connection reset by peer EOF]" + tail))
+    tail = "] > common/retry: all retry attempts failed"
+    return (line.startswith(OUT + "common/retry: [EOF")
+            and line.endswith(tail))
 
 
 def main():

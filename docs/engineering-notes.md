@@ -241,7 +241,7 @@ Socks5 UDP 查询 `err timed out`——默认 6s 读不到回包）。省下来�
 | `observatory_proxy_dead_e2e` | `ss 双端 dead 行: off=1 rx=0` | 探测窗口 5s 太短，并行时首次探测被推迟到窗口外；放到 15s/20s（出现即 break，只在真没出现时耗满） |
 | `dns_server_types_e2e` | 官方侧 `tcp:// 有 DNS 拨号日志 lines=[]`（官方二进制刚起，access 行还没落盘） | 查询后等 access 文件里出现 ` from DNS ` 再收尾（只在 `tcp://` 这一档等，`tcp+local://` 本就期望没有这行） |
 | `vmess_inbound_stats_e2e` | 并行那次 15 passed / 1 failed，串行 2.6s 全过（统计计数异步累加，1s 固定等待偶尔读到未落账的值） | 把 `sleep(1.0)` 换成「uplink 出现正数」轮询（最多 8s），读到就往下走 |
-| `outbound_tls_error_e2e` | 官方侧 `close 文本` 空（`a[:1]` 为空列表），即那行 `failed to process outbound traffic` 还没写出来 | 日志从管道改成写文件，起来先 `wait_tcp_listen`，发完请求等这行出现再 terminate；耗时从 30s 降到 14.5s |
+| `outbound_tls_error_e2e` | 官方侧 `close 文本` 不一致：官方这一格的文本会带 1～2 次底层错误（`[EOF]` / `[EOF read tcp … EOF]` / 两次拼接），次数取决于对端关得多快 | **不是时序**：断言改成结构判定（`[EOF` 开头、`] > common/retry: all retry attempts failed` 结尾）。另把日志改成写文件 + `wait_tcp_listen` + 等该行出现，耗时 30s → 14.5s。本地连跑 8 次全过 |
 | `api_testroute_e2e` | `block 规则 status 一致 off=0 rx=2`，rxjs 回 `{}` 且带 `not enough information` | **不是纯 flaky**：api 入站比 `Ctx` 先开始服务，启动瞬间的 `TestRoute` 拿不到路由上下文。已修（见下一节） |
 | `vmess_drain_e2e` | 两侧文本一个 `drained connection`、一个 `unable to drain > EOF` | **不是时序**：drain 字节数是随机 seed 决定（55～3384），固定发 200 字节踩在区间中间，两侧本来就会各掷一次硬币；拆成「发 4 KB 必读满」和「发 32 字节就关必 EOF」两个确定性场景 |
 
