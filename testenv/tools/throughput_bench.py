@@ -180,12 +180,94 @@ def run_direct(size_mb: int, rounds: int, latency_n: int, http_port: int, d: str
     }
 
 
+CHAIN_UUID = "11111111-1111-1111-1111-111111111111"
+
+
+def write_chain_server_config(path: str, vmess_port: int) -> None:
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "tag": "vm-in", "listen": "127.0.0.1", "port": vmess_port,
+            "protocol": "vmess",
+            "settings": {"clients": [{"id": CHAIN_UUID}]},
+        }],
+        "outbounds": [{"protocol": "freedom", "settings": {}}],
+    }
+    with open(path, "w") as f:
+        json.dump(cfg, f)
+
+
+def write_chain_client_config(path: str, socks_port: int, vmess_port: int) -> None:
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "listen": "127.0.0.1", "port": socks_port, "protocol": "socks",
+            "settings": {"udp": False},
+        }],
+        "outbounds": [{
+            "protocol": "vmess",
+            "settings": {"vnext": [{
+                "address": "127.0.0.1", "port": vmess_port,
+                "users": [{"id": CHAIN_UUID, "security": "auto", "level": 0}],
+            }]},
+        }],
+    }
+    with open(path, "w") as f:
+        json.dump(cfg, f)
+
+
+def run_chain(label: str, binary: str, size_mb: int, rounds: int, latency_n: int,
+              http_port: int, vmess_port: int, socks_port: int, d: str) -> dict:
+    """vmess 加密链：client(socks→vmess) → server(vmess→freedom) → 本地 http。
+
+    这才是真实代理场景的 CPU 热点（AES-GCM 加解密 + 协议封装），裸 freedom 路径
+    已经到内存拷贝上限，量不出差异。
+    """
+    if not os.path.exists(binary):
+        return {"label": label, "error": f"二进制不存在: {binary}"}
+    srv_cfg = os.path.join(d, f"chain-srv-{label}.json")
+    cli_cfg = os.path.join(d, f"chain-cli-{label}.json")
+    write_chain_server_config(srv_cfg, vmess_port)
+    write_chain_client_config(cli_cfg, socks_port, vmess_port)
+    srv_log = open(os.path.join(d, f"chain-srv-{label}.log"), "wb")
+    cli_log = open(os.path.join(d, f"chain-cli-{label}.log"), "wb")
+    srv = subprocess.Popen([binary, "run", "-c", srv_cfg], stdout=srv_log, stderr=subprocess.STDOUT)
+    cli = subprocess.Popen([binary, "run", "-c", cli_cfg], stdout=cli_log, stderr=subprocess.STDOUT)
+    try:
+        if not wait_tcp_listen(vmess_port, timeout=20.0):
+            raise RuntimeError(f"{label} vmess 服务端未监听，见 {srv_log.name}")
+        if not wait_tcp_listen(socks_port, timeout=20.0):
+            raise RuntimeError(f"{label} socks 客户端未监听，见 {cli_log.name}")
+        curl_download(socks_port, http_port, 1, size_mb)  # 预热
+        speeds = curl_download(socks_port, http_port, rounds, size_mb)
+        lat = curl_latency(socks_port, http_port, latency_n)
+        return {
+            "label": f"{label}-vmess",
+            "speed_median_mbps": statistics.median(speeds),
+            "speed_min_mbps": min(speeds),
+            "speed_max_mbps": max(speeds),
+            "latency_median_ms": statistics.median(lat),
+            "latency_p95_ms": sorted(lat)[int(len(lat) * 0.95) - 1],
+        }
+    finally:
+        for p in (cli, srv):
+            p.terminate()
+        for p in (cli, srv):
+            try:
+                p.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        srv_log.close()
+        cli_log.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=RXRAY)
     ap.add_argument("--label", default="rxray")
     ap.add_argument("--both", action="store_true", help="同时跑 rxray 与官方对比")
     ap.add_argument("--direct", action="store_true", help="加跑裸回环基线")
+    ap.add_argument("--chain", action="store_true", help="加跑 vmess 加密链（client→server）")
     ap.add_argument("--size-mb", type=int, default=64)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--latency-n", type=int, default=20)
@@ -209,6 +291,18 @@ def main() -> int:
             else:
                 results.append(run_one(args.label, args.binary, args.size_mb, args.rounds,
                                         args.latency_n, http_port, free_port(28200), d))
+            if args.chain:
+                if args.both:
+                    results.append(run_chain("rxray", RXRAY, args.size_mb, args.rounds,
+                                             args.latency_n, http_port,
+                                             free_port(28400), free_port(28500), d))
+                    results.append(run_chain("official", OFFICIAL, args.size_mb, args.rounds,
+                                             args.latency_n, http_port,
+                                             free_port(28600), free_port(28700), d))
+                else:
+                    results.append(run_chain(args.label, args.binary, args.size_mb, args.rounds,
+                                             args.latency_n, http_port,
+                                             free_port(28400), free_port(28500), d))
         finally:
             httpd.terminate()
             try:

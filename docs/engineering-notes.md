@@ -306,5 +306,15 @@ CARGO_PROFILE_RELEASE_DEBUG=false CARGO_BUILD_JOBS=1 cargo build --release --job
 注意早期用 04:48 的旧 release 二进制测出过 rxray 1319 vs 官方 1484，那是陈旧产物，
 重新编译后差距消失——**性能数字必须用当前 master 重新编译的 release 二进制**。
 
-下一步要量的是加密路径（vmess/aes-128-gcm、ss2022、REALITY）与 UDP 路径，
-这些才是真实代理场景的 CPU 热点；基准工具待补「client→server 加密链」场景。
+`--chain` 场景（vmess client→server→freedom，16MB×2 轮，数字噪声较大只看量级）：
+
+| 实现 | 吞吐中位 |
+| --- | --- |
+| rxray-vmess | 1704 MB/s |
+| 官方-vmess | 1717 MB/s |
+
+加密链在本机回环也基本持平（AES-GCM 不是瓶颈，回环拷贝与协议封装占主导）。
+**结论：本机回环上裸转发与 vmess 加密链都已与官方同量级，没有可测的吞吐差距；
+继续在回环上「优化」属于无的放矢。** 真正可能有差异的场景是：高延迟链路的缓冲/并发、
+多连接下的锁竞争与每连接内存、UDP 转发、REALITY 握手。这些需要专门的并发/长肥管道
+基准，不能用回环吞吐代替。
