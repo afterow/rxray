@@ -244,7 +244,7 @@ Socks5 UDP 查询 `err timed out`——默认 6s 读不到回包）。省下来�
 | `api_socks_settings_e2e` | 并行那次 13 ok / 1 err：第三节 `run -test` 最后一行，官方停在 `Reading config`（启动早期被 24 路并行的 CPU/内存压力拖死或 OOM），rxray 已打出完整错误 | 第三节成对重试最多 3 轮（配置校验确定性），timeout 40→60s；外层串行复跑仍兜底 |
 | `route_attrs_e2e` | `[http] 官方：attrs {":path":"^/blocked$"} 锚定后 /blocked/x 不命中` 却回了 503（60 条断言挂 2 条） | 子用例复用同一组端口，`killall()` 只 `wait()` 了进程、没等监听 socket 关干净，下一档 `wait_port` 可能连到上一档的残留实例（规则是上一档的）。补 `wait_port_closed` |
 | `vmess_inbound_stats_e2e` | 并行那次 15 passed / 1 failed，串行 2.6s 全过（统计计数异步累加，1s 固定等待偶尔读到未落账的值） | 把 `sleep(1.0)` 换成「uplink 出现正数」轮询（最多 8s），读到就往下走 |
-| `outbound_tls_error_e2e` | 官方侧 `close 文本` 不一致：官方这一格的文本会带 1～2 次底层错误（`[EOF]` / `[EOF read tcp … EOF]` / 两次拼接），次数取决于对端关得多快 | **不是时序**：断言改成结构判定（`[EOF` 开头、`] > common/retry: all retry attempts failed` 结尾）。另把日志改成写文件 + `wait_tcp_listen` + 等该行出现，耗时 30s → 14.5s。本地连跑 8 次全过 |
+| `outbound_tls_error_e2e` | 官方侧 `close 文本` 不一致：官方这一格的文本会带 1～2 次底层错误（`[EOF]` / `[EOF read tcp … EOF]` / 两次拼接），次数取决于对端关得多快；CI 又抓到第四种：前两次读先撞 `connection reset by peer`、末次才 EOF，括号内容不以 `EOF` 开头 | **不是时序**：断言改成结构判定（`common/retry: [` 前缀 + `] > common/retry: all retry attempts failed` 后缀 + 内层含 `EOF`/`reset by peer` 关闭族关键词），不要求以 EOF 开头。另把日志改成写文件 + `wait_tcp_listen` + 等该行出现，耗时 30s → 14.5s。本地连跑多次全过 |
 | `api_testroute_e2e` | `block 规则 status 一致 off=0 rx=2`，rxjs 回 `{}` 且带 `not enough information` | **不是纯 flaky**：api 入站比 `Ctx` 先开始服务，启动瞬间的 `TestRoute` 拿不到路由上下文。已修（见下一节） |
 | `vmess_drain_e2e` | 两侧文本一个 `drained connection`、一个 `unable to drain > EOF` | **不是时序**：drain 字节数是随机 seed 决定（55～3384），固定发 200 字节踩在区间中间，两侧本来就会各掷一次硬币；拆成「发 4 KB 必读满」和「发 32 字节就关必 EOF」两个确定性场景 |
 

@@ -166,18 +166,24 @@ WANT = {
 def official_close_ok(line):
     """官方「对端连上就关」这一格的写法取决于时序，不能逐字比。
 
-    实测至少三种：
+    实测至少四种（内层错误的拼接顺序/次数取决于对端关得多快，纯时序）：
     - `[EOF]`（干净 FIN）
     - `[EOF read tcp a->b: read: connection reset by peer EOF]`（末次读被 RST）
     - `[EOF read tcp a->b: … EOF read tcp c->d: …]`（retry 窗口里试了两次，
-      两次的底层错误被拼在一起——出现次数取决于对端关得多快，纯时序）
+      两次的底层错误被拼在一起）
+    - `[read tcp a->b: read: connection reset by peer read tcp c->d: … EOF]`
+      （前两次读先撞 RST，最后一次才拿到 EOF，括号内容不以 EOF 开头）
 
-    结构是 `[EOF` + 若干 wrapped error + `]`，所以按首尾判定。rxray 自己固定
+    结构是 `common/retry: [` + 若干 wrapped 读错误（EOF / reset by peer）+ `]`，
+    所以按「前缀 + 后缀 + 内层属于关闭族」判定，不要求以 EOF 开头。rxray 自己固定
     收敛成 `[EOF]`，只对官方放宽。
     """
+    prefix = OUT + "common/retry: ["
     tail = "] > common/retry: all retry attempts failed"
-    return (line.startswith(OUT + "common/retry: [EOF")
-            and line.endswith(tail))
+    if not (line.startswith(prefix) and line.endswith(tail)):
+        return False
+    inner = line[len(prefix):-len(tail)]
+    return "EOF" in inner or "connection reset by peer" in inner
 
 
 def main():
