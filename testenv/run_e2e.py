@@ -36,9 +36,29 @@ TIMINGS = os.path.join(ROOT, "testenv", "e2e_timings.json")
 # 并行时的端口隔离：每个分片一条互不重叠的窗口，子进程里的 `bind(..., 0)` 被
 # `e2e_site/sitecustomize.py` 改写为「只在本文窗口内探测」。
 # 起点 27000 是因为用例里的硬编码端口与 `# E2E_PORTS` 声明都落在 19300–26800。
+#
+# 窗口的**上界**不能只看 65535：出站连接会从 `ip_local_port_range`（默认 32768–60999）
+# 取源端口，窗口一旦探进这个区间，用例监听时就会随机撞 `Address already in use` ——
+# 并行阶段 FAIL、串行复跑又 PASS。24 路 × 350 时最高摸到 35400，正好踩进去，于是
+# CI 上偶尔冒出两条 RETRY-PASS。所以每片的宽度按「窗口整体止于临时端口池之前」现算。
 PORT_WINDOW_BASE = 27000
-PORT_WINDOW_SPAN = 350
+PORT_WINDOW_SPAN = 200
 SITE_DIR = os.path.join(ROOT, "testenv", "e2e_site")
+
+
+def ephemeral_port_start() -> int:
+    """临时端口池的下界（`/proc/sys/net/ipv4/ip_local_port_range` 第一个数）。"""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            return int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 32768
+
+
+def slot_span(jobs: int) -> int:
+    """每片窗口宽度：既不超过 `PORT_WINDOW_SPAN`，也不让最后一片越进临时端口池。"""
+    room = ephemeral_port_start() - PORT_WINDOW_BASE
+    return max(32, min(PORT_WINDOW_SPAN, room // max(1, jobs)))
 
 # 非独立用例：有的是被别的脚本 import 的公共模块（dns_outbound / dns_server /
 # tls_www），有的是要外部 rig 或命令行参数的探针（fbprobe / fbtest / udp_echo /
@@ -246,6 +266,15 @@ def main() -> int:
         SITE_DIR + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else SITE_DIR
     )
 
+    span = slot_span(args.jobs)
+    if args.jobs > 1:
+        top = PORT_WINDOW_BASE + args.jobs * span
+        print(
+            f"端口窗口：每片 {span} 个，{args.jobs} 片共 {PORT_WINDOW_BASE}–{top}"
+            f"（临时端口池起点 {ephemeral_port_start()}）",
+            flush=True,
+        )
+
     passed = []
     failed = {}
     lock = threading.Lock()
@@ -257,8 +286,8 @@ def main() -> int:
         # `slot` 决定这条用例能用哪一段端口（见 PORT_WINDOW_BASE 的说明）。
         t = time.time()
         case_env = dict(env)
-        case_env["E2E_PORT_BASE"] = str(PORT_WINDOW_BASE + slot * PORT_WINDOW_SPAN)
-        case_env["E2E_PORT_SPAN"] = str(PORT_WINDOW_SPAN)
+        case_env["E2E_PORT_BASE"] = str(PORT_WINDOW_BASE + slot * span)
+        case_env["E2E_PORT_SPAN"] = str(span)
         proc = subprocess.Popen(
             [sys.executable, "-u", os.path.join(E2E, name)],
             cwd=ROOT,
@@ -350,7 +379,16 @@ def main() -> int:
                 if rc == 0:
                     del failed[name]
                     passed.append(name)
-                    print(f"RETRY-PASS  {name}  {dt:.1f}s（并行时端口撞车）", flush=True)
+                    # 把并行那次失败的最后一行带上：只写「端口撞车」是猜的，
+                    # 真原因是 `Address already in use` 还是别的，得看它自己说了什么。
+                    why = ""
+                    prev = os.path.join(LOG_DIR, name + ".log")
+                    if os.path.exists(prev):
+                        with open(prev, errors="replace") as f:
+                            lines = [ln.strip() for ln in f if ln.strip()]
+                        if lines:
+                            why = lines[-1][:160]
+                    print(f"RETRY-PASS  {name}  {dt:.1f}s（并行那次：{why or '无输出'}）", flush=True)
                 else:
                     failed[name] = rc
                     print(f"RETRY-FAIL  {name}  rc={rc}  {dt:.1f}s", flush=True)
