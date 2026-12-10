@@ -185,9 +185,16 @@ SKIP_ALLOWED = (
 )
 
 
-def audit_skips(names: list) -> list:
-    """收集本次运行日志里「不在白名单」的 SKIP 行。"""
+def audit_skips(names: list) -> tuple[list, list]:
+    """收集本次运行日志里的 SKIP 行。
+
+    返回 `(覆盖缺口, 环境跳过)`：前者是 `SKIP:` 里没进白名单的，判失败；后者是
+    `SKIP [E]`（`E` = Environment，这台机器缺能力，例如 runner 的 ICMP 自环不通、
+    拿不到提权），只打成 warning 让人看见，不判红 —— 否则 runner 的能力抖动会把一次
+    全绿的 e2e 变成 failure（`48468191506` 就是这么红的：278 passed 但退出码 1）。
+    """
     hits = []
+    env_skips = []
     for name in names:
         for suffix in (".log", ".retry.log"):
             path = os.path.join(LOG_DIR, name + suffix)
@@ -198,10 +205,13 @@ def audit_skips(names: list) -> list:
                     s = line.strip()
                     if not s.startswith("SKIP"):
                         continue
+                    if s.startswith("SKIP [E]"):
+                        env_skips.append((name, s[:200]))
+                        continue
                     if s.startswith(SKIP_ALLOWED):
                         continue
                     hits.append((name, s[:200]))
-    return hits
+    return hits, env_skips
 
 
 def main() -> int:
@@ -402,7 +412,9 @@ def main() -> int:
         return 1
 
     # 全绿之后再查一遍「有没有用例其实没跑全」。
-    skips = audit_skips(names)
+    skips, env_skips = audit_skips(names)
+    for name, s in env_skips:
+        print(f"::warning::环境跳过 {name}: {s}" if os.environ.get("CI") else f"环境跳过 {name}: {s}")
     if skips:
         print(f"\n有 {len(skips)} 条不在白名单内的 SKIP（覆盖缺口）：")
         for n, s in skips:
