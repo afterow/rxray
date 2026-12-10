@@ -12,7 +12,8 @@ TLS1.3 ClientHello（ext 10 supported_groups + ext 51 key_share），读回 Serv
   4. 服务端 `["curvep256"]`，客户端只给 X25519（无交集）  → 服务端不回 ServerHello，直接关连接；
   5. 服务端 `["curvep384"]`，客户端给合法 P-384 份额      → ServerHello 选 0x0018；
   6. 服务端 `["secp256r1mlkem768"]`，客户端给合法混合份额  → ServerHello 选 0x001eb；
-  7. 服务端 `["secp384r1mlkem1024"]`，客户端给合法混合份额 → ServerHello 选 0x001ed。
+  7. 服务端 `["secp384r1mlkem1024"]`，客户端给合法混合份额 → ServerHello 选 0x001ed；
+  8. 服务端 `["curvep521"]`，客户端给合法 P-521 份额      → ServerHello 选 0x0019。
 
 只验证到 ServerHello 选组：客户端收到后即关闭，不完成 Finished/应用数据，因此不依赖
 官方二进制或 curl，并行稳定。注意服务端在发 ServerHello 前就会对客户端份额做 ECDH
@@ -20,7 +21,7 @@ TLS1.3 ClientHello（ext 10 supported_groups + ext 51 key_share），读回 Serv
 必须是合法曲线点（这里用生成元/合法公钥常量，客户端无需持有对应私钥）；真正的 ECDH
 运行时互通另由本机对官方 26.11.9 服务端的人工数据通路验证覆盖（见 docs/未完成项.md 第十二节）。
 
-# E2E_PORTS: 20151-20157
+# E2E_PORTS: 20151-20158
 """
 import json
 import os
@@ -255,6 +256,22 @@ def main():
         secp384_share = (0x11ed, _mlkem1024_ek + _p384_pt)
     except Exception as exc:
         print(f"  SKIP secp384r1mlkem1024 用例（{type(exc).__name__}: {exc}）")
+    # P-521（0x0019）纯曲线份额 = 未压缩点 133B（0x04 + X 66B + Y 66B）。
+    # 服务端在发 ServerHello 前用 p521 crate 做 ECDH 校验，必须是合法曲线点。
+    p521_share = None
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+
+        _p521_pt = (
+            ec.generate_private_key(ec.SECP521R1())
+            .public_key()
+            .public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        )
+        assert len(_p521_pt) == 133 and _p521_pt[0] == 0x04
+        p521_share = (0x0019, _p521_pt)
+    except Exception as exc:
+        print(f"  SKIP curvep521 用例（{type(exc).__name__}: {exc}）")
 
     # 1. 服务端仅 P-256，客户端给 P-256。
     run_case(["curvep256"], [0x0017], [p256_share], 0x0017, True)
@@ -273,6 +290,9 @@ def main():
     # 7. 服务端仅 secp384r1mlkem1024，客户端给合法 ML-KEM1024+P-384 混合份额 → 选 0x11ed。
     if secp384_share is not None:
         run_case(["secp384r1mlkem1024"], [0x11ed], [secp384_share], 0x11ed, True)
+    # 8. 服务端仅 curvep521，客户端给合法 P-521 点 → 选 0x0019。
+    if p521_share is not None:
+        run_case(["curvep521"], [0x0019], [p521_share], 0x0019, True)
 
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1
