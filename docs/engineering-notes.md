@@ -240,6 +240,7 @@ Socks5 UDP 查询 `err timed out`——默认 6s 读不到回包）。省下来�
 | `log_target_e2e` | `Info 行数 official=1 rxray=5` | 准备窗口 5s → 15s：并行时官方进程 5s 内还没进 accept，连接失败、这一侧少打几行 Info。断言失败时仍会打印双方独有的 Info 行 + 当次 `E2E_JOBS` |
 | `observatory_proxy_dead_e2e` | `ss 双端 dead 行: off=1 rx=0` | 探测窗口 5s 太短，并行时首次探测被推迟到窗口外；放到 15s/20s（出现即 break，只在真没出现时耗满） |
 | `dns_server_types_e2e` | 官方侧 `tcp:// 有 DNS 拨号日志 lines=[]`（官方二进制刚起，access 行还没落盘） | 查询后等 access 文件里出现 ` from DNS ` 再收尾（只在 `tcp://` 这一档等，`tcp+local://` 本就期望没有这行） |
+| `route_attrs_e2e` | `[http] 官方：attrs {":path":"^/blocked$"} 锚定后 /blocked/x 不命中` 却回了 503（60 条断言挂 2 条） | 子用例复用同一组端口，`killall()` 只 `wait()` 了进程、没等监听 socket 关干净，下一档 `wait_port` 可能连到上一档的残留实例（规则是上一档的）。补 `wait_port_closed` |
 | `vmess_inbound_stats_e2e` | 并行那次 15 passed / 1 failed，串行 2.6s 全过（统计计数异步累加，1s 固定等待偶尔读到未落账的值） | 把 `sleep(1.0)` 换成「uplink 出现正数」轮询（最多 8s），读到就往下走 |
 | `outbound_tls_error_e2e` | 官方侧 `close 文本` 不一致：官方这一格的文本会带 1～2 次底层错误（`[EOF]` / `[EOF read tcp … EOF]` / 两次拼接），次数取决于对端关得多快 | **不是时序**：断言改成结构判定（`[EOF` 开头、`] > common/retry: all retry attempts failed` 结尾）。另把日志改成写文件 + `wait_tcp_listen` + 等该行出现，耗时 30s → 14.5s。本地连跑 8 次全过 |
 | `api_testroute_e2e` | `block 规则 status 一致 off=0 rx=2`，rxjs 回 `{}` 且带 `not enough information` | **不是纯 flaky**：api 入站比 `Ctx` 先开始服务，启动瞬间的 `TestRoute` 拿不到路由上下文。已修（见下一节） |

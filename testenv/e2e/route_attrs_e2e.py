@@ -83,6 +83,25 @@ def write_cfg(obj):
     return f.name
 
 
+def wait_port_closed(port, timeout=6):
+    """等端口真的没人听。
+
+    每个子用例都复用同一组 HTTP/SOCKS 端口。进程 `wait()` 返回只代表它自己退了，
+    内核里那个监听 socket 不一定已经关干净（并行时更慢）；下一个子用例的 `wait_port`
+    只判「端口能连」，于是可能连到**上一个子用例还没退干净的实例**——它的路由规则
+    是上一档的，表现就是「官方却回了 503」。
+    """
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=0.2)
+            s.close()
+        except OSError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def killall():
     for p in procs:
         p.terminate()
@@ -92,6 +111,8 @@ def killall():
         except subprocess.TimeoutExpired:
             p.kill()
     procs.clear()
+    wait_port_closed(HTTP_PORT)
+    wait_port_closed(SOCKS_PORT)
 
 
 def wait_port(port, timeout=20):
