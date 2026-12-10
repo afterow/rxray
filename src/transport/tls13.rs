@@ -2,7 +2,7 @@ use crate::util::lockok::LockOk;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use ml_kem::kem::Decapsulate;
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+use ml_kem::{EncodedSizeUser, KemCore, MlKem1024, MlKem768};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
@@ -1158,6 +1158,9 @@ where
     // 显式偏好里每个 NIST 组（P-256/P-384）各留一把临时私钥，ServerHello 选中后
     // 按组取出做 ECDH；X25519/混合组复用上面的静态 eph_secret。
     let mut nist_privs: Vec<(u16, ring::agreement::EphemeralPrivateKey)> = Vec::new();
+    // SecP384r1MLKEM1024（0x11ed）使用独立的 ML-KEM1024 密钥对（与默认 ML-KEM768 参数集不同），
+    // 在 key_share 分支内按需生成，解封装私钥留到 ServerHello 选中 0x11ed 后使用。
+    let mut mlkem1024_dk: Option<<MlKem1024 as KemCore>::DecapsulationKey> = None;
     let explicit_shares: Option<Vec<(u16, Vec<u8>)>> = if curve_groups.is_empty() {
         None
     } else {
@@ -1206,6 +1209,27 @@ where
                     v.extend_from_slice(mlkem_ek_bytes.as_slice());
                     v.extend_from_slice(pub_key.as_ref());
                     nist_privs.push((0x11eb, priv_key));
+                    v
+                }
+                0x11ed => {
+                    // SecP384r1MLKEM1024：ML-KEM1024 封装公钥（1568B）|| P-384 临时公钥（97B）；
+                    // ML-KEM1024 解封装私钥与 P-384 私钥都留到 ServerHello 选中 0x11ed 时使用。
+                    let (dk1024, ek1024) = MlKem1024::generate(&mut OsRng);
+                    mlkem1024_dk = Some(dk1024);
+                    let rng = ring::rand::SystemRandom::new();
+                    let priv_key = ring::agreement::EphemeralPrivateKey::generate(
+                        &ring::agreement::ECDH_P384,
+                        &rng,
+                    )
+                    .map_err(|_| io::Error::other("tls: generate p-384 key failed"))?;
+                    let pub_key = priv_key
+                        .compute_public_key()
+                        .map_err(|_| io::Error::other("tls: p-384 public key failed"))?;
+                    let ek1024_bytes = ek1024.as_bytes();
+                    let mut v = Vec::with_capacity(ek1024_bytes.len() + 97);
+                    v.extend_from_slice(ek1024_bytes.as_slice());
+                    v.extend_from_slice(pub_key.as_ref());
+                    nist_privs.push((0x11ed, priv_key));
                     v
                 }
                 _ => {
@@ -1347,6 +1371,45 @@ where
         let mut out = Vec::with_capacity(64);
         out.extend_from_slice(&ss[..]);
         out.extend_from_slice(&p256_shared);
+        out
+    } else if share_group == 0x11ed && share_data.len() >= 97 {
+        // SecP384r1MLKEM1024：ML-KEM1024 密文（前 len-97 字节，1568B）解封装 + 尾部服务端 P-384 点 ECDH。
+        let ct_len = share_data.len() - 97;
+        let ct =
+            ml_kem::Ciphertext::<MlKem1024>::try_from(&share_data[..ct_len]).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "tls: bad mlkem1024 ciphertext")
+            })?;
+        let dk1024 = mlkem1024_dk.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "tls: mlkem1024 private key missing",
+            )
+        })?;
+        let ss = dk1024.decapsulate(&ct).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "tls: mlkem1024 decapsulate")
+        })?;
+        let idx = nist_privs
+            .iter()
+            .position(|(g, _)| *g == 0x11ed)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "tls: p-384 private key missing")
+            })?;
+        let priv_key = nist_privs.remove(idx).1;
+        let peer_pub = ring::agreement::UnparsedPublicKey::new(
+            &ring::agreement::ECDH_P384,
+            share_data[ct_len..].to_vec(),
+        );
+        let p384_shared =
+            ring::agreement::agree_ephemeral(priv_key, &peer_pub, |secret| secret.to_vec())
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "tls: p-384 ECDH agreement failed",
+                    )
+                })?;
+        let mut out = Vec::with_capacity(80);
+        out.extend_from_slice(&ss[..]);
+        out.extend_from_slice(&p384_shared);
         out
     } else if share_group == 0x001d && share_data.len() == 32 {
         let mut peer_x = [0u8; 32];
