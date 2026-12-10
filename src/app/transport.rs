@@ -1026,7 +1026,10 @@ pub(crate) async fn open_transport_inner(
             stream = Transport::Ws(Box::new(ws::connect(stream, &wcfg).await?));
         } else if network == "httpupgrade" {
             let wcfg = ws_cfg_from(ss.httpupgrade_settings.as_ref());
-            stream = ws::connect_httpupgrade(stream, &wcfg, None).await?;
+            // 官方 #7511：握手时多读进来的字节要留在读侧，包一层 `Prefixed`。
+            stream = Transport::Hung(Box::new(
+                ws::connect_httpupgrade(stream, &wcfg, None).await?,
+            ));
         } else if matches!(network.as_str(), "grpc" | "gun") {
             let service = ss
                 .grpc_settings

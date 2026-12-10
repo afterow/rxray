@@ -9,6 +9,9 @@ pub(crate) enum Transport {
     Tls(tls13::Tls13Stream),
     Vision(Box<vision::UnpadReader<Transport>>),
     Ws(Box<ws::WsStream<Transport>>),
+    /// `network: "httpupgrade"`：纯字节流。`Prefixed` 承载握手时多读进来的残留
+    /// （官方 #7511，`connection.go` 的 `remainData`）。
+    Hung(Box<ws::Prefixed<Transport>>),
     /// `XRAY_BROWSER_DIALER`：拨号由页面里的浏览器代做，本端只是帧层直传。
     Browser(tokio::io::DuplexStream),
     H2(Box<xhttp::XhttpStream>),
@@ -46,6 +49,7 @@ impl AsyncRead for Transport {
             Transport::Tls(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Vision(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Ws(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Hung(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
             Transport::Browser(s) => Pin::new(s).poll_read(cx, buf),
             Transport::H2(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Kcp(s) => Pin::new(s).poll_read(cx, buf),
@@ -73,6 +77,7 @@ impl AsyncWrite for Transport {
             Transport::Tls(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Vision(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Ws(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Hung(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
             Transport::Browser(s) => Pin::new(s).poll_write(cx, buf),
             Transport::H2(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Kcp(s) => Pin::new(s).poll_write(cx, buf),
@@ -94,6 +99,7 @@ impl AsyncWrite for Transport {
             Transport::Tls(s) => Pin::new(s).poll_flush(cx),
             Transport::Vision(s) => Pin::new(s).poll_flush(cx),
             Transport::Ws(s) => Pin::new(s).poll_flush(cx),
+            Transport::Hung(s) => Pin::new(s.as_mut()).poll_flush(cx),
             Transport::Browser(s) => Pin::new(s).poll_flush(cx),
             Transport::H2(s) => Pin::new(s).poll_flush(cx),
             Transport::Kcp(s) => Pin::new(s).poll_flush(cx),
@@ -115,6 +121,7 @@ impl AsyncWrite for Transport {
             Transport::Tls(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Vision(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Ws(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Hung(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
             Transport::Browser(s) => Pin::new(s).poll_shutdown(cx),
             Transport::H2(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Kcp(s) => Pin::new(s).poll_shutdown(cx),
