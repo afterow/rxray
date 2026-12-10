@@ -24,6 +24,8 @@ import tempfile
 import threading
 import time
 
+from _wait import wait_log_contains, wait_tcp_listen
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
@@ -109,9 +111,13 @@ def run_case(bin_path, kind, port, inport):
     json.dump(cfg(port, inport), f)
     f.close()
     env = {**os.environ, "XRAY_LOCATION_ASSET": os.path.join(ROOT, "bin")}
-    p = subprocess.Popen([bin_path, "run", "-c", f.name], stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, env=env)
-    time.sleep(1.5)
+    # 日志落文件而不是管道：并行（2 核抢）时官方进程起来得慢，固定 sleep 会在
+    # 「还没进 accept」时就去连，随后断言拿到空列表 —— 并行 FAIL、串行过。
+    out_f = tempfile.NamedTemporaryFile("w+", suffix=".out", delete=False)
+    err_f = tempfile.NamedTemporaryFile("w+", suffix=".err", delete=False)
+    p = subprocess.Popen([bin_path, "run", "-c", f.name], stdout=out_f,
+                         stderr=err_f, env=env)
+    wait_tcp_listen(inport, timeout=20.0)
     try:
         s = socket.create_connection(("127.0.0.1", inport), timeout=4)
         s.sendall(b"GET http://t.example/ HTTP/1.1\r\nHost: t.example\r\n\r\n")
@@ -123,19 +129,30 @@ def run_case(bin_path, kind, port, inport):
         s.close()
     except OSError:
         pass
-    time.sleep(1.2)
+    # 等这行真的出现再收尾，而不是「睡够固定秒数就认为写完了」。
+    wait_log_contains([out_f.name], ["failed to process outbound traffic"], timeout=10.0)
     p.terminate()
     try:
-        out, err = p.communicate(timeout=8)
+        p.wait(timeout=8)
     except subprocess.TimeoutExpired:
         p.kill()
-        out, err = p.communicate()
+        p.wait()
+    out_f.flush()
+    err_f.flush()
+    out_f.seek(0)
+    err_f.seek(0)
+    out = out_f.read()
+    err = err_f.read()
+    out_f.close()
+    err_f.close()
+    os.unlink(out_f.name)
+    os.unlink(err_f.name)
     os.unlink(f.name)
     stop.set()
     time.sleep(0.2)
-    lines = [norm(l) for l in out.decode(errors="replace").splitlines()
+    lines = [norm(l) for l in out.splitlines()
              if "failed to process outbound traffic" in l]
-    return lines, err.decode(errors="replace")
+    return lines, err
 
 
 OUT = "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/vless/outbound: failed to find an available destination > "

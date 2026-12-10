@@ -25,6 +25,8 @@ import tempfile
 import threading
 import time
 
+from _wait import wait_log_contains
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 仓库根
 TESTENV = os.path.join(ROOT, "testenv")
 OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(TESTENV, "bin", "xray")
@@ -163,7 +165,8 @@ def config(dns_port, servers, access="none"):
     }
 
 
-def run_once(binary, cfg, dns_port, label, expect_ip, expect_ttl, name="a.test", access_path=None):
+def run_once(binary, cfg, dns_port, label, expect_ip, expect_ttl, name="a.test", access_path=None,
+             wait_access=False):
     f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     json.dump(cfg, f)
     f.close()
@@ -180,6 +183,10 @@ def run_once(binary, cfg, dns_port, label, expect_ip, expect_ttl, name="a.test",
         ips, ttls, rcode = query(dns_port, name)
     except Exception as e:  # noqa: BLE001
         ips, ttls, rcode = [], [], f"异常 {e}"
+    # access 行是进程写盘后才有的：并行（2 核抢）时 terminate 往往早于落盘，
+    # 断言就拿到 lines=[]。这里等这一行出现，等不到再按原样判失败。
+    if access_path and wait_access:
+        wait_log_contains([access_path], [" from DNS "], timeout=6.0)
     p.terminate()
     try:
         out, err = p.communicate(timeout=8)
@@ -248,6 +255,7 @@ def main():
                 "127.0.0.1",
                 30,
                 access_path=access,
+                wait_access=(scheme == "tcp://"),
             )
             dns_lines = [ln for ln in lines if " from DNS " in ln and " tcp:" in ln]
             if want is None:

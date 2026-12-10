@@ -239,7 +239,8 @@ Socks5 UDP 查询 `err timed out`——默认 6s 读不到回包）。省下来�
 | `routing_script_lua_e2e` | `FindProcess` 场景 `Connection reset by peer`，脚本一行日志没打 | 该场景改成最多重连 4 次（无「必须一条连接」语义） |
 | `log_target_e2e` | `Info 行数 official=1 rxray=5` | 断言失败时打印双方独有的 Info 行 + 当次 `E2E_JOBS`；根因待复现 |
 | `observatory_proxy_dead_e2e` | `ss 双端 dead 行: off=1 rx=0` | 探测窗口 5s 太短，并行时首次探测被推迟到窗口外；放到 15s/20s（出现即 break，只在真没出现时耗满） |
-| `dns_server_types_e2e` | 官方侧 `tcp:// 有 DNS 拨号日志 lines=[]`（官方二进制刚起，拨号日志还没落盘） | 12-10 首次出现，串行全过；官方侧的日志等待窗口是固定的，暂按环境时序记着，未改 |
+| `dns_server_types_e2e` | 官方侧 `tcp:// 有 DNS 拨号日志 lines=[]`（官方二进制刚起，access 行还没落盘） | 查询后等 access 文件里出现 ` from DNS ` 再收尾（只在 `tcp://` 这一档等，`tcp+local://` 本就期望没有这行） |
+| `outbound_tls_error_e2e` | 官方侧 `close 文本` 空（`a[:1]` 为空列表），即那行 `failed to process outbound traffic` 还没写出来 | 日志从管道改成写文件，起来先 `wait_tcp_listen`，发完请求等这行出现再 terminate；耗时从 30s 降到 14.5s |
 | `api_testroute_e2e` | `block 规则 status 一致 off=0 rx=2`，rxjs 回 `{}` 且带 `not enough information` | **不是纯 flaky**：api 入站比 `Ctx` 先开始服务，启动瞬间的 `TestRoute` 拿不到路由上下文。已修（见下一节） |
 | `vmess_drain_e2e` | 两侧文本一个 `drained connection`、一个 `unable to drain > EOF` | **不是时序**：drain 字节数是随机 seed 决定（55～3384），固定发 200 字节踩在区间中间，两侧本来就会各掷一次硬币；拆成「发 4 KB 必读满」和「发 32 字节就关必 EOF」两个确定性场景 |
 
