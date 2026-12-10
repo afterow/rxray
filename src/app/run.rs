@@ -1722,7 +1722,8 @@ pub(crate) async fn spawn_inbound_listeners(
                                         );
                                     }
                                     }
-                                    });
+                                    })
+                                    .await;
                                 });
                             }
                             Err(e) => eprintln!("rxray: shadowsocks accept error: {e}"),
