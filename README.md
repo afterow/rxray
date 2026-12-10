@@ -109,6 +109,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | 没有编译告警 | `cargo clippy --all-targets -- -D warnings` |
 | 格式干净 | `cargo fmt --all --check` |
 | 单测 | `cargo test --all-targets` |
+| 可选 aws-lc-rs feature 编译与门控单测 | `cargo test --features rustls-aws-lc-rs --bin rxray tls_cert` |
 | 本机自环冒烟 | `python3 testenv/smoke_loopback.py` |
 | 与官方互通 | `python3 testenv/smoke_interop.py` |
 | 端到端 | `python3 testenv/run_e2e.py -j 6` |
