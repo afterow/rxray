@@ -454,3 +454,47 @@ feature `rustls-aws-lc-rs = ["rustls/aws-lc-rs"]` 启用 aws-lc-rs provider，�
   CI 既有 h3/masque/hysteria e2e 回归；真实 ML-KEM 混合握手的跨端互操作留待真机/对端。
 - 自研 TCP TLS 栈（`tls13_server.rs` / `tls13.rs`）不受 rustls provider 限制，七组全支持，
   与 QUIC 栈的能力边界差异见 `docs/未完成项.md` 第十二节。
+
+## rustls QUIC 栈曲线接线：方案 C（ring 默认）与方案 D（自定义 P-521）（2026-12-11）
+
+方案 B 那节只覆盖可选 aws-lc-rs；其后 QUIC/h3/masque/hysteria 服务端 rustls 栈又补齐了两条线，
+组装都收口在 `src/transport/tls_cert.rs` 的 `build_kx_provider` → `assemble_kx_provider`：
+
+- **方案 C（默认 ring，无需 feature）**：`ring_kx_group_for_id` 映射 0x001d X25519 / 0x0017 P-256 /
+  0x0018 P-384。ring 0.17 无 P-521 ECDH、也无 ML-KEM，故 0x0019/0x11ec/0x11eb/0x11ed 在默认 ring 下
+  都被过滤并告警；`assemble_kx_provider` 按偏好顺序从 base provider 选组、保序指针去重、全不支持时
+  回退 base，空偏好保持 provider 默认，保证零回归。
+- **方案 D（可选 feature `rustls-p521`）**：`Cargo.toml` 加 `rustls-p521 = []`（p521 crate 本就是
+  非 optional 依赖），新增 `src/transport/rustls_p521.rs`，用 p521 0.14.1 自定义
+  `rustls::crypto::SupportedKxGroup`（`P521KxGroup` / `P521KeyExchange`）：`name()` 返回
+  `NamedGroup::secp521r1`（wire 0x0019）；`start()` 输出 133 字节 SEC1 未压缩点（首字节 0x04）；
+  `complete()` 先用 `PublicKey::from_sec1_bytes` 校验对端点再 `diffie_hellman`，共享密钥 66 字节，
+  非法对端映射 `PeerMisbehaved::InvalidKeyShare`；`ffdhe_group()` 覆盖返回 `None`。`build_kx_provider`
+  用组合闭包 map：先查 ring/aws 内置 `base_map`，都不识别且 id==0x0019 且 feature 开启时回退
+  `super::rustls_p521::P521_KX_GROUP`。该 feature 可与 `rustls-aws-lc-rs` 叠加（三套 check 均过）。
+- **0x11ed 是硬障碍**：rustls `NamedGroup` 没有 SecP384r1MLKEM1024 变体，自定义 `SupportedKxGroup`
+  的 `name()` 无法在 wire 编码 0x11ed，除非 fork rustls；ring 与 aws-lc-rs provider 源码核实均无
+  P-521/0x11ed。
+
+**rustls 0.23.46 自定义组的几个 API 坑（升级 rustls 时先复核）**：
+
+1. 该版本**未公开 `rustls::error` 模块**，`Error` / `NamedGroup` / `PeerMisbehaved` 都在 crate 根
+   re-export，写 `use rustls::{Error, NamedGroup, PeerMisbehaved}`，不要写 `rustls::error::Error`。
+2. `PrivateKeyDer::Pkcs8` 的字段是 `PrivatePkcs8KeyDer` newtype（`impl From<Vec<u8>>`），
+   要写 `PrivateKeyDer::Pkcs8(key_der.into())`，不能直接塞 `Vec<u8>`。
+3. 模块声明走项目扁平约定：在 `src/transport/mod.rs` 写
+   `#[cfg(feature = "rustls-p521")] pub(crate) mod rustls_p521;`（`cargo fmt` 按字母序归位）；
+   若在 `tls_cert.rs` 内写 `mod rustls_p521;`，Rust 2018 会去找 `tls_cert/rustls_p521.rs` 而非
+   `src/transport/rustls_p521.rs`，报 E0583。
+
+**本机 4GB 无 swap 验证法**：
+
+- test profile 主 crate 链接期会被 SIGKILL（signal 9，RSS≈84%），**这是 OOM 不是代码错误**（日志无
+  E 级错误）。先用低内存参数 `cargo check --tests` 排编译错，再用过滤集跑测试：
+  `CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_INCREMENTAL=false CARGO_PROFILE_DEV_CODEGEN_UNITS=256 cargo test --features rustls-p521 --bin rxray p521`。
+- 本机 QUIC/UDP 服务端常跑不通但 CI 能过，故 P-521 数据面正确性用 **TCP loopback 真实 rustls
+  TLS1.3 握手**绕开 UDP：rcgen 运行时自签 ECDSA P-256 叶证书，客户端 root store 信任，两端 provider
+  都用 `build_kx_provider(&[0x0019])`，`StreamOwned` 回显 ping，断言
+  `conn.negotiated_key_exchange_group()` 为 0x0019 且 `protocol_version()==TLSv1_3`。
+- CI gates（`.github/workflows/ci.yml`）在 aws 步骤后新增 `cargo test (feature rustls-p521, p521)`
+  （`cargo test --features rustls-p521 --bin rxray p521`）；默认发版产物不带该 feature，默认 ring 零回归。
