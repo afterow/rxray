@@ -19,6 +19,10 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::Aes256Gcm;
 use hkdf::Hkdf;
 use ml_kem::{EncodedSizeUser, KemCore, MlKem1024, MlKem768};
+// P-521（0x0019）ring 不支持，使用 RustCrypto p521 crate 的临时 ECDH。
+use p521::ecdh::EphemeralSecret as P521EphemeralSecret;
+use p521::elliptic_curve::Generate;
+use p521::{PublicKey as P521PublicKey, Sec1Point as P521Sec1Point};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
@@ -135,6 +139,8 @@ struct ClientHello {
     p256_share: Option<[u8; 65]>,
     /// 客户端在 key_share(ext 51) 里提供的 P-384 未压缩点（97 字节，0x04 开头）。
     p384_share: Option<[u8; 97]>,
+    /// 客户端在 key_share(ext 51) 里提供的 P-521 未压缩点（133 字节，0x04 开头）。
+    p521_share: Option<[u8; 133]>,
     /// X25519MLKEM768（0x11ec）整段份额：ML-KEM ek || X25519 公钥。
     mlkem_share: Option<Vec<u8>>,
     /// SecP256r1MLKEM768（0x11eb）整段份额：ML-KEM ek(1184) || P-256 点(65)。
@@ -199,6 +205,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
     let mut share = None;
     let mut p256: Option<[u8; 65]> = None;
     let mut p384: Option<[u8; 97]> = None;
+    let mut p521: Option<[u8; 133]> = None;
     let mut mlkem: Option<Vec<u8>> = None;
     let mut p256_mlkem: Option<Vec<u8>> = None;
     let mut p384_mlkem: Option<Vec<u8>> = None;
@@ -266,6 +273,11 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
                         s.copy_from_slice(&body[p..p + 97]);
                         p384 = Some(s);
                     }
+                    if group == 0x0019 && kl == 133 && p521.is_none() {
+                        let mut s = [0u8; 133];
+                        s.copy_from_slice(&body[p..p + 133]);
+                        p521 = Some(s);
+                    }
                     if group == 0x11ec && mlkem.is_none() && kl >= 32 {
                         mlkem = Some(body[p..p + kl].to_vec());
                     }
@@ -293,6 +305,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
         x25519_share: share,
         p256_share: p256,
         p384_share: p384,
+        p521_share: p521,
         mlkem_share: mlkem,
         p256_mlkem_share: p256_mlkem,
         p384_mlkem_share: p384_mlkem,
@@ -378,6 +391,7 @@ fn client_share_for(hello: &ClientHello, group: u16) -> Option<&[u8]> {
     match group {
         0x0017 => hello.p256_share.as_ref().map(|s| s.as_slice()),
         0x0018 => hello.p384_share.as_ref().map(|s| s.as_slice()),
+        0x0019 => hello.p521_share.as_ref().map(|s| s.as_slice()),
         0x001d => hello.x25519_share.as_ref().map(|s| s.as_slice()),
         0x11ec => hello.mlkem_share.as_deref(),
         0x11eb => hello.p256_mlkem_share.as_deref(),
@@ -951,6 +965,21 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             shared.extend_from_slice(&p384_shared);
             (0x11ed, share_out, shared)
         }
+        // 纯 P-521（0x0019）：p521 crate ECDH，ServerHello 回 133B 未压缩点，共享密钥 66B。
+        0x0019 => {
+            let srv_secret = P521EphemeralSecret::generate();
+            let srv_point = P521Sec1Point::from(srv_secret.public_key());
+            let srv_pub = srv_point.as_ref().to_vec();
+            let cli_pub = P521PublicKey::from_sec1_bytes(selected.client_share).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reality: bad p-521 client share",
+                )
+            })?;
+            let shared = srv_secret.diffie_hellman(&cli_pub);
+            let shared_bytes = shared.raw_secret_bytes().to_vec();
+            (0x0019, srv_pub, shared_bytes)
+        }
         // 纯 X25519（0x001d，默认兜底分支）。
         _ => {
             let client_pub: [u8; 32] = selected.client_share.try_into().map_err(|_| {
@@ -1329,6 +1358,7 @@ mod tests {
             x25519_share: x25519,
             p256_share: p256,
             p384_share: None,
+            p521_share: None,
             mlkem_share: mlkem,
             p256_mlkem_share: None,
             p384_mlkem_share: None,
@@ -1435,6 +1465,63 @@ mod tests {
         );
         // 服务端只要 0x11ec，客户端只有 0x11ed → 无交集。
         assert!(select_server_group(&[0x11ec], &h).is_none());
+    }
+
+    fn p521_client_hello_bytes() -> Vec<u8> {
+        // P-521 纯曲线：key_share 0x0019 / 133 字节（0x04 + 132 占位；parse 不校验点合法性）。
+        let mut msg = Vec::new();
+        msg.push(1u8);
+        msg.extend_from_slice(&[0, 0, 0]);
+        msg.extend_from_slice(&[3, 3]);
+        msg.extend_from_slice(&[0x42u8; 32]);
+        msg.push(32);
+        msg.extend_from_slice(&[0u8; 32]);
+        msg.extend_from_slice(&2u16.to_be_bytes());
+        msg.extend_from_slice(&0x1301u16.to_be_bytes());
+        msg.push(1);
+        msg.push(0);
+        let share: Vec<u8> = std::iter::repeat_n(0x04u8, 133).collect();
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&51u16.to_be_bytes());
+        ext.extend_from_slice(&(2 + 2 + 2 + share.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&(2 + 2 + share.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&0x0019u16.to_be_bytes());
+        ext.extend_from_slice(&(share.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&share);
+        msg.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&ext);
+        let n = msg.len() - 4;
+        msg[1] = (n >> 16) as u8;
+        msg[2] = (n >> 8) as u8;
+        msg[3] = n as u8;
+        msg
+    }
+
+    #[test]
+    fn parses_p521_client_hello_share() {
+        let h = parse_client_hello(&p521_client_hello_bytes()).unwrap();
+        let s = h.p521_share.expect("0x0019 share");
+        assert_eq!(s.len(), 133);
+        assert!(h.p256_share.is_none());
+        assert!(h.p384_share.is_none());
+    }
+
+    #[test]
+    fn select_server_group_p521_preference() {
+        let mut h = hello_with_shares(None, None, None);
+        h.p521_share = Some([0x04u8; 133]);
+        // 服务端偏好 P-521，客户端只给 P-521 → 选 0x0019。
+        assert_eq!(
+            select_server_group(&[0x0019], &h).map(|s| s.group),
+            Some(0x0019)
+        );
+        // 偏好 [P-384, P-521]，客户端只有 P-521 → 跳过 P-384 选 P-521。
+        assert_eq!(
+            select_server_group(&[0x0018, 0x0019], &h).map(|s| s.group),
+            Some(0x0019)
+        );
+        // 服务端只要 P-384，客户端只有 P-521 → 无交集。
+        assert!(select_server_group(&[0x0018], &h).is_none());
     }
 
     #[tokio::test]

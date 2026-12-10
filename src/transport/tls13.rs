@@ -3,6 +3,10 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use ml_kem::kem::Decapsulate;
 use ml_kem::{EncodedSizeUser, KemCore, MlKem1024, MlKem768};
+// P-521（0x0019）ring 不支持，使用 RustCrypto p521 crate 的临时 ECDH。
+use p521::ecdh::EphemeralSecret as P521EphemeralSecret;
+use p521::elliptic_curve::Generate;
+use p521::{PublicKey as P521PublicKey, Sec1Point as P521Sec1Point};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
@@ -1161,6 +1165,9 @@ where
     // SecP384r1MLKEM1024（0x11ed）使用独立的 ML-KEM1024 密钥对（与默认 ML-KEM768 参数集不同），
     // 在 key_share 分支内按需生成，解封装私钥留到 ServerHello 选中 0x11ed 后使用。
     let mut mlkem1024_dk: Option<<MlKem1024 as KemCore>::DecapsulationKey> = None;
+    // P-521（0x0019）ring 不支持，使用 p521 crate 的临时 ECDH 私钥；公钥份额在 key_share
+    // 分支内生成，私钥留到 ServerHello 选中 0x0019 后用于 diffie_hellman。
+    let mut p521_priv: Option<P521EphemeralSecret> = None;
     let explicit_shares: Option<Vec<(u16, Vec<u8>)>> = if curve_groups.is_empty() {
         None
     } else {
@@ -1231,6 +1238,14 @@ where
                     v.extend_from_slice(pub_key.as_ref());
                     nist_privs.push((0x11ed, priv_key));
                     v
+                }
+                0x0019 => {
+                    // P-521 未压缩点 133B（0x04 + X 66B + Y 66B）；p521 crate 生成临时密钥。
+                    let secret = P521EphemeralSecret::generate();
+                    let point = P521Sec1Point::from(secret.public_key());
+                    let bytes = point.as_ref();
+                    p521_priv = Some(secret);
+                    bytes.to_vec()
                 }
                 _ => {
                     return Err(io::Error::new(
@@ -1411,6 +1426,15 @@ where
         out.extend_from_slice(&ss[..]);
         out.extend_from_slice(&p384_shared);
         out
+    } else if share_group == 0x0019 && share_data.len() == 133 {
+        // P-521 纯曲线：服务端 133B 未压缩点，p521 crate ECDH 输出 66B x 坐标，直接作 HKDF 输入。
+        let peer_pub = P521PublicKey::from_sec1_bytes(&share_data)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tls: bad p-521 public key"))?;
+        let secret = p521_priv.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "tls: p-521 private key missing")
+        })?;
+        let shared = secret.diffie_hellman(&peer_pub);
+        shared.raw_secret_bytes().to_vec()
     } else if share_group == 0x001d && share_data.len() == 32 {
         let mut peer_x = [0u8; 32];
         peer_x.copy_from_slice(&share_data);
@@ -1915,6 +1939,25 @@ mod alpn_tests {
         let ks_body = &ks.1;
         assert_eq!(u16::from_be_bytes([ks_body[2], ks_body[3]]), 0x0018);
         assert_eq!(u16::from_be_bytes([ks_body[4], ks_body[5]]), 97);
+    }
+
+    #[test]
+    fn explicit_curve_preferences_drive_p521_share() {
+        let random = [7u8; 32];
+        let eph = [9u8; 32];
+        // 只配置 P-521：supported_groups 与 key_share 都应只有 0x0019，份额 133 字节。
+        let shares = vec![(0x0019u16, vec![0x04u8; 133])];
+        let hello = build_client_hello("example.com", &random, &eph, None, &[], Some(&shares));
+        let exts = extensions(&hello);
+        let sg = exts
+            .iter()
+            .find(|(k, _)| *k == 10)
+            .expect("supported_groups 扩展");
+        assert_eq!(&sg.1[2..4], &[0x00, 0x19]);
+        let ks = exts.iter().find(|(k, _)| *k == 51).expect("key_share 扩展");
+        let ks_body = &ks.1;
+        assert_eq!(u16::from_be_bytes([ks_body[2], ks_body[3]]), 0x0019);
+        assert_eq!(u16::from_be_bytes([ks_body[4], ks_body[5]]), 133);
     }
 
     #[test]
