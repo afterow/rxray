@@ -358,25 +358,37 @@ fn assemble_kx_provider(
 
 /// 按编译 feature 选择默认 provider 与组映射：启用 `rustls-aws-lc-rs` 时用 aws-lc-rs
 /// （覆盖 ML-KEM 混合组），否则用 ring（仅经典三组）。
+///
+/// 启用 `rustls-p521` 时，在 ring/aws 基础映射之上叠加自定义 P-521(0x0019) 组；
+/// 该组仅在 `curve_groups` 显式包含 0x0019 时才会被选中，空偏好不会主动加入，
+/// 因此默认构建（不启用 `rustls-p521`）与启用该 feature 但未配置 P-521 时均零回归。
 fn build_kx_provider(curve_groups: &[u16]) -> Arc<rustls::crypto::CryptoProvider> {
     #[cfg(feature = "rustls-aws-lc-rs")]
-    {
-        assemble_kx_provider(
-            curve_groups,
-            rustls::crypto::aws_lc_rs::default_provider(),
-            aws_kx_group_for_id,
-            "aws-lc-rs",
-        )
-    }
+    let (base, base_map, provider_name) = (
+        rustls::crypto::aws_lc_rs::default_provider(),
+        aws_kx_group_for_id,
+        "aws-lc-rs",
+    );
     #[cfg(not(feature = "rustls-aws-lc-rs"))]
-    {
-        assemble_kx_provider(
-            curve_groups,
-            rustls::crypto::ring::default_provider(),
-            ring_kx_group_for_id,
-            "ring",
-        )
-    }
+    let (base, base_map, provider_name) = (
+        rustls::crypto::ring::default_provider(),
+        ring_kx_group_for_id,
+        "ring",
+    );
+
+    // 先查 ring/aws 内置映射；都不识别且启用 rustls-p521 时，回退到自定义 P-521 组。
+    let map = |id: u16| -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
+        if let Some(group) = base_map(id) {
+            return Some(group);
+        }
+        #[cfg(feature = "rustls-p521")]
+        if id == KX_P521 {
+            return Some(super::rustls_p521::P521_KX_GROUP);
+        }
+        None
+    };
+
+    assemble_kx_provider(curve_groups, base, map, provider_name)
 }
 
 /// 建 QUIC/h3 用的 rustls 服务端配置；`usage` 为 AUTHORITY_ISSUE 时按 SNI 现场签叶证书，
@@ -386,8 +398,10 @@ fn build_kx_provider(curve_groups: &[u16]) -> Arc<rustls::crypto::CryptoProvider
 /// 非空时按服务端偏好顺序定制 provider 的 `kx_groups`（rustls 服务端按该顺序与客户端求交集）；
 /// 当前编译的 provider 不支持的组被忽略并告警，过滤后为空则回退该 provider 默认组，保证
 /// QUIC/h3/masque/hysteria 入站零回归。默认 ring 仅支持 X25519/P-256/P-384；启用
-/// `rustls-aws-lc-rs` feature 后额外支持 0x11ec/0x11eb 混合组。P-521(0x0019) 与
-/// SecP384r1MLKEM1024(0x11ed) 在两个 provider 下均不支持。
+/// `rustls-aws-lc-rs` feature 后额外支持 0x11ec/0x11eb 混合组；启用 `rustls-p521`
+/// feature 后通过自定义 `SupportedKxGroup` 支持纯 P-521(0x0019)。
+/// SecP384r1MLKEM1024(0x11ed) 因 rustls `NamedGroup` 无对应变体（无法在 wire 编码），
+/// 暂不支持。
 pub fn rustls_server_config(
     cert_path: &str,
     key_path: &str,
@@ -521,5 +535,113 @@ mod tests {
         // 但仍不含纯 P-521 与 P-384+ML-KEM1024。
         assert!(aws_kx_group_for_id(0x0019).is_none());
         assert!(aws_kx_group_for_id(0x11ed).is_none());
+    }
+
+    #[cfg(feature = "rustls-p521")]
+    #[test]
+    fn p521_feature_maps_explicit_0x0019() {
+        // 显式偏好 P-521 时，组合 provider 只保留自定义 P-521 组（按偏好顺序）。
+        let p = super::build_kx_provider(&[0x0019]);
+        assert_eq!(ring_names(&p), vec![0x0019]);
+
+        // 空偏好不主动加入 P-521：仍回退 base 默认组，保证默认行为零回归。
+        let p_empty = super::build_kx_provider(&[]);
+        let names_empty = ring_names(&p_empty);
+        assert!(!names_empty.contains(&0x0019), "空偏好不应主动启用 P-521");
+    }
+
+    #[cfg(feature = "rustls-p521")]
+    #[test]
+    fn p521_feature_preserves_order_alongside_builtin() {
+        // 偏好 X25519 → P-521 → P-256：内置组与自定义组可共存且保序、去重。
+        let p = super::build_kx_provider(&[0x001d, 0x0019, 0x0017, 0x0019]);
+        assert_eq!(ring_names(&p), vec![0x001d, 0x0019, 0x0017]);
+    }
+
+    /// TCP loopback 真实 rustls TLS1.3 握手：客户端与服务端 provider 都显式只含 P-521，
+    /// 验证自定义 `SupportedKxGroup` 能被 rustls 选组路径选中并完成 ECDHE，
+    /// 握手后协商组确为 secp521r1(0x0019)。绕开本机 QUIC/UDP 回环不稳定的问题。
+    #[cfg(feature = "rustls-p521")]
+    #[test]
+    fn p521_tcp_loopback_rustls_handshake() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        use rustls::{ClientConnection, ServerConnection, StreamOwned};
+
+        // 运行时生成自签 ECDSA P-256 证书，客户端将其作为信任锚（无需外部证书文件）。
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "localhost".to_string());
+        let cert = params.self_signed(&kp).unwrap();
+        let cert_der = cert.der().to_vec();
+        let key_der = kp.serialize_der();
+
+        let server_provider = super::build_kx_provider(&[0x0019]);
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(server_provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert_der.clone())],
+                    PrivateKeyDer::Pkcs8(key_der.into()),
+                )
+                .unwrap(),
+        );
+
+        let client_provider = super::build_kx_provider(&[0x0019]);
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store
+            .add(CertificateDer::from(cert_der))
+            .expect("add self-signed cert as trust anchor");
+        let client_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(client_provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // 服务端线程：accept 后用 rustls 完成握手并回显。
+        let server_handle = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = ServerConnection::new(server_config).unwrap();
+            let mut stream = StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).unwrap();
+            stream.write_all(&buf[..n]).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client_tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let server_name = ServerName::try_from("localhost").unwrap().to_owned();
+        let client_conn = ClientConnection::new(client_config, server_name).unwrap();
+        let mut client_stream = StreamOwned::new(client_conn, client_tcp);
+
+        client_stream.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 64];
+        let n = client_stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ping");
+
+        // 握手完成后协商组必须是自定义 P-521。
+        let group = client_stream
+            .conn
+            .negotiated_key_exchange_group()
+            .expect("握手完成后应已协商密钥交换组");
+        assert_eq!(u16::from(group.name()), 0x0019);
+        assert_eq!(
+            client_stream.conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+
+        server_handle.join().unwrap();
     }
 }

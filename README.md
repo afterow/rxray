@@ -65,7 +65,16 @@ JSON 与 protobuf 互转：
 cargo build --release --features rustls-aws-lc-rs
 ```
 
-该 feature 不进默认构建与发版产物；aws-lc-rs 同样不含纯 P-521(0x0019) 与 `SecP384r1MLKEM1024`(0x11ed)，这两组在 QUIC 栈上仍会被过滤并告警（自研 TCP TLS 栈不受此限，已支持全部七组）。详见 [docs/未完成项.md](docs/未完成项.md) 第十二节。
+该 feature 不进默认构建与发版产物；aws-lc-rs 同样不含纯 P-521(0x0019) 与 `SecP384r1MLKEM1024`(0x11ed)，这两组在 QUIC 栈上仍会被过滤并告警（自研 TCP TLS 栈不受此限，已支持全部七组）。
+
+QUIC/rustls 服务端要额外支持纯 P-521（`secp521r1`，0x0019）时，启用可选 feature `rustls-p521`（复用已在依赖中的纯 Rust `p521` crate 实现自定义 `SupportedKxGroup`，无额外 C 编译）：
+
+```bash
+cargo build --release --features rustls-p521
+# 可与 aws-lc-rs 叠加：cargo build --release --features rustls-aws-lc-rs,rustls-p521
+```
+
+该 feature 同样不进默认构建；仅当 `curvePreferences` 显式配置 `curvep521`（0x0019）时才会被选中，空偏好不会主动加入，默认行为零回归。`SecP384r1MLKEM1024`(0x11ed) 因 rustls `NamedGroup` 无对应变体（无法在 wire 编码）暂不支持。详见 [docs/未完成项.md](docs/未完成项.md) 第十二节。
 
 ### 一份最小配置
 
@@ -110,6 +119,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | 格式干净 | `cargo fmt --all --check` |
 | 单测 | `cargo test --all-targets` |
 | 可选 aws-lc-rs feature 编译与门控单测 | `cargo test --features rustls-aws-lc-rs --bin rxray tls_cert` |
+| 可选 rustls-p521 feature 编译与门控单测（含 TCP 握手） | `cargo test --features rustls-p521 --bin rxray p521` |
 | 本机自环冒烟 | `python3 testenv/smoke_loopback.py` |
 | 与官方互通 | `python3 testenv/smoke_interop.py` |
 | 端到端 | `python3 testenv/run_e2e.py -j 6` |
@@ -154,7 +164,7 @@ vendor/     锁住的依赖，支持离线构建
 ## 路线图
 
 - [x] 传输矩阵、TLS 1.3 / REALITY、Vision、Mux、UDP、Hysteria、MASQUE
-- [x] curvePreferences 全栈：自研 TCP TLS 支持 P-256/P-384/P-521/X25519 与三种 ML-KEM 混合组；rustls QUIC 栈默认 ring 覆盖经典三组，可选 `rustls-aws-lc-rs` 覆盖 0x11ec/0x11eb（见「可选构建特性」）
+- [x] curvePreferences 全栈：自研 TCP TLS 支持 P-256/P-384/P-521/X25519 与三种 ML-KEM 混合组；rustls QUIC 栈默认 ring 覆盖经典三组，可选 `rustls-aws-lc-rs` 覆盖 0x11ec/0x11eb、可选 `rustls-p521` 覆盖纯 P-521(0x0019)（见「可选构建特性」）
 - [x] socks 出站的原生 UDP ASSOCIATE
 - [x] 六类入站与出站 transport 层的流量统计
 - [x] vless / vmess / trojan / shadowsocks 的动态用户，以及 `RoutingService/TestRoute`
