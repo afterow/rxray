@@ -210,11 +210,20 @@ def main():
     with os.fdopen(fd, "w") as f:
         json.dump(cfg, f)
     env = dict(os.environ, XRAY_LOCATION_ASSET=ASSET)
+    # 并行（24 路、2 核 4GB）时官方进程可能在启动早期被调度/内存压力拖死，
+    # 输出停在 "Reading config" 那一行，最后一行对不上。配置校验是确定性的，
+    # 最多重试 3 轮；仍不一致才判失败（外层 run_e2e 还有串行复跑兜底）。
     lines = {}
-    for binary, label in ((BIN, "rxray"), (OFFICIAL, "official")):
-        p = subprocess.run([binary, "run", "-test", "-c", path], capture_output=True, text=True, env=env, timeout=40)
-        text = (p.stdout + p.stderr).strip()
-        lines[label] = text.splitlines()[-1] if text else ""
+    for _attempt in range(3):
+        lines = {}
+        for binary, label in ((BIN, "rxray"), (OFFICIAL, "official")):
+            p = subprocess.run([binary, "run", "-test", "-c", path],
+                               capture_output=True, text=True, env=env, timeout=60)
+            text = (p.stdout + p.stderr).strip()
+            lines[label] = text.splitlines()[-1] if text else ""
+        if lines.get("rxray") == lines.get("official"):
+            break
+        time.sleep(1.0)
     check("run -test 最后一行逐字一致", lines.get("rxray") == lines.get("official"), f"{lines}")
     os.unlink(path)
 
