@@ -122,6 +122,10 @@ def run_case(bin_path, kind, peer, port, inport):
         # 双端并行时分别占用独立假服务端；断言只关心行为，不依赖该临时端口值。
         port = free_port()
         threading.Thread(target=serve, args=(peer, port, stop), daemon=True).start()
+        # 必须等假对端真的 listen：并行（24 路）时线程启动被推迟，代理先拨号会拿到
+        # connection refused，断言就变成「连不上」而不是 preface 层文案。
+        if not wait_port(port, timeout=10.0):
+            raise RuntimeError(f"dummy peer {peer} 端口 {port} 未监听")
     f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     json.dump(cfg(kind, port, inport), f)
     f.close()

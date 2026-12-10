@@ -240,6 +240,7 @@ Socks5 UDP 查询 `err timed out`——默认 6s 读不到回包）。省下来�
 | `log_target_e2e` | `Info 行数 official=1 rxray=5` | 准备窗口 5s → 15s：并行时官方进程 5s 内还没进 accept，连接失败、这一侧少打几行 Info。断言失败时仍会打印双方独有的 Info 行 + 当次 `E2E_JOBS` |
 | `observatory_proxy_dead_e2e` | `ss 双端 dead 行: off=1 rx=0` | 探测窗口 5s 太短，并行时首次探测被推迟到窗口外；放到 15s/20s（出现即 break，只在真没出现时耗满） |
 | `dns_server_types_e2e` | 官方侧 `tcp:// 有 DNS 拨号日志 lines=[]`（官方二进制刚起，access 行还没落盘） | 查询后等 access 文件里出现 ` from DNS ` 再收尾（只在 `tcp://` 这一档等，`tcp+local://` 本就期望没有这行） |
+| `outbound_grpc_xhttp_error_e2e` | 并行那次 rxray 拿到 `connection refused`（假 gRPC 对端线程还没 bind，代理先拨号） | 起假对端线程后 `wait_port(port)` 等它 listen 再启动代理；本地连跑 3 次 18/18 |
 | `api_socks_settings_e2e` | 并行那次 13 ok / 1 err：第三节 `run -test` 最后一行，官方停在 `Reading config`（启动早期被 24 路并行的 CPU/内存压力拖死或 OOM），rxray 已打出完整错误 | 第三节成对重试最多 3 轮（配置校验确定性），timeout 40→60s；外层串行复跑仍兜底 |
 | `route_attrs_e2e` | `[http] 官方：attrs {":path":"^/blocked$"} 锚定后 /blocked/x 不命中` 却回了 503（60 条断言挂 2 条） | 子用例复用同一组端口，`killall()` 只 `wait()` 了进程、没等监听 socket 关干净，下一档 `wait_port` 可能连到上一档的残留实例（规则是上一档的）。补 `wait_port_closed` |
 | `vmess_inbound_stats_e2e` | 并行那次 15 passed / 1 failed，串行 2.6s 全过（统计计数异步累加，1s 固定等待偶尔读到未落账的值） | 把 `sleep(1.0)` 换成「uplink 出现正数」轮询（最多 8s），读到就往下走 |
