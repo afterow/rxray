@@ -75,10 +75,16 @@ def run_one(label, binary):
     cfg["inbounds"][0]["port"] = port
     d = tempfile.mkdtemp()
     path = os.path.join(d, "s.json")
+    # 日志落文件而不是管道：管道只能 `terminate` 之后 `communicate` 一次读干净，
+    # 没法在运行期等「rejected 行出现」。并行时 2 核抢 CPU、固定 sleep 1.6s 不够，
+    # 会把「还没写」读成「没有」（run 48472104698 的 `RESULT FAIL 4`）。
+    acc = os.path.join(d, "acc.log")
+    err = os.path.join(d, "err.log")
+    cfg["log"] = {"loglevel": "debug", "access": acc, "error": err}
     with open(path, "w") as f:
         json.dump(cfg, f)
-    p = subprocess.Popen([binary, "run", "-c", path], stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True,
+    p = subprocess.Popen([binary, "run", "-c", path], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL,
                          env={**os.environ, "XRAY_LOCATION_ASSET": XRAY_LOCATION_ASSET})
     try:
         wait_port(port)
@@ -95,14 +101,31 @@ def run_one(label, binary):
         except OSError:
             held = False
         s.close()
-        time.sleep(1.6)
+        # 等 rejected 行真的落盘再收工，上限 12s；行出现了就立刻走（快路径不受影响）。
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            text = ""
+            for f in (acc, err):
+                try:
+                    text += open(f, errors="replace").read()
+                except OSError:
+                    pass
+            if "rejected" in text:
+                break
+            time.sleep(0.1)
     finally:
         p.terminate()
         try:
-            out = p.communicate(timeout=8)[0]
+            p.wait(timeout=8)
         except subprocess.TimeoutExpired:
             p.kill()
-            out = p.communicate()[0]
+            p.wait()
+    out = ""
+    for f in (acc, err):
+        try:
+            out += open(f, errors="replace").read()
+        except OSError:
+            pass
     print(f"--- {label} log")
     for l in out.splitlines():
         if "drain" in l or "invalid request" in l:
