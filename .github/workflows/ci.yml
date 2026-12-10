@@ -75,6 +75,11 @@ jobs:
       - name: cargo build (debug)
         run: cargo build
 
+      # 可选 feature：aws-lc-rs provider 覆盖 ML-KEM 混合组 0x11ec/0x11eb。
+      # 默认 features 仍是 ring（零回归），这里单独验证该 feature 可编译、aws 门控单测通过。
+      - name: cargo test (feature rustls-aws-lc-rs, tls_cert)
+        run: cargo test --features rustls-aws-lc-rs --bin rxray tls_cert
+
       - name: smoke_loopback 20/20
         run: |
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
