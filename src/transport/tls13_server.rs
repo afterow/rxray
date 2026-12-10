@@ -108,6 +108,11 @@ pub struct RealityServerParams {
     /// 第一个客户端也提供过的条目，fallback 的 `alpn` 规则
     /// 同样按它匹配。
     pub alpn: Vec<String>,
+    /// `tlsSettings.curvePreferences` 解析后的服务端偏好组 ID（IANA 命名组）。
+    /// 仅普通 `security: "tls"` 入站（`tls_cert=Some`）在 ECDHE 选组时生效；
+    /// REALITY 认证路径固定 X25519/MLKEM（静态 ECDH 参与 authKey），忽略本字段。
+    /// 空列表表示不覆盖默认顺序（X25519MLKEM768 优先、X25519 兜底）。
+    pub curve_groups: Vec<u16>,
 }
 
 pub enum Accepted {
@@ -126,6 +131,8 @@ struct ClientHello {
     alpn: Option<Vec<Vec<u8>>>,
     cipher_suites: Vec<u16>,
     x25519_share: Option<[u8; 32]>,
+    /// 客户端在 key_share(ext 51) 里提供的 P-256 未压缩点（65 字节，0x04 开头）。
+    p256_share: Option<[u8; 65]>,
     mlkem_share: Option<Vec<u8>>,
 }
 
@@ -183,6 +190,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
     let mut sni = None;
     let mut alpn = None;
     let mut share = None;
+    let mut p256: Option<[u8; 65]> = None;
     let mut mlkem: Option<Vec<u8>> = None;
 
     while off + 4 <= end {
@@ -238,6 +246,11 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
                         s.copy_from_slice(&body[p..p + 32]);
                         share = Some(s);
                     }
+                    if group == 0x0017 && kl == 65 && p256.is_none() {
+                        let mut s = [0u8; 65];
+                        s.copy_from_slice(&body[p..p + 65]);
+                        p256 = Some(s);
+                    }
                     if group == 0x11ec && mlkem.is_none() && kl >= 32 {
                         mlkem = Some(body[p..p + kl].to_vec());
                     }
@@ -257,6 +270,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
         alpn,
         cipher_suites,
         x25519_share: share,
+        p256_share: p256,
         mlkem_share: mlkem,
     })
 }
@@ -326,6 +340,63 @@ fn hs_message(kind: u8, body: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
     out.extend_from_slice(body);
     out
+}
+
+/// 服务端从客户端 key_share 中选出的密钥交换组。
+struct SelectedGroup<'a> {
+    group: u16,
+    /// 客户端该组的原始公钥份额（X25519 32B / P-256 65B / 混合组整段）。
+    client_share: &'a [u8],
+}
+
+/// 取客户端在某个组上的 key_share 字节。
+fn client_share_for(hello: &ClientHello, group: u16) -> Option<&[u8]> {
+    match group {
+        0x0017 => hello.p256_share.as_ref().map(|s| s.as_slice()),
+        0x001d => hello.x25519_share.as_ref().map(|s| s.as_slice()),
+        0x11ec => hello.mlkem_share.as_deref(),
+        _ => None,
+    }
+}
+
+/// 按服务端偏好与客户端实际提供的 key_share 选组。
+///
+/// - `server_pref` 非空（普通 tls 显式配置 `curvePreferences`）：严格按服务端顺序，
+///   选第一个客户端也给了对应 key_share 的组；无交集返回 `None`（握手失败）。
+/// - `server_pref` 为空（默认）：保持历史行为——客户端给了 X25519MLKEM768 就优先
+///   混合组，否则用独立 X25519 份额；两者都没有返回 `None`。
+///
+/// 只依据 key_share（ext 51）而非 supported_groups（ext 10）：TLS 1.3 实际 ECDHE
+/// 必须用 key_share 里的份额，主流客户端的 key_share 已覆盖其首选组。
+fn select_server_group<'a>(
+    server_pref: &[u16],
+    hello: &'a ClientHello,
+) -> Option<SelectedGroup<'a>> {
+    if !server_pref.is_empty() {
+        for &group in server_pref {
+            if let Some(share) = client_share_for(hello, group) {
+                return Some(SelectedGroup {
+                    group,
+                    client_share: share,
+                });
+            }
+        }
+        return None;
+    }
+    // 默认：ML-KEM 混合优先，其次独立 X25519。
+    if let Some(share) = hello.mlkem_share.as_deref() {
+        return Some(SelectedGroup {
+            group: 0x11ec,
+            client_share: share,
+        });
+    }
+    if let Some(share) = hello.x25519_share.as_ref().map(|s| s.as_slice()) {
+        return Some(SelectedGroup {
+            group: 0x001d,
+            client_share: share,
+        });
+    }
+    None
 }
 
 fn build_server_hello(hello: &ClientHello, suite: Suite, group: u16, share: &[u8]) -> Vec<u8> {
@@ -669,10 +740,21 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         .into_iter()
         .find(|s| hello.cipher_suites.contains(&s.id()))
         .ok_or_else(|| io::Error::other("reality: no shared TLS 1.3 cipher suite"))?;
-    let client_pub = client_x25519.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "reality: no x25519 key share")
+    // 仅普通 `security: "tls"` 入站应用 curvePreferences；REALITY 认证路径固定
+    // X25519/MLKEM（client_x25519 已在上面用于 try_reality_auth）。
+    let server_pref: &[u16] = if params.tls_cert.is_some() {
+        &params.curve_groups
+    } else {
+        &[]
+    };
+    let selected = select_server_group(server_pref, &hello).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reality: no mutually supported key share group",
+        )
     })?;
 
+    // X25519 临时密钥：0x001d 与 0x11ec 混合组都要用；P-256 分支不用它。
     let eph = StaticSecret::random_from_rng(OsRng);
     let eph_pub = PublicKey::from(&eph);
 
@@ -688,39 +770,72 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         k.copy_from_slice(&m[m.len() - 32..]);
         Some(k)
     });
-    let x25519_shared = eph.diffie_hellman(&PublicKey::from(client_pub));
+    let x25519_shared = client_x25519.map(|k| eph.diffie_hellman(&PublicKey::from(k)));
 
-    // 客户端提供 X25519MLKEM768 时优先选混合组。
-    let (share_group, share_out, shared): (u16, Vec<u8>, Vec<u8>) = if let Some(ref ml) =
-        hello.mlkem_share
-    {
-        use ml_kem::kem::Encapsulate;
-        let ek_len = ml.len().checked_sub(32).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "reality: short mlkem share")
-        })?;
-        type Ek = <MlKem768 as KemCore>::EncapsulationKey;
-        let enc = ml_kem::Encoded::<Ek>::try_from(&ml[..ek_len])
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reality: bad mlkem key"))?;
-        let ek = Ek::from_bytes(&enc);
-        let (ct, ss) = ek
-            .encapsulate(&mut OsRng)
-            .map_err(|_| io::Error::other("reality: mlkem encapsulate"))?;
-        let mut share_out = Vec::with_capacity(ct.len() + 32);
-        share_out.extend_from_slice(&ct[..]);
-        share_out.extend_from_slice(eph_pub.as_bytes());
-        let ecdhe = hybrid_pub
-            .map(|k| eph.diffie_hellman(&PublicKey::from(k)))
-            .unwrap_or(x25519_shared);
-        let mut shared = Vec::with_capacity(64);
-        shared.extend_from_slice(&ss[..]);
-        shared.extend_from_slice(ecdhe.as_bytes());
-        (0x11ec, share_out, shared)
-    } else {
-        (
-            0x001d,
-            eph_pub.as_bytes().to_vec(),
-            x25519_shared.as_bytes().to_vec(),
-        )
+    let (share_group, share_out, shared): (u16, Vec<u8>, Vec<u8>) = match selected.group {
+        // P-256：服务端生成 ring 临时密钥，ServerHello 回 65 字节未压缩点，
+        // 与客户端 P-256 份额做 ECDH（输出 32 字节，复用后续 HKDF 流程）。
+        0x0017 => {
+            let rng = ring::rand::SystemRandom::new();
+            let srv_priv =
+                ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+                    .map_err(|_| io::Error::other("reality: generate p-256 key failed"))?;
+            let srv_pub = srv_priv
+                .compute_public_key()
+                .map_err(|_| io::Error::other("reality: p-256 public key failed"))?;
+            let peer_pub = ring::agreement::UnparsedPublicKey::new(
+                &ring::agreement::ECDH_P256,
+                selected.client_share.to_vec(),
+            );
+            let shared =
+                ring::agreement::agree_ephemeral(srv_priv, &peer_pub, |secret| secret.to_vec())
+                    .map_err(|_| io::Error::other("reality: p-256 ECDH agreement failed"))?;
+            (0x0017, srv_pub.as_ref().to_vec(), shared)
+        }
+        // X25519MLKEM768 混合组：ML-KEM 封装 + 尾部 X25519 ECDHE。
+        0x11ec => {
+            use ml_kem::kem::Encapsulate;
+            let ml = selected.client_share;
+            let ek_len = ml.len().checked_sub(32).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "reality: short mlkem share")
+            })?;
+            type Ek = <MlKem768 as KemCore>::EncapsulationKey;
+            let enc = ml_kem::Encoded::<Ek>::try_from(&ml[..ek_len]).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "reality: bad mlkem key")
+            })?;
+            let ek = Ek::from_bytes(&enc);
+            let (ct, ss) = ek
+                .encapsulate(&mut OsRng)
+                .map_err(|_| io::Error::other("reality: mlkem encapsulate"))?;
+            let mut share_out = Vec::with_capacity(ct.len() + 32);
+            share_out.extend_from_slice(&ct[..]);
+            share_out.extend_from_slice(eph_pub.as_bytes());
+            let ecdhe = hybrid_pub
+                .map(|k| eph.diffie_hellman(&PublicKey::from(k)))
+                .or(x25519_shared)
+                .ok_or_else(|| {
+                    io::Error::other("reality: missing x25519 share for hybrid group")
+                })?;
+            let mut shared = Vec::with_capacity(64);
+            shared.extend_from_slice(&ss[..]);
+            shared.extend_from_slice(ecdhe.as_bytes());
+            (0x11ec, share_out, shared)
+        }
+        // 纯 X25519（0x001d，默认兜底分支）。
+        _ => {
+            let client_pub: [u8; 32] = selected.client_share.try_into().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reality: bad x25519 share length",
+                )
+            })?;
+            let shared = eph.diffie_hellman(&PublicKey::from(client_pub));
+            (
+                0x001d,
+                eph_pub.as_bytes().to_vec(),
+                shared.as_bytes().to_vec(),
+            )
+        }
     };
 
     eprintln!("rxray: negotiated TLS 1.3 suite {:#06x}", suite.id());
@@ -914,6 +1029,108 @@ mod tests {
         assert_eq!(h.x25519_share.unwrap(), [7u8; 32]);
     }
 
+    fn p256_client_hello_bytes() -> Vec<u8> {
+        // 与 client_hello_bytes 同构，仅 key_share 换成 0x0017 / 65 字节未压缩点。
+        let mut msg = Vec::new();
+        msg.push(1u8);
+        msg.extend_from_slice(&[0, 0, 0]);
+        msg.extend_from_slice(&[3, 3]);
+        msg.extend_from_slice(&[0x42u8; 32]);
+        msg.push(32);
+        msg.extend_from_slice(&[0u8; 32]);
+        msg.extend_from_slice(&2u16.to_be_bytes());
+        msg.extend_from_slice(&0x1301u16.to_be_bytes());
+        msg.push(1);
+        msg.push(0);
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&51u16.to_be_bytes());
+        ext.extend_from_slice(&(2 + 2 + 2 + 65u16).to_be_bytes());
+        ext.extend_from_slice(&(2 + 2 + 65u16).to_be_bytes());
+        ext.extend_from_slice(&0x0017u16.to_be_bytes());
+        ext.extend_from_slice(&65u16.to_be_bytes());
+        ext.extend_from_slice(&[0x04u8; 65]);
+        msg.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&ext);
+        let n = msg.len() - 4;
+        msg[1] = (n >> 16) as u8;
+        msg[2] = (n >> 8) as u8;
+        msg[3] = n as u8;
+        msg
+    }
+
+    #[test]
+    fn parses_p256_client_hello_share() {
+        let h = parse_client_hello(&p256_client_hello_bytes()).unwrap();
+        assert_eq!(h.p256_share.unwrap(), [0x04u8; 65]);
+        assert!(h.x25519_share.is_none());
+    }
+
+    fn hello_with_shares(
+        x25519: Option<[u8; 32]>,
+        p256: Option<[u8; 65]>,
+        mlkem: Option<Vec<u8>>,
+    ) -> ClientHello {
+        ClientHello {
+            raw: Vec::new(),
+            random: [0u8; 32],
+            session_id: [0u8; 32],
+            sni: None,
+            alpn: None,
+            cipher_suites: Vec::new(),
+            x25519_share: x25519,
+            p256_share: p256,
+            mlkem_share: mlkem,
+        }
+    }
+
+    #[test]
+    fn select_server_group_default_keeps_mlkem_then_x25519() {
+        // 默认（空偏好）：ML-KEM 混合优先。
+        let h = hello_with_shares(Some([1u8; 32]), Some([2u8; 65]), Some(vec![3u8; 40]));
+        assert_eq!(select_server_group(&[], &h).map(|s| s.group), Some(0x11ec));
+        // 无混合、有 X25519 → X25519。
+        let h = hello_with_shares(Some([1u8; 32]), Some([2u8; 65]), None);
+        assert_eq!(select_server_group(&[], &h).map(|s| s.group), Some(0x001d));
+        // 默认不主动选 P-256（保持历史 X25519/MLKEM 行为，零回归）。
+        let h = hello_with_shares(None, Some([2u8; 65]), None);
+        assert!(select_server_group(&[], &h).is_none());
+        // 三类份额都没有 → None。
+        let h = hello_with_shares(None, None, None);
+        assert!(select_server_group(&[], &h).is_none());
+    }
+
+    #[test]
+    fn select_server_group_honors_server_preference_order() {
+        let x = Some([1u8; 32]);
+        let p = Some([2u8; 65]);
+        let m = Some(vec![3u8; 40]);
+        // 服务端偏好 P-256，客户端三者都给 → 选 P-256（服务端顺序压过客户端）。
+        let h = hello_with_shares(x, p, m.clone());
+        assert_eq!(
+            select_server_group(&[0x0017, 0x001d, 0x11ec], &h).map(|s| s.group),
+            Some(0x0017)
+        );
+        // 偏好 X25519 在前 → 选 X25519。
+        assert_eq!(
+            select_server_group(&[0x001d, 0x0017], &h).map(|s| s.group),
+            Some(0x001d)
+        );
+        // 偏好混合组 → 0x11ec。
+        assert_eq!(
+            select_server_group(&[0x11ec], &h).map(|s| s.group),
+            Some(0x11ec)
+        );
+        // 服务端只要 P-256，客户端只给 X25519 → 无交集（握手失败）。
+        let hx = hello_with_shares(x, None, None);
+        assert!(select_server_group(&[0x0017], &hx).is_none());
+        // 服务端偏好里有客户端不支持的组，跳过并落到支持的组。
+        let hp = hello_with_shares(None, p, None);
+        assert_eq!(
+            select_server_group(&[0x001d, 0x0017], &hp).map(|s| s.group),
+            Some(0x0017)
+        );
+    }
+
     #[tokio::test]
     async fn reassembles_client_hello_split_across_records() {
         // 模拟 `finalmask.tcp.fragment`：把一条 ClientHello 拆成 3 条 TLS record。
@@ -1058,6 +1275,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
+            curve_groups: Vec::new(),
             trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         };
@@ -1082,6 +1300,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
+            curve_groups: Vec::new(),
             trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         };
@@ -1107,6 +1326,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
+            curve_groups: Vec::new(),
             trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         };

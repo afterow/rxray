@@ -1791,6 +1791,14 @@ pub(crate) async fn spawn_inbound_listeners(
                     )
                     .map_err(|e| format!("infra/conf: {e}"))?,
                     alpn: vec!["h2".to_string()],
+                    curve_groups: ss
+                        .tls_settings
+                        .as_ref()
+                        .map(|t| {
+                            crate::transport::peer_verify::resolve_curve_names(&t.curve_preferences)
+                        })
+                        .transpose()?
+                        .unwrap_or_default(),
                     http_obfs: http_obfs_enabled(ss),
                 });
                 // 官方 `hub.go` 的 h2 监听走 `internet.ListenTCP(ctx, addr, listen, SocketSettings)`：
