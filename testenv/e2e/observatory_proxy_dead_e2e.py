@@ -7,6 +7,8 @@
 """
 import os, concurrent.futures
 
+from _wait import wait_log_contains
+
 # 仓库根，兼容非本机路径（原来硬编码 /home/user/rxray）
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import json
@@ -133,15 +135,7 @@ def run(binary, kind, port):
     p = subprocess.Popen([binary, "run", "-c", f], env={**os.environ, "XRAY_LOCATION_ASSET": ASSET},
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # dead 行一旦落盘即可收工，用轮询替代死等固定窗口（上限仍是 wait，语义不变）。
-    deadline = time.time() + wait
-    while time.time() < deadline:
-        time.sleep(0.1)
-        try:
-            with open(log) as _lf:
-                if " is dead" in _lf.read():
-                    break
-        except OSError:
-            continue
+    wait_log_contains(log, " is dead", wait)
     p.terminate()
     try:
         p.wait(6)

@@ -19,6 +19,8 @@ access 用 `->` 而非 `>>`（把带 tag 的默认 freedom 当成规则命中）
 # E2E_PORTS: 23071-23099
 """
 import json
+
+from _wait import wait_until
 import os
 import re
 import socket
@@ -141,12 +143,11 @@ def run(which, proto, echo):
     # 收尾两行（`connection ends > read udp` 与 `failed to handle UDP input`）是异步落盘的，
     # 固定 1.2s 在 2 核抢占下常常读不到（run 48482114060 的 `official mixed 收尾两行都在`
     # 就是官方自己少写了一行）。改成等这两行出现，出现即走，上限 8s。
-    deadline = time.time() + 8
-    while time.time() < deadline:
-        text = "\n".join(lines)
-        if "connection ends > read udp" in text and "failed to handle UDP input" in text:
-            break
-        time.sleep(0.05)
+    wait_until(
+        lambda: "connection ends > read udp" in "\n".join(lines)
+        and "failed to handle UDP input" in "\n".join(lines),
+        8,
+    )
     p.terminate()
     try:
         p.wait(timeout=5)

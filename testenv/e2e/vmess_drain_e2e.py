@@ -11,6 +11,8 @@
 """
 import json, os, socket, subprocess, sys, tempfile, time
 
+from _wait import wait_log_contains
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 XRAY_BIN = os.path.join(ROOT, "bin", "xray")
 RXRAY_BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
@@ -118,18 +120,8 @@ def run_case(label, binary, payload, close_first):
             except OSError:
                 closed_by_server = True
             s.close()
-        # 等 rejected 行真的落盘再收工，上限 12s；行出现了就立刻走。
-        deadline = time.time() + 12
-        while time.time() < deadline:
-            text = ""
-            for f in (acc, err):
-                try:
-                    text += open(f, errors="replace").read()
-                except OSError:
-                    pass
-            if "rejected" in text:
-                break
-            time.sleep(0.1)
+        # 等 rejected 行真的落盘再收工（出现即走，上限 12s）。
+        wait_log_contains([acc, err], "rejected", 12)
     finally:
         p.terminate()
         try:
