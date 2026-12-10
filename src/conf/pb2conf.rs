@@ -3920,9 +3920,12 @@ fn from_router(obj: &Map<String, Value>) -> Result<Value, String> {
         };
         routing.insert("domainStrategy".into(), json!(text));
     }
+    // 官方 `infra/conf/router.go` 的 `Script`：pb 里是普通字符串字段，转回 JSON 时原样透传。
+    // 这里早先直接报「Lua 引擎尚未实现」，是数据面还没接时的占位；`net/route_script.rs`
+    // 已经跑起来了，JSON 侧也认这个键，pb→json 再拒就会让「pb 配置 + routing.script」用不了。
     if let Some(script) = obj.get("script").and_then(|x| x.as_str()) {
         if !script.is_empty() {
-            return Err("routing.script 的运行期（Lua 引擎）尚未实现".into());
+            routing.insert("script".into(), json!(script));
         }
     }
     let mut rules = Vec::new();
@@ -4624,6 +4627,25 @@ mod tests {
         let again = crate::confpb::build_config(&back).expect("重编码应成功");
         assert_eq!(again, pb, "webhook 往返字节不一致");
         back["routing"]["rules"][0]["webhook"].clone()
+    }
+
+    /// `routing.script`：pb→json 这一侧原来直接报「Lua 引擎尚未实现」，json→pb 却认这个键，
+    /// 于是「pb 配置文件 + routing.script」用不了。数据面（`net/route_script.rs`）早就实现了，
+    /// 两边都应当原样透传。
+    #[test]
+    fn routing_script_survives_pb_roundtrip() {
+        let raw = r#"{
+          "inbounds": [{"protocol": "socks", "port": 1080}],
+          "outbounds": [{"protocol": "freedom", "tag": "d"}],
+          "routing": {"script": "route.lua"}
+        }"#;
+        let json: Value = serde_json::from_str(raw).unwrap();
+        let pb = crate::confpb::build_config(&json).expect("json→pb 应接受 routing.script");
+        let back = config_from_pb(&pb).expect("pb→json 不应再拒绝 routing.script");
+        assert_eq!(back["routing"]["script"], "route.lua");
+        // 再编码一次要与第一次字节一致，说明这一趟没有丢东西。
+        let again = crate::confpb::build_config(&back).expect("重编码应成功");
+        assert_eq!(again, pb, "routing.script 往返字节不一致");
     }
 
     /// 全字段：url + deduplication + 非空 headers 都应原样往返。
