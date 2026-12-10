@@ -1155,25 +1155,32 @@ where
     // 显式 curvePreferences：按配置组生成匹配的 key_share。P-256 用 ring 临时密钥，
     // 私钥留到 ServerHello 选中 0x0017 时做 ECDH；X25519/混合组复用上面的密钥。
     let curve_groups: &[u16] = policy.map(|p| p.curve_groups.as_slice()).unwrap_or(&[]);
-    let mut p256_priv: Option<ring::agreement::EphemeralPrivateKey> = None;
+    // 显式偏好里每个 NIST 组（P-256/P-384）各留一把临时私钥，ServerHello 选中后
+    // 按组取出做 ECDH；X25519/混合组复用上面的静态 eph_secret。
+    let mut nist_privs: Vec<(u16, ring::agreement::EphemeralPrivateKey)> = Vec::new();
     let explicit_shares: Option<Vec<(u16, Vec<u8>)>> = if curve_groups.is_empty() {
         None
     } else {
         let mut shares = Vec::with_capacity(curve_groups.len());
         for g in curve_groups {
             let data = match *g {
-                0x0017 => {
+                0x0017 | 0x0018 => {
+                    let alg = if *g == 0x0017 {
+                        &ring::agreement::ECDH_P256
+                    } else {
+                        &ring::agreement::ECDH_P384
+                    };
+                    let label = if *g == 0x0017 { "p-256" } else { "p-384" };
                     let rng = ring::rand::SystemRandom::new();
-                    let priv_key = ring::agreement::EphemeralPrivateKey::generate(
-                        &ring::agreement::ECDH_P256,
-                        &rng,
-                    )
-                    .map_err(|_| io::Error::other("tls: generate p-256 key failed"))?;
+                    let priv_key = ring::agreement::EphemeralPrivateKey::generate(alg, &rng)
+                        .map_err(|_| {
+                            io::Error::other(format!("tls: generate {label} key failed"))
+                        })?;
                     let pub_key = priv_key
                         .compute_public_key()
-                        .map_err(|_| io::Error::other("tls: p-256 public key failed"))?;
+                        .map_err(|_| io::Error::other(format!("tls: {label} public key failed")))?;
                     let bytes = pub_key.as_ref().to_vec();
-                    p256_priv = Some(priv_key);
+                    nist_privs.push((*g, priv_key));
                     bytes
                 }
                 0x001d => eph_pub.as_bytes().to_vec(),
@@ -1299,20 +1306,37 @@ where
             .diffie_hellman(&PublicKey::from(peer_x))
             .as_bytes()
             .to_vec()
-    } else if share_group == 0x0017 && share_data.len() == 65 {
-        // P-256 未压缩点（0x04 || X || Y，共 65 字节），ring 做 ECDH 输出 32 字节。
-        let priv_key = p256_priv.take().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "tls: p-256 private key missing")
-        })?;
-        let peer_pub = ring::agreement::UnparsedPublicKey::new(
-            &ring::agreement::ECDH_P256,
-            share_data.to_vec(),
-        );
+    } else if (share_group == 0x0017 && share_data.len() == 65)
+        || (share_group == 0x0018 && share_data.len() == 97)
+    {
+        // NIST 未压缩点（P-256 65B / P-384 97B，均 0x04 开头），ring 做 ECDH；
+        // P-256 输出 32B、P-384 输出 48B，均直接作为 HKDF 输入。
+        let alg = if share_group == 0x0017 {
+            &ring::agreement::ECDH_P256
+        } else {
+            &ring::agreement::ECDH_P384
+        };
+        let label = if share_group == 0x0017 {
+            "p-256"
+        } else {
+            "p-384"
+        };
+        let idx = nist_privs
+            .iter()
+            .position(|(g, _)| *g == share_group)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("tls: {label} private key missing"),
+                )
+            })?;
+        let priv_key = nist_privs.remove(idx).1;
+        let peer_pub = ring::agreement::UnparsedPublicKey::new(alg, share_data.to_vec());
         ring::agreement::agree_ephemeral(priv_key, &peer_pub, |secret| secret.to_vec()).map_err(
             |_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "tls: p-256 ECDH agreement failed",
+                    format!("tls: {label} ECDH agreement failed"),
                 )
             },
         )?
@@ -1760,6 +1784,25 @@ mod alpn_tests {
         // 外层 list 长度(2) + 条目：group(2)+len(2)+65
         assert_eq!(u16::from_be_bytes([ks_body[2], ks_body[3]]), 0x0017);
         assert_eq!(u16::from_be_bytes([ks_body[4], ks_body[5]]), 65);
+    }
+
+    #[test]
+    fn explicit_curve_preferences_drive_p384_share() {
+        let random = [7u8; 32];
+        let eph = [9u8; 32];
+        // 只配置 P-384：supported_groups 与 key_share 都应只有 0x0018，份额 97 字节。
+        let shares = vec![(0x0018u16, vec![0x04u8; 97])];
+        let hello = build_client_hello("example.com", &random, &eph, None, &[], Some(&shares));
+        let exts = extensions(&hello);
+        let sg = exts
+            .iter()
+            .find(|(k, _)| *k == 10)
+            .expect("supported_groups 扩展");
+        assert_eq!(&sg.1[2..4], &[0x00, 0x18]);
+        let ks = exts.iter().find(|(k, _)| *k == 51).expect("key_share 扩展");
+        let ks_body = &ks.1;
+        assert_eq!(u16::from_be_bytes([ks_body[2], ks_body[3]]), 0x0018);
+        assert_eq!(u16::from_be_bytes([ks_body[4], ks_body[5]]), 97);
     }
 
     #[test]

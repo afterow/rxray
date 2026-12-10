@@ -9,14 +9,16 @@ TLS1.3 ClientHello（ext 10 supported_groups + ext 51 key_share），读回 Serv
   1. 服务端 `["curvep256"]`，客户端只给 P-256 份额        → ServerHello 选 0x0017；
   2. 服务端 `["x25519"]`，客户端只给 X25519 份额         → ServerHello 选 0x001d；
   3. 服务端 `["curvep256","x25519"]`，客户端给两份份额    → 服务端偏好 P-256，选 0x0017；
-  4. 服务端 `["curvep256"]`，客户端只给 X25519（无交集）  → 服务端不回 ServerHello，直接关连接。
+  4. 服务端 `["curvep256"]`，客户端只给 X25519（无交集）  → 服务端不回 ServerHello，直接关连接；
+  5. 服务端 `["curvep384"]`，客户端给合法 P-384 份额      → ServerHello 选 0x0018。
 
 只验证到 ServerHello 选组：客户端收到后即关闭，不完成 Finished/应用数据，因此不依赖
-官方二进制、openssl 或 curl，并行稳定。P-256 份额在 ServerHello 阶段只校验长度与组 ID，
-不做 ECDH 校验，故用 65 字节占位点即可；真正的 P-256 ECDH 运行时互通另由本机对官方
-26.11.9 服务端的人工数据通路验证覆盖（见 docs/未完成项.md 第十二节）。
+官方二进制或 curl，并行稳定。注意服务端在发 ServerHello 前就会对客户端份额做 ECDH
+校验（ring agree_ephemeral），非法曲线点会被拒、不回 ServerHello，故 P-256/P-384 份额
+必须是合法曲线点（这里用生成元/合法公钥常量，客户端无需持有对应私钥）；真正的 ECDH
+运行时互通另由本机对官方 26.11.9 服务端的人工数据通路验证覆盖（见 docs/未完成项.md 第十二节）。
 
-# E2E_PORTS: 20151-20154
+# E2E_PORTS: 20151-20155
 """
 import json
 import os
@@ -200,6 +202,14 @@ def main():
     )
     p256_share = (0x0017, p256_g)
     x25519_share = (0x001d, b"\x02" * 32)
+    # P-384 合法未压缩点（openssl 生成的随机公钥，97 字节，0x04 开头）；服务端 ECDH
+    # 只校验点在曲线上，不要求客户端持有对应私钥。
+    p384_point = bytes.fromhex(
+        "04cc63a5e5e4070bbc6b13cf1050238342ea1b9b51aa7b340a544e3161af227c"
+        "4da5e5d3c74f21525a806c4dff49ccb0ddf005ae78a91486b53e73e270272f47"
+        "18edcbdba6e49814299bb23b79123089b23d5ae57aae045f1a85c2e812594c4bff"
+    )
+    p384_share = (0x0018, p384_point)
 
     # 1. 服务端仅 P-256，客户端给 P-256。
     run_case(["curvep256"], [0x0017], [p256_share], 0x0017, True)
@@ -210,6 +220,8 @@ def main():
              [p256_share, x25519_share], 0x0017, True)
     # 4. 服务端仅 P-256，客户端只给 X25519 → 无交集，拒绝（无 ServerHello）。
     run_case(["curvep256"], [0x001d], [x25519_share], None, False)
+    # 5. 服务端仅 P-384，客户端给合法 P-384 份额 → ServerHello 选 0x0018。
+    run_case(["curvep384"], [0x0018], [p384_share], 0x0018, True)
 
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1
