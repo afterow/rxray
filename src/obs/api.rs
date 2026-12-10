@@ -465,6 +465,10 @@ pub struct ApiState {
     cfg: std::sync::Mutex<Option<std::sync::Arc<crate::config::Config>>>,
     /// `adi` 真正起的监听任务（tag → handles）：`rmi` 时 abort，端口才会真的空出来。
     dynamic: std::sync::Mutex<std::collections::HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
+    /// api 入站比 `Ctx` 先开始服务（`run` 里 `Ctx` 建好才 `set_ctx`），启动瞬间打进来的
+    /// `TestRoute` 会看到 `ctx == None`。`run` 路径在创建时就置 true，`TestRoute` 见
+    /// 「该来但还没来」会短暂等一会儿；CLI 路径不置，仍是立即报「没有路由信息」。
+    ctx_expected: std::sync::atomic::AtomicBool,
 }
 
 impl Default for ApiState {
@@ -474,6 +478,7 @@ impl Default for ApiState {
             ctx: std::sync::Mutex::new(None),
             cfg: std::sync::Mutex::new(None),
             dynamic: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ctx_expected: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -481,6 +486,16 @@ impl Default for ApiState {
 impl ApiState {
     fn data(&self) -> std::sync::MutexGuard<'_, ApiData> {
         self.data.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 标记「这个实例最终会拿到 `Ctx`」（只有 `run` 路径会调）。
+    pub fn mark_ctx_expected(&self) {
+        self.ctx_expected
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn ctx_expected(&self) -> bool {
+        self.ctx_expected.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `Ctx` 建好后回填（`run` 里只有一处）。
@@ -1092,6 +1107,17 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                     }
                 }
                 "/xray.app.router.command.RoutingService/TestRoute" => {
+                    // 启动竞态：listen 已经能连、`Ctx` 还没回填时，第一发 `TestRoute`
+                    // 会落到「没有路由信息」。官方那边 Ctx 与 api 入站是同一次装配，
+                    // 不会出现这个窗口；这里等最多 3s，把窗口盖掉。
+                    if state.ctx().is_none() && state.ctx_expected() {
+                        for _ in 0..120 {
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            if state.ctx().is_some() {
+                                break;
+                            }
+                        }
+                    }
                     match test_route(state.ctx().as_ref(), payload) {
                         Ok(m) => msg = m,
                         Err((st, e)) => {
@@ -2055,6 +2081,18 @@ fn test_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 启动竞态的标志位：默认不「等」，只有 `run` 路径显式标记后才等。
+    #[test]
+    fn ctx_expected_flag_is_opt_in() {
+        let s = ApiState::default();
+        assert!(!s.ctx_expected());
+        assert!(s.ctx().is_none());
+        s.mark_ctx_expected();
+        assert!(s.ctx_expected());
+        // 标记之后仍然没有 ctx —— 等待逻辑在分派处，这里只确认标志与 ctx 解耦。
+        assert!(s.ctx().is_none());
+    }
 
     #[test]
     fn request_round_trip() {

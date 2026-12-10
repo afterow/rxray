@@ -29,10 +29,13 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     // 2. 官方写法 —— `dokodemo-door` 入站 + routing 规则把它的流量指到 `api` tag
     //    （`api.tag`，缺省 "api"）。官方靠 `app/api` 注册的同名 handler 接管连接，
     //    rxray 之前没有这个 handler，官方标准配置跑起来 api 是静默不生效的。
-    let api_state = cfg
-        .api
-        .as_ref()
-        .map(|_| std::sync::Arc::new(api::ApiState::from_raw(raw_cfg.as_ref())));
+    let api_state = cfg.api.as_ref().map(|_| {
+        let state = std::sync::Arc::new(api::ApiState::from_raw(raw_cfg.as_ref()));
+        // api 入站先于 `Ctx` 开始服务，告诉它「`Ctx` 后面会来」，启动瞬间的
+        // `TestRoute` 才不会被当成「没有路由信息」直接拒掉。
+        state.mark_ctx_expected();
+        state
+    });
     let api_tag = cfg
         .api
         .as_ref()
