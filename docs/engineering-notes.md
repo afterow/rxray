@@ -318,3 +318,23 @@ CARGO_PROFILE_RELEASE_DEBUG=false CARGO_BUILD_JOBS=1 cargo build --release --job
 继续在回环上「优化」属于无的放矢。** 真正可能有差异的场景是：高延迟链路的缓冲/并发、
 多连接下的锁竞争与每连接内存、UDP 转发、REALITY 握手。这些需要专门的并发/长肥管道
 基准，不能用回环吞吐代替。
+
+### 并发连接基准（`--concurrency N`）
+
+`python3 testenv/tools/throughput_bench.py --both --concurrency 32 --conc-size-mb 4`
+（32 条并发 socks 下载，每条 4MB；HTTP 服务已换成 ThreadingHTTPServer，避免单线程瓶颈）
+
+2026-12-10 本机（2 核 4GB）：
+
+| 实现 | 聚合吞吐 | 中位延迟 | p95 | p99 | 错误 |
+| --- | --- | --- | --- | --- | --- |
+| rxray-c32 | 85.5 MB/s | 34.9 ms | 62.6 ms | 1043 ms | 0 |
+| official-c32 | 85.5 MB/s | 67.0 ms | 1010.9 ms | 1035 ms | 0 |
+
+32 并发下两边聚合吞吐相同、rxray 中位与 p95 反而更好，**没有看到锁竞争导致的退化**
+（TCP 转发路径本来就没有每包全局锁，stats 只在连接结束时记一次）。
+
+64 并发时 2 核被 curl 子进程 + python 线程服务打满，两边 p95/p99 都到 ~1s、
+聚合吞吐反而降到 65–73 MB/s，数字主要反映本机调度饱和，**不能用来比较代理实现**。
+要在更高并发下量锁竞争，需要：① 更大的机器/CI runner；② 换成进程内异步客户端
+（当前每连接一个 curl 进程，开销占主导）。这两项都没做，先记着。

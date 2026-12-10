@@ -21,15 +21,17 @@
 """
 
 import argparse
+import functools
 import json
 import os
-import shutil
 import socket
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 sys.path.insert(0, os.path.join(ROOT, "e2e"))
@@ -62,12 +64,18 @@ def make_files(d: str, size_mb: int) -> tuple[str, str]:
     return big, small
 
 
-def start_http_server(d: str, port: int) -> subprocess.Popen:
-    return subprocess.Popen(
-        [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1",
-         "--directory", d],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+def start_http_server(d: str, port: int) -> ThreadingHTTPServer:
+    # 必须多线程：`python3 -m http.server` 默认单线程，并发下载时会成为瓶颈，
+    # 量出来的是 HTTP 服务而不是代理。
+    class QuietHandler(SimpleHTTPRequestHandler):
+        def log_message(self, fmt, *args):  # 不打每个请求的访问日志
+            pass
+
+    handler = functools.partial(QuietHandler, directory=d)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
 
 
 def write_proxy_config(path: str, socks_port: int) -> None:
@@ -261,6 +269,70 @@ def run_chain(label: str, binary: str, size_mb: int, rounds: int, latency_n: int
         cli_log.close()
 
 
+def run_concurrent(label: str, binary: str, concurrency: int, file_mb: int,
+                   http_port: int, socks_port: int, d: str) -> dict:
+    """N 条并发 socks 下载，量聚合吞吐与每条请求的延迟分布。
+
+    用来暴露多连接下的锁竞争 / 每连接分配 / 会话表开销——回环单连接吞吐已经到顶，
+    这些只有并发才看得出来。每 worker 一个 curl 进程（4GB 机器上 concurrency 别开太大，
+    默认 32）。
+    """
+    if not os.path.exists(binary):
+        return {"label": label, "error": f"二进制不存在: {binary}"}
+    cfg = os.path.join(d, f"cfg-conc-{label}.json")
+    write_proxy_config(cfg, socks_port)
+    logf = open(os.path.join(d, f"proxy-conc-{label}.log"), "wb")
+    p = subprocess.Popen([binary, "run", "-c", cfg], stdout=logf, stderr=subprocess.STDOUT)
+    try:
+        if not wait_tcp_listen(socks_port, timeout=20.0):
+            raise RuntimeError(f"{label} socks 端口未监听，见 {logf.name}")
+        url = f"http://127.0.0.1:{http_port}/conc.bin"
+        # 预热：先单条下一次，避免把进程启动算进并发窗口。
+        subprocess.run(["curl", "-sS", "-x", f"socks5h://127.0.0.1:{socks_port}",
+                        "-o", "/dev/null", url], capture_output=True, timeout=120)
+
+        def one(_i: int):
+            out = subprocess.run(
+                ["curl", "-sS", "-x", f"socks5h://127.0.0.1:{socks_port}",
+                 "-o", "/dev/null", "-w", "%{time_total} %{http_code}", url],
+                capture_output=True, text=True, timeout=180,
+            )
+            if out.returncode != 0:
+                return None, out.stderr.strip()[-120:]
+            parts = out.stdout.split()
+            if len(parts) < 2 or parts[1] != "200":
+                return None, f"http {parts[1] if len(parts) > 1 else '?'}"
+            return float(parts[0]) * 1000, None
+
+        from concurrent.futures import ThreadPoolExecutor
+        t0 = time.monotonic()
+        with ThreadPoolExecutor(max_workers=concurrency) as ex:
+            results = list(ex.map(one, range(concurrency)))
+        wall = time.monotonic() - t0
+        lat = [r[0] for r in results if r[0] is not None]
+        errors = [r[1] for r in results if r[0] is None]
+        total_bytes = len(lat) * file_mb * 1024 * 1024
+        lat_sorted = sorted(lat)
+        p95 = lat_sorted[int(len(lat_sorted) * 0.95) - 1] if lat_sorted else -1
+        p99 = lat_sorted[min(len(lat_sorted) - 1, int(len(lat_sorted) * 0.99))] if lat_sorted else -1
+        return {
+            "label": f"{label}-c{concurrency}",
+            "agg_mbps": total_bytes / wall / (1024 * 1024),
+            "median_ms": statistics.median(lat) if lat else -1,
+            "p95_ms": p95,
+            "p99_ms": p99,
+            "errors": len(errors),
+            "error_sample": errors[0] if errors else "",
+        }
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        logf.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=RXRAY)
@@ -271,11 +343,16 @@ def main() -> int:
     ap.add_argument("--size-mb", type=int, default=64)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--latency-n", type=int, default=20)
+    ap.add_argument("--concurrency", type=int, default=0, help="并发连接数（>0 时跑并发基准）")
+    ap.add_argument("--conc-size-mb", type=int, default=4, help="并发基准每条连接下载的 MB")
     args = ap.parse_args()
 
     d = tempfile.mkdtemp(prefix="rxray-bench-")
     try:
         make_files(d, args.size_mb)
+        if args.concurrency > 0:
+            with open(os.path.join(d, "conc.bin"), "wb") as f:
+                f.truncate(args.conc_size_mb * 1024 * 1024)
         http_port = free_port(28100)
         httpd = start_http_server(d, http_port)
         time.sleep(0.5)
@@ -303,22 +380,43 @@ def main() -> int:
                     results.append(run_chain(args.label, args.binary, args.size_mb, args.rounds,
                                              args.latency_n, http_port,
                                              free_port(28400), free_port(28500), d))
+            if args.concurrency > 0:
+                if args.both:
+                    results.append(run_concurrent("rxray", RXRAY, args.concurrency,
+                                                 args.conc_size_mb, http_port,
+                                                 free_port(28800), d))
+                    results.append(run_concurrent("official", OFFICIAL, args.concurrency,
+                                                   args.conc_size_mb, http_port,
+                                                   free_port(28900), d))
+                else:
+                    results.append(run_concurrent(args.label, args.binary, args.concurrency,
+                                                  args.conc_size_mb, http_port,
+                                                  free_port(28800), d))
         finally:
-            httpd.terminate()
-            try:
-                httpd.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                httpd.kill()
+            httpd.shutdown()
+            httpd.server_close()
 
         print(f"{'label':<10}{'吞吐中位 MB/s':>14}{'最小':>10}{'最大':>10}"
               f"{'延迟中位 ms':>13}{'p95 ms':>9}")
         for r in results:
+            if "agg_mbps" in r:
+                continue  # 并发行在下面单独的表里打印
             if "error" in r:
                 print(f"{r['label']:<10} ERROR: {r['error']}")
                 continue
             print(f"{r['label']:<10}{r['speed_median_mbps']:>14.1f}{r['speed_min_mbps']:>10.1f}"
                   f"{r['speed_max_mbps']:>10.1f}{r['latency_median_ms']:>13.2f}"
                   f"{r['latency_p95_ms']:>9.2f}")
+        conc = [r for r in results if "agg_mbps" in r]
+        if conc:
+            print(f"\n{'label':<14}{'聚合 MB/s':>12}{'中位 ms':>10}{'p95 ms':>9}{'p99 ms':>9}{'错误':>6}")
+            for r in conc:
+                if "error" in r:
+                    print(f"{r['label']:<14} ERROR: {r['error']}")
+                    continue
+                print(f"{r['label']:<14}{r['agg_mbps']:>12.1f}{r['median_ms']:>10.1f}"
+                      f"{r['p95_ms']:>9.1f}{r['p99_ms']:>9.1f}{r['errors']:>6}"
+                      + (f"  样例: {r['error_sample']}" if r["errors"] else ""))
         print(f"\n临时目录（含代理日志）: {d}")
         return 0
     finally:
