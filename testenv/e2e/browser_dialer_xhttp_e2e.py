@@ -14,12 +14,16 @@
 import json
 import os
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_dialer_e2e import (  # noqa: E402
+    ASSET,
+    BIN,
     Echo,
     free_port,
     launch,
@@ -256,6 +260,45 @@ def client_cfg(mode, socks_port, srv_port):
     }
 
 
+RXRAY = BIN
+OFFICIAL = os.path.join(ASSET, "xray")
+
+
+def negative(binary, mode, tag, msg):
+    """浏览器模式下 `mode` 该在拨号阶段直接报官方那句文案。"""
+    socks, dialer, srv = free_port(), free_port(), free_port()
+    cfg = client_cfg(mode, socks, srv)
+    fd, path = tempfile.mkstemp(prefix=f"bd-neg-{tag}-", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f)
+    logpath = f"/tmp/browser_dialer-neg-{tag}.log"
+    log = open(logpath, "wb")
+    proc = subprocess.Popen(
+        [binary, "run", "-c", path],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        env={**os.environ, "XRAY_LOCATION_ASSET": ASSET, "XRAY_BROWSER_DIALER": f"127.0.0.1:{dialer}"},
+    )
+    try:
+        if wait_port(socks, timeout=5.0):
+            try:
+                roundtrip(socks, srv, b"unused")
+            except (OSError, KeyError):
+                pass  # 拨号失败本来就该断
+            time.sleep(0.5)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except Exception:  # noqa: BLE001
+            proc.kill()
+        log.close()
+        os.unlink(path)
+        with open(logpath, "rb") as f:
+            text = f.read().decode(errors="replace")
+        check(f"{tag}：按官方文案报错", msg in text, text[-200:])
+
+
 def main():
     global fail
     echo = Echo()
@@ -327,34 +370,15 @@ def main():
         for f in (spath, cpath):
             os.unlink(f)
         echo.s.close()
-    # 负向：`stream-one` 在浏览器模式下按官方文案直接失败（不需要浏览器在场）。
-    socks2, dialer2 = free_port(), free_port()
-    cp2, cpath2, _ = launch(
-        client_cfg("stream-one", socks2, srv_port),
-        "xhttp-one",
-        {"XRAY_BROWSER_DIALER": f"127.0.0.1:{dialer2}"},
-    )
-    try:
-        assert wait_port(socks2), "stream-one 客户端没起来"
-        try:
-            roundtrip(socks2, echo.port, b"unused")
-        except OSError:
-            pass  # 拨号失败本来就该断
-        time.sleep(0.5)
-    finally:
-        cp2.terminate()
-        try:
-            cp2.wait(5)
-        except Exception:  # noqa: BLE001
-            cp2.kill()
-        os.unlink(cpath2)
-        with open("/tmp/browser_dialer-xhttp-one.log", "rb") as f:
-            log = f.read().decode(errors="replace")
-        check(
-            "stream-one 在浏览器模式下按官方文案报错",
-            "bidirectional streaming for browser dialer not implemented yet" in log,
-            log[-200:],
-        )
+    # 负向：带 body 的方向在浏览器模式下按官方文案直接失败（不需要浏览器在场）。
+    # 官方 `browser_client.go:26` 在 `OpenStream` 开头挡 `body != nil`；`dialer.go:428`
+    # （stream-one）与 `dialer.go:446`（stream-up 的上行）都传非空 pipe，所以两个模式都会撞上。
+    # stream-up 官方会先发一次下行 GET（`dialer.go:437`，body 为 nil）再撞上行，没浏览器时
+    # 先报的是下行拨号错，文案不稳定；所以官方侧只钉 stream-one，stream-up 只对 rxray 断言。
+    MSG = "bidirectional streaming for browser dialer not implemented yet"
+    negative(RXRAY, "stream-one", "rxray-stream-one", MSG)
+    negative(RXRAY, "stream-up", "rxray-stream-up", MSG)
+    negative(OFFICIAL, "stream-one", "official-stream-one", MSG)
 
     if fail:
         print(f"  {fail} 项失败")
