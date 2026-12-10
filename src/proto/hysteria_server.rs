@@ -48,6 +48,9 @@ pub struct HysteriaServerSettings {
     /// 官方 `tlsSettings.certificates[0].usage` / `buildChain`，QUIC 侧按 SNI 签发叶证书。
     pub cert_usage: Option<String>,
     pub cert_build_chain: bool,
+    /// 已解析的 TLS 组 ID（`tlsSettings.curvePreferences`），透传给 rustls QUIC 服务端；
+    /// 空表示用 ring provider 默认组。ring 不支持的组在工厂内过滤并告警。
+    pub curve_groups: Vec<u16>,
     /// `finalmask.udp` 的包级层（salamander / sudoku / header-custom），链序正序 = 内→外。
     pub udp_layers: Vec<crate::finalmask_udp::UdpLayer>,
     /// 官方 `finalmask.quicParams` 落成的 quinn 控制器计划。
@@ -2430,6 +2433,7 @@ pub async fn serve_with_socket(
         cfg.cert_usage.as_deref(),
         cfg.cert_build_chain,
         &["h3"],
+        &cfg.curve_groups,
     )
     .map_err(|e| std::io::Error::new(e.kind(), format!("hysteria cert/key: {e}")))?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| {
@@ -4261,6 +4265,7 @@ mod e2e_tests {
             key_file: key_file.to_string_lossy().to_string(),
             cert_usage: None,
             cert_build_chain: false,
+            curve_groups: Vec::new(),
             udp_layers: Vec::new(),
             cc: Default::default(),
             quic: None,
