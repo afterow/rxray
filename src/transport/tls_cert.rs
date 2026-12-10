@@ -277,43 +277,117 @@ impl ServerCert {
     }
 }
 
-/// ring provider 原生支持的 TLS 组 ID（与 `peer_verify::resolve_curve_names` 词表一致）。
-const RING_KX_X25519: u16 = 0x001d;
-const RING_KX_P256: u16 = 0x0017;
-const RING_KX_P384: u16 = 0x0018;
+/// 已解析 TLS 组 ID（与 `peer_verify::resolve_curve_names` 词表一致）。
+const KX_X25519: u16 = 0x001d;
+const KX_P256: u16 = 0x0017;
+const KX_P384: u16 = 0x0018;
+const KX_P521: u16 = 0x0019;
+const KX_X25519_MLKEM768: u16 = 0x11ec;
+const KX_P256_MLKEM768: u16 = 0x11eb;
+const KX_P384_MLKEM1024: u16 = 0x11ed;
 
-/// 把已解析的曲线组 ID 映射到 ring provider 的 `SupportedKxGroup`，**保序、去重、过滤**。
-///
-/// ring 0.17 仅支持 X25519/P-256/P-384；P-521（0x0019）与 ML-KEM 混合组
-/// （0x11ec/0x11eb/0x11ed）在 ring 下没有对应实现，会被过滤掉并由调用方告警。
-fn ring_kx_groups_for_preferences(
-    preferences: &[u16],
-) -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+/// ring provider 支持的组 ID（ring 0.17 仅经典三组）。
+#[cfg(not(feature = "rustls-aws-lc-rs"))]
+fn ring_kx_group_for_id(id: u16) -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
     use rustls::crypto::ring::kx_group;
-    let mut out: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
-    for id in preferences {
-        let group: &'static dyn rustls::crypto::SupportedKxGroup = match *id {
-            RING_KX_X25519 => kx_group::X25519,
-            RING_KX_P256 => kx_group::SECP256R1,
-            RING_KX_P384 => kx_group::SECP384R1,
-            _ => continue,
-        };
-        // 同一 trait object 指针去重，避免偏好里重复写同一曲线。
-        if !out.iter().any(|g| std::ptr::eq(*g, group)) {
-            out.push(group);
+    match id {
+        KX_X25519 => Some(kx_group::X25519),
+        KX_P256 => Some(kx_group::SECP256R1),
+        KX_P384 => Some(kx_group::SECP384R1),
+        _ => None,
+    }
+}
+
+/// aws-lc-rs provider 支持的组 ID（feature `rustls-aws-lc-rs`）。
+///
+/// 覆盖经典三组与 ML-KEM 混合组 0x11ec/0x11eb；**仍不含** P-521(0x0019) 与
+/// SecP384r1MLKEM1024(0x11ed)。
+#[cfg(feature = "rustls-aws-lc-rs")]
+fn aws_kx_group_for_id(id: u16) -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    match id {
+        KX_X25519 => Some(kx_group::X25519),
+        KX_P256 => Some(kx_group::SECP256R1),
+        KX_P384 => Some(kx_group::SECP384R1),
+        KX_X25519_MLKEM768 => Some(kx_group::X25519MLKEM768),
+        KX_P256_MLKEM768 => Some(kx_group::SECP256R1MLKEM768),
+        _ => None,
+    }
+}
+
+/// 按服务端偏好顺序，用给定 provider 能力把组 ID 组装成自定义 `CryptoProvider`。
+///
+/// - 偏好为空：原样返回 `base`（provider 默认组，零回归）。
+/// - 非空：保序、去重映射；映射不到的 ID 记入 `unsupported` 并告警。
+/// - 过滤后一个可用组都没有：告警并回退 `base`，避免 QUIC 入站因配置组不可用而拒绝握手。
+fn assemble_kx_provider(
+    curve_groups: &[u16],
+    base: rustls::crypto::CryptoProvider,
+    map: impl Fn(u16) -> Option<&'static dyn rustls::crypto::SupportedKxGroup>,
+    provider_name: &str,
+) -> Arc<rustls::crypto::CryptoProvider> {
+    if curve_groups.is_empty() {
+        return Arc::new(base);
+    }
+    let mut kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
+    let mut unsupported: Vec<u16> = Vec::new();
+    for id in curve_groups {
+        match map(*id) {
+            Some(group) => {
+                // 同一 trait object 指针去重，避免偏好里重复写同一曲线。
+                if !kx_groups.iter().any(|g| std::ptr::eq(*g, group)) {
+                    kx_groups.push(group);
+                }
+            }
+            None => unsupported.push(*id),
         }
     }
-    out
+    if kx_groups.is_empty() {
+        eprintln!(
+            "[tls] rustls/QUIC 服务端 curvePreferences={curve_groups:?} 均不被 {provider_name} provider 支持，回退其默认组"
+        );
+        return Arc::new(base);
+    }
+    if !unsupported.is_empty() {
+        eprintln!(
+            "[tls] rustls/QUIC 服务端 {provider_name} provider 忽略不支持的曲线 {unsupported:?}，实际按偏好顺序选组"
+        );
+    }
+    Arc::new(rustls::crypto::CryptoProvider { kx_groups, ..base })
+}
+
+/// 按编译 feature 选择默认 provider 与组映射：启用 `rustls-aws-lc-rs` 时用 aws-lc-rs
+/// （覆盖 ML-KEM 混合组），否则用 ring（仅经典三组）。
+fn build_kx_provider(curve_groups: &[u16]) -> Arc<rustls::crypto::CryptoProvider> {
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    {
+        assemble_kx_provider(
+            curve_groups,
+            rustls::crypto::aws_lc_rs::default_provider(),
+            aws_kx_group_for_id,
+            "aws-lc-rs",
+        )
+    }
+    #[cfg(not(feature = "rustls-aws-lc-rs"))]
+    {
+        assemble_kx_provider(
+            curve_groups,
+            rustls::crypto::ring::default_provider(),
+            ring_kx_group_for_id,
+            "ring",
+        )
+    }
 }
 
 /// 建 QUIC/h3 用的 rustls 服务端配置；`usage` 为 AUTHORITY_ISSUE 时按 SNI 现场签叶证书，
 /// 否则等价于原来的 `with_single_cert`。
 ///
 /// `curve_groups` 是已解析的 TLS 组 ID（来自 `TlsSettings.curve_preferences`）。
-/// 非空时按服务端偏好顺序定制 ring provider 的 `kx_groups`（rustls 服务端按该顺序与
-/// 客户端求交集）；ring 不支持的组被忽略并告警，若过滤后为空则回退 ring 默认组，保证
-/// QUIC/h3/masque/hysteria 入站零回归。P-521 与 ML-KEM 混合组需 aws-lc-rs provider，
-/// 不在本方案（ring MVP）覆盖范围内。
+/// 非空时按服务端偏好顺序定制 provider 的 `kx_groups`（rustls 服务端按该顺序与客户端求交集）；
+/// 当前编译的 provider 不支持的组被忽略并告警，过滤后为空则回退该 provider 默认组，保证
+/// QUIC/h3/masque/hysteria 入站零回归。默认 ring 仅支持 X25519/P-256/P-384；启用
+/// `rustls-aws-lc-rs` feature 后额外支持 0x11ec/0x11eb 混合组。P-521(0x0019) 与
+/// SecP384r1MLKEM1024(0x11ed) 在两个 provider 下均不支持。
 pub fn rustls_server_config(
     cert_path: &str,
     key_path: &str,
@@ -323,38 +397,7 @@ pub fn rustls_server_config(
     curve_groups: &[u16],
 ) -> io::Result<rustls::ServerConfig> {
     let base = ServerCert::load_with_usage(cert_path, key_path, usage, build_chain)?;
-    let ring_provider = rustls::crypto::ring::default_provider();
-    let provider: Arc<rustls::crypto::CryptoProvider> = if curve_groups.is_empty() {
-        Arc::new(ring_provider)
-    } else {
-        let kx_groups = ring_kx_groups_for_preferences(curve_groups);
-        if kx_groups.is_empty() {
-            eprintln!(
-                "[tls] rustls/QUIC 服务端 curvePreferences={curve_groups:?} 均不被 ring provider 支持（P-521/ML-KEM 混合组需 aws-lc-rs），回退 ring 默认组"
-            );
-            Arc::new(ring_provider)
-        } else {
-            let supported: Vec<u16> = curve_groups
-                .iter()
-                .copied()
-                .filter(|id| matches!(*id, RING_KX_X25519 | RING_KX_P256 | RING_KX_P384))
-                .collect();
-            let unsupported: Vec<u16> = curve_groups
-                .iter()
-                .copied()
-                .filter(|id| !matches!(*id, RING_KX_X25519 | RING_KX_P256 | RING_KX_P384))
-                .collect();
-            if !unsupported.is_empty() {
-                eprintln!(
-                    "[tls] rustls/QUIC 服务端 ring provider 忽略不支持的曲线 {unsupported:?}（P-521/ML-KEM 混合组需 aws-lc-rs），实际按 {supported:?} 顺序选组"
-                );
-            }
-            Arc::new(rustls::crypto::CryptoProvider {
-                kx_groups,
-                ..ring_provider
-            })
-        }
-    };
+    let provider = build_kx_provider(curve_groups);
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::other(format!("tls: provider: {e}")))?
@@ -402,30 +445,81 @@ pub fn rustls_server_config(
 
 #[cfg(test)]
 mod tests {
-    use super::ring_kx_groups_for_preferences;
+    use super::assemble_kx_provider;
 
-    #[test]
-    fn ring_kx_groups_maps_supported_ids_in_order() {
-        // 服务端偏好顺序：P-256 → X25519 → P-384，映射后保持该顺序。
-        let groups = ring_kx_groups_for_preferences(&[0x0017, 0x001d, 0x0018]);
-        let names: Vec<u16> = groups.iter().map(|g| u16::from(g.name())).collect();
-        assert_eq!(names, vec![0x0017, 0x001d, 0x0018]);
+    fn ring_names(provider: &rustls::crypto::CryptoProvider) -> Vec<u16> {
+        provider
+            .kx_groups
+            .iter()
+            .map(|g| u16::from(g.name()))
+            .collect()
+    }
+
+    /// 测试内自带 ring 映射，避免依赖被 feature 门控的生产函数（ring 始终是依赖）。
+    fn ring_map(id: u16) -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
+        use rustls::crypto::ring::kx_group;
+        match id {
+            0x001d => Some(kx_group::X25519),
+            0x0017 => Some(kx_group::SECP256R1),
+            0x0018 => Some(kx_group::SECP384R1),
+            _ => None,
+        }
     }
 
     #[test]
-    fn ring_kx_groups_dedup_and_filter_unsupported() {
-        // 重复 P-256 去重；P-521(0x0019) 与 ML-KEM 混合组(0x11ec/0x11eb/0x11ed) 被过滤。
-        let groups = ring_kx_groups_for_preferences(&[
-            0x0017, 0x0017, 0x0019, 0x11ec, 0x11eb, 0x11ed, 0x001d,
-        ]);
-        let names: Vec<u16> = groups.iter().map(|g| u16::from(g.name())).collect();
-        assert_eq!(names, vec![0x0017, 0x001d]);
+    fn assemble_empty_preferences_keeps_provider_default() {
+        // 空偏好：原样使用 base（ring 默认顺序 X25519/P-256/P-384）。
+        let base = rustls::crypto::ring::default_provider();
+        let p = assemble_kx_provider(&[], base, ring_map, "ring");
+        assert_eq!(ring_names(&p), vec![0x001d, 0x0017, 0x0018]);
     }
 
     #[test]
-    fn ring_kx_groups_empty_for_unsupported_only() {
-        // 只配 ring 不支持的组时返回空，由调用方回退默认 provider。
-        assert!(ring_kx_groups_for_preferences(&[0x0019, 0x11ed]).is_empty());
-        assert!(ring_kx_groups_for_preferences(&[]).is_empty());
+    fn assemble_preserves_order_dedups_and_filters() {
+        // 偏好顺序 P-256 → 重复 P-256 去重 → X25519；P-521/混合组在 ring 下被过滤。
+        let base = rustls::crypto::ring::default_provider();
+        let p = assemble_kx_provider(
+            &[0x0017, 0x0017, 0x001d, 0x0019, 0x11ec, 0x11eb, 0x11ed],
+            base,
+            ring_map,
+            "ring",
+        );
+        assert_eq!(ring_names(&p), vec![0x0017, 0x001d]);
+    }
+
+    #[test]
+    fn assemble_unsupported_only_falls_back_to_base() {
+        // 全部偏好都不被支持时回退 base（ring 默认三组），保证 QUIC 入站零回归。
+        let base = rustls::crypto::ring::default_provider();
+        let p = assemble_kx_provider(&[0x0019, 0x11ed], base, ring_map, "ring");
+        assert_eq!(ring_names(&p), vec![0x001d, 0x0017, 0x0018]);
+    }
+
+    #[cfg(not(feature = "rustls-aws-lc-rs"))]
+    #[test]
+    fn ring_map_covers_classic_groups_only() {
+        use super::ring_kx_group_for_id;
+        assert!(ring_kx_group_for_id(0x0017).is_some());
+        assert!(ring_kx_group_for_id(0x0018).is_some());
+        assert!(ring_kx_group_for_id(0x001d).is_some());
+        assert!(ring_kx_group_for_id(0x0019).is_none());
+        assert!(ring_kx_group_for_id(0x11ec).is_none());
+        assert!(ring_kx_group_for_id(0x11eb).is_none());
+        assert!(ring_kx_group_for_id(0x11ed).is_none());
+    }
+
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[test]
+    fn aws_map_covers_hybrid_groups_but_not_p521_or_11ed() {
+        use super::aws_kx_group_for_id;
+        assert!(aws_kx_group_for_id(0x0017).is_some());
+        assert!(aws_kx_group_for_id(0x0018).is_some());
+        assert!(aws_kx_group_for_id(0x001d).is_some());
+        // aws-lc-rs 覆盖两个 ML-KEM 混合组。
+        assert!(aws_kx_group_for_id(0x11ec).is_some());
+        assert!(aws_kx_group_for_id(0x11eb).is_some());
+        // 但仍不含纯 P-521 与 P-384+ML-KEM1024。
+        assert!(aws_kx_group_for_id(0x0019).is_none());
+        assert!(aws_kx_group_for_id(0x11ed).is_none());
     }
 }
