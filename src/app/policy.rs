@@ -129,7 +129,19 @@ pub(crate) async fn handshake_read<F, T>(fut: F) -> std::io::Result<T>
 where
     F: std::future::Future<Output = std::io::Result<T>>,
 {
-    match tokio::time::timeout(handshake_timeout(), fut).await {
+    handshake_read_until(tokio::time::Instant::now() + handshake_timeout(), fut).await
+}
+
+/// 同一次握手的绝对截止时间。不能在每个字段/每次 read 后重新 `timeout(handshake)`，
+/// 否则对端持续低速发送一个字节就能让握手无限期继续。
+pub(crate) async fn handshake_read_until<F, T>(
+    deadline: tokio::time::Instant,
+    fut: F,
+) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    match tokio::time::timeout_at(deadline, fut).await {
         Ok(r) => r,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
