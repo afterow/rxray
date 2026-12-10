@@ -392,10 +392,7 @@ impl DynamicTable {
             // `to_evict` 只来自 `can_free` 数出来的可驱逐条数，不会超过当前表长；
             // 真取空了说明 `fields` 与 `vas.delta` 已经不一致，比驱逐失败更严重，
             // 所以这里沿用容量错误而不是新造一个「内部状态坏了」的变体。
-            let field = self
-                .fields
-                .pop_front()
-                .ok_or(Error::MaxTableSizeReached)?;
+            let field = self.fields.pop_front().ok_or(Error::MaxTableSizeReached)?;
             self.curr_size -= field.mem_size();
 
             self.vas.drop();
