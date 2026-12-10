@@ -305,9 +305,15 @@ fn parse_client_body(body: &[u8]) -> io::Result<(String, u16, Vec<u8>)> {
         ));
     }
     let pad = u16::from_be_bytes([body[9], body[10]]) as usize;
-    let (host, port, off) = read_addr(&body[11 + pad..])
+    // `pad` 来自对端报文，最大 65535，而 body 可能只有十几字节。这里必须用 `get`：
+    // 直接用 `&body[11 + pad..]` 遇到大 pad 会切片越界 panic —— 拿到口令的人发一个
+    // 十几字节的 UDP 包就能把服务端打崩。
+    let rest = body
+        .get(11 + pad..)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: bad padding"))?;
+    let (host, port, off) = read_addr(rest)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: bad address"))?;
-    Ok((host, port, body[11 + pad + off..].to_vec()))
+    Ok((host, port, rest[off..].to_vec()))
 }
 
 fn parse_server_body(body: &[u8]) -> io::Result<([u8; 8], String, u16, Vec<u8>)> {
@@ -333,9 +339,12 @@ fn parse_server_body(body: &[u8]) -> io::Result<([u8; 8], String, u16, Vec<u8>)>
     let mut sid = [0u8; 8];
     sid.copy_from_slice(&body[9..17]);
     let pad = u16::from_be_bytes([body[17], body[18]]) as usize;
-    let (host, port, off) = read_addr(&body[19 + pad..])
+    let rest = body
+        .get(19 + pad..)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: bad padding"))?;
+    let (host, port, off) = read_addr(rest)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: bad address"))?;
-    Ok((sid, host, port, body[19 + pad + off..].to_vec()))
+    Ok((sid, host, port, rest[off..].to_vec()))
 }
 
 /// 滑动窗口重放过滤器（64 包窗口），按中继会话各自维护。
@@ -827,6 +836,47 @@ pub async fn spawn_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_padding_is_rejected_not_panicked() {
+        // `pad` 是对端写的 u16，body 只有十几字节时 `&body[11 + pad..]` 会直接切片越界
+        // panic。这里把几种边界都走一遍：正常、刚好撑满、差一位、远超长度。
+        let mut ok = Vec::new();
+        ok.push(TYPE_CLIENT);
+        ok.extend_from_slice(&now_secs().to_be_bytes());
+        ok.extend_from_slice(&2u16.to_be_bytes());
+        ok.extend_from_slice(&[0xaa, 0xbb]);
+        ok.extend_from_slice(&[1, 1, 2, 3, 4, 0, 80]);
+        ok.extend_from_slice(b"hi");
+        let (host, port, payload) = parse_client_body(&ok).unwrap();
+        assert_eq!(
+            (host.as_str(), port, payload.as_slice()),
+            ("1.2.3.4", 80, &b"hi"[..])
+        );
+
+        for pad in [u16::MAX, 4096, 100, 4, 3] {
+            let mut bad = Vec::new();
+            bad.push(TYPE_CLIENT);
+            bad.extend_from_slice(&now_secs().to_be_bytes());
+            bad.extend_from_slice(&pad.to_be_bytes());
+            bad.extend_from_slice(&[0u8; 8]);
+            bad.extend_from_slice(&[1, 1, 2, 3, 4, 0, 80]);
+            let err = parse_client_body(&bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "pad={pad}");
+        }
+
+        // 服务端方向的明文同理：`body[19 + pad..]`。
+        for pad in [u16::MAX, 4096, 100, 4, 3] {
+            let mut bad = Vec::new();
+            bad.push(TYPE_SERVER);
+            bad.extend_from_slice(&now_secs().to_be_bytes());
+            bad.extend_from_slice(&[7u8; 8]);
+            bad.extend_from_slice(&pad.to_be_bytes());
+            bad.extend_from_slice(&[1, 1, 2, 3, 4, 0, 80]);
+            let err = parse_server_body(&bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "pad={pad}");
+        }
+    }
 
     #[test]
     fn window_rejects_replays() {
