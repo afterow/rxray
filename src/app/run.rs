@@ -1452,6 +1452,11 @@ pub(crate) async fn spawn_inbound_listeners(
                                 let ss_email = ss_email.clone();
                                 let salt_filter = salt_filter.clone();
                                 tokio::spawn(async move {
+                                    let slot = crate::obs::conn_slot::ConnSlot::new(&tag);
+                                    let cancelled = slot.clone();
+                                    crate::obs::conn_slot::SLOT.scope(slot, async move {
+                                    tokio::select! {
+                                    r = async move {
                                     // 官方把 `stat.CounterConnection` 包在 transport 连接上，
                                     // shadowsocks 入站记的是 socket 上的加密字节（salt、长度、
                                     // AEAD tag、ss-2022 的随机 padding 都算），payload 层推不出来。
@@ -1474,6 +1479,8 @@ pub(crate) async fn spawn_inbound_listeners(
                                     // `failed to match an user > proxy/shadowsocks: Not Found`；
                                     // 两种都先 drain 掉剩余字节（`drain.WithError`），再打 connection ends 与 rejected 行。
                                     let mut prefix: Vec<u8> = Vec::new();
+                                    let handshake_deadline = tokio::time::Instant::now()
+                                        + crate::app::policy::handshake_timeout();
                                     if let SsMethod::Legacy(m) = &method {
                                         let mut head = [0u8; 50];
                                         let mut got = 0usize;
@@ -1481,9 +1488,13 @@ pub(crate) async fn spawn_inbound_listeners(
                                         // 官方读这 50 字节时带着 `Handshake`（level 0）读超时：
                                         // 超时表现为 `failed to read 50 bytes > i/o timeout`，之后照旧
                                         // drain 残留并记 rejected，所以这里不直接 `?`，而是填 `why`。
-                                        let hs = crate::app::policy::handshake_timeout();
                                         while got < head.len() {
-                                            match tokio::time::timeout(hs, c.read(&mut head[got..])).await {
+                                            let remaining = handshake_deadline.saturating_duration_since(tokio::time::Instant::now());
+                                            if remaining.is_zero() {
+                                                why = Some("i/o timeout".to_string());
+                                                break;
+                                            }
+                                            match tokio::time::timeout(remaining, c.read(&mut head[got..])).await {
                                                 Ok(Ok(0)) => {
                                                     why = Some(if got == 0 { "EOF" } else { "unexpected EOF" }.to_string());
                                                     break;
@@ -1515,10 +1526,21 @@ pub(crate) async fn spawn_inbound_listeners(
                                             // 官方这里 drain 也受同一个读 deadline 约束：握手已超时，
                                             // deadline 早就到了，drain 立即失败（等于不读）。照着来，
                                             // 否则空闲连接会卡在 drain 的 read 上不释放。
-                                            let res = if handshake_timed_out {
+                                            let res = if handshake_timed_out
+                                                || handshake_deadline
+                                                    <= tokio::time::Instant::now()
+                                            {
                                                 Ok(())
                                             } else {
-                                                d.drain(&mut c).await
+                                                match tokio::time::timeout_at(
+                                                    handshake_deadline,
+                                                    d.drain(&mut c),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(r) => r,
+                                                    Err(_) => Err("i/o timeout".to_string()),
+                                                }
                                             };
                                             let msg = crate::drain::with_error(res, &inner);
                                             let peer_str = ss_peer.to_string();
@@ -1565,7 +1587,8 @@ pub(crate) async fn spawn_inbound_listeners(
                                         s.set_salt_filter(salt_filter.clone());
                                     }
                                     // 官方 `proxy/shadowsocks`：请求头读取受 `Handshake`（level 0）读超时约束。
-                                    let header = crate::app::policy::handshake_read(
+                                    let header = crate::app::policy::handshake_read_until(
+                                        handshake_deadline,
                                         io.read_request_header(),
                                     )
                                     .await;
@@ -1691,6 +1714,15 @@ pub(crate) async fn spawn_inbound_listeners(
                                             }
                                         }
                                     }
+                                    } => r,
+                                    _ = cancelled.killed() => {
+                                        log_inbound_connection_end(
+                                            Some("proxy/shadowsocks"),
+                                            "connection ends > context canceled",
+                                        );
+                                    }
+                                    }
+                                    });
                                 });
                             }
                             Err(e) => eprintln!("rxray: shadowsocks accept error: {e}"),
