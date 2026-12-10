@@ -142,7 +142,9 @@ def run(which, logsec):
     )
     try:
         # 直接用真实 socks 握手做就绪重试，避免额外 TCP 探测产生日志，也省掉固定启动等待。
-        deadline = time.monotonic() + 5
+        # 窗口 15s：并行（2 核抢）时官方进程可能 5s 内还没进 accept，连接失败后
+        # 这一侧就少打几行 Info，表现为「Info 行数 official=1 rxray=5」。
+        deadline = time.monotonic() + 15
         while True:
             try:
                 s = socket.create_connection(("127.0.0.1", port), timeout=0.5)

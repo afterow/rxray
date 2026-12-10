@@ -237,7 +237,7 @@ Socks5 UDP 查询 `err timed out`——默认 6s 读不到回包）。省下来�
 | `proxy_out_dial_log_e2e` / `startup_logs_e2e` | 端口 `Address already in use` | 真问题，已修（端口窗口止于 `ip_local_port_range` 之前） |
 | `dns_script_e2e` | 运行期 Socks5 UDP 查询 `err timed out` | 那条查询超时 6s → 20s |
 | `routing_script_lua_e2e` | `FindProcess` 场景 `Connection reset by peer`，脚本一行日志没打 | 该场景改成最多重连 4 次（无「必须一条连接」语义） |
-| `log_target_e2e` | `Info 行数 official=1 rxray=5` | 断言失败时打印双方独有的 Info 行 + 当次 `E2E_JOBS`；根因待复现 |
+| `log_target_e2e` | `Info 行数 official=1 rxray=5` | 准备窗口 5s → 15s：并行时官方进程 5s 内还没进 accept，连接失败、这一侧少打几行 Info。断言失败时仍会打印双方独有的 Info 行 + 当次 `E2E_JOBS` |
 | `observatory_proxy_dead_e2e` | `ss 双端 dead 行: off=1 rx=0` | 探测窗口 5s 太短，并行时首次探测被推迟到窗口外；放到 15s/20s（出现即 break，只在真没出现时耗满） |
 | `dns_server_types_e2e` | 官方侧 `tcp:// 有 DNS 拨号日志 lines=[]`（官方二进制刚起，access 行还没落盘） | 查询后等 access 文件里出现 ` from DNS ` 再收尾（只在 `tcp://` 这一档等，`tcp+local://` 本就期望没有这行） |
 | `vmess_inbound_stats_e2e` | 并行那次 15 passed / 1 failed，串行 2.6s 全过（统计计数异步累加，1s 固定等待偶尔读到未落账的值） | 把 `sleep(1.0)` 换成「uplink 出现正数」轮询（最多 8s），读到就往下走 |
