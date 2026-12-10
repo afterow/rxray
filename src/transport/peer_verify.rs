@@ -183,6 +183,67 @@ pub struct TlsClientPolicy {
     /// 系统根证书池：官方 `TLSConfig.Build` 的 `RootCAs` 始终是系统根，pcs/vcn 都为空时
     /// 用它走标准校验，vcn 没 pin 时拿它当 CAs。`with_system_roots*` 供测试注入。
     pub system_roots: Option<RootCertStore>,
+    /// 解析后的 TLS 密钥交换组 ID（IANA 命名组）。空表示不覆盖默认组合
+    /// （X25519MLKEM768 + X25519）。当前握手层显式支持 `curvep256`(0x0017)、
+    /// `x25519`(0x001d) 与 `x25519mlkem768`(0x11ec)。
+    pub curve_groups: Vec<u16>,
+}
+
+/// 把 `curvePreferences` 名字解析成 IANA 组 ID。
+///
+/// 词表对齐官方 v26.11.9 `transport/internet/tls/config.go` 的 `ParseCurveName`
+/// （`strings.ToLower` 后查表）：`curvep256`/`curvep384`/`curvep521`/`x25519`/
+/// `x25519mlkem768`/`secp256r1mlkem768`/`secp384r1mlkem1024`。
+///
+/// 自研握手只实现了 P-256（ring ECDH）、X25519 与 X25519MLKEM768；其余官方 token
+/// 显式报错而不是静默忽略，避免「supported_groups 发了但 key_share/ECDH 对不上」的
+/// 半接线状态。另接受 `p-256`/`secp256r1` 等常见别名作为 `curvep256` 的友好写法。
+pub fn resolve_curve_names(names: &[String]) -> Result<Vec<u16>, String> {
+    let mut out = Vec::with_capacity(names.len());
+    for raw in names {
+        let n = raw.trim().to_ascii_lowercase();
+        if n.is_empty() {
+            continue;
+        }
+        let id = match n.as_str() {
+            // 官方 canonical：curvep256 = tls.CurveP256 = 0x0017。
+            "curvep256" | "p-256" | "secp256r1" => 0x0017,
+            "x25519" => 0x001d,
+            "x25519mlkem768" => 0x11ec,
+            // 官方词表里有、但自研握手尚未实现的组：快速失败并给出可用项。
+            "curvep384" | "p-384" | "secp384r1" => {
+                return Err(
+                    "infra/conf: curvePreferences: curvep384 (P-384) 暂未在自研 TLS 握手实现，\
+                     当前支持 curvep256 / x25519 / x25519mlkem768"
+                        .to_string(),
+                )
+            }
+            "curvep521" | "p-521" | "secp521r1" => {
+                return Err(
+                    "infra/conf: curvePreferences: curvep521 (P-521) 暂未在自研 TLS 握手实现，\
+                     当前支持 curvep256 / x25519 / x25519mlkem768"
+                        .to_string(),
+                )
+            }
+            "secp256r1mlkem768" | "secp384r1mlkem1024" => {
+                return Err(format!(
+                    "infra/conf: curvePreferences: {n} 混合后量子组暂未在自研 TLS 握手实现，\
+                     当前支持 curvep256 / x25519 / x25519mlkem768"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "infra/conf: curvePreferences: 不认识的曲线名 {other:?}（官方词表：curvep256 / \
+                     curvep384 / curvep521 / x25519 / x25519mlkem768 / secp256r1mlkem768 / \
+                     secp384r1mlkem1024；rxray 已实现 curvep256 / x25519 / x25519mlkem768）"
+                ));
+            }
+        };
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 impl TlsClientPolicy {
@@ -231,11 +292,13 @@ impl TlsClientPolicy {
         // 官方 `config.go` 的 `RootCAs` 始终装系统根：pcs/vcn 都为空时走标准校验，
         // vcn 没有 pin 时也拿它当 CAs 验链。
         let system_roots = Some(system_roots());
+        let curve_groups = resolve_curve_names(&ts.curve_preferences)?;
         Ok(Self {
             pcs,
             vcn,
             server_name,
             system_roots,
+            curve_groups,
         })
     }
 
@@ -256,6 +319,7 @@ impl TlsClientPolicy {
             vcn: Vec::new(),
             server_name: server_name.to_string(),
             system_roots: Some(system_roots()),
+            curve_groups: Vec::new(),
         }
     }
 
@@ -266,6 +330,7 @@ impl TlsClientPolicy {
             vcn: Vec::new(),
             server_name: server_name.to_string(),
             system_roots: Some(roots),
+            curve_groups: Vec::new(),
         }
     }
 
@@ -505,6 +570,42 @@ mod tests {
 
     fn ts(json: &str) -> TlsSettings {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn curve_names_resolve_to_group_ids() {
+        // 官方 v26.11.9 ParseCurveName 词表（大小写不敏感）。
+        assert_eq!(
+            resolve_curve_names(&["curvep256".into(), "x25519".into(), "X25519MLKEM768".into()])
+                .unwrap(),
+            vec![0x0017, 0x001d, 0x11ec]
+        );
+        // 去重 + 忽略空串/大小写空白；p-256/secp256r1 作为友好别名。
+        assert_eq!(
+            resolve_curve_names(&[" p-256 ".into(), "secp256r1".into()]).unwrap(),
+            vec![0x0017]
+        );
+        // 官方词表里有但自研握手未实现的组：快速失败而非半接线。
+        assert!(resolve_curve_names(&["curvep384".into()]).is_err());
+        assert!(resolve_curve_names(&["curvep521".into()]).is_err());
+        assert!(resolve_curve_names(&["secp256r1mlkem768".into()]).is_err());
+        assert!(resolve_curve_names(&["secp384r1mlkem1024".into()]).is_err());
+        // 未知名字显式报错（官方仅 warning 跳过，rxray 选择严格失败以暴露拼写错误）。
+        assert!(resolve_curve_names(&["curvep999".into()]).is_err());
+        // 空列表 = 默认组合。
+        assert!(resolve_curve_names(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn curve_preferences_flow_into_policy() {
+        let p = TlsClientPolicy::from_settings(
+            &ts(r#"{"curvePreferences":["curvep256","x25519"]}"#),
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.curve_groups, vec![0x0017, 0x001d]);
+        let p = TlsClientPolicy::from_settings(&ts(r#"{}"#), None).unwrap();
+        assert!(p.curve_groups.is_empty());
     }
 
     #[test]

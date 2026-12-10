@@ -2349,6 +2349,15 @@ pub struct TlsSettings {
     pub allow_insecure: Option<bool>,
     #[serde(default, deserialize_with = "de_string_list")]
     pub alpn: Vec<String>,
+    /// 官方 `curvePreferences`：TLS 客户端支持的密钥交换组名（canonical 如
+    /// `curvep256`/`x25519`/`x25519mlkem768`，另接受 `p-256` 别名）。
+    /// 握手层在 `TlsClientPolicy::curve_groups` 里解析成组 ID；空表示用默认组合。
+    #[serde(
+        default,
+        rename = "curvePreferences",
+        deserialize_with = "de_string_list"
+    )]
+    pub curve_preferences: Vec<String>,
     #[serde(
         rename = "pinnedPeerCertSha256",
         default,
