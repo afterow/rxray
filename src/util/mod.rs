@@ -8,4 +8,5 @@ pub(crate) mod blake3_kdf;
 pub(crate) mod configfetch;
 pub(crate) mod go_rand;
 pub(crate) mod godur;
+pub(crate) mod lockok;
 pub(crate) mod session;

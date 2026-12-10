@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 
+use crate::util::lockok::LockOk;
 use crate::*;
 
 /// 版本行保持官方形状（`Xray <ver> (<codename>) ...`），
@@ -97,12 +98,12 @@ pub(crate) static WARN_CREATE_QUEUE: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn warn_pending(message: String) {
-    WARN_QUEUE.lock().unwrap().push(message);
+    WARN_QUEUE.lock_ok().push(message);
 }
 
 /// 建 server 期的 Warning：失败退出时丢弃、成功时输出（对齐官方异步 logger 的可见性）。
 pub(crate) fn warn_create_phase(message: String) {
-    WARN_CREATE_QUEUE.lock().unwrap().push(message);
+    WARN_CREATE_QUEUE.lock_ok().push(message);
 }
 
 /// 官方 `errors.PrintNonRemovalDeprecatedFeatureWarning` 的逐字文案。
@@ -219,12 +220,12 @@ pub(crate) fn warn_protocol(protocol: &str) {
 
 /// 成功路径用：把 create 期的 Warning 并进主队列后统一输出。
 pub(crate) fn flush_create_phase_warnings() {
-    let drained: Vec<String> = std::mem::take(&mut *WARN_CREATE_QUEUE.lock().unwrap());
-    WARN_QUEUE.lock().unwrap().extend(drained);
+    let drained: Vec<String> = std::mem::take(&mut *WARN_CREATE_QUEUE.lock_ok());
+    WARN_QUEUE.lock_ok().extend(drained);
 }
 
 pub(crate) fn flush_pending_warnings() {
-    let drained: Vec<String> = std::mem::take(&mut *WARN_QUEUE.lock().unwrap());
+    let drained: Vec<String> = std::mem::take(&mut *WARN_QUEUE.lock_ok());
     if drained.is_empty() {
         return;
     }

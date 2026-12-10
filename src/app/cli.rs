@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 
+use crate::util::lockok::LockOk;
 use crate::*;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,8 +107,8 @@ pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command
     }
     // 官方 `-confdir` / `-format` 只记录，真正读目录发生在 `startXray` 的
     // `getConfigFilePath`（为了按需打印 `Using confdir from arg/env: …`，批次 315）。
-    *CONF_DIR_ARG.lock().unwrap() = confdir;
-    *FORMAT_FLAG_ARG.lock().unwrap() = format_flag;
+    *CONF_DIR_ARG.lock_ok() = confdir;
+    *FORMAT_FLAG_ARG.lock_ok() = format_flag;
     Ok(if dump {
         Command::Dump(paths)
     } else if test {
@@ -250,9 +251,9 @@ pub(crate) fn print_std_log(msg: &str) {
 
 pub(crate) fn pick_configs(paths: Vec<String>, verbose: bool) -> Result<Vec<String>, String> {
     let mut out = paths;
-    let exts = confdir_exts(&FORMAT_FLAG_ARG.lock().unwrap().clone());
+    let exts = confdir_exts(&FORMAT_FLAG_ARG.lock_ok().clone());
     let mut used_confdir = false;
-    if let Some(dir) = CONF_DIR_ARG.lock().unwrap().clone() {
+    if let Some(dir) = CONF_DIR_ARG.lock_ok().clone() {
         if std::path::Path::new(&dir).is_dir() {
             out.extend(collect_confdir(&dir, exts)?);
             if verbose {

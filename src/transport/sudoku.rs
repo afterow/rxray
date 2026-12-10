@@ -8,6 +8,7 @@
 //! UDP 侧每个 datagram 的编码都从表 0 重新开始（官方注释：`UDP decoding restarts at
 //! table 0 for every datagram`），所以 decode 状态必须是「每包一个 codec」。
 
+use crate::util::lockok::LockOk;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -311,11 +312,11 @@ impl SudokuMask {
             self.password, self.ascii, self.custom_table, self.custom_tables
         );
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(t) = cache.lock().unwrap().get(&key) {
+        if let Some(t) = cache.lock_ok().get(&key) {
             return Ok(t.clone());
         }
         let built = Arc::new(self.build_tables()?);
-        cache.lock().unwrap().insert(key, built.clone());
+        cache.lock_ok().insert(key, built.clone());
         Ok(built)
     }
 

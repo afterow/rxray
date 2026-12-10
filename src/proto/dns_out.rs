@@ -16,6 +16,7 @@
 
 use crate::dns::Resolver;
 use crate::route::DomainPattern;
+use crate::util::lockok::LockOk;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -472,7 +473,7 @@ pub async fn serve_udp(
         let peer = Arc::clone(&client_peer);
         let dst = dst.clone();
         async move {
-            let Some(p) = *peer.lock().unwrap() else {
+            let Some(p) = *peer.lock_ok() else {
                 return;
             };
             let (host, port) = match dst.rsplit_once(':') {

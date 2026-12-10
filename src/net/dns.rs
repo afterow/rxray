@@ -1,6 +1,7 @@
 //! Minimal DNS resolver for the client: `dns.servers` over UDP, A/AAAA only,
 //! with a TTL cache. Enough for `domainStrategy: IPIfNonMatch` / `UseIP`.
 
+use crate::util::lockok::LockOk;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
@@ -991,7 +992,7 @@ impl Resolver {
             if !ips.is_empty() {
                 let ttl = ttl.unwrap_or(60).max(1) as u32;
                 if !self.cache_disabled_for(idx) {
-                    self.cache.lock().unwrap().insert(
+                    self.cache.lock_ok().insert(
                         (idx, name.clone(), qtype),
                         (
                             ips.clone(),
@@ -1059,7 +1060,7 @@ impl Resolver {
             }
             let ttl = ttl.unwrap_or(60).max(1) as u32;
             if !self.cache_disabled_for(idx) {
-                self.cache.lock().unwrap().insert(
+                self.cache.lock_ok().insert(
                     (idx, name.to_string(), qtype),
                     (
                         ips.clone(),
@@ -1098,7 +1099,7 @@ impl Resolver {
                 return;
             }
             let ttl = ttl.unwrap_or(60).max(1) as u32;
-            cache.lock().unwrap().insert(
+            cache.lock_ok().insert(
                 (idx, name, qtype),
                 (ips, ttl, Instant::now() + Duration::from_secs(ttl as u64)),
             );

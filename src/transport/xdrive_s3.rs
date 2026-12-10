@@ -6,6 +6,7 @@
 //! `content-type`（PUT 时）、`host`、`x-amz-content-sha256`、`x-amz-date`，
 //! 有 session token 时再加 `x-amz-security-token`。重定向一律不跟随（签名会失效）。
 
+use crate::util::lockok::LockOk;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -438,7 +439,7 @@ impl S3Storage {
         query: &[(String, String)],
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), String> {
-        let mut backoff = { *self.backoff.lock().unwrap() };
+        let mut backoff = { *self.backoff.lock_ok() };
         let mut last_err = String::new();
         for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 {
@@ -448,7 +449,7 @@ impl S3Storage {
             match self.attempt(method, key, query, body) {
                 Ok((status, payload, after)) => {
                     if !retryable_status(status) {
-                        *self.backoff.lock().unwrap() = INITIAL_BACKOFF;
+                        *self.backoff.lock_ok() = INITIAL_BACKOFF;
                         return Ok((status, payload));
                     }
                     last_err = response_error(method, status, &payload);
@@ -459,7 +460,7 @@ impl S3Storage {
                 Err(e) => last_err = e,
             }
         }
-        *self.backoff.lock().unwrap() = std::cmp::min(backoff, MAX_BACKOFF);
+        *self.backoff.lock_ok() = std::cmp::min(backoff, MAX_BACKOFF);
         Err(last_err)
     }
 

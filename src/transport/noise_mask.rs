@@ -12,6 +12,7 @@
 //! 。噪声包用 `tokio::spawn` 发（quinn 的 `try_send` 是同步的，不能真睡），
 //! 第一条同步发出去，其余按 delay 在后台按序发。
 
+use crate::util::lockok::LockOk;
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
@@ -486,7 +487,7 @@ impl NoiseSocket {
     /// 该不该现在灌：没有记录、或已经过了 `next` 时刻。顺带刷新 `next`。
     fn due(&self, key: &str) -> bool {
         let now = Instant::now();
-        let mut m = self.next.lock().unwrap();
+        let mut m = self.next.lock_ok();
         let due = match m.get(key) {
             None => true,
             Some(t) => now >= *t,

@@ -2,6 +2,7 @@
 //! `XMC.Build` 与 `XMCProfile.Build`）：profile 正则、UUID 解析、textures 完整性、
 //! password 派生 RSA。`-test` 期就会做完整派生，与官方一致。
 
+use crate::util::lockok::LockOk;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::xmc_crypto::RsaKey;
@@ -85,7 +86,7 @@ fn get_str(settings: &serde_json::Value, key: &str) -> String {
 fn cached_key(password: &str) -> Result<Arc<RsaKey>, String> {
     static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Arc<RsaKey>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Some(k) = cache.lock().unwrap().get(password) {
+    if let Some(k) = cache.lock_ok().get(password) {
         return Ok(k.clone());
     }
     let key =

@@ -5,6 +5,7 @@
 //!   salt | AEAD(固定头) | AEAD(可变头) | [AEAD(len) AEAD(payload)]*
 //! 响应方向上的固定头同时充当第一个长度。
 
+use crate::util::lockok::LockOk;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -198,7 +199,7 @@ impl SaltFilter {
     /// `true` = 首次出现（放行）；`false` = 窗口内重复（官方 `salt not unique`）。
     pub fn check(&self, salt: &[u8]) -> bool {
         let now = std::time::Instant::now();
-        let mut g = self.seen.lock().unwrap();
+        let mut g = self.seen.lock_ok();
         g.retain(|_, t| now.duration_since(*t) < self.ttl);
         if g.contains_key(salt) {
             false

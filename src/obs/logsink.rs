@@ -11,6 +11,7 @@
 //! `-test` 不初始化 logger（官方 `testConfig` 不调用 `log.New`），所以只有
 //! 运行期调用 [`configure`]。
 
+use crate::util::lockok::LockOk;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
@@ -320,10 +321,10 @@ pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String>
     ERROR_KIND.store(ek, Ordering::Relaxed);
     ACCESS_KIND.store(ak, Ordering::Relaxed);
     ACCESS_ON.store(ak != DEST_NONE, Ordering::Relaxed);
-    *ERROR_PATH.lock().unwrap() = ep;
-    *ACCESS_PATH.lock().unwrap() = ap;
-    *ERROR_FILE.lock().unwrap() = err_file;
-    *ACCESS_FILE.lock().unwrap() = acc_file;
+    *ERROR_PATH.lock_ok() = ep;
+    *ACCESS_PATH.lock_ok() = ap;
+    *ERROR_FILE.lock_ok() = err_file;
+    *ACCESS_FILE.lock_ok() = acc_file;
     set_dns_log(log.and_then(|l| l.dns_log).unwrap_or(false));
     Ok(())
 }
@@ -406,18 +407,18 @@ pub fn write_dns(
 /// `RestartLogger`：关掉旧句柄，按保存的路径重新打开（官方同样不截断）。
 pub fn restart() -> Result<(), String> {
     if ERROR_KIND.load(Ordering::Relaxed) == DEST_FILE {
-        let path = ERROR_PATH.lock().unwrap().clone();
+        let path = ERROR_PATH.lock_ok().clone();
         if let Some(p) = path {
             let f = open_append(&p).ok_or_else(|| format!("failed to open error log file: {p}"))?;
-            *ERROR_FILE.lock().unwrap() = Some(f);
+            *ERROR_FILE.lock_ok() = Some(f);
         }
     }
     if ACCESS_KIND.load(Ordering::Relaxed) == DEST_FILE {
-        let path = ACCESS_PATH.lock().unwrap().clone();
+        let path = ACCESS_PATH.lock_ok().clone();
         if let Some(p) = path {
             let f =
                 open_append(&p).ok_or_else(|| format!("failed to open access log file: {p}"))?;
-            *ACCESS_FILE.lock().unwrap() = Some(f);
+            *ACCESS_FILE.lock_ok() = Some(f);
         }
     }
     Ok(())
@@ -428,7 +429,7 @@ fn emit(kind: u8, file: &Mutex<Option<File>>, line: &str) {
     match kind {
         DEST_STDOUT => println!("{line}"),
         DEST_FILE => {
-            if let Some(f) = file.lock().unwrap().as_mut() {
+            if let Some(f) = file.lock_ok().as_mut() {
                 let _ = f.write_all(line.as_bytes());
                 let _ = f.write_all(b"\n");
                 let _ = f.flush();

@@ -12,6 +12,7 @@
 //!
 //! email 为空的用户不登记：官方也没有 email 可删，`rmu ""` 本来就被 API 层挡掉。
 
+use crate::util::lockok::LockOk;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -71,6 +72,12 @@ impl ConnSlot {
 
 type SlotTable = std::collections::HashMap<String, Vec<Weak<ConnSlot>>>;
 
+/// 死 Weak 的摊销清理阈值。
+///
+/// 列表本来只在 `rmu` / `rmi` 时清理；绝大多数入站从不调用这两个 API，
+/// 于是每条鉴权连接都会在表里留下一个永不删除的槽位，长跑进程内存无界增长。
+const PRUNE_EVERY: usize = 1024;
+
 fn registry() -> &'static Mutex<SlotTable> {
     static REG: OnceLock<Mutex<SlotTable>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(SlotTable::new()))
@@ -80,18 +87,19 @@ pub(crate) fn bind_arc(slot: &Arc<ConnSlot>, email: &str) {
     if email.is_empty() {
         return;
     }
-    let mut guard = slot.email.lock().unwrap();
+    let mut guard = slot.email.lock_ok();
     if guard.is_some() {
         return;
     }
     *guard = Some(email.to_string());
     drop(guard);
-    registry()
-        .lock()
-        .unwrap()
-        .entry(slot.tag.clone())
-        .or_default()
-        .push(Arc::downgrade(slot));
+    let mut table = registry().lock_ok();
+    let list = table.entry(slot.tag.clone()).or_default();
+    // 连接结束后 Weak 失效，但条目会留在表里；不定时清掉就会随累计连接数增长。
+    if list.len() >= PRUNE_EVERY {
+        list.retain(|w| w.strong_count() > 0);
+    }
+    list.push(Arc::downgrade(slot));
 }
 
 tokio::task_local! {
@@ -110,7 +118,7 @@ pub(crate) fn close_user(tag: &str, email: &str) {
         return;
     }
 
-    let mut table = registry().lock().unwrap();
+    let mut table = registry().lock_ok();
     if let Some(list) = table.get_mut(tag) {
         list.retain(|w| {
             if let Some(slot) = w.upgrade() {
@@ -127,7 +135,7 @@ pub(crate) fn close_user(tag: &str, email: &str) {
 
 /// `rmi`：这个入站的所有连接全部取消（官方 `RemoveInbound` 同样是取消入站 ctx）。
 pub(crate) fn close_tag(tag: &str) {
-    let mut table = registry().lock().unwrap();
+    let mut table = registry().lock_ok();
     if let Some(list) = table.remove(tag) {
         for w in list {
             if let Some(slot) = w.upgrade() {
@@ -194,5 +202,25 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), s.killed())
             .await
             .expect("已取消的 slot 必须立即返回");
+    }
+
+    #[test]
+    fn dead_slots_are_pruned_on_bind() {
+        // 长跑入站不调用 rmu/rmi：旧连接结束后必须靠摊销清理回收槽位，
+        // 否则表长度随累计连接数无界增长。
+        for _ in 0..PRUNE_EVERY {
+            let s = ConnSlot::new("in-churn");
+            bind_arc(&s, "a@x");
+            // s 在此处 drop，Weak 立即失效。
+        }
+        let live = slot("in-churn", "a@x");
+        let len = registry()
+            .lock()
+            .unwrap()
+            .get("in-churn")
+            .map(Vec::len)
+            .unwrap_or(0);
+        assert!(len <= 2, "死槽位应被压掉，实际保留 {len}");
+        assert!(Arc::strong_count(&live) >= 1);
     }
 }

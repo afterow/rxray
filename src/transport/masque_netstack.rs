@@ -8,6 +8,7 @@
 //! - 客户端 SYN 到哪个端口，就按端口动态建一个 `tcp::Socket::listen(port)`；
 //! - 建连成功后从 `local_endpoint()` 读回客户端真正想连的 `dst:port`，拨真实目标后 splice。
 
+use crate::util::lockok::LockOk;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -171,13 +172,13 @@ pub fn start(
         loop {
             tick.tick().await;
             while let Ok(mut pkt) = in_rx.try_recv() {
-                let mut c = core.lock().unwrap();
+                let mut c = core.lock_ok();
                 if c.prepare(&mut pkt) {
                     c.dev.rx.push_back(pkt);
                 }
             }
             let out: Vec<Vec<u8>> = {
-                let mut c = core.lock().unwrap();
+                let mut c = core.lock_ok();
                 c.poll();
                 c.gc_closed();
                 c.dev.tx.drain(..).collect()
@@ -187,7 +188,7 @@ pub fn start(
             }
             // 建好的连接：拨真实目标并 splice
             let ready = {
-                let mut c = core.lock().unwrap();
+                let mut c = core.lock_ok();
                 c.take_ready_flows()
             };
             for (port, handle, dst) in ready {
@@ -281,7 +282,7 @@ impl Core {
             self.ports.remove(&port);
             self.flowing.remove(&port);
             self.sockets.remove(h);
-            let mut n = self.nat.lock().unwrap();
+            let mut n = self.nat.lock_ok();
             if let Some(k) = n.origin.remove(&port) {
                 n.forward.remove(&k);
             }
@@ -298,7 +299,7 @@ impl Core {
         };
         let key = (sport, dport, dst.ip());
         let synth = {
-            let mut n = self.nat.lock().unwrap();
+            let mut n = self.nat.lock_ok();
             match n.forward.get(&key).copied() {
                 Some(s) => s,
                 None => {
@@ -449,14 +450,14 @@ async fn splice_flow(
 
     loop {
         // 目标 RST 之后 gc_closed 会回收 socket，手里的 handle 不能再碰。
-        if !core.lock().unwrap().has_port(port) {
+        if !core.lock_ok().has_port(port) {
             break;
         }
         // 客户端 → 真实目标
         let mut progressed = false;
         loop {
             let chunk = {
-                let mut c = core.lock().unwrap();
+                let mut c = core.lock_ok();
                 c.recv_from_client(h, 16 * 1024)
             };
             match chunk {
@@ -469,7 +470,7 @@ async fn splice_flow(
         }
         // 客户端半关后把 FIN 也交给真实目标，否则「读到 EOF 才回包」的协议永远等不到。
         // 必须等栈里的数据都搬完再 shutdown，否则目标先看到 EOF、数据却还没到。
-        if !sent_fin && core.lock().unwrap().peer_half_closed_and_drained(h) {
+        if !sent_fin && core.lock_ok().peer_half_closed_and_drained(h) {
             let _ = w.shutdown().await;
             sent_fin = true;
         }
@@ -484,7 +485,7 @@ async fn splice_flow(
                 // 我们选择先送达再 FIN）。
                 let _ = w.shutdown().await;
                 {
-                    let mut c = core.lock().unwrap();
+                    let mut c = core.lock_ok();
                     c.flowing.remove(&port);
                     c.close_socket(h);
                 }
@@ -494,7 +495,7 @@ async fn splice_flow(
                 let mut off = 0;
                 while off < n {
                     let sent = {
-                        let mut c = core.lock().unwrap();
+                        let mut c = core.lock_ok();
                         c.send_to_client(h, &back_buf[off..n])
                     };
                     if sent == 0 {
@@ -512,7 +513,7 @@ async fn splice_flow(
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
-    let mut c = core.lock().unwrap();
+    let mut c = core.lock_ok();
     c.flowing.remove(&port);
     // 客户端已经半关过（CloseWait/LastAck）：这条连接不会再有新请求，该给隧道侧发 FIN，
     // 否则 take_ready_flows 会把它当成「待搬运」反复重新拨目标。
@@ -651,7 +652,7 @@ fn rewrite_source(pkt: &mut [u8], nat: &Arc<Mutex<NatTable>>) {
         return;
     };
     let (client_dport, dst) = {
-        let n = nat.lock().unwrap();
+        let n = nat.lock_ok();
         let Some((_, cd, _)) = n.origin.get(&sport).copied() else {
             return;
         };
@@ -849,11 +850,11 @@ mod tests {
         let ip1 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
         let ip2 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
         let s1 = {
-            let n = nat.lock().unwrap();
+            let n = nat.lock_ok();
             n.forward[&(48138, 39687, ip1)]
         };
         let s2 = {
-            let n = nat.lock().unwrap();
+            let n = nat.lock_ok();
             n.forward[&(48138, 39687, ip2)]
         };
         assert_ne!(s1, s2, "不同目标 IP 必须分到不同合成端口");
@@ -896,7 +897,7 @@ mod tests {
         c.poll();
         let mut out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
         assert_eq!(out.len(), 2, "两条 SYN 都应有 SYN-ACK");
-        let n = nat.lock().unwrap();
+        let n = nat.lock_ok();
         let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
         let a = n.forward[&(40000, 39687, ip)];
         let b = n.forward[&(40001, 39687, ip)];
@@ -1028,7 +1029,7 @@ mod tests {
         );
         c.gc_closed();
         assert!(!c.ports.contains_key(&synth), "TimeWait 的合成端口应被回收");
-        let n = nat.lock().unwrap();
+        let n = nat.lock_ok();
         assert!(!n.dst.contains_key(&synth));
     }
 
@@ -1204,7 +1205,7 @@ mod tests {
         c.gc_closed();
         assert!(!c.ports.contains_key(&synth), "端口表应清掉");
         assert!(!c.flowing.contains_key(&synth), "搬运标记应清掉");
-        let n = nat.lock().unwrap();
+        let n = nat.lock_ok();
         let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
         assert!(
             !n.forward.contains_key(&(48138, 39687, ip)),

@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 
+use crate::util::lockok::LockOk;
 use crate::*;
 
 /// 周期观测各成员时延并写入 `ProxyOut.rtt_ms`（官方 `app/observatory` 的近似：
@@ -263,7 +264,7 @@ pub(crate) async fn observatory_proxy_probe(
         )
         .await;
         if let Err(e) = r {
-            *f2.lock().unwrap() = Some(e.to_string());
+            *f2.lock_ok() = Some(e.to_string());
         }
     });
     let req = format!(
@@ -385,7 +386,7 @@ pub(crate) async fn observatory_misc_probe(
         )
         .await;
         if let Err(e) = r {
-            *f2.lock().unwrap() = Some(e.to_string());
+            *f2.lock_ok() = Some(e.to_string());
         }
     });
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 
+use crate::util::lockok::LockOk;
 use crate::*;
 
 pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String> {
@@ -714,7 +715,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         let peer_slot = Arc::new(std::sync::Mutex::new(peer));
                         let slot = Arc::clone(&peer_slot);
                         let res = hub.handle(socket, &params.trusted_xff, peer, &slot).await;
-                        peer = *peer_slot.lock().unwrap();
+                        peer = *peer_slot.lock_ok();
                         match res {
                             Ok(Some(s)) => {
                                 if let Err(e) = proxy_serve(
@@ -952,7 +953,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                 let slot = Arc::clone(&peer_slot);
                                 let res =
                                     hub.handle(stream, &params.trusted_xff, peer, &slot).await;
-                                peer = *peer_slot.lock().unwrap();
+                                peer = *peer_slot.lock_ok();
                                 match res {
                                     Ok(Some(s)) => {
                                         if let Err(e) = proxy_serve(

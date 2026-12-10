@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 
+use crate::util::lockok::LockOk;
 use crate::*;
 
 /// 本仓宣称兼容的核心版本（官方 `core.Version_x/y/z`）。
@@ -134,7 +135,7 @@ pub(crate) fn pb_requested(paths: &[String]) -> bool {
 
 /// 官方 `getConfigFormat`：`-format` 非 auto 时优先，否则看扩展名（批次 361）。
 pub(crate) fn effective_config_format(p: &str) -> String {
-    let f = FORMAT_FLAG_ARG.lock().unwrap().clone();
+    let f = FORMAT_FLAG_ARG.lock_ok().clone();
     if !f.is_empty() && !f.eq_ignore_ascii_case("auto") {
         return f;
     }

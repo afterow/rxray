@@ -6,6 +6,7 @@
 //! （xray 的地址解析器是 `PortThenAddress`）；带载荷的帧
 //! 追加 `[data_len u16][data]`，此时 `option & 0x01` 置位。
 
+use crate::util::lockok::LockOk;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -1101,12 +1102,12 @@ impl Worker {
                 while let Some(frame) = parser.next() {
                     match frame.status {
                         STATUS_END => {
-                            sessions_task.lock().unwrap().remove(&frame.session);
+                            sessions_task.lock_ok().remove(&frame.session);
                         }
                         STATUS_KEEPALIVE => {}
                         _ => {
                             if let Some(data) = frame.data {
-                                let tx = sessions_task.lock().unwrap().get(&frame.session).cloned();
+                                let tx = sessions_task.lock_ok().get(&frame.session).cloned();
                                 if let Some(tx) = tx {
                                     let _ = tx.send(data);
                                 }
@@ -1115,7 +1116,7 @@ impl Worker {
                     }
                 }
             }
-            sessions_task.lock().unwrap().clear();
+            sessions_task.lock_ok().clear();
             alive_task.store(false, Ordering::SeqCst);
         });
 
@@ -1139,7 +1140,7 @@ impl Worker {
     pub fn open_session(self: &Arc<Self>, target: Target) -> io::Result<MuxSession> {
         let id = self.next_session.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        self.sessions.lock().unwrap().insert(id, tx.clone());
+        self.sessions.lock_ok().insert(id, tx.clone());
         self.active.fetch_add(1, Ordering::SeqCst);
         Ok(MuxSession {
             id,
@@ -1163,7 +1164,7 @@ pub struct MuxSession {
 
 impl Drop for MuxSession {
     fn drop(&mut self) {
-        self.worker.sessions.lock().unwrap().remove(&self.id);
+        self.worker.sessions.lock_ok().remove(&self.id);
         self.worker.active.fetch_sub(1, Ordering::SeqCst);
         let frame = encode_frame(self.id, STATUS_END, 0, None, None);
         let _ = self.worker.out.send(frame);

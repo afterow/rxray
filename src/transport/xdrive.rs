@@ -16,6 +16,7 @@
 //! 读方向按 `seq` 严格顺序消费，读到即删；缺失但更后面的分片已出现时按
 //! `holeTimeout` 报错（对端丢了分片）。s3 / google-drive / template 仍在运行期拒绝。
 
+use crate::util::lockok::LockOk;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -478,7 +479,7 @@ impl WalWriter {
     }
 
     pub fn write(&self, data: &[u8]) -> Result<usize, String> {
-        if let Some(e) = self.failed.lock().unwrap().clone() {
+        if let Some(e) = self.failed.lock_ok().clone() {
             return Err(e);
         }
         let Some(tx) = self.tx.as_ref() else {
@@ -573,7 +574,7 @@ async fn record_failure(
     err: &str,
     failed: &Arc<Mutex<Option<String>>>,
 ) {
-    *failed.lock().unwrap() = Some(format!("failed to store segment: {err}"));
+    *failed.lock_ok() = Some(format!("failed to store segment: {err}"));
     let _ = storage
         .put(&object_name(prefix, seq, ERR_SUFFIX), &[])
         .await;
@@ -615,7 +616,7 @@ impl WalReader {
     }
 
     fn take_err(&self) -> Option<String> {
-        self.err.lock().unwrap().clone()
+        self.err.lock_ok().clone()
     }
 }
 
@@ -645,7 +646,7 @@ async fn wal_reader_loop(
         let mut eof = false;
         match storage.list(&prefix).await {
             Err(e) => {
-                *err.lock().unwrap() = Some(e);
+                *err.lock_ok() = Some(e);
                 return;
             }
             Ok(listed) => {
@@ -665,7 +666,7 @@ async fn wal_reader_loop(
                         match hole_since {
                             None => hole_since = Some(Instant::now()),
                             Some(at) if at.elapsed() >= p.hole_timeout => {
-                                *err.lock().unwrap() = Some(format!(
+                                *err.lock_ok() = Some(format!(
                                     "segment {seq} never arrived while later ones did, the peer lost it"
                                 ));
                                 return;
@@ -680,7 +681,7 @@ async fn wal_reader_loop(
                     while let Some((suffix, name)) = pending.get(&seq).cloned() {
                         if suffix == ERR_SUFFIX {
                             let _ = storage.delete(&format!("{prefix}/{name}")).await;
-                            *err.lock().unwrap() =
+                            *err.lock_ok() =
                                 Some(format!("the peer could not store segment {seq}"));
                             return;
                         }
@@ -705,7 +706,7 @@ async fn wal_reader_loop(
                             // 对端可能刚好删掉，下一轮再看。
                             Err(e) if e == "not found" => break,
                             Err(e) => {
-                                *err.lock().unwrap() = Some(e);
+                                *err.lock_ok() = Some(e);
                                 return;
                             }
                         }

@@ -15,6 +15,7 @@
 //! - ICMP：tun 语义要求「ping 的回复由 Xray 自身生成」，本地回 echo reply；
 //!   其余 ICMP 回目的不可达，避免客户端黑洞超时。
 
+use crate::util::lockok::LockOk;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -158,7 +159,7 @@ pub fn start(
 
             // 驱动 netstack，把回包改回客户端视角后交给调用方。
             let (out, wakers) = {
-                let mut c = core.lock().unwrap();
+                let mut c = core.lock_ok();
                 c.poll();
                 c.gc_closed();
                 let wakers = c.take_wakers();
@@ -177,7 +178,7 @@ pub fn start(
 
             // 建好的连接：交给 on_tcp（调用方接 dispatch_stream）。
             let ready = {
-                let mut c = core.lock().unwrap();
+                let mut c = core.lock_ok();
                 c.take_ready_flows()
             };
             for (port, handle, dst, src) in ready {
@@ -226,7 +227,7 @@ fn handle_incoming(
         return;
     }
     // TCP：改写目的端口/地址后喂进 smoltcp。
-    let mut c = core.lock().unwrap();
+    let mut c = core.lock_ok();
     if c.prepare(&mut pkt) {
         c.dev.rx.push_back(pkt);
     }
@@ -395,7 +396,7 @@ impl Core {
             self.flowing.remove(&port);
             self.wakers.remove(&port);
             self.sockets.remove(h);
-            let mut n = self.nat.lock().unwrap();
+            let mut n = self.nat.lock_ok();
             let dst = n.dst.remove(&port);
             if let Some((client, dport)) = n.origin.remove(&port) {
                 if let Some(dst) = dst {
@@ -414,7 +415,7 @@ impl Core {
         };
         let key = (src.port(), src.ip(), dst.port(), dst.ip());
         let synth = {
-            let mut n = self.nat.lock().unwrap();
+            let mut n = self.nat.lock_ok();
             match n.forward.get(&key).copied() {
                 Some(s) => s,
                 None => {
@@ -490,7 +491,7 @@ impl Core {
                 continue;
             };
             let (dst, src) = {
-                let n = self.nat.lock().unwrap();
+                let n = self.nat.lock_ok();
                 let dst = n
                     .dst
                     .get(port)
@@ -583,7 +584,7 @@ impl AsyncRead for FlowStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut c = this.core.lock().unwrap();
+        let mut c = this.core.lock_ok();
         // 栈已回收该连接（RST / TimeWait 结束）→ 视为 EOF。
         if !c.owns(this.port, this.handle) {
             return Poll::Ready(Ok(()));
@@ -607,7 +608,7 @@ impl AsyncWrite for FlowStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut c = this.core.lock().unwrap();
+        let mut c = this.core.lock_ok();
         if !c.owns(this.port, this.handle) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -631,7 +632,7 @@ impl AsyncWrite for FlowStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut c = this.core.lock().unwrap();
+        let mut c = this.core.lock_ok();
         if c.owns(this.port, this.handle) {
             c.close_socket(this.handle);
         }
@@ -774,7 +775,7 @@ fn rewrite_source(pkt: &mut [u8], nat: &Arc<Mutex<NatTable>>) {
     };
     let sport = u16::from_be_bytes([pkt[l4], pkt[l4 + 1]]);
     let (client, client_dport, dst) = {
-        let n = nat.lock().unwrap();
+        let n = nat.lock_ok();
         let Some((client, cd)) = n.origin.get(&sport).copied() else {
             return;
         };

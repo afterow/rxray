@@ -11,6 +11,7 @@
 //!
 //! 两端互不认识对方的 tag：建立对应关系的是同一条反向连接本身（同 uuid）。
 
+use crate::util::lockok::LockOk;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::AsyncReadExt;
@@ -34,7 +35,7 @@ fn portals() -> &'static Mutex<HashMap<String, Arc<Portal>>> {
 /// 新的反向通道接进来时挂到 tag 的池子里。
 pub(crate) fn register_portal(tag: &str, worker: Arc<Worker>) {
     let portal = {
-        let mut g = portals().lock().unwrap();
+        let mut g = portals().lock_ok();
         if let Some(p) = g.get(tag) {
             Arc::clone(p)
         } else {
@@ -46,7 +47,7 @@ pub(crate) fn register_portal(tag: &str, worker: Arc<Worker>) {
             p
         }
     };
-    let mut list = portal.workers.lock().unwrap();
+    let mut list = portal.workers.lock_ok();
     list.retain(|w| w.is_alive());
     let worker = Arc::clone(&worker);
     list.push(Arc::clone(&worker));
@@ -154,20 +155,20 @@ fn spawn_control(worker: Arc<Worker>) {
 
 /// 该 tag 是不是一个反向代理出站（运行期注册的）。
 pub(crate) fn portal_for(tag: &str) -> Option<Arc<Portal>> {
-    portals().lock().unwrap().get(tag).cloned()
+    portals().lock_ok().get(tag).cloned()
 }
 
 /// 是否有任何 portal 已经注册（没有时不必进这条分支）。
 #[allow(dead_code)]
 pub(crate) fn any_portal() -> bool {
-    !portals().lock().unwrap().is_empty()
+    !portals().lock_ok().is_empty()
 }
 
 impl Portal {
     /// 挑连接数最少的存活通道开一条子流（官方 `picker` 的 `minActive`）。
     pub(crate) fn open(&self, host: &str, port: u16) -> std::io::Result<mux::MuxSession> {
         let best = {
-            let mut list = self.workers.lock().unwrap();
+            let mut list = self.workers.lock_ok();
             list.retain(|w| w.is_alive());
             list.iter()
                 .min_by_key(|w| w.active())

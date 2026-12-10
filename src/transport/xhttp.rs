@@ -8,6 +8,7 @@
 //! 服务端还会把 `X` 保活填充一并写进响应体，
 //! 从而破坏下行数据。
 
+use crate::util::lockok::LockOk;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -907,13 +908,13 @@ impl BufferedPosts {
     fn release(&self) {
         use std::sync::atomic::Ordering::AcqRel;
         self.queued.fetch_sub(1, AcqRel);
-        if let Some(w) = self.waker.lock().unwrap().take() {
+        if let Some(w) = self.waker.lock_ok().take() {
             w.wake();
         }
     }
 
     fn park(&self, cx: &mut Context<'_>) {
-        *self.waker.lock().unwrap() = Some(cx.waker().clone());
+        *self.waker.lock_ok() = Some(cx.waker().clone());
     }
 }
 
@@ -2427,7 +2428,7 @@ impl XhttpHub {
         if std::env::var_os("RXRAY_DBG").is_some() {
             eprintln!("XDBG srv {method} {target} hdrs={headers:?}");
         }
-        *peer_slot.lock().unwrap() = xff_from_header_map(&headers, trusted, remote);
+        *peer_slot.lock_ok() = xff_from_header_map(&headers, trusted, remote);
 
         // 填充校验，加会话 / 序号提取（`xPadding*` 配置）。
         // 官方服务端：GET 属于下载方向，用 `downloadSettings` 那份 xhttp 配置解析
