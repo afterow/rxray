@@ -149,8 +149,8 @@ vendor/     锁住的依赖，支持离线构建
 - [x] tun 与 xdrive 的数据面（Linux / Windows，含系统路由、DNS 接管、WFP 防泄漏）
 - [x] `policy.levels` 的 `connIdle` 与 `handshake` 落到数据面
 - [x] 同 UUID / 同口令多用户的覆盖与删除语义（后写覆盖认证、删一个连带整个键失效）
-- [ ] 真机验收：xicmp 两端 Windows、tun DNS 接 `systemd-resolved`、WireGuard 的 `warp` 端点
-- [ ] 跟进官方 master 的增量（基线仍钉在 v26.11.9，迁不迁在评估）
+- [ ] 真机验收：xicmp 两端 Windows、dokodemo 的 UDP `followRedirect`、tun DNS 接 `systemd-resolved`、WireGuard 的 `warp` 端点（跑法与判定见 `docs/真机验收清单.md`；tun 数据面已由 `tun-smoke.yml` 在 runner 上验过，只剩 DNS 那一半）
+- [x] 盘点官方 master 相对 `v26.11.9` 的增量（`docs/官方增量-26.11.9之后.md`）：`#7545` 已跟、`#7511` 已修、`#7579` 已等效、`#7535` 不适用；基线仍钉在 `v26.11.9`，不迁（`#7456` XMC 与 `#7505` 配置格式都标了 breaking，迁上去要连配置解析一起动）
 
 ## 上游与许可
 
