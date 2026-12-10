@@ -11,11 +11,13 @@
 1. 吞吐：经 socks 入站 + freedom 出站下载一个 64MB 稀疏文件，取多轮中位数 MB/s。
 2. 延迟：经代理顺序取 1KB 小文件 N 次，取中位耗时（ms）。
 3. `--both`：同一套配置分别跑 rxray 与官方 26.11.9，直接对比。
+4. `--udp`：dokodemo-door UDP 入站 → freedom → 本地 UDP echo，量 UDP 包率/吞吐/丢包与停等 RTT。
 
 用法：
   python3 testenv/tools/throughput_bench.py --both --size-mb 64 --rounds 3
   python3 testenv/tools/throughput_bench.py --binary target/release/rxray --label rxray
   python3 testenv/tools/throughput_bench.py --direct            # 不经代理的裸回环基线
+  python3 testenv/tools/throughput_bench.py --udp --both         # UDP 数据面基线
 
 注意：本脚本不进 CI（会占编译/运行时间，且回环数字受本机负载影响），只在手动优化时跑。
 """
@@ -25,6 +27,7 @@ import functools
 import json
 import os
 import socket
+import struct
 import statistics
 import subprocess
 import sys
@@ -51,6 +54,18 @@ def free_port(base: int) -> int:
             except OSError:
                 continue
     raise RuntimeError(f"找不到 {base} 附近的空闲端口")
+
+
+def free_udp_port(base: int) -> int:
+    """UDP 版 free_port：用 SOCK_DGRAM 探测空闲端口。"""
+    for p in range(base, base + 200):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+    raise RuntimeError(f"找不到 {base} 附近的空闲 UDP 端口")
 
 
 def make_files(d: str, size_mb: int) -> tuple[str, str]:
@@ -333,6 +348,186 @@ def run_concurrent(label: str, binary: str, concurrency: int, file_mb: int,
         logf.close()
 
 
+def start_udp_echo(port: int):
+    """起一个原样回显的 UDP 服务端，返回 (socket, stop_event)。"""
+    stop = threading.Event()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.settimeout(0.2)
+
+    def serve():
+        while not stop.is_set():
+            try:
+                data, addr = s.recvfrom(65535)
+            except OSError:
+                continue
+            try:
+                s.sendto(data, addr)
+            except OSError:
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    return s, stop
+
+
+def write_udp_proxy_config(path: str, doko_port: int, echo_port: int) -> None:
+    # dokodemo 固定目标（settings.address/port），不依赖 IP_ORIGDSTADDR，
+    # 所以本机无 CAP_NET_ADMIN 也能跑；routing 显式把 udp 导到 freedom。
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "tag": "doko", "listen": "127.0.0.1", "port": doko_port,
+            "protocol": "dokodemo-door",
+            "settings": {"address": "127.0.0.1", "port": echo_port, "network": "udp"},
+        }],
+        "outbounds": [{"tag": "f", "protocol": "freedom",
+                        "settings": {"finalRules": [
+                            {"action": "allow", "network": "udp", "ip": ["127.0.0.0/8"]}]}}],
+        "routing": {"domainStrategy": "AsIs",
+                    "rules": [{"type": "field", "network": "udp", "outboundTag": "f"}]},
+    }
+    with open(path, "w") as f:
+        json.dump(cfg, f)
+
+
+def wait_udp_echo(doko_port: int, timeout: float = 20.0) -> bool:
+    """UDP 没有 listen 事件可等：发一个探测包，收到回显才算链路就绪。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        try:
+            s.sendto(b"ping", ("127.0.0.1", doko_port))
+            s.recvfrom(64)
+            return True
+        except OSError:
+            time.sleep(0.1)
+        finally:
+            s.close()
+    return False
+
+
+def udp_blast(doko_port: int, size: int, count: int, window: int = 128,
+              drain_timeout: float = 3.0) -> dict:
+    """窗口式连发 count 个 size 字节 UDP 包，按回显序号确认，量有效吞吐与丢包。
+
+    纯突发（不读回显）会把 python echo 服务端和代理的 socket 缓冲瞬间打满，
+    丢的全是缓冲溢出、量不出转发能力；改成 window 个在途包的滑动窗口，
+    收到回显才继续发，丢包（窗口卡死）如实计入 loss，不做重传。
+    """
+    c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+    c.bind(("127.0.0.1", 0))
+    acked = set()
+    lock = threading.Lock()
+    stop = threading.Event()
+
+    def reader():
+        c.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                data, _ = c.recvfrom(65535)
+            except OSError:
+                continue
+            if len(data) >= 4:
+                with lock:
+                    acked.add(struct.unpack(">I", data[:4])[0])
+
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    t0 = time.monotonic()
+    sent = 0
+    stalled = False
+    while sent < count:
+        while sent < count:
+            with lock:
+                inflight = sent - len(acked)
+            if inflight >= window:
+                break
+            c.sendto(struct.pack(">I", sent) + b"x" * (size - 4),
+                     ("127.0.0.1", doko_port))
+            sent += 1
+        # 等窗口内至少一个回显；0.5s 无进展说明有包丢了，停止继续发。
+        before = len(acked)
+        wait_end = time.monotonic() + 0.5
+        while time.monotonic() < wait_end and len(acked) == before:
+            time.sleep(0.005)
+        if len(acked) == before:
+            stalled = True
+            break
+    t_send = time.monotonic()
+    deadline = t_send + drain_timeout
+    while time.monotonic() < deadline:
+        with lock:
+            if len(acked) >= sent:
+                break
+        time.sleep(0.01)
+    t1 = time.monotonic()
+    stop.set()
+    c.close()
+    recv_n = len(acked)
+    return {
+        "sent": sent,
+        "recv": recv_n,
+        "loss": sent - recv_n,
+        "stalled": stalled,
+        "send_pps": sent / max(t_send - t0, 1e-9),
+        "recv_pps": recv_n / max(t1 - t0, 1e-9),
+        "recv_mbps": recv_n * size / max(t1 - t0, 1e-9) / (1024 * 1024),
+    }
+
+
+def udp_latency(doko_port: int, n: int, size: int) -> dict:
+    """停等 RTT：每发一个包等一个回显，量 UDP 转发的往返延迟分布。"""
+    c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    c.settimeout(2.0)
+    payload = b"y" * size
+    rtts = []
+    loss = 0
+    for _ in range(n):
+        t0 = time.monotonic()
+        try:
+            c.sendto(payload, ("127.0.0.1", doko_port))
+            c.recvfrom(65535)
+            rtts.append((time.monotonic() - t0) * 1000)
+        except OSError:
+            loss += 1
+    c.close()
+    rtts.sort()
+    p95 = rtts[int(len(rtts) * 0.95) - 1] if rtts else -1
+    return {"lat_n": n, "lat_loss": loss,
+            "median_ms": statistics.median(rtts) if rtts else -1, "p95_ms": p95}
+
+
+def run_udp(label: str, binary: str, size: int, count: int, lat_n: int,
+            echo_port: int, doko_port: int, d: str) -> dict:
+    if not os.path.exists(binary):
+        return {"label": label, "error": f"二进制不存在: {binary}"}
+    echo_sock, echo_stop = start_udp_echo(echo_port)
+    cfg = os.path.join(d, f"cfg-udp-{label}.json")
+    write_udp_proxy_config(cfg, doko_port, echo_port)
+    logf = open(os.path.join(d, f"proxy-udp-{label}.log"), "wb")
+    p = subprocess.Popen([binary, "run", "-c", cfg], stdout=logf, stderr=subprocess.STDOUT)
+    try:
+        if not wait_udp_echo(doko_port, timeout=20.0):
+            raise RuntimeError(f"{label} UDP dokodemo 未就绪，见 {logf.name}")
+        udp_blast(doko_port, size, 200, drain_timeout=2.0)  # 预热
+        blast = udp_blast(doko_port, size, count)
+        lat = udp_latency(doko_port, lat_n, size)
+        return {"label": label, **blast, **lat}
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        logf.close()
+        echo_stop.set()
+        echo_sock.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=RXRAY)
@@ -345,10 +540,39 @@ def main() -> int:
     ap.add_argument("--latency-n", type=int, default=20)
     ap.add_argument("--concurrency", type=int, default=0, help="并发连接数（>0 时跑并发基准）")
     ap.add_argument("--conc-size-mb", type=int, default=4, help="并发基准每条连接下载的 MB")
+    ap.add_argument("--udp", action="store_true", help="跑 UDP 数据面基准（dokodemo→freedom→echo）")
+    ap.add_argument("--udp-size", type=int, default=1400, help="UDP 每包载荷字节")
+    ap.add_argument("--udp-count", type=int, default=20000, help="UDP 突发发包数")
+    ap.add_argument("--udp-latency-n", type=int, default=200, help="UDP 停等 RTT 采样数")
     args = ap.parse_args()
 
     d = tempfile.mkdtemp(prefix="rxray-bench-")
     try:
+        if args.udp:
+            results = []
+            if args.both:
+                results.append(run_udp("rxray", RXRAY, args.udp_size, args.udp_count,
+                                       args.udp_latency_n, free_udp_port(29100),
+                                       free_udp_port(29200), d))
+                results.append(run_udp("official", OFFICIAL, args.udp_size, args.udp_count,
+                                       args.udp_latency_n, free_udp_port(29300),
+                                       free_udp_port(29400), d))
+            else:
+                results.append(run_udp(args.label, args.binary, args.udp_size, args.udp_count,
+                                       args.udp_latency_n, free_udp_port(29100),
+                                       free_udp_port(29200), d))
+            print(f"{'label':<10}{'发送':>8}{'接收':>8}{'丢包':>6}{'发pps':>10}"
+                  f"{'收pps':>10}{'收MB/s':>9}{'RTT中位ms':>11}{'p95ms':>8}{'停等丢':>7}")
+            for r in results:
+                if "error" in r:
+                    print(f"{r['label']:<10} ERROR: {r['error']}")
+                    continue
+                stall = "!" if r.get("stalled") else " "
+                print(f"{r['label']:<10}{r['sent']:>8}{r['recv']:>8}{r['loss']:>5}{stall}"
+                      f"{r['send_pps']:>10.0f}{r['recv_pps']:>10.0f}{r['recv_mbps']:>9.1f}"
+                      f"{r['median_ms']:>11.3f}{r['p95_ms']:>8.3f}{r['lat_loss']:>7}")
+            print(f"\n临时目录（含代理日志）: {d}")
+            return 0
         make_files(d, args.size_mb)
         if args.concurrency > 0:
             with open(os.path.join(d, "conc.bin"), "wb") as f:

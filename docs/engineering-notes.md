@@ -364,3 +364,28 @@ CARGO_PROFILE_RELEASE_DEBUG=false CARGO_BUILD_JOBS=1 cargo build --release --job
    可先用 rxray-only 的 dokodemo UDP→freedom→本地 UDP echo 做量级基线；
 2. 高延迟长肥管道（tc/netem）——需要 `CAP_NET_ADMIN`，本机没有，可挪到 CI runner；
 3. 高并发锁竞争——需要进程内异步客户端替代每连接 curl，或更大的 runner。
+
+### UDP 数据面基线（`--udp`，2026-12-10 建）
+
+`python3 testenv/tools/throughput_bench.py --udp --both --udp-count 20000 --udp-latency-n 300`
+
+链路：客户端 UDP → dokodemo-door（固定目标，不依赖 IP_ORIGDSTADDR）→ freedom → 本地 python UDP echo。
+突发模式用 128 在途窗口 + 回显序号确认（纯突发会被 python echo 单线程和 socket 缓冲打满，量不出转发能力）；
+另有停等 RTT 采样。本机 2 核 4GB，连跑 3 轮 + 交换先后顺序，数字稳定：
+
+| 实现 | 发送/接收/丢包 | 收包率 | 有效吞吐 | RTT 中位 / p95 |
+| --- | --- | --- | --- | --- |
+| rxray | 20000 / 19965 / 35 | ~4700 pps | 6.3 MB/s | 0.070 / 0.10 ms |
+| official | 20000 / 19884 / 116 | ~1710 pps | 2.3 MB/s | 0.11 / 0.15 ms |
+
+**口径与限制（别过度解读）**：
+
+- python UDP echo 单线程是两边共同瓶颈，6.3 MB/s 远不是代理 UDP 转发上限；
+  窗口式发送 + 回显确认把瓶颈压在 echo 与代理的交互上，比较的是同一套 echo 下的相对表现。
+- 停等 RTT（每包等回显，无突发缓冲）是更干净的信号，rxray 约 0.07ms vs 官方约 0.11ms，
+  但仍是回环、无丢包无抖动，**不能外推到公网/高 BDP**；真实 UDP 场景（QUIC、hysteria、
+  wireguard）的瓶颈在加密与拥塞控制，不在这条 dokodemo→freedom 纯转发路径。
+- 官方在本机做 QUIC/UDP 服务端（h3/xhttp/ss-udp）常跑不通（4GB 无 swap 多实例栈），
+  但本链路是纯 UDP freedom，两边都稳定跑通，可作为 rxray UDP 转发的回归量级基线。
+- 后续若要量真实 UDP 加密链，需要 rxray-only 的 ss/hysteria 服务端 + 客户端，
+  或挪到 CI runner；当前不做无测量的 UDP 数据面改动。
