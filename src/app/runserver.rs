@@ -670,6 +670,11 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         .and_then(|s| s.sockopt.as_ref())
         .and_then(|s| s.accept_proxy_protocol)
         .unwrap_or(false);
+    // xhttp 的 HTTP/2 分帧不能只看配置意图：`security: "tls"` 且没写
+    // `tlsSettings.alpn` 时客户端（rxray/官方）不会协商出 h2，实际发的是
+    // HTTP/1.1 请求；服务端若仍按 h2 等 preface 会一直挂到超时
+    // （rxray 服务端 + rxray 客户端自环必现）。REALITY 不协商 ALPN，沿用配置意图。
+    let server_security = ss.security.clone().unwrap_or_default();
 
     loop {
         let (mut socket, mut peer) =
@@ -700,6 +705,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         let conn_local = socket.local_addr().ok().or(local);
         let udp_ctx = udp_ctx.clone();
         let tcp_ctx = tcp_ctx.clone();
+        let server_security = server_security.clone();
         tokio::spawn(async move {
             let http_obfs = params.http_obfs;
             if params.plain {
@@ -904,9 +910,15 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             };
             match tls13_server::accept_with_addrs(socket, &params, addrs).await {
                 Ok(tls13_server::Accepted::Proxy(stream)) => {
+                    // 与出站侧 `native_tls_h2` 同一口径：TLS 看协商值，REALITY 沿用配置。
+                    let xhttp_h2 = crate::app::transport::server_xhttp_h2(
+                        params.xhttp_h2,
+                        server_security.as_str(),
+                        stream.alpn(),
+                    );
                     if params.xhttp {
                         if let Some(hub) = xhttp_hub.clone() {
-                            if params.xhttp_h2 {
+                            if xhttp_h2 {
                                 let users_h2 = users.clone();
                                 let trusted = Arc::new(params.trusted_xff.clone());
                                 if let Err(e) =
@@ -964,7 +976,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                             }
                             return;
                         }
-                        if params.xhttp_h2 {
+                        if xhttp_h2 {
                             let trusted = Arc::new(params.trusted_xff.clone());
                             if let Err(e) = http2::serve_streams(
                                 stream,

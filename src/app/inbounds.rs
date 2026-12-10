@@ -528,6 +528,9 @@ pub(crate) async fn run_trojan_server(
         let grpc_service_conn = grpc_service.clone();
         let xhttp_cfg_conn = xhttp_cfg.clone();
         let xhttp_hub_conn = xhttp_hub.clone();
+        // `security: "tls"` 且没写 `tlsSettings.alpn` 时客户端不会协商出 h2，
+        // 实际发 HTTP/1.1；服务端若按配置意图等 h2 preface 会挂到超时。
+        let security_conn = security.clone();
         tokio::spawn(async move {
             // 入站连接的本地侧地址：`localIP`/`localPort` 规则与 `sendThrough: origin` 都要它。
             let conn_local = socket.local_addr().ok();
@@ -572,6 +575,11 @@ pub(crate) async fn run_trojan_server(
                 SocketOrTls::Tls(s) => {
                     let sni = s.sni().map(|x| x.to_string());
                     let alpn = s.alpn().map(|x| x.to_string());
+                    let xhttp_h2_conn = crate::app::transport::server_xhttp_h2(
+                        xhttp_h2,
+                        security_conn.as_str(),
+                        alpn.as_deref(),
+                    );
                     serve_trojan_transport(
                         *s,
                         &network_conn,
@@ -580,7 +588,7 @@ pub(crate) async fn run_trojan_server(
                         grpc_service_conn.as_deref(),
                         xhttp_cfg_conn.as_ref(),
                         xhttp_hub_conn.clone(),
-                        xhttp_h2,
+                        xhttp_h2_conn,
                         &passwords,
                         Some(peer),
                         conn_local,

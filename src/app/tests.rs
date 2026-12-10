@@ -3754,3 +3754,27 @@ mod dokodemo_target_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod xhttp_server_h2_policy_tests {
+    use crate::app::transport::server_xhttp_h2;
+
+    #[test]
+    fn tls_without_alpn_must_fall_back_to_h1() {
+        // 回归：`security: "tls"` 且没写 `tlsSettings.alpn` 时客户端不发 ALPN，
+        // 实际用 HTTP/1.1；服务端不能再按配置意图等 h2 preface（曾导致自环超时）。
+        assert!(!server_xhttp_h2(true, "tls", None));
+        assert!(!server_xhttp_h2(true, "tls", Some("http/1.1")));
+        assert!(server_xhttp_h2(true, "tls", Some("h2")));
+    }
+
+    #[test]
+    fn reality_and_plain_keep_config_intent() {
+        // REALITY 不协商 ALPN，协商值恒为 None，必须沿用配置意图。
+        assert!(server_xhttp_h2(true, "reality", None));
+        assert!(server_xhttp_h2(true, "", None));
+        // 配置本身是 1.1 时永远不开 h2。
+        assert!(!server_xhttp_h2(false, "tls", Some("h2")));
+        assert!(!server_xhttp_h2(false, "reality", None));
+    }
+}

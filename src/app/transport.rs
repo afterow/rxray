@@ -460,6 +460,15 @@ pub(crate) fn native_tls_h2(security: &str, negotiated: Option<&str>) -> bool {
     }
 }
 
+/// 服务端 xhttp 分帧判定：与出站侧同一口径。
+///
+/// 只看配置意图会漏掉「`security: "tls"` + 未配置 `tlsSettings.alpn`」这一组：
+/// 客户端此时不发 ALPN 扩展，实际按 HTTP/1.1 发请求；服务端若仍按 h2 等
+/// preface，双方会互等到超时（rxray 服务端 + rxray 客户端自环必现）。
+pub(crate) fn server_xhttp_h2(config_h2: bool, security: &str, negotiated: Option<&str>) -> bool {
+    config_h2 && native_tls_h2(security, negotiated)
+}
+
 pub(crate) async fn open_xhttp_h2_xmux(
     server: &str,
     ss: &StreamSettings,

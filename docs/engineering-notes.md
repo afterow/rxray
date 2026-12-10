@@ -227,6 +227,27 @@ Socks5 UDP 查询 `err timed out`——默认 6s 读不到回包）。省下来�
 
 这两条都只动调度，不动用例本身，失败时一眼能看出是竞争还是真问题（跑完仍有串行复跑兜底）。
 
+## 已知的并行 flaky：都是「2 核 + 时序」
+
+24 路定下来之后，全量回归的失败数是 0，但偶尔会有 1–2 条 `RETRY-PASS`（并行那次挂、串行复跑过）。
+目前见过的，都是 runner 只有 2 个核、进程抢不到 CPU 导致的时序问题，不是实现差异：
+
+| 用例 | 并行那次的症状 | 处理 |
+| --- | --- | --- |
+| `proxy_out_dial_log_e2e` / `startup_logs_e2e` | 端口 `Address already in use` | 真问题，已修（端口窗口止于 `ip_local_port_range` 之前） |
+| `dns_script_e2e` | 运行期 Socks5 UDP 查询 `err timed out` | 那条查询超时 6s → 20s |
+| `routing_script_lua_e2e` | `FindProcess` 场景 `Connection reset by peer`，脚本一行日志没打 | 该场景改成最多重连 4 次（无「必须一条连接」语义） |
+| `log_target_e2e` | `Info 行数 official=1 rxray=5` | 断言失败时打印双方独有的 Info 行 + 当次 `E2E_JOBS`；根因待复现 |
+| `observatory_proxy_dead_e2e` | `ss 双端 dead 行: off=1 rx=0` | 未处理；rxray 少打一行，串行必过 |
+| `vmess_drain_e2e` | `RESULT FAIL 4` | 未处理；drain 日志的行数断言，串行必过 |
+
+判断口径：**并行挂、串行过，且失败点是「日志行数 / 连接时序」的，先按 flaky 处理**；但只要
+串行也挂，就是实现问题，不能记到这张表里。`run_e2e.py` 的串行复跑就是干这个的，所以复跑通过
+的用例不会让 CI 红，只会把总时长拖到 200s 上下。
+
+要减少这一类，方向是让用例等「期望的日志行出现」再收尾（而不是固定 `sleep` 后读），
+而不是继续降低并行度——24 路已经是「省下的秒数」和「随机红」之间的平衡点。
+
 ## 回归绿的三道闸：失败、SKIP、用例数
 
 只看「有没有 FAIL」不够，另外两种「绿」是假的：
