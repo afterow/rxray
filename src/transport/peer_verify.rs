@@ -195,9 +195,10 @@ pub struct TlsClientPolicy {
 /// （`strings.ToLower` 后查表）：`curvep256`/`curvep384`/`curvep521`/`x25519`/
 /// `x25519mlkem768`/`secp256r1mlkem768`/`secp384r1mlkem1024`。
 ///
-/// 自研握手已实现 P-256/P-384（ring ECDH）、X25519 与 X25519MLKEM768；P-521 与
-/// secp 混合组等其余官方 token 显式报错而不是静默忽略，避免「supported_groups 发了
-/// 但 key_share/ECDH 对不上」的半接线状态。另接受 `p-256`/`secp256r1`、`p-384`/`secp384r1`
+/// 自研握手已实现 P-256/P-384（ring ECDH）、X25519、X25519MLKEM768 与
+/// SecP256r1MLKEM768（0x11eb，ML-KEM768 + P-256 混合）；P-521、SecP384r1MLKEM1024
+/// 等其余官方 token 显式报错而不是静默忽略，避免「supported_groups 发了但
+/// key_share/ECDH 对不上」的半接线状态。另接受 `p-256`/`secp256r1`、`p-384`/`secp384r1`
 /// 等常见别名作为对应曲线的友好写法。
 pub fn resolve_curve_names(names: &[String]) -> Result<Vec<u16>, String> {
     let mut out = Vec::with_capacity(names.len());
@@ -221,17 +222,21 @@ pub fn resolve_curve_names(names: &[String]) -> Result<Vec<u16>, String> {
                         .to_string(),
                 )
             }
-            "secp256r1mlkem768" | "secp384r1mlkem1024" => {
+            // SecP256r1MLKEM768 = 0x11eb（IANA 4587）：ML-KEM768 + P-256 ECDH 混合。
+            "secp256r1mlkem768" => 0x11eb,
+            // SecP384r1MLKEM1024 = 0x11ed：需 ML-KEM1024 + P-384，本轮暂不支持。
+            "secp384r1mlkem1024" => {
                 return Err(format!(
                     "infra/conf: curvePreferences: {n} 混合后量子组暂未在自研 TLS 握手实现，\
-                     当前支持 curvep256 / x25519 / x25519mlkem768"
+                     当前支持 curvep256 / curvep384 / x25519 / x25519mlkem768 / secp256r1mlkem768"
                 ));
             }
             other => {
                 return Err(format!(
                     "infra/conf: curvePreferences: 不认识的曲线名 {other:?}（官方词表：curvep256 / \
                      curvep384 / curvep521 / x25519 / x25519mlkem768 / secp256r1mlkem768 / \
-                     secp384r1mlkem1024；rxray 已实现 curvep256 / curvep384 / x25519 / x25519mlkem768）"
+                     secp384r1mlkem1024；rxray 已实现 curvep256 / curvep384 / x25519 / \
+                     x25519mlkem768 / secp256r1mlkem768）"
                 ));
             }
         };
@@ -587,7 +592,11 @@ mod tests {
             vec![0x0018]
         );
         assert!(resolve_curve_names(&["curvep521".into()]).is_err());
-        assert!(resolve_curve_names(&["secp256r1mlkem768".into()]).is_err());
+        // SecP256r1MLKEM768 已实现（0x11eb）；SecP384r1MLKEM1024 仍快速失败。
+        assert_eq!(
+            resolve_curve_names(&["secp256r1mlkem768".into()]).unwrap(),
+            vec![0x11eb]
+        );
         assert!(resolve_curve_names(&["secp384r1mlkem1024".into()]).is_err());
         // 未知名字显式报错（官方仅 warning 跳过，rxray 选择严格失败以暴露拼写错误）。
         assert!(resolve_curve_names(&["curvep999".into()]).is_err());

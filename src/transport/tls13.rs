@@ -1190,6 +1190,24 @@ where
                     v.extend_from_slice(eph_pub.as_bytes());
                     v
                 }
+                0x11eb => {
+                    // SecP256r1MLKEM768：ML-KEM768 封装公钥 || P-256 临时公钥（65B）；
+                    // P-256 私钥留到 ServerHello 选中 0x11eb 时做 ECDH。
+                    let rng = ring::rand::SystemRandom::new();
+                    let priv_key = ring::agreement::EphemeralPrivateKey::generate(
+                        &ring::agreement::ECDH_P256,
+                        &rng,
+                    )
+                    .map_err(|_| io::Error::other("tls: generate p-256 key failed"))?;
+                    let pub_key = priv_key
+                        .compute_public_key()
+                        .map_err(|_| io::Error::other("tls: p-256 public key failed"))?;
+                    let mut v = Vec::with_capacity(mlkem_ek_bytes.len() + 65);
+                    v.extend_from_slice(mlkem_ek_bytes.as_slice());
+                    v.extend_from_slice(pub_key.as_ref());
+                    nist_privs.push((0x11eb, priv_key));
+                    v
+                }
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -1298,6 +1316,37 @@ where
         let mut out = Vec::with_capacity(64);
         out.extend_from_slice(&ss[..]);
         out.extend_from_slice(x.as_bytes());
+        out
+    } else if share_group == 0x11eb && share_data.len() >= 65 {
+        // SecP256r1MLKEM768：ML-KEM 密文（前 len-65 字节）解封装 + 尾部服务端 P-256 点 ECDH。
+        let ct_len = share_data.len() - 65;
+        let ct = ml_kem::Ciphertext::<MlKem768>::try_from(&share_data[..ct_len])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tls: bad mlkem ciphertext"))?;
+        let ss = mlkem_dk
+            .decapsulate(&ct)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tls: mlkem decapsulate"))?;
+        let idx = nist_privs
+            .iter()
+            .position(|(g, _)| *g == 0x11eb)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "tls: p-256 private key missing")
+            })?;
+        let priv_key = nist_privs.remove(idx).1;
+        let peer_pub = ring::agreement::UnparsedPublicKey::new(
+            &ring::agreement::ECDH_P256,
+            share_data[ct_len..].to_vec(),
+        );
+        let p256_shared =
+            ring::agreement::agree_ephemeral(priv_key, &peer_pub, |secret| secret.to_vec())
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "tls: p-256 ECDH agreement failed",
+                    )
+                })?;
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(&ss[..]);
+        out.extend_from_slice(&p256_shared);
         out
     } else if share_group == 0x001d && share_data.len() == 32 {
         let mut peer_x = [0u8; 32];
