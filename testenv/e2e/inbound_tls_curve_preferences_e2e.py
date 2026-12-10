@@ -11,7 +11,8 @@ TLS1.3 ClientHello（ext 10 supported_groups + ext 51 key_share），读回 Serv
   3. 服务端 `["curvep256","x25519"]`，客户端给两份份额    → 服务端偏好 P-256，选 0x0017；
   4. 服务端 `["curvep256"]`，客户端只给 X25519（无交集）  → 服务端不回 ServerHello，直接关连接；
   5. 服务端 `["curvep384"]`，客户端给合法 P-384 份额      → ServerHello 选 0x0018；
-  6. 服务端 `["secp256r1mlkem768"]`，客户端给合法混合份额  → ServerHello 选 0x001eb。
+  6. 服务端 `["secp256r1mlkem768"]`，客户端给合法混合份额  → ServerHello 选 0x001eb；
+  7. 服务端 `["secp384r1mlkem1024"]`，客户端给合法混合份额 → ServerHello 选 0x001ed。
 
 只验证到 ServerHello 选组：客户端收到后即关闭，不完成 Finished/应用数据，因此不依赖
 官方二进制或 curl，并行稳定。注意服务端在发 ServerHello 前就会对客户端份额做 ECDH
@@ -19,7 +20,7 @@ TLS1.3 ClientHello（ext 10 supported_groups + ext 51 key_share），读回 Serv
 必须是合法曲线点（这里用生成元/合法公钥常量，客户端无需持有对应私钥）；真正的 ECDH
 运行时互通另由本机对官方 26.11.9 服务端的人工数据通路验证覆盖（见 docs/未完成项.md 第十二节）。
 
-# E2E_PORTS: 20151-20156
+# E2E_PORTS: 20151-20157
 """
 import json
 import os
@@ -233,6 +234,27 @@ def main():
         secp_share = (0x11eb, _mlkem_ek + _p256_pt)
     except Exception as exc:  # 缺 cryptography 或生成失败：跳过该用例，不影响其余用例
         print(f"  SKIP secp256r1mlkem768 用例（{type(exc).__name__}: {exc}）")
+    # SecP384r1MLKEM1024（0x11ed）份额 = ML-KEM1024 公钥(1568B) || P-384 未压缩点(97B)。
+    # 同样必须是合法密钥（服务端发 ServerHello 前做 ML-KEM1024 封装 + P-384 ECDH）。
+    secp384_share = None
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ec, mlkem
+        from cryptography.hazmat.primitives import serialization
+
+        _mlkem1024_ek = (
+            mlkem.MLKEM1024PrivateKey.generate()
+            .public_key()
+            .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        )
+        _p384_pt = (
+            ec.generate_private_key(ec.SECP384R1())
+            .public_key()
+            .public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        )
+        assert len(_mlkem1024_ek) == 1568 and len(_p384_pt) == 97
+        secp384_share = (0x11ed, _mlkem1024_ek + _p384_pt)
+    except Exception as exc:
+        print(f"  SKIP secp384r1mlkem1024 用例（{type(exc).__name__}: {exc}）")
 
     # 1. 服务端仅 P-256，客户端给 P-256。
     run_case(["curvep256"], [0x0017], [p256_share], 0x0017, True)
@@ -248,6 +270,9 @@ def main():
     # 6. 服务端仅 secp256r1mlkem768，客户端给合法 ML-KEM+P-256 混合份额 → 选 0x11eb。
     if secp_share is not None:
         run_case(["secp256r1mlkem768"], [0x11eb], [secp_share], 0x11eb, True)
+    # 7. 服务端仅 secp384r1mlkem1024，客户端给合法 ML-KEM1024+P-384 混合份额 → 选 0x11ed。
+    if secp384_share is not None:
+        run_case(["secp384r1mlkem1024"], [0x11ed], [secp384_share], 0x11ed, True)
 
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1
