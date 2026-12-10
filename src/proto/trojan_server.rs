@@ -179,8 +179,9 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // 避免分两次写的合法客户端被误判成非 trojan（rxray 客户端即如此）。
     let mut first = vec![0u8; 2048];
     let mut n = 0usize;
-    // 官方 `proxy/trojan/server.go`：首包读取受 `Handshake`（level 0）读超时约束。
-    crate::app::policy::handshake_read(async {
+    let handshake_deadline = tokio::time::Instant::now() + crate::app::policy::handshake_timeout();
+    // 官方 `proxy/trojan/server.go`：首包及后续请求字段共用一个握手读截止时间。
+    crate::app::policy::handshake_read_until(handshake_deadline, async {
         loop {
             let r = if n == 0 {
                 stream.read(&mut first).await
@@ -296,40 +297,43 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // 官方 `proxy/trojan/protocol.go:161 ParseHeader`：cmd、地址端口、尾部 CRLF 各自有固定
     // Reason 前缀；失败时写 rejected 行（`server.go:210`）。cmd 官方不校验取值（非 3 视为 TCP）。
     let mut cmd = [0u8; 1];
-    if let Err(e) = read_full_go(&mut stream, &mut cmd).await {
+    if let Err(e) =
+        read_trojan_handshake(handshake_deadline, read_full_go(&mut stream, &mut cmd)).await
+    {
         let r = format!("proxy/trojan: failed to read command > {e}");
         rejected(&r);
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, r));
     }
     // 返回 (目标, 端口, 地址字段占用字节数)：地址长度要用于 inbound 统计。
-    let parsed: Result<(String, [u8; 2], usize), String> = async {
-        let mut atyp = [0u8; 1];
-        read_full_go(&mut stream, &mut atyp).await?;
-        let (target, addr_len) = match atyp[0] {
-            1 => {
-                let mut a = [0u8; 4];
-                read_full_go(&mut stream, &mut a).await?;
-                (std::net::Ipv4Addr::from(a).to_string(), 4)
-            }
-            3 => {
-                let mut l = [0u8; 1];
-                read_full_go(&mut stream, &mut l).await?;
-                let mut d = vec![0u8; l[0] as usize];
-                read_full_go(&mut stream, &mut d).await?;
-                (String::from_utf8_lossy(&d).to_string(), 1 + d.len())
-            }
-            4 => {
-                let mut a = [0u8; 16];
-                read_full_go(&mut stream, &mut a).await?;
-                (std::net::Ipv6Addr::from(a).to_string(), 16)
-            }
-            other => return Err(format!("unknown address type: {other}")),
-        };
-        let mut port = [0u8; 2];
-        read_full_go(&mut stream, &mut port).await?;
-        Ok((target, port, addr_len))
-    }
-    .await;
+    let parsed: Result<(String, [u8; 2], usize), String> =
+        read_trojan_handshake(handshake_deadline, async {
+            let mut atyp = [0u8; 1];
+            read_full_go(&mut stream, &mut atyp).await?;
+            let (target, addr_len) = match atyp[0] {
+                1 => {
+                    let mut a = [0u8; 4];
+                    read_full_go(&mut stream, &mut a).await?;
+                    (std::net::Ipv4Addr::from(a).to_string(), 4)
+                }
+                3 => {
+                    let mut l = [0u8; 1];
+                    read_full_go(&mut stream, &mut l).await?;
+                    let mut d = vec![0u8; l[0] as usize];
+                    read_full_go(&mut stream, &mut d).await?;
+                    (String::from_utf8_lossy(&d).to_string(), 1 + d.len())
+                }
+                4 => {
+                    let mut a = [0u8; 16];
+                    read_full_go(&mut stream, &mut a).await?;
+                    (std::net::Ipv6Addr::from(a).to_string(), 16)
+                }
+                other => return Err(format!("unknown address type: {other}")),
+            };
+            let mut port = [0u8; 2];
+            read_full_go(&mut stream, &mut port).await?;
+            Ok((target, port, addr_len))
+        })
+        .await;
     let (target, port, addr_len) = match parsed {
         Ok(v) => v,
         Err(e) => {
@@ -339,7 +343,9 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     };
     let mut crlf2 = [0u8; 2];
-    if let Err(e) = read_full_go(&mut stream, &mut crlf2).await {
+    if let Err(e) =
+        read_trojan_handshake(handshake_deadline, read_full_go(&mut stream, &mut crlf2)).await
+    {
         let r = format!("proxy/trojan: failed to read crlf > {e}");
         rejected(&r);
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, r));
@@ -737,6 +743,21 @@ pub(crate) fn udp_route_with(
     match router {
         Some(r) => r.decide(host, port, inbound_tag, meta),
         None => UdpVerdict::Direct,
+    }
+}
+
+/// Trojan 的读取错误一直是字符串；握手截止时间只额外产生同文案的 `i/o timeout`。
+async fn read_trojan_handshake<T, F>(deadline: tokio::time::Instant, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    match crate::app::policy::handshake_read_until(deadline, async move {
+        fut.await.map_err(io::Error::other)
+    })
+    .await
+    {
+        Ok(v) => Ok(v),
+        Err(e) => Err(e.to_string()),
     }
 }
 

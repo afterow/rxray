@@ -21,19 +21,33 @@ use tokio::sync::Notify;
 #[derive(Debug)]
 pub(crate) struct ConnSlot {
     tag: String,
-    email: Mutex<Option<String>>,
+    auth: Mutex<AuthState>,
     killed: AtomicBool,
     notify: Notify,
 }
 
+#[derive(Debug, Default)]
+struct AuthState {
+    email: Option<String>,
+    /// 连接尚未完成认证时发生过 `rmu`；绑定到这些 email 后仍必须取消。
+    revoked_before_bind: std::collections::HashSet<String>,
+}
+
 impl ConnSlot {
     pub(crate) fn new(tag: &str) -> Arc<Self> {
-        Arc::new(ConnSlot {
+        let slot = Arc::new(ConnSlot {
             tag: tag.to_string(),
-            email: Mutex::new(None),
+            auth: Mutex::new(AuthState::default()),
             killed: AtomicBool::new(false),
             notify: Notify::new(),
-        })
+        });
+        let mut table = registry().lock().unwrap();
+        let list = table.entry(tag.to_string()).or_default();
+        // 每次有新连接时顺手回收已结束连接，避免 Weak 随历史连接数无限累积。
+        list.retain(|w| w.strong_count() > 0);
+        // 从创建起就登记，尚未鉴权（没有 email）的连接也能被 rmi 取消。
+        list.push(Arc::downgrade(&slot));
+        slot
     }
 
     pub(crate) fn tag(&self) -> &str {
@@ -59,13 +73,17 @@ impl ConnSlot {
         self.notify.notify_waiters();
     }
 
-    fn matches_email(&self, email: &str) -> bool {
-        self.email
-            .lock()
-            .unwrap()
-            .as_deref()
-            .map(|e| e.eq_ignore_ascii_case(email))
-            .unwrap_or(false)
+    /// 返回是否应立即取消。尚未认证时先记下撤销，等 `bind_arc` 时再判定，
+    /// 覆盖「用户表旧快照通过认证」与 `rmu` 并发的窗口。
+    fn revoke_email(&self, email: &str) -> bool {
+        let mut auth = self.auth.lock().unwrap();
+        match auth.email.as_deref() {
+            Some(bound) => bound.eq_ignore_ascii_case(email),
+            None => {
+                auth.revoked_before_bind.insert(email.to_ascii_lowercase());
+                false
+            }
+        }
     }
 }
 
@@ -76,22 +94,34 @@ fn registry() -> &'static Mutex<SlotTable> {
     REG.get_or_init(|| Mutex::new(SlotTable::new()))
 }
 
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        let mut table = registry().lock().unwrap();
+        if let Some(list) = table.get_mut(&self.tag) {
+            list.retain(|w| w.strong_count() > 0);
+            if list.is_empty() {
+                table.remove(&self.tag);
+            }
+        }
+    }
+}
+
 pub(crate) fn bind_arc(slot: &Arc<ConnSlot>, email: &str) {
     if email.is_empty() {
         return;
     }
-    let mut guard = slot.email.lock().unwrap();
-    if guard.is_some() {
-        return;
+    let revoked = {
+        let mut auth = slot.auth.lock().unwrap();
+        if auth.email.is_some() {
+            return;
+        }
+        auth.email = Some(email.to_string());
+        auth.revoked_before_bind
+            .contains(&email.to_ascii_lowercase())
+    };
+    if revoked {
+        slot.kill();
     }
-    *guard = Some(email.to_string());
-    drop(guard);
-    registry()
-        .lock()
-        .unwrap()
-        .entry(slot.tag.clone())
-        .or_default()
-        .push(Arc::downgrade(slot));
 }
 
 tokio::task_local! {
@@ -109,30 +139,33 @@ pub(crate) fn close_user(tag: &str, email: &str) {
     if email.is_empty() {
         return;
     }
-
-    let mut table = registry().lock().unwrap();
-    if let Some(list) = table.get_mut(tag) {
-        list.retain(|w| {
-            if let Some(slot) = w.upgrade() {
-                if slot.matches_email(email) {
-                    slot.kill();
-                }
-                true
-            } else {
-                false
+    // 锁内只整理 Weak；upgrade 放到锁外，避免最后一个 Arc 在此析构时重入 Drop。
+    let live: Vec<Weak<ConnSlot>> = {
+        let mut table = registry().lock().unwrap();
+        let Some(list) = table.get_mut(tag) else {
+            return;
+        };
+        list.retain(|w| w.strong_count() > 0);
+        list.to_vec()
+    };
+    for weak in live {
+        if let Some(slot) = weak.upgrade() {
+            if slot.revoke_email(email) {
+                slot.kill();
             }
-        });
+        }
     }
 }
 
 /// `rmi`：这个入站的所有连接全部取消（官方 `RemoveInbound` 同样是取消入站 ctx）。
 pub(crate) fn close_tag(tag: &str) {
-    let mut table = registry().lock().unwrap();
-    if let Some(list) = table.remove(tag) {
-        for w in list {
-            if let Some(slot) = w.upgrade() {
-                slot.kill();
-            }
+    let slots = {
+        let mut table = registry().lock().unwrap();
+        table.remove(tag).unwrap_or_default()
+    };
+    for weak in slots {
+        if let Some(slot) = weak.upgrade() {
+            slot.kill();
         }
     }
 }
@@ -194,5 +227,42 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), s.killed())
             .await
             .expect("已取消的 slot 必须立即返回");
+    }
+
+    #[test]
+    fn rmi_cancels_connection_before_authentication() {
+        let s = ConnSlot::new("in-preauth");
+        close_tag("in-preauth");
+        assert!(s.killed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn rmu_before_bind_is_remembered_for_that_email_only() {
+        let revoked = ConnSlot::new("in-race-a");
+        let unaffected = ConnSlot::new("in-race-b");
+        close_user("in-race-a", "A@X");
+        close_user("in-race-b", "a@x");
+        bind_arc(&revoked, "a@x");
+        bind_arc(&unaffected, "b@x");
+        assert!(revoked.killed.load(Ordering::SeqCst));
+        assert!(!unaffected.killed.load(Ordering::SeqCst));
+        close_tag("in-race-a");
+        close_tag("in-race-b");
+    }
+
+    #[test]
+    fn dropped_slots_are_reclaimed_on_next_insert() {
+        let tag = "in-reclaim";
+        {
+            let old = ConnSlot::new(tag);
+            bind_arc(&old, "old@x");
+        }
+        let live = ConnSlot::new(tag);
+        let table = registry().lock().unwrap();
+        assert_eq!(table.get(tag).map(Vec::len), Some(1));
+        assert!(table.get(tag).unwrap()[0].strong_count() > 0);
+        drop(table);
+        close_tag(tag);
+        assert!(live.killed.load(Ordering::SeqCst));
     }
 }
