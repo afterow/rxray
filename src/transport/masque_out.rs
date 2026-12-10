@@ -8,6 +8,7 @@
 //! - 本机开一个 127.0.0.1 的中转监听，调用方连上来先发 6 字节（4B 目标 IPv4 + 2B 端口），
 //!   中转侧为该目标建 socket、拨号，并把真实 `TcpStream` 与 socket 缓冲区对拷。
 
+use crate::util::lockok::LockOk;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -346,7 +347,7 @@ impl MasqueOutbound {
         }
         let lport = 41000 + (t.next_lport.fetch_add(1, Ordering::Relaxed) % 20000);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        t.udp.lock().unwrap().insert(lport, tx.clone());
+        t.udp.lock_ok().insert(lport, tx.clone());
         Ok(UdpTunnel {
             lport,
             dst,
@@ -509,7 +510,7 @@ impl Tunnel {
                 }
                 // UDP 回包按 dport 命中会话表，其余包继续进 smoltcp 栈（TCP 路径不变）。
                 if let Some(udp) = crate::masque::parse_ipv4_udp(body) {
-                    if let Some(sess) = udp_for_rx.lock().unwrap().get(&udp.dport) {
+                    if let Some(sess) = udp_for_rx.lock_ok().get(&udp.dport) {
                         let _ = sess.send(udp.payload);
                         continue;
                     }
@@ -523,13 +524,13 @@ impl Tunnel {
                             udp.payload.len()
                         );
                     }
-                    if let Some(sess) = udp_for_rx.lock().unwrap().get(&udp.dport) {
+                    if let Some(sess) = udp_for_rx.lock_ok().get(&udp.dport) {
                         let _ = sess.send(udp.payload);
                         continue;
                     }
                 }
                 let out = {
-                    let mut c = pump_core.lock().unwrap();
+                    let mut c = pump_core.lock_ok();
                     c.dev.rx.push_back(body.to_vec());
                     c.poll();
                     c.drain_tx()
@@ -607,7 +608,7 @@ impl Tunnel {
                     let mut h_opt = None;
                     let mut out = Vec::new();
                     for _ in 0..64 {
-                        let mut c = core.lock().unwrap();
+                        let mut c = core.lock_ok();
                         match c.connect(dst, lport) {
                             Some(h) => {
                                 c.poll();
@@ -632,7 +633,7 @@ impl Tunnel {
                     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
                     loop {
                         let (st, out) = {
-                            let mut c = core.lock().unwrap();
+                            let mut c = core.lock_ok();
                             c.poll();
                             (c.state(h), c.drain_tx())
                         };
@@ -646,7 +647,7 @@ impl Tunnel {
                                     || matches!(st, tcp::State::Closed)) =>
                             {
                                 eprintln!("rxray: masque 出站连接 {dst} 失败（{st:?}）");
-                                let mut c = core.lock().unwrap();
+                                let mut c = core.lock_ok();
                                 c.close(h);
                                 return;
                             }
@@ -710,7 +711,7 @@ async fn pump(
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let (out, closed, st, tx_pkts, peer_fin) = {
-            let mut c = core.lock().unwrap();
+            let mut c = core.lock_ok();
             c.poll();
             if !pending.is_empty() {
                 let n = c.send(h, &pending);
@@ -762,7 +763,7 @@ async fn pump(
         }
     }
     {
-        let mut c = core.lock().unwrap();
+        let mut c = core.lock_ok();
         c.close(h);
     }
     let _ = real.shutdown().await;

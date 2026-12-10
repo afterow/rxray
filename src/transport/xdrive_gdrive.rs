@@ -10,6 +10,7 @@
 //! 1/5 时后台预刷新，401 立刻作废重换，`invalid_grant`/`invalid_client`/
 //! `unauthorized_client` 视为凭据作废（重试无意义）。
 
+use crate::util::lockok::LockOk;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -279,7 +280,7 @@ impl GDriveStorage {
 
     fn access_token(&self) -> Result<String, String> {
         {
-            let mut st = self.token.lock().unwrap();
+            let mut st = self.token.lock_ok();
             if let Some(err) = st.auth_err.clone() {
                 return Err(err);
             }
@@ -308,14 +309,14 @@ impl GDriveStorage {
         }
         match self.fetch_token() {
             Ok((token, lifetime)) => {
-                let mut st = self.token.lock().unwrap();
+                let mut st = self.token.lock_ok();
                 Self::store_token(&mut st, token.clone(), lifetime);
                 st.retry_at = None;
                 st.last_err = None;
                 Ok(token)
             }
             Err(e) => {
-                let mut st = self.token.lock().unwrap();
+                let mut st = self.token.lock_ok();
                 if is_auth_error(&e) {
                     st.auth_err = Some(e.clone());
                 }
@@ -328,7 +329,7 @@ impl GDriveStorage {
 
     fn refresh_background(&self) -> Result<(), String> {
         let out = self.fetch_token();
-        let mut st = self.token.lock().unwrap();
+        let mut st = self.token.lock_ok();
         st.refreshing = false;
         match out {
             Ok((token, lifetime)) if st.auth_err.is_none() => {
@@ -350,7 +351,7 @@ impl GDriveStorage {
     }
 
     fn invalidate_token(&self, used: &str) {
-        let mut st = self.token.lock().unwrap();
+        let mut st = self.token.lock_ok();
         if st.token == used {
             st.token.clear();
         }
@@ -360,11 +361,11 @@ impl GDriveStorage {
 
     fn cool(&self) {
         let until = Instant::now() + jitter(COOLDOWN);
-        *self.cool_until.lock().unwrap() = Some(until);
+        *self.cool_until.lock_ok() = Some(until);
     }
 
     fn wait_cool(&self) {
-        let until = *self.cool_until.lock().unwrap();
+        let until = *self.cool_until.lock_ok();
         if let Some(until) = until {
             let now = Instant::now();
             if until > now {
@@ -382,7 +383,7 @@ impl GDriveStorage {
         content_type: &str,
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), String> {
-        let mut backoff = *self.backoff.lock().unwrap();
+        let mut backoff = *self.backoff.lock_ok();
         let mut last_err = String::from("Drive request failed");
         for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 {
@@ -439,10 +440,10 @@ impl GDriveStorage {
                 }
                 continue;
             }
-            *self.backoff.lock().unwrap() = INITIAL_BACKOFF;
+            *self.backoff.lock_ok() = INITIAL_BACKOFF;
             return Ok((status, payload));
         }
-        *self.backoff.lock().unwrap() = std::cmp::min(backoff, MAX_BACKOFF);
+        *self.backoff.lock_ok() = std::cmp::min(backoff, MAX_BACKOFF);
         Err(last_err)
     }
 
@@ -456,11 +457,11 @@ impl GDriveStorage {
     }
 
     fn forget(&self, name: &str) {
-        self.ids.lock().unwrap().remove(name);
+        self.ids.lock_ok().remove(name);
     }
 
     fn cached(&self, name: &str) -> Option<String> {
-        self.ids.lock().unwrap().get(name).cloned()
+        self.ids.lock_ok().get(name).cloned()
     }
 
     /// `query` 一次 Drive 列举，返回 `name -> (id, description)`。

@@ -3,6 +3,7 @@
 //!
 //! gecko（`packetSize` > 0，分片 + 重组）见批次33；`sudoku` 的 UDP 外观变换见批次34。
 
+use crate::util::lockok::LockOk;
 use std::{
     fmt, io,
     net::SocketAddr,
@@ -650,7 +651,7 @@ impl GeckoState {
     }
 
     fn accept_chunk(&self, addr: SocketAddr, h: FrameHeader, payload: &[u8]) -> Option<Vec<u8>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_ok();
         Self::gc_locked(&mut inner);
         let key = (addr, h.msg_id);
         let total = h.total_chunks as usize;
@@ -849,7 +850,7 @@ impl AsyncUdpSocket for SudokuSocket {
             if bufs.is_empty() || meta.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            let mut scratch = self.scratch.lock().unwrap();
+            let mut scratch = self.scratch.lock_ok();
             let mut raw_meta = [RecvMeta {
                 addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
                 len: 0,

@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 
+use crate::util::lockok::LockOk;
 use crate::*;
 
 pub(crate) async fn handle_udp_direct(
@@ -66,15 +67,15 @@ pub(crate) async fn handle_udp_direct(
                 }
                 // 官方 `proxy/socks/server.go:246`：UDP associate 的 socket 第一次收到包时
                 // `changeRemote.Do` 打一次 `client UDP connection from udp:<peer>`（Info，同 ctx）。
-                if client_peer.lock().unwrap().is_none() {
-                    *client_peer.lock().unwrap() = Some(peer);
+                if client_peer.lock_ok().is_none() {
+                    *client_peer.lock_ok() = Some(peer);
                     crate::session::log_info(
                         sid,
                         format!("proxy/socks: client UDP connection from udp:{}:{},", peer.ip(), peer.port())
                             .trim_end_matches(','),
                     );
                 } else {
-                    *client_peer.lock().unwrap() = Some(peer);
+                    *client_peer.lock_ok() = Some(peer);
                 }
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 // 官方 `proxy/socks/server.go:266`：每个包一条 Debug（`payload.Len()` 只算载荷）。
@@ -130,7 +131,7 @@ pub(crate) async fn handle_udp_direct(
                                         }
                                         r = udp.recv() => {
                                             let Ok(p) = r else { break };
-                                            let Some(peer) = *peer_slot.lock().unwrap() else { continue };
+                                            let Some(peer) = *peer_slot.lock_ok() else { continue };
                                             let mut framed = socks::udp_header(&host, port);
                                             framed.extend_from_slice(&p);
                                             let len = framed.len() as u64;
@@ -188,7 +189,7 @@ pub(crate) async fn handle_udp_direct(
                                         }
                                         p = udp.recv() => {
                                             let Some(p) = p else { break };
-                                            let Some(peer) = *peer_slot.lock().unwrap() else { continue };
+                                            let Some(peer) = *peer_slot.lock_ok() else { continue };
                                             let mut framed = socks::udp_header(&target_host, port);
                                             framed.extend_from_slice(&p);
                                             let len = framed.len() as u64;
@@ -249,7 +250,7 @@ pub(crate) async fn handle_udp_direct(
                                     }
                                     r = udp.recv() => {
                                         let Ok(p) = r else { break };
-                                        let Some(peer) = *peer_slot.lock().unwrap() else { continue };
+                                        let Some(peer) = *peer_slot.lock_ok() else { continue };
                                         let mut framed = socks::udp_header(&framed_host, port);
                                         framed.extend_from_slice(&p);
                                         let len = framed.len() as u64;
@@ -529,7 +530,7 @@ pub(crate) async fn handle_udp_direct(
                                 Ok(n) => n,
                                 Err(_) => return,
                             };
-                            let Some(peer) = *client_peer.lock().unwrap() else { continue };
+                            let Some(peer) = *client_peer.lock_ok() else { continue };
                             let mut framed = socks::udp_header(&dst_host, addr.port());
                             // header already carries the exact ip:port of this target
                             framed.extend_from_slice(&rbuf[..n]);

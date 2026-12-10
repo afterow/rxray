@@ -27,6 +27,7 @@ use smoltcp::wire::{HardwareAddress, IpCidr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
+use crate::util::lockok::LockOk;
 use crate::*;
 
 const BUFSZ: usize = 64 * 1024;
@@ -253,7 +254,7 @@ impl Core {
             self.tcp_ports.remove(&port);
             self.tcp_flowing.remove(&port);
             self.sockets.remove(h);
-            let mut n = self.tcp_nat.lock().unwrap();
+            let mut n = self.tcp_nat.lock_ok();
             if let Some(o) = n.origin.remove(&port) {
                 n.forward
                     .remove(&(o.src_ip, o.src_port, o.dst_ip, o.dst_port));
@@ -271,7 +272,7 @@ impl Core {
         };
         let key = (src, sport, dst.ip(), dport);
         let synth = {
-            let mut n = self.tcp_nat.lock().unwrap();
+            let mut n = self.tcp_nat.lock_ok();
             match n.forward.get(&key).copied() {
                 Some(s) => s,
                 None => {
@@ -519,7 +520,7 @@ async fn run_udp_flow(
         }
     };
     let Some(out) = outbound else {
-        let _ = flows.lock().unwrap().remove_if(&key, flow_id);
+        let _ = flows.lock_ok().remove_if(&key, flow_id);
         return;
     };
     let UdpOutbound {
@@ -565,7 +566,7 @@ async fn run_udp_flow(
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
-    let _ = flows.lock().unwrap().remove_if(&key, flow_id);
+    let _ = flows.lock_ok().remove_if(&key, flow_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -606,7 +607,7 @@ async fn run_stack(
             if let Some((src_ip, src_port, dst_ip, dst_port, payload, total)) = udp_parts(&pkt) {
                 let key: UdpKey = (src_ip, src_port, dst_ip, dst_port);
                 let sender = {
-                    let mut f = udp_flows.lock().unwrap();
+                    let mut f = udp_flows.lock_ok();
                     match f.map.get(&key) {
                         Some((_, s)) => Some(s.clone()),
                         None => {
@@ -629,7 +630,7 @@ async fn run_stack(
                 }
                 continue;
             }
-            let mut c = core.lock().unwrap();
+            let mut c = core.lock_ok();
             if c.prepare_tcp(&mut pkt) {
                 c.dev.rx.push_back(pkt);
             }
@@ -637,19 +638,19 @@ async fn run_stack(
 
         // 2. 驱动 smoltcp，回收已关闭连接，取走回包。
         let out: Vec<Vec<u8>> = {
-            let mut c = core.lock().unwrap();
+            let mut c = core.lock_ok();
             c.poll();
             c.gc_closed();
             c.dev.tx.drain(..).collect()
         };
         for mut pkt in out {
-            rewrite_source_tcp(&mut pkt, &core.lock().unwrap().tcp_nat);
+            rewrite_source_tcp(&mut pkt, &core.lock_ok().tcp_nat);
             let _ = reply_tx.send(pkt);
         }
 
         // 3. 已建连的 TCP：交给 dispatcher 搬运。
         let ready = {
-            let mut c = core.lock().unwrap();
+            let mut c = core.lock_ok();
             c.take_ready_flows()
         };
         for (port, h, dst) in ready {
@@ -683,14 +684,14 @@ async fn pump_tcp_flow(
     // 不能从 smoltcp socket 的 remote_endpoint 取源地址：IPv6 入包在 `prepare_tcp`
     // 里已被改写成接口地址，那样路由脚本会拿到假源 IP（TCP 地址元数据问题）。
     let origin = {
-        let cg = core.lock().unwrap();
-        let nat = cg.tcp_nat.lock().unwrap();
+        let cg = core.lock_ok();
+        let nat = cg.tcp_nat.lock_ok();
         nat.origin.get(&port).copied()
     };
     let (local_ip, client_src_ip, client_src_port) = match origin {
         Some(o) => (Some(o.dst_ip), Some(o.src_ip), o.src_port),
         None => {
-            let c = core.lock().unwrap();
+            let c = core.lock_ok();
             let local = c
                 .local_v4
                 .map(|v| IpAddr::V4(Ipv4Addr::from(v.0)))
@@ -740,14 +741,14 @@ async fn pump_tcp_flow(
     let mut back = vec![0u8; 16 * 1024];
     let mut sent_fin = false;
     loop {
-        if !core.lock().unwrap().has_port(port) {
+        if !core.lock_ok().has_port(port) {
             break;
         }
         let mut progressed = false;
         // 客户端 → dispatcher
         loop {
             let chunk = {
-                let mut c = core.lock().unwrap();
+                let mut c = core.lock_ok();
                 c.recv_from_client(port, h, 16 * 1024)
             };
             match chunk {
@@ -758,7 +759,7 @@ async fn pump_tcp_flow(
                 None => break,
             }
         }
-        if !sent_fin && core.lock().unwrap().peer_half_closed_drained(port, h) {
+        if !sent_fin && core.lock_ok().peer_half_closed_drained(port, h) {
             let _ = l3.shutdown().await;
             sent_fin = true;
         }
@@ -766,7 +767,7 @@ async fn pump_tcp_flow(
         match tokio::time::timeout(Duration::from_millis(20), l3.read(&mut back)).await {
             Ok(Ok(0)) => {
                 let _ = l3.shutdown().await;
-                let mut c = core.lock().unwrap();
+                let mut c = core.lock_ok();
                 c.tcp_flowing.remove(&port);
                 c.close_socket(port, h);
                 break;
@@ -775,7 +776,7 @@ async fn pump_tcp_flow(
                 let mut off = 0;
                 while off < n {
                     let sent = {
-                        let mut c = core.lock().unwrap();
+                        let mut c = core.lock_ok();
                         c.send_to_client(port, h, &back[off..n])
                     };
                     match sent {
@@ -797,7 +798,7 @@ async fn pump_tcp_flow(
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
-    let mut c = core.lock().unwrap();
+    let mut c = core.lock_ok();
     c.tcp_flowing.remove(&port);
     if c.peer_half_closed(port, h) {
         c.close_socket(port, h);
@@ -933,7 +934,7 @@ fn rewrite_source_tcp(pkt: &mut [u8], nat: &Arc<Mutex<TcpNat>>) {
     let Some((sport, _, _, _, l4, _)) = tcp_parts(pkt) else {
         return;
     };
-    let Some(dst) = nat.lock().unwrap().dst.get(&sport).copied() else {
+    let Some(dst) = nat.lock_ok().dst.get(&sport).copied() else {
         return;
     };
     pkt[l4..l4 + 2].copy_from_slice(&dst.port().to_be_bytes());

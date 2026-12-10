@@ -1,3 +1,4 @@
+use crate::util::lockok::LockOk;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use ml_kem::kem::Decapsulate;
@@ -283,7 +284,7 @@ impl Tls13Stream {
     /// 某个 `CommandPaddingDirect` 块被消费完时回调：此后本连接上
     /// 的所有内容都是裸流。
     pub fn set_vision_uuid(&self, uuid: [u8; 16]) {
-        *self.vision_uuid.lock().unwrap() = Some(uuid);
+        *self.vision_uuid.lock_ok() = Some(uuid);
     }
 
     pub fn raw_downlink_flag(&self) -> Arc<AtomicBool> {
@@ -349,7 +350,7 @@ impl Tls13Stream {
                 };
                 match rec {
                     Ok((23, p)) => {
-                        let uuid = *uuid_flag.lock().unwrap();
+                        let uuid = *uuid_flag.lock_ok();
                         if crate::vision::payload_has_direct(&p, uuid.as_ref()) {
                             raw_flag.store(true, Ordering::SeqCst);
                         }

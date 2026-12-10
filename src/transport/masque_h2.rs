@@ -5,6 +5,7 @@
 //! h2 没有公开导出 `SendStream`，所以上行不持有它：用一个 channel 把字节交给写任务，
 //! 由写任务独占 `SendStream` 逐帧写出。
 
+use crate::util::lockok::LockOk;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -372,7 +373,7 @@ impl MasqueH2 {
                             if let Ok(list) = masque::parse_address_assign(&payload) {
                                 // 官方 `serveAddressAssignments`：本地地址被撤回就关隧道，
                                 // 不能带着失效地址继续发包。
-                                let snapshot = local_r.lock().unwrap().clone();
+                                let snapshot = local_r.lock_ok().clone();
                                 if let Some(withdrawn) = masque::withdrawn_local(&snapshot, &list) {
                                     if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
                                         eprintln!(
@@ -383,7 +384,7 @@ impl MasqueH2 {
                                     close_r.notify_one();
                                     break;
                                 }
-                                let mut g = local_r.lock().unwrap();
+                                let mut g = local_r.lock_ok();
                                 for a in list {
                                     if !g.iter().any(|p| p.to_string() == a.prefix.to_string()) {
                                         g.push(a.prefix);
@@ -393,7 +394,7 @@ impl MasqueH2 {
                         }
                         CAPSULE_ROUTE_ADVERTISEMENT => {
                             if let Ok(list) = masque::parse_route_advertisement(&payload) {
-                                *routes_r.lock().unwrap() = list;
+                                *routes_r.lock_ok() = list;
                             }
                         }
                         CAPSULE_DATAGRAM => {
@@ -703,7 +704,7 @@ impl MasqueH2 {
                     match type_id {
                         CAPSULE_ADDRESS_ASSIGN => {
                             if let Ok(list) = masque::parse_address_assign(&body) {
-                                let snapshot = local_r.lock().unwrap().clone();
+                                let snapshot = local_r.lock_ok().clone();
                                 if let Some(withdrawn) = masque::withdrawn_local(&snapshot, &list) {
                                     if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
                                         eprintln!(
@@ -714,7 +715,7 @@ impl MasqueH2 {
                                     close_r.close(quinn::VarInt::from_u32(0), b"withdrawn");
                                     break;
                                 }
-                                let mut g = local_r.lock().unwrap();
+                                let mut g = local_r.lock_ok();
                                 for a in list {
                                     if !g.iter().any(|p| p.to_string() == a.prefix.to_string()) {
                                         g.push(a.prefix);
@@ -724,7 +725,7 @@ impl MasqueH2 {
                         }
                         CAPSULE_ROUTE_ADVERTISEMENT => {
                             if let Ok(list) = masque::parse_route_advertisement(&body) {
-                                *routes_r.lock().unwrap() = list;
+                                *routes_r.lock_ok() = list;
                             }
                         }
                         _ => {}
@@ -762,11 +763,11 @@ impl MasqueH2 {
 
     /// 已收到的 `ADDRESS_ASSIGN` 地址；空表示服务端还没分配。
     pub fn local_addresses(&self) -> Vec<IpPrefix> {
-        self.local.lock().unwrap().clone()
+        self.local.lock_ok().clone()
     }
 
     pub fn routes(&self) -> Vec<masque::IpRoute> {
-        self.routes.lock().unwrap().clone()
+        self.routes.lock_ok().clone()
     }
 
     /// 把整个 IP 包发进隧道（TTL-1 与 IPv4 校验和重算沿用 `compose_datagram`）。

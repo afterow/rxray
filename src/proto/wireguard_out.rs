@@ -6,6 +6,7 @@
 //! 结构：一个专用线程持有 UDP socket + smoltcp `Interface`，通过无界通道与 tokio 侧交换数据；
 //! tokio 侧拿到的是实现了 `AsyncRead + AsyncWrite` 的 [`WgStream`]。
 
+use crate::util::lockok::LockOk;
 use crate::wireguard as noise;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -410,7 +411,7 @@ impl WireguardOutbound {
     }
 
     fn driver(&self) -> io::Result<Arc<Driver>> {
-        let mut slot = self.driver.lock().unwrap();
+        let mut slot = self.driver.lock_ok();
         if let Some(d) = slot.as_ref() {
             return Ok(Arc::clone(d));
         }

@@ -8,6 +8,7 @@
 //! 整个 body，把会话与包 id 放在 body 里。
 //! carrying the session and packet ids inside the body.
 
+use crate::util::lockok::LockOk;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -627,7 +628,7 @@ fn serve_inner(
                             );
                             let pkt =
                                 seal_packet(method, psk.as_slice(), server_sid, counter, &body);
-                            let dest = *client_addr2.lock().unwrap();
+                            let dest = *client_addr2.lock_ok();
                             let _ = reply_sock.send_to(&pkt, dest).await;
                         }
                     });
@@ -647,7 +648,7 @@ fn serve_inner(
             if !entry.window.accept(pid) {
                 continue;
             }
-            *entry.client.lock().unwrap() = peer;
+            *entry.client.lock_ok() = peer;
             entry.last = Instant::now();
             // routing 先于直连（批次 235，与 vless/vmess/trojan/legacy ss 同一条判定链）。
             let verdict = crate::trojan_server::udp_route(
@@ -662,7 +663,7 @@ fn serve_inner(
                     crate::trojan_server::UdpVerdict::Forward(p) => {
                         let key = (sid, host.clone(), port);
                         if let Some((tx, dest, last)) = fwd.get_mut(&key) {
-                            *dest.lock().unwrap() = peer;
+                            *dest.lock_ok() = peer;
                             *last = Instant::now();
                             let _ = tx.send(payload.clone());
                         } else {
@@ -707,7 +708,7 @@ fn serve_inner(
                                         counter,
                                         &body,
                                     );
-                                    let to = *dest2.lock().unwrap();
+                                    let to = *dest2.lock_ok();
                                     let _ = reply_sock.send_to(&pkt, to).await;
                                 }
                             });

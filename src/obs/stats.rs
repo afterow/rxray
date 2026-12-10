@@ -1,6 +1,7 @@
 //! 流量计数器，沿用 xray 的命名方式
 //! （`inbound>>>tag>>>traffic>>>uplink` / `outbound>>>tag>>>traffic>>>downlink`）。
 
+use crate::util::lockok::LockOk;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -64,7 +65,7 @@ fn record(scope: &str, tag: &str, up: u64, down: u64) {
         return;
     }
     let key = format!("{scope}>>>{tag}");
-    let mut m = map().lock().unwrap();
+    let mut m = map().lock_ok();
     let c = m.entry(key).or_default();
     if up > 0 && allow_up {
         c.uplink.fetch_add(up, Ordering::Relaxed);
@@ -79,7 +80,7 @@ pub fn announce_inbound(tag: &str) {
     // 官方 `app/stats` 的 `RegisterCounter` 真的把计数器放进内存统计表，
     // 所以 `api statsquery` 在零流量时也能列出这两条（value 缺省即 0）。
     {
-        let mut m = map().lock().unwrap();
+        let mut m = map().lock_ok();
         m.entry(format!("inbound>>>{tag}")).or_default();
     }
     for (dir, on) in [
@@ -101,7 +102,7 @@ pub fn announce_outbound(tag: &str) {
     // `api statsquery` 同样能列出 `outbound>>><tag>>>traffic>>>{uplink,downlink}`
     // （实测 26.11.9，value 缺省）。
     {
-        let mut m = map().lock().unwrap();
+        let mut m = map().lock_ok();
         m.entry(format!("outbound>>>{tag}")).or_default();
     }
     for (dir, on) in [
@@ -133,11 +134,11 @@ fn transport_metered() -> &'static std::sync::Mutex<std::collections::HashSet<St
 /// 记账与之一致；shadowsocks 是加密协议，原始字节里有 salt、AEAD tag 和随机
 /// padding，解密后的 payload 层还原不出来，只能回到 socket 层计数。
 pub fn mark_inbound_transport_metered(tag: &str) {
-    transport_metered().lock().unwrap().insert(tag.to_string());
+    transport_metered().lock_ok().insert(tag.to_string());
 }
 
 pub fn add_inbound(tag: &str, up: u64, down: u64) {
-    if transport_metered().lock().unwrap().contains(tag) {
+    if transport_metered().lock_ok().contains(tag) {
         return;
     }
     record("inbound", tag, up, down);
@@ -223,7 +224,7 @@ pub fn add_outbound(tag: &str, up: u64, down: u64) {
 /// 匹配 xray 风格模式的 `(name, value)` 列表；空模式匹配全部。
 pub fn query(pattern: &str, reset: bool) -> Vec<(String, u64)> {
     let mut out = Vec::new();
-    let mut m = map().lock().unwrap();
+    let mut m = map().lock_ok();
     for (key, c) in m.iter_mut() {
         let up_name = format!("{key}>>>traffic>>>uplink");
         let down_name = format!("{key}>>>traffic>>>downlink");
@@ -244,7 +245,7 @@ pub fn query(pattern: &str, reset: bool) -> Vec<(String, u64)> {
 
 /// 每个计数器的 `(scope, tag, uplink, downlink)`，供 `/debug/vars` 使用。
 pub fn visit() -> Vec<(String, String, u64, u64)> {
-    let m = map().lock().unwrap();
+    let m = map().lock_ok();
     let mut out = Vec::new();
     for (key, c) in m.iter() {
         let Some((scope, tag)) = key.split_once(">>>") else {
@@ -265,7 +266,7 @@ pub fn get(name: &str, reset: bool) -> Option<u64> {
     if name.is_empty() {
         return None;
     }
-    let mut m = map().lock().unwrap();
+    let mut m = map().lock_ok();
     for (key, c) in m.iter_mut() {
         if name.contains("uplink") && name.starts_with(key.as_str()) {
             return Some(if reset {
@@ -325,7 +326,7 @@ pub fn meter<S>(inner: S, email: String, level: u32) -> Metered<S> {
 
 /// 直接给某个 counter 键累加（已判断过开关，避免每块再次加锁查 level）。
 fn bump_key(key: &str, up: u64, down: u64) {
-    let mut m = map().lock().unwrap();
+    let mut m = map().lock_ok();
     let c = m.entry(key.to_string()).or_default();
     if up > 0 {
         c.uplink.fetch_add(up, Ordering::Relaxed);
@@ -422,7 +423,7 @@ fn levels() -> &'static Mutex<HashMap<u32, UserFlags>> {
 /// 解析 `policy.levels`；level 键非法时静默跳过（官方 conf 层报错，但服务器
 /// 已经成功起来了，不值得为统计开关把进程拉挂）。
 fn configure_levels(cfg: &crate::config::Config) {
-    let mut m = levels().lock().unwrap();
+    let mut m = levels().lock_ok();
     m.clear();
     let Some(policy) = cfg.policy.as_ref() else {
         return;
@@ -461,7 +462,7 @@ pub fn add_user(email: &str, level: u32, up: u64, down: u64) {
         return;
     }
     let key = format!("user>>>{email}");
-    let mut m = map().lock().unwrap();
+    let mut m = map().lock_ok();
     let c = m.entry(key).or_default();
     if up > 0 && f.uplink {
         c.uplink.fetch_add(up, Ordering::Relaxed);
@@ -525,7 +526,7 @@ impl Drop for OnlineGuard {
         if !self.active || self.email.is_empty() {
             return;
         }
-        let mut m = online_table().lock().unwrap();
+        let mut m = online_table().lock_ok();
         if let Some(ips) = m.get_mut(&self.email) {
             ips.remove(&self.ip);
             if ips.is_empty() {
@@ -551,7 +552,7 @@ pub fn online_count(email: &str) -> Option<usize> {
 
 /// `GetStatsOnlineIpList`：`ip -> lastSeen`（Unix 秒）。
 pub fn online_ips(email: &str) -> Option<Vec<(String, i64)>> {
-    online_table().lock().unwrap().get(email).map(|ips| {
+    online_table().lock_ok().get(email).map(|ips| {
         let mut v: Vec<(String, i64)> = ips.iter().map(|(k, v)| (k.clone(), *v)).collect();
         v.sort();
         v
@@ -560,7 +561,7 @@ pub fn online_ips(email: &str) -> Option<Vec<(String, i64)>> {
 
 /// `GetAllOnlineUsers`：当前有在线 IP 的邮箱列表（按字典序）。
 pub fn all_online_users() -> Vec<String> {
-    let m = online_table().lock().unwrap();
+    let m = online_table().lock_ok();
     let mut v: Vec<String> = m
         .iter()
         .filter(|(_, ips)| !ips.is_empty())
@@ -580,7 +581,7 @@ pub struct UserStat {
 
 pub fn users_stats(include_traffic: bool) -> Vec<UserStat> {
     let mut out: Vec<UserStat> = {
-        let m = online_table().lock().unwrap();
+        let m = online_table().lock_ok();
         m.iter()
             .filter(|(_, ips)| !ips.is_empty())
             .map(|(email, ips)| {
@@ -597,7 +598,7 @@ pub fn users_stats(include_traffic: bool) -> Vec<UserStat> {
     };
     out.sort_by(|a, b| a.email.cmp(&b.email));
     if include_traffic {
-        let m = map().lock().unwrap();
+        let m = map().lock_ok();
         for u in out.iter_mut() {
             let key = format!("user>>>{}", u.email);
             if let Some(c) = m.get(&key) {

@@ -9,6 +9,7 @@
 //! 这里刻意只做“够用”的并发控制：官方按 `concurrency` 限流（默认 64，上限 256），
 //! rxray 用同一信号量语义，但作用在阻塞调用之外。
 
+use crate::util::lockok::LockOk;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -268,7 +269,7 @@ impl TemplateStorage {
     }
 
     fn access_token(&self) -> Result<String, String> {
-        let mut guard = self.token.lock().unwrap();
+        let mut guard = self.token.lock_ok();
         if !guard.0.is_empty() {
             if let Some(exp) = guard.1 {
                 if Instant::now() < exp {
@@ -329,7 +330,7 @@ impl TemplateStorage {
     }
 
     fn invalidate_token(&self) {
-        *self.token.lock().unwrap() = (String::new(), None);
+        *self.token.lock_ok() = (String::new(), None);
     }
 
     fn auth_headers(&self, vars: &[(String, String)]) -> Result<Vec<(String, String)>, String> {

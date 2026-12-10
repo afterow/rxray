@@ -6,6 +6,7 @@
 //! 窗口、RTO 估计以及 ping/pong 记账都
 //! 与 `connection.go`、`sending.go`、`receiving.go` 一一对应。
 
+use crate::util::lockok::LockOk;
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
@@ -779,7 +780,7 @@ impl KcpConn {
         let c = conn.clone();
         tokio::spawn(async move {
             while let Some(seg) = seg_rx.recv().await {
-                let mut inner = c.inner.lock().unwrap();
+                let mut inner = c.inner.lock_ok();
                 inner.input(vec![seg]);
             }
         });
@@ -794,7 +795,7 @@ impl KcpConn {
             loop {
                 ticker.tick().await;
                 let terminated = {
-                    let mut inner = c.inner.lock().unwrap();
+                    let mut inner = c.inner.lock_ok();
                     inner.flush();
                     inner.state == State::Terminated
                 };
@@ -806,19 +807,19 @@ impl KcpConn {
     }
 
     pub fn feed(&self, segments: Vec<Segment>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_ok();
         inner.input(segments);
     }
 
     fn write_payload(&self, data: &[u8]) -> io::Result<usize> {
-        let mss = self.inner.lock().unwrap().cfg.mss() as usize;
+        let mss = self.inner.lock_ok().cfg.mss() as usize;
         let mut sent = 0usize;
         while sent < data.len() {
             let end = (sent + mss).min(data.len());
             let chunk = data[sent..end].to_vec();
             let mut attempts = 0u8;
             loop {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.lock_ok();
                 if !inner.closed_write && (inner.window_len() <= inner.window_size || attempts >= 8)
                 {
                     let number = inner.next_number;
@@ -832,7 +833,7 @@ impl KcpConn {
             }
             sent = end;
         }
-        self.inner.lock().unwrap().flush();
+        self.inner.lock_ok().flush();
         Ok(data.len())
     }
 
@@ -841,7 +842,7 @@ impl KcpConn {
         // 所以这里是*半*关闭：标记写侧关闭
         // （之后数据会带上 OPT_CLOSE），并保持会话可读到
         // 对端终止或转为空闲。
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_ok();
         inner.closed_write = true;
         inner.flush();
         if inner.state == State::Active {
@@ -945,7 +946,7 @@ impl AsyncWrite for KcpStream {
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         {
-            let mut inner = self.conn.inner.lock().unwrap();
+            let mut inner = self.conn.inner.lock_ok();
             inner.flush();
             if inner.send_window.is_empty() {
                 return Poll::Ready(Ok(()));
@@ -963,7 +964,7 @@ impl AsyncWrite for KcpStream {
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         {
-            let mut inner = self.conn.inner.lock().unwrap();
+            let mut inner = self.conn.inner.lock_ok();
             inner.flush();
             if !inner.send_window.is_empty() {
                 let waker = cx.waker().clone();

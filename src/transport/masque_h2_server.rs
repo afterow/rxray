@@ -102,6 +102,7 @@ const HTTP2_CONNECTION_WINDOW: u32 = 15 << 20;
 const HTTP2_MAX_HEADER_LIST: u32 = 256 << 10;
 const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 100;
 
+use crate::util::lockok::LockOk;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -826,7 +827,7 @@ async fn udp_session_send(
     family: UdpFamily,
 ) {
     let existing = {
-        let map = sessions.lock().unwrap();
+        let map = sessions.lock_ok();
         map.get(&key).cloned()
     };
     if let Some(tx) = existing {
@@ -847,7 +848,7 @@ async fn udp_session_send(
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     {
-        let mut map = sessions.lock().unwrap();
+        let mut map = sessions.lock_ok();
         if map.len() >= UDP_SESSION_MAX {
             eprintln!("rxray: masque udp 会话数已达上限（{UDP_SESSION_MAX}），丢弃新会话");
             return;
@@ -900,7 +901,7 @@ async fn udp_session_send(
                 }
                 _ = tokio::time::sleep(UDP_SESSION_IDLE) => {
                     // 只摘除「自己这把发送端」，避免误删后来居上的会话。
-                    let mut map = sessions_t.lock().unwrap();
+                    let mut map = sessions_t.lock_ok();
                     if let Some(cur) = map.get(&key) {
                         if cur.same_channel(&tx) {
                             map.remove(&key);

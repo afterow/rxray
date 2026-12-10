@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 
+use crate::util::lockok::LockOk;
 use crate::*;
 
 /// 按 `sockopt.dialerProxy` 的 tag 找中转出站（官方 `obm.GetHandler(tag)`）。
@@ -415,7 +416,7 @@ pub(crate) async fn relay_udp_via_socks_hop(
             r = udp.recv(&mut buf) => {
                 let Ok(n) = r else { return };
                 let Some((_h, _p, payload)) = socks::parse_udp(&buf[..n]) else { continue };
-                let peer_addr = *peer.lock().unwrap();
+                let peer_addr = *peer.lock_ok();
                 if let Some(peer_addr) = peer_addr {
                     let mut framed = hdr.clone();
                     framed.extend_from_slice(&payload);
@@ -481,8 +482,8 @@ pub(crate) async fn handle_socks_udp_outbound(
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 let key = (host.clone(), port);
                 // 入站侧日志，与 handle_udp / handle_udp_direct 同口径，共用 conn_sid。
-                if client_peer.lock().unwrap().is_none() {
-                    *client_peer.lock().unwrap() = Some(peer);
+                if client_peer.lock_ok().is_none() {
+                    *client_peer.lock_ok() = Some(peer);
                     crate::session::log_info(
                         sid,
                         &format!("proxy/socks: client UDP connection from udp:{peer}"),
@@ -617,7 +618,7 @@ pub(crate) async fn socks_udp_assoc_pump(
                     crate::LogLevel::Debug,
                     &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", payload.len()),
                 );
-                let Some(peer) = *client_peer.lock().unwrap() else { continue };
+                let Some(peer) = *client_peer.lock_ok() else { continue };
                 let mut out = socks::udp_header(&rh, rp);
                 out.extend_from_slice(&payload);
                 let _ = relay.send_to(&out, peer).await;
