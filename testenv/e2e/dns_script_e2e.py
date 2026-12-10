@@ -188,7 +188,12 @@ def main():
 
             ctrl, relay = socks_udp(socks_port)
             try:
-                data = udp_query(relay, ("127.0.0.1", dns_port), build_query(0x1234, "example.com"))
+                # 正常这一跳是「本机 dns_server 立即回」，几十毫秒；但并行跑时几十个进程
+                # 抢 2 个核，默认 6s 都可能读不到回包（32 路时实测偶发 `err timed out`）。
+                # 放宽到 20s 只影响「多久算超时」，不改变它该答什么。
+                data = udp_query(
+                    relay, ("127.0.0.1", dns_port), build_query(0x1234, "example.com"), timeout=20
+                )
                 answer = ".".join(str(b) for b in data[-4:])
             finally:
                 ctrl.close()

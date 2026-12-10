@@ -1,7 +1,7 @@
 name: CI
 
 # 只有发版（打 v* tag）或手动触发（Actions → CI → Run workflow）才跑。
-# 日常提交不再自动触发：一次全量回归约 8 runner 分钟（gates 3.4 + build 5 + e2e 2.5，32 路并行）
+# 日常提交不再自动触发：一次全量回归约 8 runner 分钟（gates 3.4 + build 5 + e2e 2.8，24 路并行）
 # 私有仓库按分钟计费，按提交节奏跑撑不住。需要在合并前验一遍时手动起一次即可。
 on:
   push:
@@ -118,7 +118,7 @@ jobs:
           path: target/release/rxray
           retention-days: 7
 
-  # ── 完整 e2e（32 路并行，约 4 min）────────────────────────────────────
+  # ── 完整 e2e（24 路并行，约 4 min）────────────────────────────────────
   # 6 分片挤 2 核：本地（同样 2 核）实测 550s 全绿、零 FAIL。端口隔离的两层
   # （分片窗口 + 固定端口指纹）已经够用；之前记的「六分片会挤到超时/串包」是
   # 这两层做完之前的结论，已作废。单条超时抬到 240s，免得 CPU 竞争把慢用例
@@ -195,11 +195,11 @@ jobs:
       - name: 准备 system-hosts e2e 条目
         run: printf '127.0.0.2\taccounts.feishu.cn\n' | sudo tee -a /etc/hosts >/dev/null
 
-      - name: 跑完整 e2e（32 路并行，最长优先调度）
+      - name: 跑完整 e2e（24 路并行，最长优先调度）
         run: |
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
               -u ALL_PROXY -u all_proxy \
-              python3 testenv/run_e2e.py -j 32 --timeout 240 --min-cases 275
+              python3 testenv/run_e2e.py -j 24 --timeout 240 --min-cases 275
 
       - name: 上传 e2e 日志作为 artifact
         if: always()
