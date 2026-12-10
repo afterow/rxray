@@ -199,7 +199,7 @@ jobs:
         run: |
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
               -u ALL_PROXY -u all_proxy \
-              python3 testenv/run_e2e.py -j 12 --timeout 240 --min-cases 275
+              python3 testenv/run_e2e.py -j 16 --timeout 240 --min-cases 275
 
       - name: 上传 e2e 日志作为 artifact
         if: always()
