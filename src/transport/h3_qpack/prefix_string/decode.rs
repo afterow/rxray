@@ -301,6 +301,8 @@ bits_decode![
 pub struct DecodeIter<'a> {
     bit_pos: BitWindow,
     content: &'a Vec<u8>,
+    /// 最后一个解出来的符号结束处的绝对位偏移。
+    last_symbol_end: usize,
 }
 
 impl<'a> Iterator for DecodeIter<'a> {
@@ -308,9 +310,28 @@ impl<'a> Iterator for DecodeIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match HPACK_STRING.decode_next(&mut self.bit_pos, self.content) {
-            Ok(Some(x)) => Some(Ok(x)),
+            Ok(Some(x)) => {
+                // 读完一段后 `bit_pos` 停在「本段起点」，末尾还要加上本段位宽。
+                self.last_symbol_end = self.bit_pos.byte as usize * 8
+                    + self.bit_pos.bit as usize
+                    + self.bit_pos.count as usize;
+                Some(Ok(x))
+            }
             Err(err) => Some(Err(err)),
-            Ok(None) => None,
+            Ok(None) => {
+                // 读到末尾但解不出符号时，剩下那些「全 1 的位」只允许是填充，
+                // 且填充最多 7 位（RFC 7541 §5.2）。超过 7 位说明攒了一长串 1 ——
+                // 那是 30 位 EOS 码的前缀，或者干脆是超长填充，两种都必须报错。
+                let total = self.content.len() * 8;
+                let reached = self.bit_pos.byte as usize * 8
+                    + self.bit_pos.bit as usize
+                    + self.bit_pos.count as usize;
+                let trailing = reached.min(total).saturating_sub(self.last_symbol_end);
+                if trailing > 7 {
+                    return Some(Err(Error::MissingBits(self.bit_pos.clone())));
+                }
+                None
+            }
         }
     }
 }
@@ -324,6 +345,7 @@ impl HpackStringDecode for Vec<u8> {
         DecodeIter {
             bit_pos: BitWindow::new(),
             content: self,
+            last_symbol_end: 0,
         }
     }
 }

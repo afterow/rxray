@@ -253,6 +253,15 @@ def run_case(bin_path, tag):
 
     got = socks_connect(SOCKS_PORT, TCP_ECHO, b"hi")
     check(f"{tag}: h3 stream-one TCP 回声", got == b"echo:hi", f"got={got!r}")
+    if got != b"echo:hi":
+        # 回声拿不到时把两侧 stderr 打出来，否则只看到一个 b'' 没法定位是谁的问题。
+        for name, q in (("server", ps), ("client", pc)):
+            try:
+                out = read_stderr(q)
+            except Exception:
+                out = ""
+            if out.strip():
+                print(f"  [{tag} {name} stderr] {out.strip()[-400:]}")
 
     got = socks_connect(SOCKS_PORT, TCP_ECHO, b"again")
     check(f"{tag}: 同一条隧道再次 CONNECT", got == b"echo:again", f"got={got!r}")
