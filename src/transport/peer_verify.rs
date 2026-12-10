@@ -195,9 +195,10 @@ pub struct TlsClientPolicy {
 /// （`strings.ToLower` 后查表）：`curvep256`/`curvep384`/`curvep521`/`x25519`/
 /// `x25519mlkem768`/`secp256r1mlkem768`/`secp384r1mlkem1024`。
 ///
-/// 自研握手只实现了 P-256（ring ECDH）、X25519 与 X25519MLKEM768；其余官方 token
-/// 显式报错而不是静默忽略，避免「supported_groups 发了但 key_share/ECDH 对不上」的
-/// 半接线状态。另接受 `p-256`/`secp256r1` 等常见别名作为 `curvep256` 的友好写法。
+/// 自研握手已实现 P-256/P-384（ring ECDH）、X25519 与 X25519MLKEM768；P-521 与
+/// secp 混合组等其余官方 token 显式报错而不是静默忽略，避免「supported_groups 发了
+/// 但 key_share/ECDH 对不上」的半接线状态。另接受 `p-256`/`secp256r1`、`p-384`/`secp384r1`
+/// 等常见别名作为对应曲线的友好写法。
 pub fn resolve_curve_names(names: &[String]) -> Result<Vec<u16>, String> {
     let mut out = Vec::with_capacity(names.len());
     for raw in names {
@@ -210,14 +211,9 @@ pub fn resolve_curve_names(names: &[String]) -> Result<Vec<u16>, String> {
             "curvep256" | "p-256" | "secp256r1" => 0x0017,
             "x25519" => 0x001d,
             "x25519mlkem768" => 0x11ec,
-            // 官方词表里有、但自研握手尚未实现的组：快速失败并给出可用项。
-            "curvep384" | "p-384" | "secp384r1" => {
-                return Err(
-                    "infra/conf: curvePreferences: curvep384 (P-384) 暂未在自研 TLS 握手实现，\
-                     当前支持 curvep256 / x25519 / x25519mlkem768"
-                        .to_string(),
-                )
-            }
+            // 官方 canonical：curvep384 = tls.CurveP384 = 0x0018（ring ECDH_P384）。
+            "curvep384" | "p-384" | "secp384r1" => 0x0018,
+            // P-521（0x0019）ring 未提供 ECDH，暂不支持。
             "curvep521" | "p-521" | "secp521r1" => {
                 return Err(
                     "infra/conf: curvePreferences: curvep521 (P-521) 暂未在自研 TLS 握手实现，\
@@ -235,7 +231,7 @@ pub fn resolve_curve_names(names: &[String]) -> Result<Vec<u16>, String> {
                 return Err(format!(
                     "infra/conf: curvePreferences: 不认识的曲线名 {other:?}（官方词表：curvep256 / \
                      curvep384 / curvep521 / x25519 / x25519mlkem768 / secp256r1mlkem768 / \
-                     secp384r1mlkem1024；rxray 已实现 curvep256 / x25519 / x25519mlkem768）"
+                     secp384r1mlkem1024；rxray 已实现 curvep256 / curvep384 / x25519 / x25519mlkem768）"
                 ));
             }
         };
@@ -585,8 +581,11 @@ mod tests {
             resolve_curve_names(&[" p-256 ".into(), "secp256r1".into()]).unwrap(),
             vec![0x0017]
         );
-        // 官方词表里有但自研握手未实现的组：快速失败而非半接线。
-        assert!(resolve_curve_names(&["curvep384".into()]).is_err());
+        // P-384 已实现（ring ECDH_P384），含友好别名；P-521 与 secp 混合组仍快速失败。
+        assert_eq!(
+            resolve_curve_names(&["curvep384".into(), "p-384".into(), "secp384r1".into()]).unwrap(),
+            vec![0x0018]
+        );
         assert!(resolve_curve_names(&["curvep521".into()]).is_err());
         assert!(resolve_curve_names(&["secp256r1mlkem768".into()]).is_err());
         assert!(resolve_curve_names(&["secp384r1mlkem1024".into()]).is_err());
