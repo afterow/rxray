@@ -279,3 +279,32 @@ CLI 路径不置位，行为不变。
    只有真删除时才调低。
 3. **断言变空壳**——这个闸门兜不住，只能靠否定实验（把配置改到该失败的样子，确认它真失败）。
    已做的几次：xicmp 改 `ips` 到不可达、header-custom 两端序列长度不一致、IPv6 段探针。
+
+## 性能基准：回环数据面（2026-12-10 建）
+
+工具：`testenv/tools/throughput_bench.py`（不进 CI，手动跑；回环排除外网抖动）。
+
+本机 4GB 无 swap，release 编译必须低内存参数（否则 OOM）：
+
+```
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 \
+CARGO_PROFILE_RELEASE_DEBUG=false CARGO_BUILD_JOBS=1 cargo build --release --jobs 1
+```
+
+`python3 testenv/tools/throughput_bench.py --both --size-mb 32 --rounds 3`
+（socks 入站 + freedom 出站，32MB 稀疏文件下载，1KB 小请求测延迟）
+
+2026-12-10 基线（当前 master `b623bca` 的 release 二进制）：
+
+| 实现 | 吞吐中位 | 延迟中位 |
+| --- | --- | --- |
+| rxray | 2538 MB/s | 1.84 ms |
+| 官方 26.11.9 | 2524 MB/s | 1.88 ms |
+
+**结论：裸 socks→freedom 回环路径两边都已到内存拷贝上限（~2.5GB/s），
+调 copy 缓冲（tokio 默认 8KB）没有收益，不要在这条路径上做无测量的「优化」。**
+注意早期用 04:48 的旧 release 二进制测出过 rxray 1319 vs 官方 1484，那是陈旧产物，
+重新编译后差距消失——**性能数字必须用当前 master 重新编译的 release 二进制**。
+
+下一步要量的是加密路径（vmess/aes-128-gcm、ss2022、REALITY）与 UDP 路径，
+这些才是真实代理场景的 CPU 热点；基准工具待补「client→server 加密链」场景。
