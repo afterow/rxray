@@ -499,6 +499,10 @@ fn build_client_hello(
     eph_pub: &[u8; 32],
     mlkem_ek: Option<&[u8]>,
     alpn: &[String],
+    // 显式曲线偏好（curvePreferences）：(组 ID, key_share 原始字节)。
+    // Some 时 supported_groups 与 key_share 严格按它生成，不再用默认
+    // X25519MLKEM768+X25519 组合；None 时保持原默认指纹。
+    explicit: Option<&[(u16, Vec<u8>)]>,
 ) -> Vec<u8> {
     let mut ext = Vec::new();
     // RFC 6066 不允许空的 `host_name`：没有 SNI 时整个扩展都不下发，
@@ -514,16 +518,23 @@ fn build_client_hello(
         ext.extend_from_slice(&(body.len() as u16).to_be_bytes());
         ext.extend_from_slice(&body);
     }
-    // supported_groups：x25519，提供混合份额时再加 X25519MLKEM768
-    let mut groups: Vec<u16> = Vec::new();
-    if mlkem_ek.is_some() {
-        groups.push(0x11ec);
-    }
-    groups.push(29);
+    // supported_groups：显式 curvePreferences 时严格按配置；否则默认
+    // x25519，提供混合份额时再加 X25519MLKEM768。
+    let groups: Vec<u16> = match explicit {
+        Some(shares) => shares.iter().map(|(g, _)| *g).collect(),
+        None => {
+            let mut g = Vec::new();
+            if mlkem_ek.is_some() {
+                g.push(0x11ec);
+            }
+            g.push(29);
+            g
+        }
+    };
     ext.extend_from_slice(&10u16.to_be_bytes());
     ext.extend_from_slice(&((groups.len() * 2 + 2) as u16).to_be_bytes());
     ext.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
-    for g in groups {
+    for g in &groups {
         ext.extend_from_slice(&g.to_be_bytes());
     }
     // signature_algorithms
@@ -536,20 +547,29 @@ fn build_client_hello(
             ext.extend_from_slice(&a.to_be_bytes());
         }
     }
-    // key_share：x25519 条目，外加 X25519MLKEM768（mlkem ek || x25519 pub）
+    // key_share：显式偏好时每条 `(组, 份额字节)` 原样编码；否则默认
+    // x25519 条目 + X25519MLKEM768（mlkem ek || x25519 pub）。
     {
         let mut list = Vec::new();
-        // 上游 REALITY 按顺序扫描密钥份额，遇到第一个
-        // X25519 条目就停下，所以混合份额必须排在前面。
-        if let Some(ek) = mlkem_ek {
-            list.extend_from_slice(&0x11ecu16.to_be_bytes());
-            list.extend_from_slice(&((ek.len() + 32) as u16).to_be_bytes());
-            list.extend_from_slice(ek);
+        if let Some(shares) = explicit {
+            for (g, data) in shares {
+                list.extend_from_slice(&g.to_be_bytes());
+                list.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                list.extend_from_slice(data);
+            }
+        } else {
+            // 上游 REALITY 按顺序扫描密钥份额，遇到第一个
+            // X25519 条目就停下，所以混合份额必须排在前面。
+            if let Some(ek) = mlkem_ek {
+                list.extend_from_slice(&0x11ecu16.to_be_bytes());
+                list.extend_from_slice(&((ek.len() + 32) as u16).to_be_bytes());
+                list.extend_from_slice(ek);
+                list.extend_from_slice(eph_pub);
+            }
+            list.extend_from_slice(&29u16.to_be_bytes());
+            list.extend_from_slice(&32u16.to_be_bytes());
             list.extend_from_slice(eph_pub);
         }
-        list.extend_from_slice(&29u16.to_be_bytes());
-        list.extend_from_slice(&32u16.to_be_bytes());
-        list.extend_from_slice(eph_pub);
         ext.extend_from_slice(&51u16.to_be_bytes());
         ext.extend_from_slice(&((list.len() + 2) as u16).to_be_bytes());
         ext.extend_from_slice(&(list.len() as u16).to_be_bytes());
@@ -1132,10 +1152,61 @@ where
     } else {
         None
     };
-    let mut hello = if chrome_fingerprint {
+    // 显式 curvePreferences：按配置组生成匹配的 key_share。P-256 用 ring 临时密钥，
+    // 私钥留到 ServerHello 选中 0x0017 时做 ECDH；X25519/混合组复用上面的密钥。
+    let curve_groups: &[u16] = policy.map(|p| p.curve_groups.as_slice()).unwrap_or(&[]);
+    let mut p256_priv: Option<ring::agreement::EphemeralPrivateKey> = None;
+    let explicit_shares: Option<Vec<(u16, Vec<u8>)>> = if curve_groups.is_empty() {
+        None
+    } else {
+        let mut shares = Vec::with_capacity(curve_groups.len());
+        for g in curve_groups {
+            let data = match *g {
+                0x0017 => {
+                    let rng = ring::rand::SystemRandom::new();
+                    let priv_key = ring::agreement::EphemeralPrivateKey::generate(
+                        &ring::agreement::ECDH_P256,
+                        &rng,
+                    )
+                    .map_err(|_| io::Error::other("tls: generate p-256 key failed"))?;
+                    let pub_key = priv_key
+                        .compute_public_key()
+                        .map_err(|_| io::Error::other("tls: p-256 public key failed"))?;
+                    let bytes = pub_key.as_ref().to_vec();
+                    p256_priv = Some(priv_key);
+                    bytes
+                }
+                0x001d => eph_pub.as_bytes().to_vec(),
+                0x11ec => {
+                    let mut v = Vec::with_capacity(mlkem_ek_bytes.len() + 32);
+                    v.extend_from_slice(mlkem_ek_bytes.as_slice());
+                    v.extend_from_slice(eph_pub.as_bytes());
+                    v
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("tls: unsupported configured curve group {g:#06x}"),
+                    ));
+                }
+            };
+            shares.push((*g, data));
+        }
+        Some(shares)
+    };
+    // Chrome 指纹形态只在默认组合下使用；显式曲线偏好时回退标准 ClientHello，
+    // 避免指纹构造器里写死的 GREASE/组与配置不一致。
+    let mut hello = if chrome_fingerprint && explicit_shares.is_none() {
         build_chrome_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, alpn)
     } else {
-        build_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, alpn)
+        build_client_hello(
+            sni,
+            &random,
+            eph_pub.as_bytes(),
+            mlkem_for_hello,
+            alpn,
+            explicit_shares.as_deref(),
+        )
     };
     let mut session_id = [0u8; 32];
     if let Some(ref r) = reality {
@@ -1228,6 +1299,23 @@ where
             .diffie_hellman(&PublicKey::from(peer_x))
             .as_bytes()
             .to_vec()
+    } else if share_group == 0x0017 && share_data.len() == 65 {
+        // P-256 未压缩点（0x04 || X || Y，共 65 字节），ring 做 ECDH 输出 32 字节。
+        let priv_key = p256_priv.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "tls: p-256 private key missing")
+        })?;
+        let peer_pub = ring::agreement::UnparsedPublicKey::new(
+            &ring::agreement::ECDH_P256,
+            share_data.to_vec(),
+        );
+        ring::agreement::agree_ephemeral(priv_key, &peer_pub, |secret| secret.to_vec()).map_err(
+            |_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "tls: p-256 ECDH agreement failed",
+                )
+            },
+        )?
     } else {
         return Err(io::Error::other(format!(
             "tls: unsupported server key share group {share_group:#06x}"
@@ -1645,7 +1733,33 @@ mod alpn_tests {
             &eph,
             None,
             &alpn.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            None,
         )
+    }
+
+    #[test]
+    fn explicit_curve_preferences_drive_groups_and_shares() {
+        let random = [7u8; 32];
+        let eph = [9u8; 32];
+        // 只配置 P-256：supported_groups 与 key_share 都应只有 0x0017，份额 65 字节。
+        let shares = vec![(0x0017u16, vec![0x04u8; 65])];
+        let hello = build_client_hello("example.com", &random, &eph, None, &[], Some(&shares));
+        let exts = extensions(&hello);
+        // extension 10 = supported_groups
+        let sg = exts
+            .iter()
+            .find(|(k, _)| *k == 10)
+            .expect("supported_groups 扩展");
+        let sg_body = &sg.1;
+        let sg_len = u16::from_be_bytes([sg_body[0], sg_body[1]]) as usize;
+        assert_eq!(sg_len, 2);
+        assert_eq!(&sg_body[2..4], &[0x00, 0x17]);
+        // extension 51 = key_share
+        let ks = exts.iter().find(|(k, _)| *k == 51).expect("key_share 扩展");
+        let ks_body = &ks.1;
+        // 外层 list 长度(2) + 条目：group(2)+len(2)+65
+        assert_eq!(u16::from_be_bytes([ks_body[2], ks_body[3]]), 0x0017);
+        assert_eq!(u16::from_be_bytes([ks_body[4], ks_body[5]]), 65);
     }
 
     #[test]
