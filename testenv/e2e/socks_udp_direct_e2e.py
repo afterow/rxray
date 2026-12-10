@@ -138,7 +138,15 @@ def run(which, proto, echo):
     got2 = a.recv()
     peer_port = a.u.getsockname()[1]
     a.close()
-    time.sleep(1.2)
+    # 收尾两行（`connection ends > read udp` 与 `failed to handle UDP input`）是异步落盘的，
+    # 固定 1.2s 在 2 核抢占下常常读不到（run 48482114060 的 `official mixed 收尾两行都在`
+    # 就是官方自己少写了一行）。改成等这两行出现，出现即走，上限 8s。
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        text = "\n".join(lines)
+        if "connection ends > read udp" in text and "failed to handle UDP input" in text:
+            break
+        time.sleep(0.05)
     p.terminate()
     try:
         p.wait(timeout=5)
