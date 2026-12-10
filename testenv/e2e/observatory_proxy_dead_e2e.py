@@ -116,7 +116,9 @@ def outbound(kind, port):
 
 
 def run(binary, kind, port):
-    wait = 10 if kind in ("hysteria", "wireguard") else 5
+    # dead 行出现即 break，所以这个上限只在「真的没出现」时才耗满。并行时 2 核抢 CPU，
+    # 首次探测可能被推迟到 5s 之后，把窗口放到 20s（run 48472104698 的 `off=1 rx=0`）。
+    wait = 20 if kind in ("hysteria", "wireguard") else 15
     d = tempfile.mkdtemp()
     log = os.path.join(d, "e.log")
     cfg = {
