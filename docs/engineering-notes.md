@@ -340,3 +340,27 @@ CARGO_PROFILE_RELEASE_DEBUG=false CARGO_BUILD_JOBS=1 cargo build --release --job
 聚合吞吐反而降到 65–73 MB/s，数字主要反映本机调度饱和，**不能用来比较代理实现**。
 要在更高并发下量锁竞争，需要：① 更大的机器/CI runner；② 换成进程内异步客户端
 （当前每连接一个 curl 进程，开销占主导）。这两项都没做，先记着。
+
+### 数据面静态审计（2026-12-10，配合基准结论）
+
+回环基准持平后，对 TCP 转发热路径做了一遍静态核对，没有发现「白捡」的优化点：
+
+- **TCP_NODELAY 已全覆盖**：入站（`app/inbounds.rs`、`app/runserver.rs`、`app/serve.rs`、
+  `app/dispatch.rs`、`app/router.rs`）、出站（`app/socksout.rs`、`app/transport.rs` 三处、
+  `app/run.rs`）、DNS/DoH 与 `net/sockopt.rs` 统一设置，不存在 Nagle 拖小请求的漏网点。
+- **缓冲策略与官方对齐**：`app/policy.rs` 的 `pipe_capacity` / `buffer_size` 走
+  `policy.levels.*.bufferSize` 与 `XRAY_RAY_BUFFER_SIZE`，默认值来自平台常量，
+  与官方 `transport/pipe.OptionsFromContext` 同一套口径；没有写死的过小缓冲。
+- **拷贝路径**：`app/outbound.rs` 三处 `tokio::io::copy_bidirectional`（普通、freedom fragment、
+  HTTP 响应改写），stats 在拷贝结束后一次性 `add_inbound/add_outbound`，
+  热路径上没有每包全局锁或每包统计。
+- **socket 收发缓冲**：未显式设 `SO_SNDBUF/SO_RCVBUF`，依赖内核自动调优；
+  回环 2.5GB/s 已到内存拷贝上限，显式调大在本机量不出收益，真实高 BDP 链路才可能相关，
+  而本机无 `CAP_NET_ADMIN` 做 tc/netem，无法验证，故不盲改。
+
+结论：**没有测量支撑前不改数据面**。剩余候选都卡在外部条件上：
+
+1. UDP 数据面打流（ss2022/hysteria/wireguard）——官方 UDP 服务端在本机 4GB 无 swap 下常跑不通，
+   可先用 rxray-only 的 dokodemo UDP→freedom→本地 UDP echo 做量级基线；
+2. 高延迟长肥管道（tc/netem）——需要 `CAP_NET_ADMIN`，本机没有，可挪到 CI runner；
+3. 高并发锁竞争——需要进程内异步客户端替代每连接 curl，或更大的 runner。
