@@ -46,3 +46,43 @@ def wait_udp_bound(port: int, timeout: float = 20.0) -> bool:
             return True
         time.sleep(0.05)
     return False
+
+def wait_until(probe, timeout: float = 12.0, interval: float = 0.05):
+    """轮询 `probe()` 直到返回真值，返回那个真值；超时返回最后一次的假值。
+
+    给「等某行日志出现」用：这类等待的正确形状是「出现即走、超时才有代价」，
+    而不是固定 `sleep`。固定 sleep 在并行下会把「还没写」读成「没有」——
+    `vmess_drain` / `observatory_proxy_dead` / `socks_udp_direct` 三条都栽在这上面。
+    """
+    deadline = time.time() + timeout
+    got = None
+    while time.time() < deadline:
+        got = probe()
+        if got:
+            return got
+        time.sleep(interval)
+    return got
+
+
+def wait_log_contains(paths, needles, timeout: float = 12.0) -> str:
+    """等日志文件里出现全部 `needles`，返回最后读到的文本（超时也返回，便于打 detail）。
+
+    `paths` 可以是单个路径或多份日志（access / error 分开时一起看）；
+    `needles` 同理。文件不存在/读不到按「还没写」处理，不抛。
+    """
+    if isinstance(paths, str):
+        paths = [paths]
+    if isinstance(needles, str):
+        needles = [needles]
+
+    def probe():
+        text = ""
+        for p in paths:
+            try:
+                with open(p, errors="replace") as f:
+                    text += f.read()
+            except OSError:
+                continue
+        return text if all(n in text for n in needles) else None
+
+    return wait_until(probe, timeout) or ""
