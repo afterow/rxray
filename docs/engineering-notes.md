@@ -433,3 +433,24 @@ curl 靠 Content-Length 提前结束，所以旧 curl 模式没暴露这个问�
 VM 噪声大（rxray 三轮 125–227），这组数字只作本机相对回归，**不能外推公网或 CI runner**；
 要下结论需在更大机器/CI runner 复跑。当前无错误、无丢包，且 TCP 数据面静态审计无白捡优化，
 不据此改动数据面代码。
+
+## rustls 可选 aws-lc-rs feature 与低内存编译（2026-12-11）
+
+QUIC/h3/masque/hysteria 服务端的 rustls 栈默认用 ring（仅 X25519/P-256/P-384）。`Cargo.toml` 的可选
+feature `rustls-aws-lc-rs = ["rustls/aws-lc-rs"]` 启用 aws-lc-rs provider，额外覆盖 ML-KEM 混合组
+0x11ec（X25519MLKEM768）/0x11eb（SecP256r1MLKEM768）；0x0019（纯 P-521）与 0x11ed
+（SecP384r1MLKEM1024）在 ring 与 aws-lc-rs 下都没有实现，仍被过滤并告警。组装逻辑在
+`src/transport/tls_cert.rs` 的 `assemble_kx_provider` / `build_kx_provider`（按 `#[cfg(feature)]`
+选 aws/ring 映射与 base provider），空偏好保持 provider 默认、全不支持时回退 base，保证零回归。
+
+- **本机 4GB 无 swap 编译 aws-lc-sys（C 编译）有 OOM 风险**，用单 job + 关 debug 信息/增量：
+  `CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_INCREMENTAL=false cargo check --features rustls-aws-lc-rs --all-targets`
+  首次约 5m05s（aws-lc-sys 0.47 + aws-lc-rs 1.19），之后增量只重编 rxray；`cargo test`/`clippy`
+  带该 feature 同样建议 `CARGO_BUILD_JOBS=1`。
+- CI gates（`.github/workflows/ci.yml`）在默认 `cargo build` 后额外跑
+  `cargo test --features rustls-aws-lc-rs --bin rxray tls_cert`，只验证 feature 可编译与 aws 门控映射；
+  release 矩阵与默认发版产物不带该 feature，默认 ring 零回归。
+- 本机 QUIC/UDP 服务端常跑不通，**不新增 QUIC 曲线 e2e**：feature 数据面正确性靠 aws 门控单测 +
+  CI 既有 h3/masque/hysteria e2e 回归；真实 ML-KEM 混合握手的跨端互操作留待真机/对端。
+- 自研 TCP TLS 栈（`tls13_server.rs` / `tls13.rs`）不受 rustls provider 限制，七组全支持，
+  与 QUIC 栈的能力边界差异见 `docs/未完成项.md` 第十二节。

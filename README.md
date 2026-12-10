@@ -153,6 +153,7 @@ vendor/     锁住的依赖，支持离线构建
 ## 路线图
 
 - [x] 传输矩阵、TLS 1.3 / REALITY、Vision、Mux、UDP、Hysteria、MASQUE
+- [x] curvePreferences 全栈：自研 TCP TLS 支持 P-256/P-384/P-521/X25519 与三种 ML-KEM 混合组；rustls QUIC 栈默认 ring 覆盖经典三组，可选 `rustls-aws-lc-rs` 覆盖 0x11ec/0x11eb（见「可选构建特性」）
 - [x] socks 出站的原生 UDP ASSOCIATE
 - [x] 六类入站与出站 transport 层的流量统计
 - [x] vless / vmess / trojan / shadowsocks 的动态用户，以及 `RoutingService/TestRoute`
