@@ -330,14 +330,22 @@ def main():
             out, err = stop(p)
             check(f"{label}: FindProcess 脚本能启动", False, (out + err)[-600:])
             continue
-        try:
-            c = socks_connect(port, "allow.test", echo)
-            c.sendall(b"proc")
-            got = c.recv(64)
-            c.close()
-        except Exception as e:  # noqa: BLE001
-            got = b""
-            print(f"    {label} FindProcess 场景连接异常：{e}")
+        # 并行跑的时候这条会偶发 `Connection reset by peer`（run `48470511654`）：
+        # runner 只有 2 核，官方进程刚 bind 完还没进 accept 循环，连接就被 reset 了，
+        # 结果是脚本一行日志都没打，下面的断言只能判成「环境受限」失败。重连几次即可，
+        # 场景本身没有「必须一条连接」的语义。
+        got = b""
+        for attempt in range(4):
+            try:
+                c = socks_connect(port, "allow.test", echo)
+                c.sendall(b"proc")
+                got = c.recv(64)
+                c.close()
+                break
+            except Exception as e:  # noqa: BLE001
+                got = b""
+                print(f"    {label} FindProcess 场景连接异常（第 {attempt + 1} 次）：{e}")
+                time.sleep(0.5)
         out, err = stop(p)
         text = out + err
         line = next((l for l in text.splitlines() if "findprocess pid=" in l), "")
