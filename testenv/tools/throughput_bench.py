@@ -12,6 +12,7 @@
 2. 延迟：经代理顺序取 1KB 小文件 N 次，取中位耗时（ms）。
 3. `--both`：同一套配置分别跑 rxray 与官方 26.11.9，直接对比。
 4. `--udp`：dokodemo-door UDP 入站 → freedom → 本地 UDP echo，量 UDP 包率/吞吐/丢包与停等 RTT。
+5. `--udp-chain`：dokodemo UDP → ss 加密隧道 → freedom → UDP echo，量加密 UDP 链路基线（默认 rxray-only）。
 
 用法：
   python3 testenv/tools/throughput_bench.py --both --size-mb 64 --rounds 3
@@ -528,6 +529,100 @@ def run_udp(label: str, binary: str, size: int, count: int, lat_n: int,
         echo_sock.close()
 
 
+UDP_CHAIN_PW = "udp-chain-pass"
+
+
+def write_udp_chain_server_config(path: str, ss_port: int) -> None:
+    """ss 服务端：TCP+UDP 入站，freedom 放行回环 UDP 到 echo。"""
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "tag": "ss-in", "listen": "127.0.0.1", "port": ss_port,
+            "protocol": "shadowsocks",
+            "settings": {"method": "aes-128-gcm", "password": UDP_CHAIN_PW,
+                         "network": "tcp,udp"},
+        }],
+        "outbounds": [{"tag": "f", "protocol": "freedom", "settings": {"finalRules": [
+            {"action": "allow", "network": "udp", "ip": ["127.0.0.0/8"]}]}}],
+    }
+    with open(path, "w") as f:
+        json.dump(cfg, f)
+
+
+def write_udp_chain_client_config(path: str, doko_port: int, ss_port: int,
+                                 echo_port: int) -> None:
+    """客户端：dokodemo UDP 固定目标 echo，路由到 ss 出站（UDP 隧道）。"""
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "tag": "doko", "listen": "127.0.0.1", "port": doko_port,
+            "protocol": "dokodemo-door",
+            "settings": {"address": "127.0.0.1", "port": echo_port, "network": "udp"},
+        }],
+        "outbounds": [{
+            "tag": "ss", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": ss_port,
+                                      "method": "aes-128-gcm", "password": UDP_CHAIN_PW}]},
+        }],
+        "routing": {"domainStrategy": "AsIs",
+                    "rules": [{"type": "field", "network": "udp", "outboundTag": "ss"}]},
+    }
+    with open(path, "w") as f:
+        json.dump(cfg, f)
+
+
+def run_udp_chain(label: str, binary: str, size: int, count: int, lat_n: int,
+                  echo_port: int, ss_port: int, doko_port: int, d: str) -> dict:
+    """rxray-only（或 --both 时同构官方）ss UDP 加密链：
+    client dokodemo UDP → ss 出站 → server ss 入站 → freedom → UDP echo。
+    """
+    if not os.path.exists(binary):
+        return {"label": label, "error": f"二进制不存在: {binary}"}
+    echo_sock, echo_stop = start_udp_echo(echo_port)
+    srv_cfg = os.path.join(d, f"cfg-udpchain-srv-{label}.json")
+    cli_cfg = os.path.join(d, f"cfg-udpchain-cli-{label}.json")
+    write_udp_chain_server_config(srv_cfg, ss_port)
+    write_udp_chain_client_config(cli_cfg, doko_port, ss_port, echo_port)
+    srv_log = open(os.path.join(d, f"proxy-udpchain-srv-{label}.log"), "wb")
+    cli_log = open(os.path.join(d, f"proxy-udpchain-cli-{label}.log"), "wb")
+    srv = subprocess.Popen([binary, "run", "-c", srv_cfg], stdout=srv_log, stderr=subprocess.STDOUT)
+    cli = subprocess.Popen([binary, "run", "-c", cli_cfg], stdout=cli_log, stderr=subprocess.STDOUT)
+    try:
+        if not wait_tcp_listen(ss_port, timeout=20.0):
+            raise RuntimeError(f"{label} ss 服务端未监听，见 {srv_log.name}")
+        if not wait_udp_echo(doko_port, timeout=20.0):
+            raise RuntimeError(f"{label} ss UDP 链端到端未通，见 {cli_log.name} / {srv_log.name}")
+        udp_blast(doko_port, size, 200, drain_timeout=2.0)  # 预热
+        blast = udp_blast(doko_port, size, count)
+        lat = udp_latency(doko_port, lat_n, size)
+        return {"label": f"{label}-ssudp", **blast, **lat}
+    finally:
+        for p in (cli, srv):
+            p.terminate()
+        for p in (cli, srv):
+            try:
+                p.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        srv_log.close()
+        cli_log.close()
+        echo_stop.set()
+        echo_sock.close()
+
+
+def print_udp_table(results: list) -> None:
+    print(f"{'label':<12}{'发送':>8}{'接收':>8}{'丢包':>6}{'发pps':>10}"
+          f"{'收pps':>10}{'收MB/s':>9}{'RTT中位ms':>11}{'p95ms':>8}{'停等丢':>7}")
+    for r in results:
+        if "error" in r:
+            print(f"{r['label']:<12} ERROR: {r['error']}")
+            continue
+        stall = "!" if r.get("stalled") else " "
+        print(f"{r['label']:<12}{r['sent']:>8}{r['recv']:>8}{r['loss']:>5}{stall}"
+              f"{r['send_pps']:>10.0f}{r['recv_pps']:>10.0f}{r['recv_mbps']:>9.1f}"
+              f"{r['median_ms']:>11.3f}{r['p95_ms']:>8.3f}{r['lat_loss']:>7}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=RXRAY)
@@ -541,6 +636,8 @@ def main() -> int:
     ap.add_argument("--concurrency", type=int, default=0, help="并发连接数（>0 时跑并发基准）")
     ap.add_argument("--conc-size-mb", type=int, default=4, help="并发基准每条连接下载的 MB")
     ap.add_argument("--udp", action="store_true", help="跑 UDP 数据面基准（dokodemo→freedom→echo）")
+    ap.add_argument("--udp-chain", action="store_true",
+                    help="跑 UDP 加密链基准（dokodemo→ss 隧道→freedom→echo，rxray-only）")
     ap.add_argument("--udp-size", type=int, default=1400, help="UDP 每包载荷字节")
     ap.add_argument("--udp-count", type=int, default=20000, help="UDP 突发发包数")
     ap.add_argument("--udp-latency-n", type=int, default=200, help="UDP 停等 RTT 采样数")
@@ -548,9 +645,23 @@ def main() -> int:
 
     d = tempfile.mkdtemp(prefix="rxray-bench-")
     try:
-        if args.udp:
+        if args.udp or args.udp_chain:
             results = []
-            if args.both:
+            if args.udp_chain:
+                if args.both:
+                    results.append(run_udp_chain("rxray", RXRAY, args.udp_size, args.udp_count,
+                                                 args.udp_latency_n, free_udp_port(29500),
+                                                 free_port(29501), free_udp_port(29502), d))
+                    results.append(run_udp_chain("official", OFFICIAL, args.udp_size,
+                                                 args.udp_count, args.udp_latency_n,
+                                                 free_udp_port(29510), free_port(29511),
+                                                 free_udp_port(29512), d))
+                else:
+                    results.append(run_udp_chain(args.label, args.binary, args.udp_size,
+                                                 args.udp_count, args.udp_latency_n,
+                                                 free_udp_port(29500), free_port(29501),
+                                                 free_udp_port(29502), d))
+            elif args.both:
                 results.append(run_udp("rxray", RXRAY, args.udp_size, args.udp_count,
                                        args.udp_latency_n, free_udp_port(29100),
                                        free_udp_port(29200), d))
@@ -561,16 +672,7 @@ def main() -> int:
                 results.append(run_udp(args.label, args.binary, args.udp_size, args.udp_count,
                                        args.udp_latency_n, free_udp_port(29100),
                                        free_udp_port(29200), d))
-            print(f"{'label':<10}{'发送':>8}{'接收':>8}{'丢包':>6}{'发pps':>10}"
-                  f"{'收pps':>10}{'收MB/s':>9}{'RTT中位ms':>11}{'p95ms':>8}{'停等丢':>7}")
-            for r in results:
-                if "error" in r:
-                    print(f"{r['label']:<10} ERROR: {r['error']}")
-                    continue
-                stall = "!" if r.get("stalled") else " "
-                print(f"{r['label']:<10}{r['sent']:>8}{r['recv']:>8}{r['loss']:>5}{stall}"
-                      f"{r['send_pps']:>10.0f}{r['recv_pps']:>10.0f}{r['recv_mbps']:>9.1f}"
-                      f"{r['median_ms']:>11.3f}{r['p95_ms']:>8.3f}{r['lat_loss']:>7}")
+            print_udp_table(results)
             print(f"\n临时目录（含代理日志）: {d}")
             return 0
         make_files(d, args.size_mb)

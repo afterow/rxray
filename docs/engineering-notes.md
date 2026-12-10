@@ -387,5 +387,24 @@ CARGO_PROFILE_RELEASE_DEBUG=false CARGO_BUILD_JOBS=1 cargo build --release --job
   wireguard）的瓶颈在加密与拥塞控制，不在这条 dokodemo→freedom 纯转发路径。
 - 官方在本机做 QUIC/UDP 服务端（h3/xhttp/ss-udp）常跑不通（4GB 无 swap 多实例栈），
   但本链路是纯 UDP freedom，两边都稳定跑通，可作为 rxray UDP 转发的回归量级基线。
-- 后续若要量真实 UDP 加密链，需要 rxray-only 的 ss/hysteria 服务端 + 客户端，
-  或挪到 CI runner；当前不做无测量的 UDP 数据面改动。
+- 加密链基线见下节；hysteria/wireguard 等加密 UDP 仍未量，且不做无测量的 UDP 数据面改动。
+
+### UDP 加密链基线（`--udp-chain`，2026-12-10 建）
+
+`python3 testenv/tools/throughput_bench.py --udp-chain --both --udp-count 20000 --udp-latency-n 300`
+
+链路：client dokodemo UDP → shadowsocks(aes-128-gcm) 出站 → server ss 入站 → freedom → UDP echo。
+本机连跑多轮（含 rxray-only 与 `--both`）数字稳定：
+
+| 实现 | 发送/接收/丢包 | 收包率 | 有效吞吐 | RTT 中位 / p95 |
+| --- | --- | --- | --- | --- |
+| rxray-ssudp | 20000 / 19952 / 48 | ~4600 pps | 6.2 MB/s | 0.15 / 0.21 ms |
+| official-ssudp | 20000 / 19884 / 116 | ~1710 pps | 2.3 MB/s | 0.25 / 0.40 ms |
+
+- 加密使停等 RTT 比纯转发升高（rxray 0.070 → 0.15ms），符合 AES-GCM + 隧道封装预期；
+  突发吞吐仍被 python echo 单线程瓶颈压住，6.2 MB/s 不是加密链上限。
+- 官方侧丢包固定 116（纯转发与加密链都是），疑似其 UDP 路径初始窗口/缓冲的确定性丢弃；
+  rxray 为 35～48。该差异在回环合成环境下可复现，但**不能直接外推公网**，仅作回归量级。
+- 官方 ss UDP 服务端在本机 4GB 无 swap 下偶发跑不通（CI 同用例 PASS）；`--both` 时
+  readiness 失败会在结果里报 ERROR，rxray-only（默认）不受影响。
+- hysteria / wireguard 等加密 UDP 链未量；真实高 BDP 与公网丢包场景仍需 CI runner 或 tc/netem。
