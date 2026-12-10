@@ -135,7 +135,10 @@ struct ClientHello {
     p256_share: Option<[u8; 65]>,
     /// 客户端在 key_share(ext 51) 里提供的 P-384 未压缩点（97 字节，0x04 开头）。
     p384_share: Option<[u8; 97]>,
+    /// X25519MLKEM768（0x11ec）整段份额：ML-KEM ek || X25519 公钥。
     mlkem_share: Option<Vec<u8>>,
+    /// SecP256r1MLKEM768（0x11eb）整段份额：ML-KEM ek(1184) || P-256 点(65)。
+    p256_mlkem_share: Option<Vec<u8>>,
 }
 
 fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
@@ -195,6 +198,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
     let mut p256: Option<[u8; 65]> = None;
     let mut p384: Option<[u8; 97]> = None;
     let mut mlkem: Option<Vec<u8>> = None;
+    let mut p256_mlkem: Option<Vec<u8>> = None;
 
     while off + 4 <= end {
         let et = u16::from_be_bytes([raw[off], raw[off + 1]]);
@@ -262,6 +266,9 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
                     if group == 0x11ec && mlkem.is_none() && kl >= 32 {
                         mlkem = Some(body[p..p + kl].to_vec());
                     }
+                    if group == 0x11eb && p256_mlkem.is_none() && kl >= 65 {
+                        p256_mlkem = Some(body[p..p + kl].to_vec());
+                    }
                     p += kl;
                 }
             }
@@ -281,6 +288,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
         p256_share: p256,
         p384_share: p384,
         mlkem_share: mlkem,
+        p256_mlkem_share: p256_mlkem,
     })
 }
 
@@ -365,6 +373,7 @@ fn client_share_for(hello: &ClientHello, group: u16) -> Option<&[u8]> {
         0x0018 => hello.p384_share.as_ref().map(|s| s.as_slice()),
         0x001d => hello.x25519_share.as_ref().map(|s| s.as_slice()),
         0x11ec => hello.mlkem_share.as_deref(),
+        0x11eb => hello.p256_mlkem_share.as_deref(),
         _ => None,
     }
 }
@@ -850,6 +859,48 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             shared.extend_from_slice(ecdhe.as_bytes());
             (0x11ec, share_out, shared)
         }
+        // SecP256r1MLKEM768 混合组（0x11eb）：ML-KEM768 封装 + 尾部 P-256 ECDHE。
+        // 与 0x11ec 同构，仅把尾部 X25519（32B）换成 P-256 未压缩点（65B）。
+        0x11eb => {
+            use ml_kem::kem::Encapsulate;
+            let ml = selected.client_share;
+            let ek_len = ml.len().checked_sub(65).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reality: short secp256r1mlkem share",
+                )
+            })?;
+            type Ek = <MlKem768 as KemCore>::EncapsulationKey;
+            let enc = ml_kem::Encoded::<Ek>::try_from(&ml[..ek_len]).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "reality: bad mlkem key")
+            })?;
+            let ek = Ek::from_bytes(&enc);
+            let (ct, ss) = ek
+                .encapsulate(&mut OsRng)
+                .map_err(|_| io::Error::other("reality: mlkem encapsulate"))?;
+            // 服务端 P-256 临时密钥，ServerHello 回 65B 未压缩点。
+            let rng = ring::rand::SystemRandom::new();
+            let srv_priv =
+                ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+                    .map_err(|_| io::Error::other("reality: generate p-256 key failed"))?;
+            let srv_pub = srv_priv
+                .compute_public_key()
+                .map_err(|_| io::Error::other("reality: p-256 public key failed"))?;
+            let peer_p256 = ring::agreement::UnparsedPublicKey::new(
+                &ring::agreement::ECDH_P256,
+                ml[ek_len..].to_vec(),
+            );
+            let p256_shared =
+                ring::agreement::agree_ephemeral(srv_priv, &peer_p256, |secret| secret.to_vec())
+                    .map_err(|_| io::Error::other("reality: p-256 ECDH agreement failed"))?;
+            let mut share_out = Vec::with_capacity(ct.len() + 65);
+            share_out.extend_from_slice(&ct[..]);
+            share_out.extend_from_slice(srv_pub.as_ref());
+            let mut shared = Vec::with_capacity(64);
+            shared.extend_from_slice(&ss[..]);
+            shared.extend_from_slice(&p256_shared);
+            (0x11eb, share_out, shared)
+        }
         // 纯 X25519（0x001d，默认兜底分支）。
         _ => {
             let client_pub: [u8; 32] = selected.client_share.try_into().map_err(|_| {
@@ -1131,6 +1182,47 @@ mod tests {
         assert!(h.x25519_share.is_none());
     }
 
+    fn secp256r1_mlkem_client_hello_bytes() -> Vec<u8> {
+        // 与 p384 helper 同构，key_share 换成 0x11eb / 1249 字节（ML-KEM ek 1184 + P-256 点 65）。
+        let mut msg = Vec::new();
+        msg.push(1u8);
+        msg.extend_from_slice(&[0, 0, 0]);
+        msg.extend_from_slice(&[3, 3]);
+        msg.extend_from_slice(&[0x42u8; 32]);
+        msg.push(32);
+        msg.extend_from_slice(&[0u8; 32]);
+        msg.extend_from_slice(&2u16.to_be_bytes());
+        msg.extend_from_slice(&0x1301u16.to_be_bytes());
+        msg.push(1);
+        msg.push(0);
+        let share: Vec<u8> = std::iter::repeat_n(0x01u8, 1184)
+            .chain(std::iter::repeat_n(0x04u8, 65))
+            .collect();
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&51u16.to_be_bytes());
+        ext.extend_from_slice(&(2 + 2 + 2 + share.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&(2 + 2 + share.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&0x11ebu16.to_be_bytes());
+        ext.extend_from_slice(&(share.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&share);
+        msg.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&ext);
+        let n = msg.len() - 4;
+        msg[1] = (n >> 16) as u8;
+        msg[2] = (n >> 8) as u8;
+        msg[3] = n as u8;
+        msg
+    }
+
+    #[test]
+    fn parses_secp256r1_mlkem_client_hello_share() {
+        let h = parse_client_hello(&secp256r1_mlkem_client_hello_bytes()).unwrap();
+        let s = h.p256_mlkem_share.expect("0x11eb share");
+        assert_eq!(s.len(), 1249);
+        assert!(h.mlkem_share.is_none());
+        assert!(h.p256_share.is_none());
+    }
+
     fn hello_with_shares(
         x25519: Option<[u8; 32]>,
         p256: Option<[u8; 65]>,
@@ -1147,6 +1239,7 @@ mod tests {
             p256_share: p256,
             p384_share: None,
             mlkem_share: mlkem,
+            p256_mlkem_share: None,
         }
     }
 
@@ -1214,6 +1307,24 @@ mod tests {
         );
         // 服务端只要 P-256，客户端只有 P-384 → 无交集（握手失败）。
         assert!(select_server_group(&[0x0017], &h).is_none());
+    }
+
+    #[test]
+    fn select_server_group_secp256r1_mlkem_preference() {
+        let mut h = hello_with_shares(None, None, None);
+        h.p256_mlkem_share = Some(vec![0u8; 1249]);
+        // 服务端偏好 0x11eb，客户端只给该份额 → 选中。
+        assert_eq!(
+            select_server_group(&[0x11eb], &h).map(|s| s.group),
+            Some(0x11eb)
+        );
+        // 偏好 [0x11ec, 0x11eb]，客户端只有 0x11eb → 跳过 0x11ec 选 0x11eb。
+        assert_eq!(
+            select_server_group(&[0x11ec, 0x11eb], &h).map(|s| s.group),
+            Some(0x11eb)
+        );
+        // 服务端只要 0x11ec，客户端只有 0x11eb → 无交集。
+        assert!(select_server_group(&[0x11ec], &h).is_none());
     }
 
     #[tokio::test]
