@@ -12,6 +12,66 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/// 握手顺带读进来的业务字节（官方 #7511）。
+///
+/// `read_http_head` 一次读 4 KiB，对端在 101 之后紧接着发的数据会跟着落到
+/// `leftover` 里。官方 26.11.9 用 `bufio` 读头也是同样的问题：`#7511` 之前
+/// 那截残留被直接丢掉，表现为「握手成功后头几个字节没了」。这里把残留挂在
+/// 流的读侧最前面，先吐出来再走内层。
+pub struct Prefixed<S> {
+    prefix: Vec<u8>,
+    inner: S,
+}
+
+impl<S> Prefixed<S> {
+    pub fn new(inner: S, prefix: Vec<u8>) -> Self {
+        Self { prefix, inner }
+    }
+
+    pub fn prefix(&self) -> &[u8] {
+        &self.prefix
+    }
+
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        if !me.prefix.is_empty() {
+            let n = me.prefix.len().min(buf.remaining());
+            buf.put_slice(&me.prefix[..n]);
+            me.prefix.drain(..n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut me.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WsConfig {
     pub path: String,
@@ -253,10 +313,10 @@ pub async fn accept_httpupgrade_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
     path: &str,
     trusted: &[String],
     remote: std::net::SocketAddr,
-) -> io::Result<(S, std::net::SocketAddr)> {
+) -> io::Result<(Prefixed<S>, std::net::SocketAddr)> {
     // 官方 `transport/internet/httpupgrade`：读头失败原样上抛（外层是 `failed to handle request > EOF`），
     // 头不合法是 `unrecognized request`，path 不对是 `bad path: <path>`。
-    let (head, _leftover) = read_http_head(&mut stream).await.map_err(|e| {
+    let (head, leftover) = read_http_head(&mut stream).await.map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")
         } else {
@@ -285,7 +345,8 @@ pub async fn accept_httpupgrade_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
         .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
         .await?;
     stream.flush().await?;
-    Ok((stream, peer))
+    // 官方 #7511：握手读头时可能已经把对端的第一批业务字节读进缓冲，不能丢。
+    Ok((Prefixed::new(stream, leftover), peer))
 }
 
 /// 官方 26.11.9 的浏览器指纹头模板（ws / httpupgrade / xhttp 共用，批次 266 抓包）。
@@ -418,7 +479,7 @@ pub async fn connect_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     cfg: &WsConfig,
     early_data: Option<&[u8]>,
-) -> io::Result<S> {
+) -> io::Result<Prefixed<S>> {
     let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
     let mut req = String::new();
     req.push_str(&format!("GET {} HTTP/1.1\r\n", cfg.path_or_default()));
@@ -435,7 +496,7 @@ pub async fn connect_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
-    let (head, _leftover) = read_http_head(&mut stream).await?;
+    let (head, leftover) = read_http_head(&mut stream).await?;
     let status = head.lines().next().unwrap_or("");
     if !status.contains("101") {
         return Err(io::Error::new(
@@ -443,12 +504,14 @@ pub async fn connect_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(
             format!("httpupgrade: rejected ({status})"),
         ));
     }
-    Ok(stream)
+    // 官方 #7511：101 之后服务端可能紧跟着就发数据，读响应时带进来的残留要保留。
+    Ok(Prefixed::new(stream, leftover))
 }
 
-pub async fn accept_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> io::Result<S> {
-    // 同上：httpupgrade 的 101 之后才有业务数据，`leftover` 期望为空。
-    let (head, _leftover) = read_http_head(&mut stream).await?;
+pub async fn accept_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+) -> io::Result<Prefixed<S>> {
+    let (head, leftover) = read_http_head(&mut stream).await?;
     let upgrade = header_value(&head, "upgrade").unwrap_or_default();
     if !upgrade.eq_ignore_ascii_case("websocket") {
         return Err(io::Error::new(
@@ -460,7 +523,7 @@ pub async fn accept_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S
         .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
         .await?;
     stream.flush().await?;
-    Ok(stream)
+    Ok(Prefixed::new(stream, leftover))
 }
 
 fn base64url(data: &[u8]) -> String {
@@ -896,5 +959,50 @@ mod tests {
             .await
             .expect("应能读出合并进来的首帧");
         assert_eq!(&buf[..n], b"leftover-data");
+    }
+
+    #[tokio::test]
+    async fn httpupgrade_server_keeps_bytes_read_after_head() {
+        // 官方 #7511：客户端把请求头和第一批业务字节放在同一次写里，服务端读头时
+        // 会把业务字节一起读进缓冲；修好之前这截直接丢，表现为「握手成功后首批数据没了」。
+        let (mut cli, srv) = tokio::io::duplex(64 * 1024);
+        let srv_task = tokio::spawn(async move {
+            let mut s = accept_httpupgrade(srv).await.expect("accept");
+            let mut got = vec![0u8; 10];
+            s.read_exact(&mut got).await.expect("read body");
+            got
+        });
+        let req =
+            "GET /up HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let mut buf = req.as_bytes().to_vec();
+        buf.extend_from_slice(b"EARLYBYTES");
+        cli.write_all(&buf).await.unwrap();
+        let mut resp = vec![0u8; 96];
+        let n = cli.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("101"));
+        let got = srv_task.await.unwrap();
+        assert_eq!(got, b"EARLYBYTES");
+    }
+
+    #[tokio::test]
+    async fn httpupgrade_client_keeps_bytes_read_after_101() {
+        // 客户端侧同理：服务端 101 与第一批数据一起回来（官方 `ConnRF.Read` 的修法）。
+        let (cli, mut srv) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut head = vec![0u8; 256];
+            let _ = srv.read(&mut head).await;
+            srv.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nFIRSTCHUNK")
+                .await
+                .unwrap();
+        });
+        let cfg = WsConfig {
+            path: "/up".to_string(),
+            host: None,
+            headers: Vec::new(),
+        };
+        let mut c = connect_httpupgrade(cli, &cfg, None).await.expect("connect");
+        let mut got = vec![0u8; 10];
+        c.read_exact(&mut got).await.expect("read first chunk");
+        assert_eq!(got, b"FIRSTCHUNK");
     }
 }
