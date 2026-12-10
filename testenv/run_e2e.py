@@ -271,6 +271,8 @@ def main() -> int:
     for k in PROXY_VARS:
         env.pop(k, None)
     env["XRAY_LOCATION_ASSET"] = os.path.join(ROOT, "testenv", "bin")
+    # 用例里凡是对「日志行数 / 时序」敏感的断言，都要能在失败时说明当时是几路并行。
+    env["E2E_JOBS"] = str(args.jobs)
     # `sitecustomize.py` 会读 E2E_PORT_BASE/E2E_PORT_SPAN 接管 `bind(..., 0)`。
     env["PYTHONPATH"] = (
         SITE_DIR + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else SITE_DIR

@@ -204,7 +204,10 @@ def main():
         check(f"{name} access 目标", o[0] == r[0], f"official={o[0]} rxray={r[0]}")
         check(f"{name} 新增文件集合", o[1] == r[1], f"official={o[1]} rxray={r[1]}")
         same = len(o[2]) == len(r[2])
-        detail = f"official={len(o[2])} rxray={len(r[2])}"
+        detail = (
+            f"official={len(o[2])} rxray={len(r[2])}"
+            f" jobs={os.environ.get('E2E_JOBS', '1')}"
+        )
         if not same:
             only_r = [l.strip() for l in r[2] if l not in o[2]][:4]
             only_o = [l.strip() for l in o[2] if l not in r[2]][:4]
