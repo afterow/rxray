@@ -1138,3 +1138,129 @@ pub(crate) fn spawn_dokodemo_udp(
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local(s: &str) -> Option<std::net::SocketAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn explicit_address_and_port_win() {
+        assert_eq!(
+            dokodemo_target("example.com", 443, local("0.0.0.0:8000"), None),
+            Some(("example.com".to_string(), 443))
+        );
+        // 空 host 与非零 port 混用：host 回落到本机，port 保留配置值。
+        assert_eq!(
+            dokodemo_target("", 443, local("0.0.0.0:8000"), None),
+            Some(("127.0.0.1".to_string(), 443))
+        );
+    }
+
+    #[test]
+    fn empty_address_falls_back_to_loopback() {
+        assert_eq!(
+            dokodemo_target("", 0, local("127.0.0.1:8000"), None),
+            Some(("127.0.0.1".to_string(), 8000))
+        );
+        assert_eq!(
+            dokodemo_target("", 0, local("[::1]:8000"), None),
+            Some(("::1".to_string(), 8000))
+        );
+        // 拿不到本地地址：host 用 localhost，port 保持 0。
+        assert_eq!(
+            dokodemo_target("", 0, None, None),
+            Some(("localhost".to_string(), 0))
+        );
+        // 纯空白视作空地址。
+        assert_eq!(
+            dokodemo_target("   ", 0, local("0.0.0.0:9000"), None),
+            Some(("127.0.0.1".to_string(), 9000))
+        );
+    }
+
+    #[test]
+    fn port_zero_takes_listen_port() {
+        assert_eq!(
+            dokodemo_target("example.com", 0, local("0.0.0.0:12345"), None),
+            Some(("example.com".to_string(), 12345))
+        );
+        // 没有本地地址时 port 0 保持 0。
+        assert_eq!(
+            dokodemo_target("example.com", 0, None, None),
+            Some(("example.com".to_string(), 0))
+        );
+    }
+
+    #[test]
+    fn port_map_overrides_both_parts() {
+        let m = map(&[("8000", "1.2.3.4:9000")]);
+        assert_eq!(
+            dokodemo_target("", 0, local("0.0.0.0:8000"), Some(&m)),
+            Some(("1.2.3.4".to_string(), 9000))
+        );
+        // 映射键是本地监听端口，不是配置里的 port。
+        assert_eq!(
+            dokodemo_target("ignored.example", 443, local("0.0.0.0:8000"), Some(&m)),
+            Some(("1.2.3.4".to_string(), 9000))
+        );
+    }
+
+    #[test]
+    fn port_map_partial_and_invalid_values() {
+        // 空 host 只改端口。
+        let m = map(&[("8000", ":9000")]);
+        assert_eq!(
+            dokodemo_target("example.com", 443, local("0.0.0.0:8000"), Some(&m)),
+            Some(("example.com".to_string(), 9000))
+        );
+        // 端口非法只改 host。
+        let m = map(&[("8000", "1.2.3.4:abc")]);
+        assert_eq!(
+            dokodemo_target("example.com", 443, local("0.0.0.0:8000"), Some(&m)),
+            Some(("1.2.3.4".to_string(), 443))
+        );
+        // 没有冒号时整条忽略。
+        let m = map(&[("8000", "noport")]);
+        assert_eq!(
+            dokodemo_target("example.com", 443, local("0.0.0.0:8000"), Some(&m)),
+            Some(("example.com".to_string(), 443))
+        );
+        // 方括号 IPv6 会去掉括号。
+        let m = map(&[("8000", "[::1]:9000")]);
+        assert_eq!(
+            dokodemo_target("", 0, local("0.0.0.0:8000"), Some(&m)),
+            Some(("::1".to_string(), 9000))
+        );
+    }
+
+    #[test]
+    fn port_map_needs_local_port() {
+        let m = map(&[("8000", "1.2.3.4:9000")]);
+        assert_eq!(
+            dokodemo_target("example.com", 443, None, Some(&m)),
+            Some(("example.com".to_string(), 443)),
+            "拿不到本地端口时无法匹配映射键"
+        );
+        // 未命中的键保持原值。
+        assert_eq!(
+            dokodemo_target(
+                "example.com",
+                443,
+                local("0.0.0.0:8000"),
+                Some(&map(&[("1", "x:1")]))
+            ),
+            Some(("example.com".to_string(), 443))
+        );
+    }
+}
