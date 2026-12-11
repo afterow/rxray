@@ -1126,3 +1126,337 @@ where
     crate::stats::add_outbound(out_tag, up_n, down_n);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::outbound::ProxyOut;
+    use serde_json::json;
+
+    fn stream(v: serde_json::Value) -> StreamSettings {
+        serde_json::from_value(v).expect("StreamSettings 反序列化")
+    }
+
+    fn proxy(tag: &str) -> ProxyOut {
+        ProxyOut {
+            tag: tag.to_string(),
+            vnexts: Vec::new(),
+            ss: None,
+            mux_enabled: false,
+            mux_concurrency: 1,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            trojan_password: None,
+            ss_server: None,
+            socks_server: None,
+            vmess_security: None,
+            vmess_experiments: None,
+            udp_via: None,
+            rtt_ms: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    fn req(host: &str, port: u16) -> socks::Request {
+        socks::Request {
+            host: host.to_string(),
+            port,
+            cmd: 1,
+            socks4: false,
+        }
+    }
+
+    #[test]
+    fn mixed_sniff_access_gates() {
+        let src = Some("1.2.3.4:5000".parse().unwrap());
+        let r = req("example.com", 443);
+        // 没开 access 开关 → 不产生 ctx。
+        assert!(mixed_sniff_access(src, false, &None, false, false, &r, 7).is_none());
+        // 开了开关但拿不到源地址 → 也是 None。
+        assert!(mixed_sniff_access(None, false, &None, false, true, &r, 7).is_none());
+
+        // socks 分支：from 带 tcp: 前缀，to 按 access_to_url 决定形态。
+        let c = mixed_sniff_access(src, true, &None, true, true, &r, 42).unwrap();
+        assert_eq!(c.from, "tcp:1.2.3.4:5000");
+        assert_eq!(c.to, "//example.com:443");
+        assert!(c.detour);
+        assert_eq!(c.email, None);
+        assert_eq!(c.sid, 42);
+
+        let c = mixed_sniff_access(src, false, &None, false, true, &r, 1).unwrap();
+        assert_eq!(c.from, "1.2.3.4:5000");
+        assert_eq!(c.to, "tcp:example.com:443");
+
+        // http 分支：from 用裸 peer，to 用原始 URL（保留域名）。
+        let url = Some("https://example.com/a".to_string());
+        let c = mixed_sniff_access(src, true, &url, true, false, &r, 2).unwrap();
+        assert_eq!(c.from, "tcp:1.2.3.4:5000");
+        assert_eq!(c.to, "https://example.com/a");
+    }
+
+    #[test]
+    fn access_out_tag_by_target() {
+        assert_eq!(access_out_tag(&Target::Direct).as_deref(), Some("direct"));
+        assert_eq!(
+            access_out_tag(&Target::DirectTag("freedom-2".into())).as_deref(),
+            Some("freedom-2")
+        );
+        let p = std::sync::Arc::new(proxy("proxy-a"));
+        assert_eq!(
+            access_out_tag(&Target::Proxy(std::sync::Arc::clone(&p))).as_deref(),
+            Some("proxy-a")
+        );
+        assert_eq!(
+            access_out_tag(&Target::Misc(
+                MiscOutbound::Blackhole { response: None },
+                "blk".into()
+            ))
+            .as_deref(),
+            Some("blk")
+        );
+        assert_eq!(access_out_tag(&Target::Block), None);
+        assert_eq!(access_out_tag(&Target::MissingTag("ghost".into())), None);
+    }
+
+    #[test]
+    fn outbound_pkg_protocol_priority() {
+        assert_eq!(outbound_pkg(&Target::Direct), Some("proxy/freedom"));
+        assert_eq!(
+            outbound_pkg(&Target::DirectTag("x".into())),
+            Some("proxy/freedom")
+        );
+
+        // vless 兜底（没有 trojan/ss/vmess 特征）。
+        let p = proxy("v");
+        assert_eq!(
+            outbound_pkg(&Target::Proxy(std::sync::Arc::new(p))),
+            Some("proxy/vless/outbound")
+        );
+
+        // vmess 由 security 字节判定。
+        let mut po = proxy("m");
+        po.vmess_security = Some(3);
+        assert_eq!(
+            outbound_pkg(&Target::Proxy(std::sync::Arc::new(po))),
+            Some("proxy/vmess/outbound")
+        );
+
+        // ss 的 2022 与经典方法包名不同。
+        for (method, want) in [
+            ("aes-256-gcm", "proxy/shadowsocks"),
+            ("2022-blake3-aes-128-gcm", "proxy/shadowsocks_2022"),
+        ] {
+            let mut po = proxy("s");
+            po.ss_server = Some((
+                "127.0.0.1:8388".into(),
+                SsMethod::parse(method).expect("方法名"),
+                "pw".into(),
+            ));
+            assert_eq!(
+                outbound_pkg(&Target::Proxy(std::sync::Arc::new(po))),
+                Some(want)
+            );
+        }
+
+        // trojan 优先级最高：即使同时带 ss/vmess 特征也报 trojan。
+        let mut po = proxy("t");
+        po.trojan_password = Some("pw".into());
+        po.vmess_security = Some(3);
+        po.ss_server = Some((
+            "127.0.0.1:1".into(),
+            SsMethod::parse("aes-256-gcm").unwrap(),
+            "pw".into(),
+        ));
+        assert_eq!(
+            outbound_pkg(&Target::Proxy(std::sync::Arc::new(po))),
+            Some("proxy/trojan")
+        );
+
+        assert_eq!(
+            outbound_pkg(&Target::Misc(
+                MiscOutbound::Socks {
+                    addr: "127.0.0.1:1080".into(),
+                    user: None,
+                    pass: None
+                },
+                "s".into()
+            )),
+            Some("proxy/socks")
+        );
+        assert_eq!(
+            outbound_pkg(&Target::Misc(
+                MiscOutbound::Http {
+                    addr: "127.0.0.1:8080".into(),
+                    user: None,
+                    pass: None
+                },
+                "h".into()
+            )),
+            Some("proxy/http")
+        );
+        assert_eq!(
+            outbound_pkg(&Target::Misc(
+                MiscOutbound::Blackhole { response: None },
+                "b".into()
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn failure_and_end_lines() {
+        let e = std::io::Error::other("boom");
+        assert_eq!(
+            outbound_failure_line("proxy/vless/outbound", &e),
+            "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/vless/outbound: boom"
+        );
+
+        assert_eq!(
+            inbound_connection_end_line(Some("proxy/vless/inbound"), "read: EOF"),
+            "app/proxyman/inbound: connection ends > proxy/vless/inbound: read: EOF"
+        );
+        assert_eq!(
+            inbound_connection_end_line(None, "EOF"),
+            "app/proxyman/inbound: connection ends > EOF"
+        );
+    }
+
+    #[test]
+    fn ws_handshake_lines() {
+        assert_eq!(
+            ws_handshake_error_line("ws: eof in handshake"),
+            None,
+            "头没发完不打印"
+        );
+
+        assert_eq!(
+            ws_handshake_error_line("ws: path mismatch, request:/a, config:/b").unwrap(),
+            "transport/internet/websocket: failed to validate path, request:/a, config:/b"
+        );
+        assert_eq!(
+            ws_handshake_error_line("ws: not an upgrade request").unwrap(),
+            "transport/internet/websocket: failed to convert to WebSocket connection > \
+websocket: the client is not using the websocket protocol: 'upgrade' token not found in 'Connection' header"
+        );
+        assert_eq!(
+            ws_handshake_error_line("ws: request without key").unwrap(),
+            "transport/internet/websocket: failed to convert to WebSocket connection > \
+websocket: not a websocket handshake: 'Sec-WebSocket-Key' header must be Base64 encoded value of 16-byte in length"
+        );
+        assert_eq!(
+            ws_handshake_error_line("ws: bad request").unwrap(),
+            "transport/internet/websocket: failed to convert to WebSocket connection > websocket: ws: bad request"
+        );
+    }
+
+    #[test]
+    fn xhttp_and_httpupgrade_lines() {
+        assert_eq!(
+            xhttp_error_line("failed to validate path, request:/x, config:/y").unwrap(),
+            "transport/internet/splithttp: failed to validate path, request:/x, config:/y"
+        );
+        assert_eq!(
+            xhttp_error_line("invalid padding (3)").unwrap(),
+            "transport/internet/splithttp: invalid padding (3)"
+        );
+        assert_eq!(xhttp_error_line("unexpected EOF"), None, "其余错误保持静默");
+
+        assert_eq!(
+            httpupgrade_error_line("EOF"),
+            "transport/internet/httpupgrade: failed to handle request > EOF"
+        );
+        assert_eq!(
+            httpupgrade_error_line("bad method"),
+            "transport/internet/httpupgrade: failed to handle request > transport/internet/httpupgrade: bad method"
+        );
+    }
+
+    #[test]
+    fn proxy_serve_error_texts() {
+        let peer: std::net::SocketAddr = "1.2.3.4:5000".parse().unwrap();
+        assert_eq!(
+            proxy_serve_error_line(ProxyKind::Vless, Some(peer), "whatever"),
+            None,
+            "vless 在 serve 里已打过，不再重复"
+        );
+
+        // auth 都没读到：只有 encoding 段，没有 inbound 段。
+        assert_eq!(
+            proxy_serve_error_line(
+                ProxyKind::Vmess,
+                Some(peer),
+                "proxy/vmess/encoding: failed to read request header > EOF"
+            ),
+            Some((
+                None,
+                "proxy/vmess/encoding: failed to read request header > EOF".to_string()
+            ))
+        );
+
+        // 有 peer：包 inbound 段并补 invalid request from。
+        assert_eq!(
+            proxy_serve_error_line(
+                ProxyKind::Vmess,
+                Some(peer),
+                "proxy/vmess/encoding: invalid request"
+            ),
+            Some((
+                Some("proxy/vmess/inbound"),
+                "invalid request from 1.2.3.4:5000 > proxy/vmess/encoding: invalid request"
+                    .to_string()
+            ))
+        );
+        assert_eq!(
+            proxy_serve_error_line(ProxyKind::Vmess, Some(peer), "common/drain: drain failed"),
+            Some((
+                Some("proxy/vmess/inbound"),
+                "invalid request from 1.2.3.4:5000 > common/drain: drain failed".to_string()
+            ))
+        );
+
+        // 没有 peer：原样返回。
+        assert_eq!(
+            proxy_serve_error_line(ProxyKind::Vmess, None, "proxy/vmess/encoding: x"),
+            Some((None, "proxy/vmess/encoding: x".to_string()))
+        );
+
+        // 其它错误：只包 inbound 段。
+        assert_eq!(
+            proxy_serve_error_line(ProxyKind::Vmess, Some(peer), "early eof"),
+            Some((Some("proxy/vmess/inbound"), "early eof".to_string()))
+        );
+    }
+
+    #[test]
+    fn network_name_matching() {
+        assert!(net_is(&StreamSettings::default(), "tcp"), "缺省按 tcp");
+        assert!(
+            net_is(&stream(json!({"network": "splithttp"})), "xhttp"),
+            "旧名等价"
+        );
+        assert!(net_is(&stream(json!({"network": "xhttp"})), "xhttp"));
+        assert!(!net_is(&stream(json!({"network": "ws"})), "xhttp"));
+        assert!(!net_is(&stream(json!({"network": "splithttp"})), "tcp"));
+    }
+
+    #[test]
+    fn tcp_http_obfs_gate() {
+        let http = json!({"tcpSettings": {"header": {"type": "http"}}});
+        assert!(http_obfs_enabled(&stream(http)), "缺省网络即 raw tcp");
+        assert!(http_obfs_enabled(&stream(
+            json!({"network": "raw", "tcpSettings": {"header": {"type": "HTTP"}}})
+        )));
+        assert!(http_obfs_enabled(&stream(
+            json!({"network": "tcp", "tcpSettings": {"header": {"type": "http"}}})
+        )));
+        // 非 raw 传输层不叠伪装头。
+        assert!(!http_obfs_enabled(&stream(
+            json!({"network": "ws", "tcpSettings": {"header": {"type": "http"}}})
+        )));
+        // header 不是 http / 缺失。
+        assert!(!http_obfs_enabled(&stream(
+            json!({"tcpSettings": {"header": {"type": "none"}}})
+        )));
+        assert!(!http_obfs_enabled(&stream(json!({"tcpSettings": {}}))));
+        assert!(!http_obfs_enabled(&StreamSettings::default()));
+    }
+}
