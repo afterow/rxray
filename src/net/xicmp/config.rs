@@ -115,4 +115,130 @@ mod tests {
             "json: cannot unmarshal string into Go struct field Xicmp.ips of type []string"
         );
     }
+
+    #[test]
+    fn go_kind_maps_all_json_types() {
+        assert_eq!(go_kind(&serde_json::json!(null)), "null");
+        assert_eq!(go_kind(&serde_json::json!(true)), "bool");
+        assert_eq!(go_kind(&serde_json::json!(1)), "number");
+        assert_eq!(go_kind(&serde_json::json!("s")), "string");
+        assert_eq!(go_kind(&serde_json::json!([])), "array");
+        assert_eq!(go_kind(&serde_json::json!({})), "object");
+    }
+
+    #[test]
+    fn from_settings_unwraps_settings_object() {
+        // 配置期链校验传入整个 mask 对象（含 type/settings），运行期传入内层 settings。
+        let v = serde_json::json!({"type": "xicmp", "settings": {"dgram": true, "ips": ["1.2.3.4", "::1"]}});
+        let c = XicmpCfg::from_settings(Some(&v)).unwrap();
+        assert!(c.dgram);
+        assert_eq!(c.ips, vec!["1.2.3.4", "::1"]);
+    }
+
+    #[test]
+    fn uppercase_fields_and_null_defaults() {
+        // Go encoding/json 字段名大小写不敏感：DGRAM / IPs 也接受。
+        let c = XicmpCfg::from_settings(Some(
+            &serde_json::json!({"DGRAM": true, "IPs": ["1.2.3.4"]}),
+        ))
+        .unwrap();
+        assert!(c.dgram);
+        assert_eq!(c.ips, vec!["1.2.3.4"]);
+
+        // 显式 null 与缺省等价：dgram=false、ips 空。
+        let c = XicmpCfg::from_settings(Some(&serde_json::json!({"dgram": null, "ips": null})))
+            .unwrap();
+        assert!(!c.dgram);
+        assert!(c.ips.is_empty());
+
+        // 显式 false 正常解析。
+        let c = XicmpCfg::from_settings(Some(&serde_json::json!({"dgram": false}))).unwrap();
+        assert!(!c.dgram);
+    }
+
+    #[test]
+    fn dgram_wrong_type_reports_go_kind() {
+        for (val, kind) in [
+            (serde_json::json!(1), "number"),
+            (serde_json::json!([]), "array"),
+            (serde_json::json!({}), "object"),
+        ] {
+            let err =
+                XicmpCfg::from_settings(Some(&serde_json::json!({"dgram": val}))).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "json: cannot unmarshal {kind} into Go struct field Xicmp.dgram of type bool"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn ips_non_string_element_reports_index() {
+        // slice 元素类型错误带下标，且不带 struct field 前缀（对齐 Go 文案）。
+        let err =
+            XicmpCfg::from_settings(Some(&serde_json::json!({"ips": ["1.2.3.4", 5]}))).unwrap_err();
+        assert_eq!(
+            err,
+            "json: cannot unmarshal number into Xicmp.ips.1 of type string"
+        );
+        let err = XicmpCfg::from_settings(Some(&serde_json::json!({"ips": [{}]}))).unwrap_err();
+        assert_eq!(
+            err,
+            "json: cannot unmarshal object into Xicmp.ips.0 of type string"
+        );
+    }
+
+    #[test]
+    fn ips_wrong_top_level_type_reports_go_kind() {
+        let err = XicmpCfg::from_settings(Some(&serde_json::json!({"ips": 123}))).unwrap_err();
+        assert_eq!(
+            err,
+            "json: cannot unmarshal number into Go struct field Xicmp.ips of type []string"
+        );
+        let err = XicmpCfg::from_settings(Some(&serde_json::json!({"ips": {}}))).unwrap_err();
+        assert_eq!(
+            err,
+            "json: cannot unmarshal object into Go struct field Xicmp.ips of type []string"
+        );
+    }
+
+    #[test]
+    fn ips_invalid_addr_passthrough_netip_error() {
+        // 官方 Xicmp.Build 直接透传 netip.ParseAddr 错误，前缀锁定输入与引号口径。
+        let err =
+            XicmpCfg::from_settings(Some(&serde_json::json!({"ips": ["999.1.1.1"]}))).unwrap_err();
+        assert!(
+            err.starts_with("ParseAddr(\"999.1.1.1\"):"),
+            "实际错误: {err}"
+        );
+        let err =
+            XicmpCfg::from_settings(Some(&serde_json::json!({"ips": ["not-an-ip"]}))).unwrap_err();
+        assert!(
+            err.starts_with("ParseAddr(\"not-an-ip\"):"),
+            "实际错误: {err}"
+        );
+    }
+
+    #[test]
+    fn ip_addrs_parses_and_filters_unparseable() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        // 直接构造绕过配置期校验，验证 ip_addrs 对不可解析串的过滤。
+        let cfg = XicmpCfg {
+            dgram: false,
+            ips: vec![
+                "1.2.3.4".to_string(),
+                "::1".to_string(),
+                "not-ip".to_string(),
+            ],
+        };
+        assert_eq!(
+            cfg.ip_addrs(),
+            vec![
+                IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ]
+        );
+    }
 }
