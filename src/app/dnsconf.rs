@@ -730,3 +730,178 @@ pub(crate) fn dns_rules_from_settings(
     rules.push(rule(action, Vec::new(), Vec::new(), rcode));
     Ok(rules)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    // ---------- parse_client_ip ----------
+
+    #[test]
+    fn parse_client_ip_ipv4_and_trim() {
+        assert_eq!(
+            parse_client_ip("1.2.3.4"),
+            Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)))
+        );
+        // 配置里的空白应被 trim。
+        assert_eq!(
+            parse_client_ip("  10.0.0.1  "),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+        );
+    }
+
+    #[test]
+    fn parse_client_ip_plain_ipv6_kept() {
+        let ip = parse_client_ip("2001:db8::1").expect("IPv6 应可解析");
+        assert_eq!(ip, IpAddr::V6("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn parse_client_ip_ipv4_mapped_normalized() {
+        // `::ffff:1.2.3.4` 按官方 Address.IP() 口径归一为 4 字节 IPv4。
+        let ip = parse_client_ip("::ffff:1.2.3.4").expect("mapped 地址应可解析");
+        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)));
+    }
+
+    #[test]
+    fn parse_client_ip_invalid() {
+        assert_eq!(parse_client_ip("not-an-ip"), None);
+        assert_eq!(parse_client_ip(""), None);
+        assert_eq!(parse_client_ip("999.1.1.1"), None);
+    }
+
+    // ---------- parse_tcp_dns_target ----------
+
+    #[test]
+    fn tcp_target_ipv4_with_port() {
+        let (sa, host) = parse_tcp_dns_target("1.2.3.4:5353", None).expect("应解析");
+        assert_eq!(sa, "1.2.3.4:5353".parse::<SocketAddr>().unwrap());
+        assert_eq!(host, None);
+    }
+
+    #[test]
+    fn tcp_target_ipv4_default_port_53() {
+        let (sa, host) = parse_tcp_dns_target("1.2.3.4", None).expect("应解析");
+        assert_eq!(sa.ip(), Ipv4Addr::new(1, 2, 3, 4));
+        assert_eq!(sa.port(), 53);
+        assert_eq!(host, None);
+    }
+
+    #[test]
+    fn tcp_target_explicit_port_precedence() {
+        // 无串内端口时用传入端口。
+        let (sa, _) = parse_tcp_dns_target("1.2.3.4", Some(8053)).unwrap();
+        assert_eq!(sa.port(), 8053);
+        // 当前实现 `port.or(host_port)`：调用方传入的 port 优先于串内端口（固化可观察行为）。
+        let (sa2, _) = parse_tcp_dns_target("1.2.3.4:5353", Some(8053)).unwrap();
+        assert_eq!(sa2.port(), 8053);
+        // 不传 port 时采用串内端口。
+        let (sa3, _) = parse_tcp_dns_target("1.2.3.4:5353", None).unwrap();
+        assert_eq!(sa3.port(), 5353);
+    }
+
+    #[test]
+    fn tcp_target_ipv6_bracketed() {
+        let (sa, host) = parse_tcp_dns_target("[2001:db8::1]:5353", None).expect("应解析");
+        assert_eq!(sa, "[2001:db8::1]:5353".parse::<SocketAddr>().unwrap());
+        assert_eq!(host, None);
+
+        // 括号 IPv6 缺端口 → 53。
+        let (sa2, _) = parse_tcp_dns_target("[::1]", None).unwrap();
+        assert_eq!(sa2, "[::1]:53".parse::<SocketAddr>().unwrap());
+
+        // 括号 IPv6 + 传入端口。
+        let (sa3, _) = parse_tcp_dns_target("[::1]", Some(8053)).unwrap();
+        assert_eq!(sa3.port(), 8053);
+    }
+
+    #[test]
+    fn tcp_target_domain_returns_placeholder_and_host() {
+        let (sa, host) =
+            parse_tcp_dns_target("dns.example.com:5353", None).expect("域名也应返回占位");
+        assert_eq!(sa.ip(), Ipv4Addr::UNSPECIFIED);
+        assert_eq!(sa.port(), 5353);
+        assert_eq!(host.as_deref(), Some("dns.example.com"));
+
+        // 域名无端口 → 53。
+        let (sa2, host2) = parse_tcp_dns_target("dns.example.com", None).unwrap();
+        assert_eq!(sa2.port(), 53);
+        assert_eq!(host2.as_deref(), Some("dns.example.com"));
+    }
+
+    #[test]
+    fn tcp_target_strips_trailing_slash() {
+        let (sa, _) = parse_tcp_dns_target("1.2.3.4:53/", None).unwrap();
+        assert_eq!(sa, "1.2.3.4:53".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn tcp_target_non_numeric_port_falls_back_to_whole_host() {
+        // 端口段非数字时不拆 host:port，整段作为主机名，端口回落 53。
+        let (sa, host) = parse_tcp_dns_target("example.com:abc", None).expect("应返回占位");
+        assert_eq!(sa.ip(), Ipv4Addr::UNSPECIFIED);
+        assert_eq!(sa.port(), 53);
+        assert_eq!(host.as_deref(), Some("example.com:abc"));
+    }
+
+    #[test]
+    fn tcp_target_empty_or_malformed_host_is_none() {
+        assert_eq!(parse_tcp_dns_target("", None), None);
+        // 空括号 `[]`：host 为空，无法构造地址。
+        assert_eq!(parse_tcp_dns_target("[]", None), None);
+        // 缺右括号：split_once 失败，`?` 提前返回 None。
+        assert_eq!(parse_tcp_dns_target("[::1:53", None), None);
+    }
+
+    // ---------- parse_dns_server ----------
+
+    #[test]
+    fn dns_server_ipv4_default_port() {
+        let s = parse_dns_server("1.1.1.1").expect("裸 IPv4 应补 53");
+        assert_eq!(s.addr, "1.1.1.1:53".parse::<SocketAddr>().unwrap());
+        assert_eq!(s.kind, dns::ServerKind::Udp);
+    }
+
+    #[test]
+    fn dns_server_ipv4_explicit_port() {
+        let s = parse_dns_server("1.1.1.1:5353").expect("带端口应解析");
+        assert_eq!(s.addr, "1.1.1.1:5353".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn dns_server_ipv6_bracketed() {
+        let s = parse_dns_server("[2606:4700:4700::1111]:53").expect("括号 IPv6 应解析");
+        assert_eq!(
+            s.addr,
+            "[2606:4700:4700::1111]:53".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn dns_server_special_schemes_rejected() {
+        // 这些前缀由 localhost/fakedns/DoH/TCP 专用解析器处理，本函数返回 None。
+        for addr in [
+            "localhost",
+            "localhost:53",
+            "fakedns",
+            "https://dns.google/dns-query",
+            "tcp://1.2.3.4:53",
+        ] {
+            assert!(
+                parse_dns_server(addr).is_none(),
+                "{addr} 不应走 UDP 裸地址解析"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_server_invalid_address_none() {
+        assert!(parse_dns_server("not-an-ip").is_none());
+        assert!(parse_dns_server("999.1.1.1:53").is_none());
+        // 裸域名无法 parse 成 SocketAddr（域名走 tcp:// 等专用入口）。
+        assert!(parse_dns_server("dns.example.com").is_none());
+        // 端口段非数字：补 :53 后仍非法。
+        assert!(parse_dns_server("1.2.3.4:abc").is_none());
+    }
+}
