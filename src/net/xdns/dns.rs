@@ -494,3 +494,318 @@ fn read_name(buf: &[u8], start: usize, depth: usize) -> Result<(Name, usize), St
         p += 1 + len;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(s: &str) -> Name {
+        Name::new(s).expect("测试域名应合法")
+    }
+
+    // ---------- Name 构造与访问 ----------
+
+    #[test]
+    fn name_new_requires_trailing_dot() {
+        assert!(Name::new("example.com").is_err());
+        assert!(Name::new("example.com.").is_ok());
+    }
+
+    #[test]
+    fn name_root_and_accessors() {
+        let root = Name::new(".").unwrap();
+        assert_eq!(root.data(), b".");
+        assert_eq!(root.len(), 1);
+        assert!(!root.is_empty());
+        assert_eq!(Name::root().data(), b".");
+        // display 保留末尾点（与 dnsmessage.Name.String 一致）。
+        assert_eq!(name("www.example.com.").display(), "www.example.com.");
+    }
+
+    #[test]
+    fn name_new_rejects_bad_labels() {
+        // 连续点 / 开头点 → 空 label。
+        assert!(Name::new("a..b.").is_err());
+        assert!(Name::new(".a.").is_err());
+        // 单个 label 超过 63 字节。
+        let long_label = format!("{}.", "a".repeat(64));
+        assert!(Name::new(&long_label).is_err());
+        // 整体超过 255 字节。
+        let too_long = format!("{}.", "a".repeat(256));
+        assert!(Name::new(&too_long).is_err());
+    }
+
+    #[test]
+    fn name_ascii_uppercase() {
+        let n = name("Ww.Example.COM.");
+        assert_eq!(n.to_ascii_uppercase(), b"WW.EXAMPLE.COM.");
+    }
+
+    #[test]
+    fn name_labels_treats_escaped_dot_as_data() {
+        // `\.` 是转义点，不得作为 label 分隔符。
+        let n = name(r"a\.b.example.");
+        assert_eq!(n.labels(), vec![b"a.b".to_vec(), b"example".to_vec()]);
+    }
+
+    // ---------- 非压缩 wire 打包 ----------
+
+    #[test]
+    fn name_pack_uncompressed_wire() {
+        let mut out = Vec::new();
+        name("www.example.com.").pack(&mut out);
+        assert_eq!(
+            out,
+            vec![
+                3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o',
+                b'm', 0,
+            ]
+        );
+    }
+
+    #[test]
+    fn name_pack_root_is_single_zero() {
+        let mut out = Vec::new();
+        Name::root().pack(&mut out);
+        assert_eq!(out, vec![0]);
+    }
+
+    // ---------- Message 头与往返 ----------
+
+    #[test]
+    fn message_pack_header_flags_and_counts() {
+        let msg = Message {
+            header: Header {
+                id: 0x1234,
+                response: true,
+                recursion_desired: true,
+                rcode: RCODE_NAME_ERROR,
+                ..Header::default()
+            },
+            ..Message::default()
+        };
+        let packed = msg.pack();
+        assert_eq!(&packed[0..2], &[0x12, 0x34]);
+        // QR=1, RD=1, rcode=3 → 0x8103。
+        assert_eq!(&packed[2..4], &[0x81, 0x03]);
+        assert_eq!(&packed[4..12], &[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(packed.len(), 12);
+    }
+
+    #[test]
+    fn message_question_roundtrip() {
+        let msg = Message {
+            header: Header {
+                id: 0xabcd,
+                recursion_desired: true,
+                ..Header::default()
+            },
+            questions: vec![Question {
+                name: name("example.com."),
+                qtype: TYPE_A,
+                qclass: CLASS_INET,
+            }],
+            ..Message::default()
+        };
+        let packed = msg.pack();
+        let decoded = Message::unpack(&packed).expect("应能解包");
+        assert_eq!(decoded.header.id, 0xabcd);
+        assert!(decoded.header.recursion_desired);
+        assert!(!decoded.header.response);
+        assert_eq!(decoded.questions.len(), 1);
+        let q = &decoded.questions[0];
+        assert_eq!(q.name, name("example.com."));
+        assert_eq!(q.qtype, TYPE_A);
+        assert_eq!(q.qclass, CLASS_INET);
+    }
+
+    #[test]
+    fn message_all_rdata_variants_roundtrip() {
+        let msg = Message {
+            header: Header {
+                id: 1,
+                response: true,
+                rcode: RCODE_SUCCESS,
+                ..Header::default()
+            },
+            questions: vec![Question {
+                name: name("a.example."),
+                qtype: TYPE_A,
+                qclass: CLASS_INET,
+            }],
+            answers: vec![
+                Resource {
+                    name: name("a.example."),
+                    rtype: TYPE_A,
+                    class: CLASS_INET,
+                    ttl: 300,
+                    rdata: RData::A([1, 2, 3, 4]),
+                },
+                Resource {
+                    name: name("b.example."),
+                    rtype: TYPE_AAAA,
+                    class: CLASS_INET,
+                    ttl: 60,
+                    rdata: RData::Aaaa([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                },
+                Resource {
+                    name: name("c.example."),
+                    rtype: TYPE_CNAME,
+                    class: CLASS_INET,
+                    ttl: 120,
+                    rdata: RData::Cname(name("target.example.")),
+                },
+                Resource {
+                    name: name("d.example."),
+                    rtype: TYPE_TXT,
+                    class: CLASS_INET,
+                    ttl: 1,
+                    rdata: RData::Txt(vec![b"hello".to_vec(), b"world".to_vec()]),
+                },
+                Resource {
+                    name: Name::root(),
+                    rtype: TYPE_OPT,
+                    class: 4096,
+                    ttl: 0,
+                    rdata: RData::Opt,
+                },
+                Resource {
+                    name: name("e.example."),
+                    rtype: 999,
+                    class: CLASS_INET,
+                    ttl: 7,
+                    rdata: RData::Unknown(vec![0xaa, 0xbb]),
+                },
+            ],
+            ..Message::default()
+        };
+        let packed = msg.pack();
+        let decoded = Message::unpack(&packed).expect("全 RData 往返应成功");
+        assert_eq!(decoded.answers.len(), 6);
+        assert!(matches!(&decoded.answers[0].rdata, RData::A([1, 2, 3, 4])));
+        assert!(
+            matches!(&decoded.answers[1].rdata, RData::Aaaa(a) if a == &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        );
+        assert!(
+            matches!(&decoded.answers[2].rdata, RData::Cname(n) if n == &name("target.example."))
+        );
+        assert!(
+            matches!(&decoded.answers[3].rdata, RData::Txt(v) if v == &[b"hello".to_vec(), b"world".to_vec()])
+        );
+        assert!(matches!(&decoded.answers[4].rdata, RData::Opt));
+        assert_eq!(decoded.answers[4].class, 4096);
+        assert!(matches!(&decoded.answers[5].rdata, RData::Unknown(raw) if raw == &[0xaa, 0xbb]));
+        // TTL 与名字也应保留。
+        assert_eq!(decoded.answers[0].ttl, 300);
+        assert_eq!(decoded.answers[2].name, name("c.example."));
+    }
+
+    #[test]
+    fn message_compressed_pack_roundtrip_and_shorter() {
+        let msg = Message {
+            header: Header {
+                id: 7,
+                response: true,
+                ..Header::default()
+            },
+            questions: vec![Question {
+                name: name("www.example.com."),
+                qtype: TYPE_A,
+                qclass: CLASS_INET,
+            }],
+            answers: vec![Resource {
+                // 与 question 同名，压缩打包应复用偏移指针。
+                name: name("www.example.com."),
+                rtype: TYPE_A,
+                class: CLASS_INET,
+                ttl: 300,
+                rdata: RData::A([1, 2, 3, 4]),
+            }],
+            ..Message::default()
+        };
+        let plain = msg.pack();
+        let compressed = msg.pack_compressed();
+        assert!(compressed.len() < plain.len(), "压缩包应更短");
+        let decoded = Message::unpack(&compressed).expect("压缩包应可解包");
+        assert_eq!(decoded.questions[0].name, name("www.example.com."));
+        assert_eq!(decoded.answers[0].name, name("www.example.com."));
+        assert!(matches!(&decoded.answers[0].rdata, RData::A([1, 2, 3, 4])));
+    }
+
+    // ---------- 错误路径 ----------
+
+    #[test]
+    fn unpack_rejects_short_message() {
+        assert!(Message::unpack(&[0u8; 11]).is_err());
+        assert!(Message::unpack(&[]).is_err());
+    }
+
+    #[test]
+    fn unpack_rejects_truncated_question_and_resource() {
+        // qd=1 但没有任何 question 字节。
+        let mut buf = vec![0u8; 12];
+        buf[4..6].copy_from_slice(&1u16.to_be_bytes());
+        assert!(Message::unpack(&buf).is_err());
+
+        // an=1，资源名只有根终止零，缺 10 字节固定头。
+        let mut buf = vec![0u8; 13];
+        buf[6..8].copy_from_slice(&1u16.to_be_bytes());
+        buf[12] = 0;
+        assert!(Message::unpack(&buf).is_err());
+
+        // an=1，固定头声称 rdlen=100，但缓冲不足。
+        let mut buf = vec![0u8; 23];
+        buf[6..8].copy_from_slice(&1u16.to_be_bytes());
+        buf[12] = 0; // 根名
+        buf[13..15].copy_from_slice(&TYPE_A.to_be_bytes());
+        buf[15..17].copy_from_slice(&CLASS_INET.to_be_bytes());
+        buf[17..21].copy_from_slice(&300u32.to_be_bytes());
+        buf[21..23].copy_from_slice(&100u16.to_be_bytes()); // rdlen 越界
+        assert!(Message::unpack(&buf).is_err());
+    }
+
+    #[test]
+    fn read_name_rejects_compression_loop_and_bad_pointer() {
+        // 自引用指针 0xC000 指向偏移 0 自身，递归应被 depth 上限拦截。
+        let loop_buf = [0xC0, 0x00];
+        assert!(read_name(&loop_buf, 0, 0).is_err());
+
+        // 指针指向缓冲之外。
+        let bad_ptr = [0xC0, 0xFF];
+        assert!(read_name(&bad_ptr, 0, 0).is_err());
+    }
+
+    #[test]
+    fn txt_bad_length_is_rejected() {
+        // 一条 TXT 资源：rdlen=3，首段声明长度 5 但只剩 2 字节。
+        let mut buf = vec![0u8; 12 + 1 + 10 + 3];
+        buf[6..8].copy_from_slice(&1u16.to_be_bytes()); // an=1
+        buf[12] = 0; // 资源名 = 根
+        let off = 13;
+        buf[off..off + 2].copy_from_slice(&TYPE_TXT.to_be_bytes());
+        buf[off + 2..off + 4].copy_from_slice(&CLASS_INET.to_be_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&0u32.to_be_bytes());
+        buf[off + 8..off + 10].copy_from_slice(&3u16.to_be_bytes()); // rdlen
+        buf[off + 10] = 5; // 声明 5 字节
+        buf[off + 11] = b'a';
+        buf[off + 12] = b'b';
+        assert!(Message::unpack(&buf).is_err());
+    }
+
+    #[test]
+    fn a_with_wrong_rdlen_falls_back_to_unknown() {
+        // rtype=A 但 rdlen=3（非 4），守卫不匹配，按 Unknown 原始字节保留。
+        let mut buf = vec![0u8; 12 + 1 + 10 + 3];
+        buf[6..8].copy_from_slice(&1u16.to_be_bytes());
+        buf[12] = 0;
+        let off = 13;
+        buf[off..off + 2].copy_from_slice(&TYPE_A.to_be_bytes());
+        buf[off + 2..off + 4].copy_from_slice(&CLASS_INET.to_be_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&0u32.to_be_bytes());
+        buf[off + 8..off + 10].copy_from_slice(&3u16.to_be_bytes());
+        buf[off + 10..off + 13].copy_from_slice(&[0x01, 0x02, 0x03]);
+        let msg = Message::unpack(&buf).expect("长度不符的 A 不应导致整包失败");
+        assert_eq!(msg.answers.len(), 1);
+        assert!(matches!(&msg.answers[0].rdata, RData::Unknown(raw) if raw == &[0x01, 0x02, 0x03]));
+    }
+}
