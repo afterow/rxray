@@ -208,3 +208,236 @@ fn read_ips(value: &Value) -> mlua::Result<(Vec<IpAddr>, bool)> {
     }
     Ok((out, invalid))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlua::Lua;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    // ---------- LuaDomainMatcher ----------
+
+    #[test]
+    fn domain_default_is_suffix_match() {
+        // 无前缀规则走 Domain 变体：根域与子域命中，无关域不命中。
+        let m = LuaDomainMatcher::new(&["example.com".to_string()]);
+        assert_eq!(m.match_indices("example.com"), vec![0]);
+        assert_eq!(m.match_indices("www.example.com"), vec![0]);
+        assert!(m.match_indices("example.org").is_empty());
+    }
+
+    #[test]
+    fn domain_full_is_exact_only() {
+        let m = LuaDomainMatcher::new(&["full:example.com".to_string()]);
+        assert_eq!(m.match_indices("example.com"), vec![0]);
+        assert!(m.match_indices("www.example.com").is_empty());
+    }
+
+    #[test]
+    fn domain_keyword_is_substring() {
+        let m = LuaDomainMatcher::new(&["keyword:foo".to_string()]);
+        assert_eq!(m.match_indices("foobar.example"), vec![0]);
+        assert!(m.match_indices("bar.example").is_empty());
+    }
+
+    #[test]
+    fn domain_explicit_domain_prefix_suffix() {
+        let m = LuaDomainMatcher::new(&["domain:example.com".to_string()]);
+        assert_eq!(m.match_indices("example.com"), vec![0]);
+        assert_eq!(m.match_indices("a.b.example.com"), vec![0]);
+        assert!(m.match_indices("notexample.com").is_empty());
+    }
+
+    #[test]
+    fn domain_case_and_trailing_dot_normalized() {
+        let m = LuaDomainMatcher::new(&["Example.COM".to_string()]);
+        assert_eq!(m.match_indices("WWW.EXAMPLE.COM."), vec![0]);
+        assert_eq!(m.match_indices("example.com"), vec![0]);
+    }
+
+    #[test]
+    fn domain_multiple_rules_return_indices() {
+        let m = LuaDomainMatcher::new(&["a.com".to_string(), "b.com".to_string()]);
+        assert_eq!(m.match_indices("a.com"), vec![0]);
+        assert_eq!(m.match_indices("b.com"), vec![1]);
+        assert!(m.match_indices("c.com").is_empty());
+    }
+
+    #[test]
+    fn domain_match_any_bool() {
+        let m = LuaDomainMatcher::new(&["keyword:foo".to_string()]);
+        assert!(m.match_any("xfooy"));
+        assert!(!m.match_any("bar"));
+    }
+
+    #[test]
+    fn domain_empty_rules() {
+        let m = LuaDomainMatcher::new(&[]);
+        assert!(m.match_indices("anything").is_empty());
+        assert!(!m.match_any("anything"));
+    }
+
+    #[test]
+    fn domain_regexp_case_sensitive() {
+        // match_indices 先把 host 小写化再匹配，故 pattern 自身的大小写敏感性体现在 pattern 上。
+        let lower = LuaDomainMatcher::new(&["regexp:^foo".to_string()]);
+        assert_eq!(lower.match_indices("foobar"), vec![0]);
+        assert_eq!(lower.match_indices("FooBar"), vec![0]); // host 归一为小写后命中
+        let upper = LuaDomainMatcher::new(&["regexp:^Foo".to_string()]);
+        assert!(upper.match_indices("foobar").is_empty()); // 大写 pattern 不匹配小写 host
+    }
+
+    // ---------- LuaIpMatcher ----------
+
+    #[test]
+    fn ip_positive_cidr_v4() {
+        let m = LuaIpMatcher::new(&["10.0.0.0/8".to_string()]);
+        assert!(m.match_ip(ip("10.1.2.3")));
+        assert!(m.match_ip(ip("10.255.255.255")));
+        assert!(!m.match_ip(ip("11.0.0.1")));
+    }
+
+    #[test]
+    fn ip_exact_v4_host() {
+        let m = LuaIpMatcher::new(&["192.168.1.1".to_string()]);
+        assert!(m.match_ip(ip("192.168.1.1")));
+        assert!(!m.match_ip(ip("192.168.1.2")));
+    }
+
+    #[test]
+    fn ip_v6_cidr() {
+        let m = LuaIpMatcher::new(&["2001:db8::/32".to_string()]);
+        assert!(m.match_ip(ip("2001:db8::1")));
+        assert!(m.match_ip(ip("2001:db8:ffff::1")));
+        assert!(!m.match_ip(ip("2001:db9::1")));
+    }
+
+    #[test]
+    fn ip_negative_single_is_complement() {
+        // 只有反向组时，落在反向并集之外的地址算命中。
+        let m = LuaIpMatcher::new(&["!10.0.0.0/8".to_string()]);
+        assert!(!m.match_ip(ip("10.1.1.1")));
+        assert!(m.match_ip(ip("8.8.8.8")));
+    }
+
+    #[test]
+    fn ip_negative_multiple_union() {
+        // ["!A","!B"] 语义为「不在 A∪B 内」。
+        let m = LuaIpMatcher::new(&["!10.0.0.0/8".to_string(), "!192.168.0.0/16".to_string()]);
+        assert!(!m.match_ip(ip("10.1.1.1")));
+        assert!(!m.match_ip(ip("192.168.1.1")));
+        assert!(m.match_ip(ip("8.8.8.8")));
+    }
+
+    #[test]
+    fn ip_pos_and_neg_mixed() {
+        let m = LuaIpMatcher::new(&["10.0.0.0/8".to_string(), "!192.168.0.0/16".to_string()]);
+        assert!(m.match_ip(ip("10.1.1.1"))); // 正向组命中
+        assert!(!m.match_ip(ip("192.168.1.1"))); // 正向未中且在反向组内
+        assert!(m.match_ip(ip("8.8.8.8"))); // 正向未中、不在反向组 → 命中
+    }
+
+    #[test]
+    fn ip_any_match() {
+        let m = LuaIpMatcher::new(&["10.0.0.0/8".to_string()]);
+        assert!(m.any_match(&[ip("11.0.0.1"), ip("10.0.0.1")]));
+        assert!(!m.any_match(&[ip("11.0.0.1"), ip("12.0.0.1")]));
+        assert!(!m.any_match(&[]));
+    }
+
+    #[test]
+    fn ip_matches_all_semantics() {
+        let m = LuaIpMatcher::new(&["10.0.0.0/8".to_string()]);
+        assert!(!m.matches_all(&[], false)); // 空切片恒 false
+        assert!(!m.matches_all(&[ip("10.0.0.1")], true)); // 夹带无效地址 → false
+        assert!(m.matches_all(&[ip("10.0.0.1"), ip("10.1.1.1")], false));
+        assert!(!m.matches_all(&[ip("10.0.0.1"), ip("11.0.0.1")], false));
+    }
+
+    #[test]
+    fn ip_filter_partitions_preserving_order() {
+        let m = LuaIpMatcher::new(&["10.0.0.0/8".to_string()]);
+        let (matched, unmatched) = m.filter(&[ip("10.0.0.1"), ip("8.8.8.8"), ip("10.1.1.1")]);
+        assert_eq!(matched, vec![ip("10.0.0.1"), ip("10.1.1.1")]);
+        assert_eq!(unmatched, vec![ip("8.8.8.8")]);
+    }
+
+    #[test]
+    fn ip_reverse_flips_result() {
+        let m = LuaIpMatcher::new(&["10.0.0.0/8".to_string()]);
+        assert!(m.match_ip(ip("10.1.1.1")));
+        m.reverse.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!m.match_ip(ip("10.1.1.1"))); // 整体取反
+        assert!(m.match_ip(ip("8.8.8.8")));
+    }
+
+    // ---------- read_ips（依赖 mlua Value） ----------
+
+    fn lua() -> Lua {
+        Lua::new()
+    }
+
+    #[test]
+    fn read_ips_string() -> mlua::Result<()> {
+        let lua = lua();
+        let v = Value::String(lua.create_string("1.2.3.4")?);
+        let (ips, invalid) = read_ips(&v)?;
+        assert_eq!(ips, vec![ip("1.2.3.4")]);
+        assert!(!invalid);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ips_string_table() -> mlua::Result<()> {
+        let lua = lua();
+        let t = lua.create_table()?;
+        t.set(1, "1.1.1.1")?;
+        t.set(2, "8.8.8.8")?;
+        let (ips, invalid) = read_ips(&Value::Table(t))?;
+        assert_eq!(ips, vec![ip("1.1.1.1"), ip("8.8.8.8")]);
+        assert!(!invalid);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ips_invalid_flag_keeps_valid() -> mlua::Result<()> {
+        let lua = lua();
+        let t = lua.create_table()?;
+        t.set(1, "not-an-ip")?;
+        t.set(2, "1.1.1.1")?;
+        let (ips, invalid) = read_ips(&Value::Table(t))?;
+        assert_eq!(ips, vec![ip("1.1.1.1")]);
+        assert!(invalid);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ips_empty_table() -> mlua::Result<()> {
+        let lua = lua();
+        let t = lua.create_table()?;
+        let (ips, invalid) = read_ips(&Value::Table(t))?;
+        assert!(ips.is_empty());
+        assert!(!invalid);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ips_trimmed() -> mlua::Result<()> {
+        let lua = lua();
+        let v = Value::String(lua.create_string("  1.2.3.4  ")?);
+        let (ips, invalid) = read_ips(&v)?;
+        assert_eq!(ips, vec![ip("1.2.3.4")]);
+        assert!(!invalid);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ips_unsupported_type_errors() {
+        // 整数等非字符串/表/userdata 类型直接报错。
+        assert!(read_ips(&Value::Integer(1)).is_err());
+    }
+}
