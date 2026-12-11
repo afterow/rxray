@@ -476,4 +476,162 @@ mod tests {
             "derived private key changed"
         );
     }
+
+    #[test]
+    fn der_len_short_and_long_forms() {
+        assert_eq!(der_len(0), vec![0x00]);
+        assert_eq!(der_len(127), vec![0x7f]);
+        assert_eq!(der_len(128), vec![0x81, 0x80]);
+        assert_eq!(der_len(255), vec![0x81, 0xff]);
+        assert_eq!(der_len(256), vec![0x82, 0x01, 0x00]);
+        assert_eq!(der_len(65535), vec![0x82, 0xff, 0xff]);
+        assert_eq!(der_len(65536), vec![0x83, 0x01, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn der_integer_normalizes_and_pads() {
+        assert_eq!(der_integer(&[0x00]), vec![0x02, 0x01, 0x00]);
+        assert_eq!(der_integer(&[0x00, 0x7f]), vec![0x02, 0x01, 0x7f]);
+        assert_eq!(der_integer(&[0x00, 0x00, 0x01]), vec![0x02, 0x01, 0x01]);
+        // 最高位为 1 时必须补一个 0x00 表示正数。
+        assert_eq!(der_integer(&[0x80]), vec![0x02, 0x02, 0x00, 0x80]);
+        assert_eq!(der_integer(&[0x00, 0x80]), vec![0x02, 0x02, 0x00, 0x80]);
+        // 前导 0 后面紧跟高位为 1 的字节时，不能再剥（等价于 0x00 0x80 的写法）。
+        assert_eq!(
+            der_tagged(0x04, &[1, 2, 3]),
+            vec![0x04, 0x03, 0x01, 0x02, 0x03]
+        );
+        assert_eq!(der_sequence(&[]), vec![0x30, 0x00]);
+        assert_eq!(der_null(), vec![0x05, 0x00]);
+    }
+
+    #[test]
+    fn der_split_at_handles_short_and_long_lengths() {
+        // 短格式，空 body。
+        assert_eq!(der_split(&[0x05, 0x00]).unwrap(), (0x05, &[][..]));
+        // 长格式 0x81：130 字节 body，后面还有残留。
+        let mut der = vec![0x30, 0x81, 130];
+        der.extend(std::iter::repeat_n(0xAA, 130));
+        der.push(0xEE);
+        let (tag, body, rest) = der_split_at(&der).unwrap();
+        assert_eq!(tag, 0x30);
+        assert_eq!(body.len(), 130);
+        assert_eq!(rest, &[0xEE]);
+
+        // 错误：太短、长度字节为 0、长度字节个数 > 4、长度超出剩余数据。
+        assert_eq!(der_split_at(&[0x30]).unwrap_err(), "short der");
+        assert_eq!(der_split_at(&[0x30, 0x80]).unwrap_err(), "bad der length");
+        assert_eq!(
+            der_split_at(&[0x30, 0x85, 0, 0, 0, 0, 0]).unwrap_err(),
+            "bad der length"
+        );
+        assert_eq!(
+            der_split_at(&[0x30, 0x03, 0x01]).unwrap_err(),
+            "truncated der"
+        );
+    }
+
+    #[test]
+    fn mod_inverse_produces_multiplicative_inverse() {
+        let m = BigUint::from(11u32);
+        let inv = mod_inverse(&BigUint::from(3u32), &m).unwrap();
+        assert_eq!(inv, BigUint::from(4u32));
+        assert_eq!((BigUint::from(3u32) * &inv) % &m, BigUint::from(1u32));
+
+        // 不互素时无解。
+        assert!(mod_inverse(&BigUint::from(2u32), &BigUint::from(4u32)).is_none());
+        assert!(mod_inverse(&BigUint::from(0u32), &BigUint::from(4u32)).is_none());
+
+        let big_m = BigUint::from(1_000_000_007u64);
+        let a = BigUint::from(123_456_789u64);
+        let inv = mod_inverse(&a, &big_m).unwrap();
+        assert_eq!((a * inv) % &big_m, BigUint::from(1u32));
+    }
+
+    #[test]
+    fn probably_prime_filters_composites() {
+        let primes = [2u32, 3, 5, 37, 7919, 104729];
+        for p in primes {
+            assert!(probably_prime(&BigUint::from(p), 8), "{p} 应判定为素数");
+        }
+        let composites = [0u32, 1, 4, 9, 561, 1105, 7919 * 3, 65536];
+        for c in composites {
+            assert!(!probably_prime(&BigUint::from(c), 8), "{c} 应判定为合数");
+        }
+    }
+
+    fn spki_for(n: &BigUint, e: &BigUint) -> Vec<u8> {
+        const OID: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+        let mut alg = der_tagged(0x06, &OID);
+        alg.extend(der_null());
+        let alg_seq = der_sequence(&alg);
+        let mut rsa_pub = der_integer(&n.to_bytes_be());
+        rsa_pub.extend(der_integer(&e.to_bytes_be()));
+        let mut bit = vec![0x00];
+        bit.extend(der_sequence(&rsa_pub));
+        let mut spki = alg_seq;
+        spki.extend(der_tagged(0x03, &bit));
+        der_sequence(&spki)
+    }
+
+    #[test]
+    fn parse_pkix_public_roundtrips_constructed_spki() {
+        let n = BigUint::from_bytes_be(&[0xC1; 8]);
+        let e = BigUint::from(65537u32);
+        let der = spki_for(&n, &e);
+        let (got_n, got_e) = RsaKey::parse_pkix_public(&der).unwrap();
+        assert_eq!(got_n, n);
+        assert_eq!(got_e, e);
+    }
+
+    #[test]
+    fn parse_pkix_public_rejects_wrong_shapes() {
+        // 顶层不是 SEQUENCE。
+        let not_seq = der_tagged(0x31, &[]);
+        assert!(RsaKey::parse_pkix_public(&not_seq)
+            .unwrap_err()
+            .contains("not a sequence"));
+
+        // BIT STRING 首字节必须是 0（无 unused bits）。
+        let n = BigUint::from(3233u32);
+        let e = BigUint::from(17u32);
+        let mut rsa_pub = der_integer(&n.to_bytes_be());
+        rsa_pub.extend(der_integer(&e.to_bytes_be()));
+        let mut bit = vec![0x07];
+        bit.extend(der_sequence(&rsa_pub));
+        let mut spki = der_sequence(&der_tagged(0x06, &[0x2a, 0x86, 0x48]));
+        spki.extend(der_tagged(0x03, &bit));
+        let bad_bit = der_sequence(&spki);
+        assert!(RsaKey::parse_pkix_public(&bad_bit)
+            .unwrap_err()
+            .contains("bad bit string"));
+
+        // 两个 INTEGER 顺序颠倒：第一个不是 INTEGER 直接报 modulus。
+        let mut pub_seq = der_tagged(0x04, &[1]);
+        pub_seq.extend(der_integer(&e.to_bytes_be()));
+        let mut bit = vec![0x00];
+        bit.extend(der_sequence(&pub_seq));
+        let mut spki = der_sequence(&der_tagged(0x06, &[0x2a, 0x86, 0x48]));
+        spki.extend(der_tagged(0x03, &bit));
+        assert!(RsaKey::parse_pkix_public(&der_sequence(&spki))
+            .unwrap_err()
+            .contains("bad modulus"));
+
+        // 截断的 DER。
+        assert!(RsaKey::parse_pkix_public(&[0x30]).is_err());
+    }
+
+    #[test]
+    fn encrypt_with_rejects_oversized_message() {
+        let n = BigUint::from(0x00FF_FFFFu32); // 3 字节模数
+        let e = BigUint::from(65537u32);
+        assert_eq!(
+            RsaKey::encrypt_with(&n, &e, &[0u8; 1]).unwrap_err(),
+            "message too long for rsa"
+        );
+        // 长度刚好允许（k = 11 + msg.len()）时应能产出定长密文。
+        let n12 = BigUint::from_bytes_be(&[0xFF; 12]);
+        let ct = RsaKey::encrypt_with(&n12, &e, &[]).unwrap();
+        assert_eq!(ct.len(), 12);
+    }
 }
