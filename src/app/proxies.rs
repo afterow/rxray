@@ -216,3 +216,232 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
     }
     Ok(proxies)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UUID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn cfg(json: &str) -> crate::config::Config {
+        serde_json::from_str(json).expect("测试配置应可反序列化")
+    }
+
+    fn build(json: &str) -> Vec<std::sync::Arc<ProxyOut>> {
+        build_proxies(&cfg(json)).expect("应成功构建出站")
+    }
+
+    fn build_err(json: &str) -> String {
+        build_proxies(&cfg(json)).err().expect("应构建失败")
+    }
+
+    #[test]
+    fn unsupported_protocols_are_skipped() {
+        let out = build(
+            r#"{"outbounds":[
+            {"tag":"d","protocol":"freedom","settings":{}},
+            {"tag":"b","protocol":"blackhole","settings":{}},
+            {"tag":"dns","protocol":"dns","settings":{}}
+        ]}"#,
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn vless_vnext_built_with_tag_and_uuid() {
+        let out = build(&format!(
+            r#"{{"outbounds":[{{"tag":"vl","protocol":"vless","settings":{{"vnext":[{{
+                "address":"1.2.3.4","port":443,
+                "users":[{{"id":"{UUID}","flow":"xtls-rprx-vision"}}]
+            }}]}}}}]}}"#
+        ));
+        assert!(out.len() == 1, "应构建 1 个出站");
+        let p = &out[0];
+        assert_eq!(p.tag, "vl");
+        assert_eq!(p.vnexts.len(), 1);
+        let v = &p.vnexts[0];
+        assert_eq!(v.server, "1.2.3.4:443");
+        assert_eq!(v.uuid, parse_uuid(UUID).unwrap());
+        assert_eq!(v.flow, "xtls-rprx-vision");
+        assert!(v.enc.is_none());
+    }
+
+    #[test]
+    fn missing_tag_auto_names_proxy_index() {
+        let out = build(
+            r#"{"outbounds":[
+            {"protocol":"vless","settings":{"vnext":[{"address":"a","port":1,"users":[{"id":"11111111-2222-3333-4444-555555555555"}]}]}},
+            {"protocol":"vless","settings":{"vnext":[{"address":"b","port":2,"users":[{"id":"11111111-2222-3333-4444-555555555555"}]}]}}
+        ]}"#,
+        );
+        assert_eq!(out[0].tag, "proxy0");
+        assert_eq!(out[1].tag, "proxy1");
+    }
+
+    #[test]
+    fn vless_flat_address_id_form() {
+        let out = build(&format!(
+            r#"{{"outbounds":[{{"tag":"flat","protocol":"vless","settings":{{
+                "address":"5.6.7.8","port":8443,"id":"{UUID}","flow":"xtls-rprx-vision"
+            }}}}]}}"#
+        ));
+        assert!(out.len() == 1, "应构建 1 个出站");
+        assert_eq!(out[0].vnexts.len(), 1);
+        assert_eq!(out[0].vnexts[0].server, "5.6.7.8:8443");
+        assert_eq!(out[0].vnexts[0].uuid, parse_uuid(UUID).unwrap());
+        assert_eq!(out[0].vnexts[0].flow, "xtls-rprx-vision");
+    }
+
+    #[test]
+    fn vless_missing_any_server_errors() {
+        let err = build_err(r#"{"outbounds":[{"tag":"x","protocol":"vless","settings":{}}]}"#);
+        assert!(
+            err.contains("missing settings.vnext/servers"),
+            "实际: {err}"
+        );
+    }
+
+    #[test]
+    fn shadowsocks_server_built_with_method() {
+        let out = build(
+            r#"{"outbounds":[{"tag":"ss","protocol":"shadowsocks","settings":{
+            "servers":[{"address":"ss.example","port":8388,"method":"aes-256-gcm","password":"pw"}]
+        }}]}"#,
+        );
+        assert!(out.len() == 1, "应构建 1 个出站");
+        let (server, method, password) = out[0].ss_server.as_ref().expect("ss_server");
+        assert_eq!(server, "ss.example:8388");
+        assert!(matches!(method, SsMethod::Legacy(_)));
+        assert_eq!(password, "pw");
+    }
+
+    #[test]
+    fn shadowsocks_unsupported_method_errors() {
+        let err = build_err(
+            r#"{"outbounds":[{"tag":"ss","protocol":"shadowsocks","settings":{
+            "servers":[{"address":"a","port":1,"method":"bogus-method","password":"p"}]
+        }}]}"#,
+        );
+        assert!(
+            err.contains("unsupported shadowsocks method"),
+            "实际: {err}"
+        );
+    }
+
+    #[test]
+    fn shadowsocks_missing_servers_errors() {
+        let err =
+            build_err(r#"{"outbounds":[{"tag":"ss","protocol":"shadowsocks","settings":{}}]}"#);
+        assert!(err.contains("needs settings.servers"), "实际: {err}");
+    }
+
+    #[test]
+    fn socks_server_extracts_credentials() {
+        let out = build(
+            r#"{"outbounds":[{"tag":"sk","protocol":"socks","settings":{
+            "servers":[{"address":"sock.example","port":1080,"users":[{"user":"u","pass":"p"}]}]
+        }}]}"#,
+        );
+        let (server, user, pass) = out[0].socks_server.as_ref().expect("socks_server");
+        assert_eq!(server, "sock.example:1080");
+        assert_eq!(user.as_deref(), Some("u"));
+        assert_eq!(pass.as_deref(), Some("p"));
+    }
+
+    #[test]
+    fn vmess_security_mapping() {
+        let mk = |sec: &str| -> Vec<std::sync::Arc<ProxyOut>> {
+            build(&format!(
+                r#"{{"outbounds":[{{"tag":"vm","protocol":"vmess","settings":{{"vnext":[{{
+                    "address":"a","port":1,"users":[{{"id":"{UUID}","security":"{sec}"}}]
+                }}]}}}}]}}"#
+            ))
+        };
+        assert_eq!(
+            mk("none")[0].vmess_security,
+            Some(crate::vmess::SEC_AES128_GCM)
+        );
+        assert_eq!(
+            mk("zero")[0].vmess_security,
+            Some(crate::vmess::SEC_AES128_GCM)
+        );
+        assert_eq!(
+            mk("auto")[0].vmess_security,
+            Some(crate::vmess::SEC_AES128_GCM)
+        );
+        assert_eq!(
+            mk("aes-128-gcm")[0].vmess_security,
+            Some(crate::vmess::SEC_AES128_GCM)
+        );
+        assert_eq!(
+            mk("chacha20-poly1305")[0].vmess_security,
+            Some(crate::vmess::SEC_CHACHA20)
+        );
+        assert_eq!(
+            mk("unknown-cipher")[0].vmess_security,
+            Some(crate::vmess::SEC_AES128_GCM)
+        );
+    }
+
+    #[test]
+    fn trojan_builds_vnext_and_password() {
+        let out = build(
+            r#"{"outbounds":[{"tag":"tj","protocol":"trojan","settings":{
+            "servers":[{"address":"tj.example","port":443,"password":"tpw"}]
+        }}]}"#,
+        );
+        assert!(out.len() == 1, "应构建 1 个出站");
+        assert_eq!(out[0].vnexts.len(), 1);
+        assert_eq!(out[0].vnexts[0].server, "tj.example:443");
+        assert_eq!(out[0].vnexts[0].uuid, [0u8; 16]);
+        assert_eq!(out[0].trojan_password.as_deref(), Some("tpw"));
+    }
+
+    #[test]
+    fn xhttp_max_connections_and_concurrency_conflict() {
+        let err = build_err(
+            r#"{"outbounds":[{"tag":"x","protocol":"vless","settings":{
+            "vnext":[{"address":"a","port":1,"users":[{"id":"11111111-2222-3333-4444-555555555555"}]}]
+        },"streamSettings":{"xhttpSettings":{"xmux":{"maxConnections":4,"maxConcurrency":8}}}}]}"#,
+        );
+        assert!(
+            err.contains("maxConnections cannot be specified together with maxConcurrency"),
+            "实际: {err}"
+        );
+    }
+
+    #[test]
+    fn mux_enabled_and_concurrency_normalization() {
+        let mk = |mux: &str| -> (bool, usize) {
+            let out = build(&format!(
+                r#"{{"outbounds":[{{"tag":"m","protocol":"vless","mux":{mux},"settings":{{
+                    "vnext":[{{"address":"a","port":1,"users":[{{"id":"{UUID}"}}]}}]
+                }}}}]}}"#
+            ));
+            (out[0].mux_enabled, out[0].mux_concurrency)
+        };
+        // 现状刻画：enabled 还要求 concurrency_raw > 0；显式 0 时 raw=0，
+        // 故 mux_enabled=false，但并发数回落默认 8（与「缺省 concurrency」不同）。
+        assert_eq!(mk(r#"{"enabled":false,"concurrency":16}"#), (false, 16));
+        assert_eq!(mk(r#"{"enabled":true,"concurrency":0}"#), (false, 8));
+        assert_eq!(mk(r#"{"enabled":true,"concurrency":-1}"#), (false, 8));
+        assert_eq!(mk(r#"{"enabled":true,"concurrency":16}"#), (true, 16));
+        // 缺省 concurrency 时 unwrap_or(8)，enabled=true 且并发数为 8。
+        assert_eq!(mk(r#"{"enabled":true}"#), (true, 8));
+    }
+
+    #[test]
+    fn mixed_protocols_keep_order() {
+        let out = build(
+            r#"{"outbounds":[
+            {"tag":"v","protocol":"vless","settings":{"vnext":[{"address":"a","port":1,"users":[{"id":"11111111-2222-3333-4444-555555555555"}]}]}},
+            {"tag":"s","protocol":"shadowsocks","settings":{"servers":[{"address":"b","port":2,"method":"aes-256-gcm","password":"p"}]}},
+            {"tag":"k","protocol":"socks","settings":{"servers":[{"address":"c","port":3,"users":[{"user":"u","pass":"p"}]}]}},
+            {"tag":"t","protocol":"trojan","settings":{"servers":[{"address":"d","port":4,"password":"p"}]}},
+            {"tag":"m","protocol":"vmess","settings":{"vnext":[{"address":"e","port":5,"users":[{"id":"11111111-2222-3333-4444-555555555555"}]}]}}
+        ]}"#,
+        );
+        let tags: Vec<&str> = out.iter().map(|p| p.tag.as_str()).collect();
+        assert_eq!(tags, ["v", "s", "k", "t", "m"]);
+    }
+}
