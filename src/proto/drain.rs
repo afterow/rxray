@@ -131,4 +131,111 @@ mod tests {
         drop(a);
         assert_eq!(d.drain(&mut b).await, Err("EOF".to_string()));
     }
+
+    #[test]
+    fn det_roll_zero_and_one_are_zero() {
+        assert_eq!(det_roll(0), 0);
+        assert_eq!(det_roll(1), 0);
+        assert_eq!(det_roll(-7), 0);
+        assert_eq!(roll(0), 0);
+        assert_eq!(roll(1), 0);
+        assert_eq!(roll(-3), 0);
+    }
+
+    #[test]
+    fn det_roll_is_deterministic_and_bounded() {
+        for n in [2i64, 64, 3266] {
+            let first = det_roll(n);
+            for _ in 0..50 {
+                assert_eq!(det_roll(n), first, "同一 seed 下 n={n} 应稳定");
+            }
+            assert!((0..n).contains(&first), "det_roll({n})={first} 超出 [0,n)");
+        }
+    }
+
+    #[test]
+    fn roll_is_bounded() {
+        for n in [2i64, 64, 3266] {
+            for _ in 0..50 {
+                let v = roll(n);
+                assert!((0..n).contains(&v), "roll({n})={v} 超出 [0,n)");
+            }
+        }
+        // n=2 只能取 0/1。
+        for _ in 0..50 {
+            assert!(roll(2) < 2);
+        }
+    }
+
+    #[test]
+    fn drain_size_minimal_case() {
+        // max_base/max_rand <= 1 时两项都归零，只剩 foundation。
+        assert_eq!(drain_size(54, 0, 0), 54);
+        assert_eq!(drain_size(54, 1, 1), 54);
+        assert_eq!(drain_size(0, 1, 1), 0);
+    }
+
+    #[test]
+    fn drain_size_bounds_follow_formula() {
+        // det_roll(max_base) ∈ [0,max_base)，det_roll(max_rand)+1 ∈ [1,max_rand]，
+        // roll(rand_max) ∈ [0,rand_max)，故总和 ∈ [foundation+1, foundation+max_base+max_rand-2]。
+        let (foundation, max_base, max_rand) = (54i64, 3266i64, 64i64);
+        let low = foundation + 1;
+        let high = foundation + max_base + max_rand - 2;
+        for _ in 0..200 {
+            let n = drain_size(foundation, max_base, max_rand);
+            assert!((low..=high).contains(&n), "size={n} 超出 {low}..={high}");
+        }
+    }
+
+    #[test]
+    fn new_subtracts_already_read() {
+        // 注意：`roll` 每次取当前时间，`drain_size` 不是跨调用稳定的，
+        // 所以只能断言区间，不能和另一次 `drain_size` 的结果比对。
+        let d = Drainer::new(0);
+        assert!(
+            (55..=3382).contains(&d.remaining),
+            "remaining={}",
+            d.remaining
+        );
+        // 已读超过总长时剩余为负，drain 直接成功、不读流。
+        let d = Drainer::new(usize::MAX / 2);
+        assert!(d.remaining < 0);
+    }
+
+    #[tokio::test]
+    async fn drain_with_non_positive_remaining_is_noop() {
+        let mut d = Drainer { remaining: 0 };
+        let (a, mut b) = tokio::io::duplex(8);
+        // 不清空写入端，确保不会真的等待读取。
+        assert_eq!(d.drain(&mut b).await, Ok(()));
+        drop(a);
+
+        let mut d = Drainer { remaining: -5 };
+        let (a, mut b) = tokio::io::duplex(8);
+        assert_eq!(d.drain(&mut b).await, Ok(()));
+        drop(a);
+    }
+
+    #[tokio::test]
+    async fn drain_crosses_buffer_boundary_and_zeroes_remaining() {
+        use tokio::io::AsyncWriteExt as _;
+        // 超过内部 4096 缓冲，验证分块累加。
+        let total = 4096 + 100;
+        let mut d = Drainer {
+            remaining: total as i64,
+        };
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            let chunk = vec![7u8; 1024];
+            for _ in 0..((total + 1023) / 1024) {
+                if a.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+        });
+        assert_eq!(d.drain(&mut b).await, Ok(()));
+        assert_eq!(d.remaining, 0);
+        writer.await.unwrap();
+    }
 }
