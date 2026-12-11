@@ -629,4 +629,308 @@ mod tests {
         );
         assert_eq!(concurrency_of(&serde_json::json!({"concurrency": 8})), 8);
     }
+
+    fn minimal_tmpl() -> serde_json::Value {
+        serde_json::json!({
+            "put": {"url": "http://x/{name}"},
+            "get": {"url": "http://x/{name}"},
+            "delete": {"url": "http://x/{name}"},
+            "list": {"url": "http://x?p={prefix}", "namesRegex": r#""(.*?)""#}
+        })
+    }
+
+    #[test]
+    fn str_of_extracts_string_or_empty() {
+        assert_eq!(str_of(&serde_json::json!({"k": "v"}), "k"), "v");
+        assert_eq!(str_of(&serde_json::json!({"k": 1}), "k"), "");
+        assert_eq!(str_of(&serde_json::json!({}), "k"), "");
+        assert_eq!(str_of(&serde_json::json!("x"), "k"), "");
+    }
+
+    #[test]
+    fn map_of_collects_object_values() {
+        let m = map_of(&serde_json::json!({"h": {"a": "1", "b": "2"}}), "h");
+        let mut sorted = m.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string())
+            ]
+        );
+        // 非 object、缺失、值非字符串都回落为空串/空表。
+        assert!(map_of(&serde_json::json!({"h": [1]}), "h").is_empty());
+        assert!(map_of(&serde_json::json!({}), "h").is_empty());
+        let m2 = map_of(&serde_json::json!({"h": {"n": 5}}), "h");
+        assert_eq!(m2, vec![("n".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn op_of_none_and_full_fields() {
+        assert_eq!(op_of(None).method, "");
+        let v = serde_json::json!({
+            "method": "PUT", "url": "u", "headers": {"k": "v"}, "body": "b",
+            "namesRegex": "r", "hrefPath": "h", "hrefMethod": "POST"
+        });
+        let op = op_of(Some(&v));
+        assert_eq!(op.method, "PUT");
+        assert_eq!(op.url, "u");
+        assert_eq!(op.headers, vec![("k".to_string(), "v".to_string())]);
+        assert_eq!(op.body, "b");
+        assert_eq!(op.names_regex, "r");
+        assert_eq!(op.href_path, "h");
+        assert_eq!(op.href_method, "POST");
+    }
+
+    #[test]
+    fn parse_rejects_non_object_missing_regex_and_bad_regex() {
+        assert!(Template::parse(&serde_json::json!("x"))
+            .unwrap_err()
+            .contains("non-object"));
+
+        let mut t = minimal_tmpl();
+        t["list"]["namesRegex"] = serde_json::json!("");
+        assert_eq!(
+            Template::parse(&t).unwrap_err(),
+            "template list needs a namesRegex"
+        );
+
+        let mut t2 = minimal_tmpl();
+        t2["list"]["namesRegex"] = serde_json::json!("[");
+        assert!(Template::parse(&t2)
+            .unwrap_err()
+            .starts_with("bad namesRegex"));
+    }
+
+    #[test]
+    fn parse_full_config_fields() {
+        let v = serde_json::json!({
+            "flatten": true,
+            "concurrency": 128,
+            "auth": {"type": "basic", "username": "u", "password": "p",
+                     "header": {"X": "y"}, "tokenUrl": "t", "form": {"a": "b"},
+                     "tokenPath": "tp", "expiryPath": "ep"},
+            "put": {"url": "http://x/{name}"},
+            "get": {"url": "http://x/{name}"},
+            "delete": {"url": "http://x/{name}"},
+            "list": {"url": "http://x?p={prefix}", "namesRegex": r#""(.*?)""#,
+                     "hrefPath": "href.url", "hrefMethod": "POST"},
+            "retry": {"status": [429, 503], "rateReason": "error.code"}
+        });
+        let (tmpl, _re) = Template::parse(&v).unwrap();
+        assert!(tmpl.flatten);
+        assert_eq!(tmpl.concurrency, 128);
+        assert_eq!(tmpl.auth.kind, "basic");
+        assert_eq!(tmpl.auth.username, "u");
+        assert_eq!(tmpl.auth.password, "p");
+        assert_eq!(tmpl.auth.header, vec![("X".to_string(), "y".to_string())]);
+        assert_eq!(tmpl.auth.token_url, "t");
+        assert_eq!(tmpl.auth.form, vec![("a".to_string(), "b".to_string())]);
+        assert_eq!(tmpl.auth.token_path, "tp");
+        assert_eq!(tmpl.auth.expiry_path, "ep");
+        assert_eq!(tmpl.list.href_path, "href.url");
+        assert_eq!(tmpl.list.href_method, "POST");
+        assert_eq!(tmpl.retry_status, vec![429u16, 503]);
+        assert_eq!(tmpl.retry_rate_reason, "error.code");
+    }
+
+    #[test]
+    fn subst_edge_cases() {
+        assert_eq!(subst("", &[]), "");
+        assert_eq!(subst("no placeholder", &[]), "no placeholder");
+        let vars = vec![
+            ("a".to_string(), "1".to_string()),
+            ("b".to_string(), "2".to_string()),
+        ];
+        assert_eq!(subst("{a}-{b}", &vars), "1-2");
+        // 未知占位原样保留。
+        assert_eq!(subst("{a}-{z}", &vars), "1-{z}");
+    }
+
+    #[test]
+    fn json_walk_string_and_number() {
+        let root = serde_json::json!({"a": {"b": "hello", "n": 42, "f": 3.9}, "arr": [1, 2]});
+        assert_eq!(
+            json_walk(&root, "a.b").and_then(|x| x.as_str()),
+            Some("hello")
+        );
+        assert!(json_walk(&root, "a.missing").is_none());
+        assert!(json_walk(&root, "a.b.c").is_none());
+        assert!(json_walk(&root, "missing.x").is_none());
+
+        assert_eq!(json_string(r#"{"a":{"b":"hi"}}"#.as_bytes(), "a.b"), "hi");
+        assert_eq!(json_string(b"not json", "a.b"), "");
+        assert_eq!(json_string(r#"{"a":1}"#.as_bytes(), "a"), "");
+        assert_eq!(json_string(r#"{"a":1}"#.as_bytes(), "missing"), "");
+
+        assert_eq!(json_number(r#"{"n":42}"#.as_bytes(), "n"), 42);
+        assert_eq!(json_number(r#"{"f":3.9}"#.as_bytes(), "f"), 3);
+        assert_eq!(json_number(b"not json", "n"), 0);
+        assert_eq!(json_number(r#"{"n":"x"}"#.as_bytes(), "n"), 0);
+        assert_eq!(json_number(r#"{}"#.as_bytes(), "n"), 0);
+    }
+
+    #[test]
+    fn jitter_stays_in_half_range() {
+        let b = Duration::from_millis(200);
+        for _ in 0..50 {
+            let j = jitter(b);
+            assert!(j >= b / 2 && j < b, "jitter={j:?}");
+        }
+        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn base_vars_folder_and_secrets() {
+        let s = TemplateStorage::build(&minimal_tmpl(), "f", &["ak".to_string(), "sk".to_string()])
+            .unwrap();
+        assert_eq!(
+            s.base_vars(),
+            vec![
+                ("folder".to_string(), "f".to_string()),
+                ("secret0".to_string(), "ak".to_string()),
+                ("secret1".to_string(), "sk".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn stored_name_flatten_swaps_slash() {
+        let flat = TemplateStorage::build(
+            &serde_json::json!({
+                "flatten": true,
+                "put": {"url": "http://x/{name}"}, "get": {"url": "http://x/{name}"},
+                "delete": {"url": "http://x/{name}"},
+                "list": {"url": "http://x?p={prefix}", "namesRegex": r#""(.*?)""#}
+            }),
+            "f",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(flat.stored_name("a/b/c"), "a~b~c");
+
+        let plain = TemplateStorage::build(&minimal_tmpl(), "f", &[]).unwrap();
+        assert_eq!(plain.stored_name("a/b/c"), "a/b/c");
+    }
+
+    #[test]
+    fn retryable_status_and_rate_reason() {
+        let v = serde_json::json!({
+            "put": {"url": "http://x/{name}"}, "get": {"url": "http://x/{name}"},
+            "delete": {"url": "http://x/{name}"},
+            "list": {"url": "http://x?p={prefix}", "namesRegex": r#""(.*?)""#},
+            "retry": {"status": [429, 503], "rateReason": "error.code"}
+        });
+        let s = TemplateStorage::build(&v, "f", &[]).unwrap();
+        assert!(s.retryable(429, b""));
+        assert!(s.retryable(503, b""));
+        assert!(!s.retryable(500, b""));
+        // 403 + rateReason：payload 中该路径非空才重试。
+        assert!(s.retryable(403, r#"{"error":{"code":"rate_limit"}}"#.as_bytes()));
+        assert!(!s.retryable(403, r#"{"error":{"code":""}}"#.as_bytes()));
+        assert!(!s.retryable(403, b"not json"));
+        assert!(!s.retryable(200, b""));
+
+        // 未配置 rateReason 时 403 不重试。
+        let s2 = TemplateStorage::build(&minimal_tmpl(), "f", &[]).unwrap();
+        assert!(!s2.retryable(403, r#"{"error":{"code":"x"}}"#.as_bytes()));
+    }
+
+    #[test]
+    fn invalidate_token_clears_cache() {
+        let s = TemplateStorage::build(&minimal_tmpl(), "f", &[]).unwrap();
+        {
+            let mut g = s.token.lock_ok();
+            *g = ("cached".to_string(), Some(std::time::Instant::now()));
+        }
+        assert!(!s.token.lock_ok().0.is_empty());
+        s.invalidate_token();
+        let g = s.token.lock_ok();
+        assert!(g.0.is_empty());
+        assert!(g.1.is_none());
+    }
+
+    #[test]
+    fn auth_headers_none_static_basic_unknown() {
+        // 无 auth 配置 → 空头。
+        let s = TemplateStorage::build(&minimal_tmpl(), "f", &["ak".to_string()]).unwrap();
+        assert!(s.auth_headers(&[]).unwrap().is_empty());
+
+        // static：模板变量替换，不触网。
+        let v = serde_json::json!({
+            "auth": {"type": "static", "header": {"Authorization": "Bearer {secret0}", "X-Folder": "{folder}"}},
+            "put": {"url": "http://x/{name}"}, "get": {"url": "http://x/{name}"},
+            "delete": {"url": "http://x/{name}"},
+            "list": {"url": "http://x?p={prefix}", "namesRegex": r#""(.*?)""#}
+        });
+        let s = TemplateStorage::build(&v, "f", &["ak".to_string()]).unwrap();
+        let vars = s.base_vars();
+        let h = s.auth_headers(&vars).unwrap();
+        assert!(h
+            .iter()
+            .any(|(k, val)| k == "Authorization" && val == "Bearer ak"));
+        assert!(h.iter().any(|(k, val)| k == "X-Folder" && val == "f"));
+
+        // basic：base64(user:pass)，变量替换。
+        let vb = serde_json::json!({
+            "auth": {"type": "basic", "username": "{folder}-user", "password": "{secret0}"},
+            "put": {"url": "http://x/{name}"}, "get": {"url": "http://x/{name}"},
+            "delete": {"url": "http://x/{name}"},
+            "list": {"url": "http://x?p={prefix}", "namesRegex": r#""(.*?)""#}
+        });
+        let sb = TemplateStorage::build(&vb, "f", &["ak".to_string()]).unwrap();
+        let hb = sb.auth_headers(&sb.base_vars()).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD.encode("f-user:ak");
+        assert_eq!(
+            hb,
+            vec![("Authorization".to_string(), format!("Basic {expected}"))]
+        );
+
+        // 未知 auth 类型报错。
+        let vu = serde_json::json!({
+            "auth": {"type": "weird"},
+            "put": {"url": "http://x/{name}"}, "get": {"url": "http://x/{name}"},
+            "delete": {"url": "http://x/{name}"},
+            "list": {"url": "http://x?p={prefix}", "namesRegex": r#""(.*?)""#}
+        });
+        let su = TemplateStorage::build(&vu, "f", &[]).unwrap();
+        assert!(su
+            .auth_headers(&[])
+            .unwrap_err()
+            .contains("unsupported auth type: weird"));
+    }
+
+    #[test]
+    fn flatten_entries_edge_cases() {
+        // 前缀不匹配、空 rest 跳过。
+        assert!(
+            flatten_entries("flat", vec!["other~a".to_string(), "flat~".to_string()]).is_empty()
+        );
+        // 多层只取第一段。
+        assert_eq!(
+            flatten_entries("flat", vec!["flat~a~b~c".to_string()]),
+            vec!["a".to_string()]
+        );
+        // 同一级名去重。
+        assert_eq!(
+            flatten_entries("flat", vec!["flat~a~x".to_string(), "flat~a~y".to_string()]),
+            vec!["a".to_string()]
+        );
+        // 无后续层级。
+        assert_eq!(
+            flatten_entries("flat", vec!["flat~a".to_string()]),
+            vec!["a".to_string()]
+        );
+    }
+
+    #[test]
+    fn concurrency_boundaries() {
+        assert_eq!(
+            concurrency_of(&serde_json::json!({"concurrency": 256})),
+            256
+        );
+        assert_eq!(concurrency_of(&serde_json::json!({"concurrency": 1})), 1);
+        assert_eq!(concurrency_of(&serde_json::json!({"concurrency": -1})), 64);
+    }
 }
