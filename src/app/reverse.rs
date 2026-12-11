@@ -66,7 +66,19 @@ pub(crate) const INTERNAL_DOMAIN: &str = "reverse";
 fn control_bytes(state: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
     out.push(0x08); // field 1, wire type 0 (varint)
-    out.push(state);
+                    // protobuf 的 varint：state ≥ 0x80 必须写成两字节，否则高位会被当成续位。
+    let mut v = u64::from(state);
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
@@ -351,5 +363,69 @@ mod tests {
         // 不完整（只有半个字段）时不能误判。
         assert_eq!(parse_control(&[0x08]), None);
         assert_eq!(parse_control(&[0x12, 5, 1]), None);
+    }
+    #[test]
+    fn varint_limits() {
+        assert_eq!(read_varint(&[]), None);
+        assert_eq!(read_varint(&[0x7f]), Some((127, 1)));
+        assert_eq!(read_varint(&[0x80, 0x01]), Some((128, 2)));
+        // 十字节都带续位 → 放弃（protobuf 的 varint 上限）。
+        assert_eq!(read_varint(&[0x80; 10]), None);
+        // 第 10 字节无续位时恰好拼出 u64::MAX。
+        let mut max = vec![0xffu8; 9];
+        max.push(0x01);
+        assert_eq!(read_varint(&max), Some((u64::MAX, 10)));
+    }
+
+    #[test]
+    fn parse_control_state_truncation_and_consumed() {
+        assert_eq!(parse_control(&[]), None);
+        assert_eq!(parse_control(&[0x08]), None, "只有 key 没有值");
+        assert_eq!(parse_control(&[0x08, 0x00]), Some((0, 2)));
+        assert_eq!(parse_control(&[0x08, 0xFF, 0x01]), Some((255, 3)));
+
+        // 官方 Control.state 是 int32，rxray 只取低 8 位：300 → 44。
+        assert_eq!(parse_control(&[0x08, 0xAC, 0x02]), Some((44, 3)));
+
+        // 前面的未知 varint 字段被跳过，消费字节数包含它。
+        assert_eq!(parse_control(&[0x10, 0x05, 0x08, 0x01]), Some((1, 4)));
+    }
+
+    #[test]
+    fn parse_control_rejects_bad_wire_and_overlong_len() {
+        // wire type 5（fixed32）不在支持范围。
+        assert_eq!(parse_control(&[0x0D, 0, 0, 0, 0]), None);
+        // 声明的 length-delimited 长度超过缓冲。
+        assert_eq!(parse_control(&[0x12, 0x05, 0x01, 0x02]), None);
+        // 合法的 field 2 跳过之后还能读到 field 1。
+        assert_eq!(
+            parse_control(&[0x12, 0x02, 0xAA, 0xBB, 0x08, 0x01]),
+            Some((1, 6))
+        );
+        // 只有 field 1 且是 length-delimited 形态：跳过之后缓冲耗尽。
+        assert_eq!(parse_control(&[0x0A, 0x01, 0x00]), None);
+    }
+
+    #[test]
+    fn control_bytes_shape() {
+        for state in [0u8, 1, 127, 128, 255] {
+            let msg = control_bytes(state);
+            let state_len = if state < 0x80 { 1 } else { 2 };
+            assert_eq!(
+                msg.len(),
+                1 + state_len + 2 + 4,
+                "state={state} 时字长：field1 key + varint + field2 key/len + 4 字节随机"
+            );
+            assert_eq!(msg[0], 0x08);
+            assert_eq!(&msg[1 + state_len..3 + state_len], &[0x12, 4]);
+            let (got, used) = parse_control(&msg).unwrap();
+            assert_eq!(got, state);
+            assert_eq!(used, 1 + state_len);
+        }
+    }
+
+    #[test]
+    fn unregistered_portal_is_none() {
+        assert!(portal_for("rxray-no-such-reverse-tag").is_none());
     }
 }
