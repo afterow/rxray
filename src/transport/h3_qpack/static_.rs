@@ -308,3 +308,121 @@ const PREDEFINED_HEADERS: [HeaderField; 99] = decl_fields![
     (b"x-frame-options", b"deny"),
     (b"x-frame-options", b"sameorigin")
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_returns_known_entries_at_edges() {
+        // 首项与末项，以及若干代表性索引。
+        let first = StaticTable::get(0).unwrap();
+        assert_eq!(&first.name[..], b":authority");
+        assert_eq!(&first.value[..], b"");
+
+        let last = StaticTable::get(98).unwrap();
+        assert_eq!(&last.name[..], b"x-frame-options");
+        assert_eq!(&last.value[..], b"sameorigin");
+
+        let get = StaticTable::get(17).unwrap();
+        assert_eq!(&get.name[..], b":method");
+        assert_eq!(&get.value[..], b"GET");
+
+        let status = StaticTable::get(25).unwrap();
+        assert_eq!(&status.name[..], b":status");
+        assert_eq!(&status.value[..], b"200");
+    }
+
+    #[test]
+    fn get_out_of_range_is_unknown() {
+        assert!(matches!(StaticTable::get(99), Err(Error::Unknown(99))));
+        assert!(matches!(StaticTable::get(1000), Err(Error::Unknown(1000))));
+    }
+
+    #[test]
+    fn find_matches_exact_name_and_value() {
+        assert_eq!(
+            StaticTable::find(&HeaderField::new(":method", "GET")),
+            Some(17)
+        );
+        assert_eq!(
+            StaticTable::find(&HeaderField::new(":status", "200")),
+            Some(25)
+        );
+        assert_eq!(
+            StaticTable::find(&HeaderField::new("content-type", "text/plain")),
+            Some(53)
+        );
+        // 空值头（如 authorization）。
+        assert_eq!(
+            StaticTable::find(&HeaderField::new("authorization", "")),
+            Some(84)
+        );
+    }
+
+    #[test]
+    fn find_returns_none_for_unknown_or_wrong_value() {
+        // 名字在表中但值不匹配（:method 只有固定七种）。
+        assert_eq!(
+            StaticTable::find(&HeaderField::new(":method", "PATCH")),
+            None
+        );
+        // 完全未知的头名。
+        assert_eq!(StaticTable::find(&HeaderField::new("x-custom", "1")), None);
+        // 已知名字但值不同（content-type 有多个固定值，text/html 不带 charset 不匹配）。
+        assert_eq!(
+            StaticTable::find(&HeaderField::new("content-type", "text/html")),
+            None
+        );
+    }
+
+    #[test]
+    fn find_name_matches_known_names() {
+        assert_eq!(StaticTable::find_name(b":authority"), Some(0));
+        assert_eq!(StaticTable::find_name(b":method"), Some(15));
+        assert_eq!(StaticTable::find_name(b":status"), Some(24));
+        assert_eq!(StaticTable::find_name(b"content-type"), Some(44));
+        assert_eq!(StaticTable::find_name(b"x-frame-options"), Some(97));
+        // 仅在值表中出现、但未列入 find_name 的名字（如 access-control-allow-credentials
+        // 已列入 73；这里用一个确实不在 find_name 的：accept-language 在 72 已列）。
+        // 未知名字。
+        assert_eq!(StaticTable::find_name(b"x-custom"), None);
+        assert_eq!(StaticTable::find_name(b""), None);
+    }
+
+    #[test]
+    fn find_name_returns_first_name_index_even_with_multiple_values() {
+        // 同名多值：find_name 只返回该名字的首个静态索引（如 :method→15、:status→24、
+        // content-type→44、access-control-allow-headers→33）。
+        assert_eq!(StaticTable::find_name(b":method"), Some(15));
+        assert_eq!(StaticTable::find_name(b":status"), Some(24));
+        assert_eq!(StaticTable::find_name(b"content-type"), Some(44));
+        assert_eq!(
+            StaticTable::find_name(b"access-control-allow-headers"),
+            Some(33)
+        );
+        assert_eq!(StaticTable::find_name(b"x-frame-options"), Some(97));
+    }
+
+    #[test]
+    fn get_and_find_agree_for_every_static_entry() {
+        // 全表 99 项：get(i) 取出的字段，find 必须能反查回同一个索引。
+        for i in 0..99 {
+            let field = StaticTable::get(i).expect("索引应在 0..99");
+            assert_eq!(
+                StaticTable::find(field),
+                Some(i),
+                "静态表第 {i} 项 get/find 不一致：{field:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_table_is_contiguous_99_entries() {
+        // 钉住表长，防止增删条目后索引与 RFC 编号错位。
+        assert_eq!(PREDEFINED_HEADERS.len(), 99);
+        for i in 0..99 {
+            assert!(StaticTable::get(i).is_ok(), "索引 {i} 缺失");
+        }
+    }
+}
