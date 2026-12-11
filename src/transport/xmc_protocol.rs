@@ -312,6 +312,236 @@ impl<'a> FieldReader<'a> {
 }
 
 #[cfg(test)]
+mod field_tests {
+    use super::*;
+
+    #[test]
+    fn varint_size_boundaries() {
+        for (v, want) in [
+            (0i32, 1usize),
+            (1, 1),
+            (127, 1),
+            (128, 2),
+            (16383, 2),
+            (16384, 3),
+            ((1 << 21) - 1, 3),
+            (1 << 21, 4),
+            ((1 << 28) - 1, 4),
+            (1 << 28, 5),
+            (i32::MAX, 5),
+            (-1, 5),
+            (i32::MIN, 5),
+        ] {
+            assert_eq!(varint_size(v), want, "varint_size({v})");
+            let mut buf = Vec::new();
+            write_varint(&mut buf, v);
+            assert_eq!(buf.len(), want, "write_varint({v}) 字节数");
+            assert_eq!(read_varint_bytes(&buf).unwrap(), (v, want));
+        }
+    }
+
+    #[test]
+    fn varint_error_paths() {
+        assert_eq!(
+            read_varint_bytes(&[]).unwrap_err(),
+            "read varint: unexpected EOF"
+        );
+        assert_eq!(
+            read_varint_bytes(&[0x80]).unwrap_err(),
+            "read varint: unexpected EOF",
+            "续位后面没有下一字节"
+        );
+        // 五个字节都带续位 → 超长。
+        assert_eq!(
+            read_varint_bytes(&[0x80; 5]).unwrap_err(),
+            "read varint: too large"
+        );
+        // 第五字节高四位非零同样算超长（与官方 go 的 32 位截断口径一致）。
+        assert_eq!(
+            read_varint_bytes(&[0xff, 0xff, 0xff, 0xff, 0x1f]).unwrap_err(),
+            "read varint: too large"
+        );
+        // -1 的规范编码是 5 字节 ff ff ff ff 0f。
+        assert_eq!(write_varint_field(-1), vec![0xff, 0xff, 0xff, 0xff, 0x0f]);
+        assert_eq!(
+            read_varint_bytes(&[0xff, 0xff, 0xff, 0xff, 0x0f]).unwrap(),
+            (-1, 5)
+        );
+    }
+
+    #[test]
+    fn field_encodings_round_trip() {
+        assert_eq!(field_string(""), vec![0]);
+        assert_eq!(field_string("abc"), vec![3, b'a', b'b', b'c']);
+        // 长度按字节算，不是字符数。
+        assert_eq!(field_string("汉字").len(), 1 + 6);
+
+        assert_eq!(field_bytes(&[]), vec![0]);
+        assert_eq!(
+            field_long(-2),
+            vec![0xff; 7].into_iter().chain([0xfe]).collect::<Vec<_>>()
+        );
+        assert_eq!(field_ushort(0x1234), vec![0x12, 0x34]);
+        assert_eq!(field_boolean(true), vec![1]);
+        assert_eq!(field_boolean(false), vec![0]);
+
+        let uuid = [7u8; 16];
+        assert_eq!(field_uuid(&uuid), uuid.to_vec());
+
+        let wire = [
+            field_string("hi"),
+            field_bytes(&[1, 2, 3]),
+            field_long(-5),
+            field_ushort(9),
+            field_boolean(true),
+            field_uuid(&uuid),
+        ]
+        .concat();
+        let mut r = FieldReader::new(&wire);
+        assert_eq!(r.string().unwrap(), "hi");
+        assert_eq!(r.bytes().unwrap(), vec![1, 2, 3]);
+        assert_eq!(r.long().unwrap(), -5);
+        assert_eq!(r.ushort().unwrap(), 9);
+        assert!(r.boolean().unwrap());
+        assert_eq!(r.uuid().unwrap(), uuid);
+        assert_eq!(r.remaining(), 0);
+        assert!(r.rest().is_empty());
+    }
+
+    #[test]
+    fn field_reader_limits_and_errors() {
+        // 字符串长度上限 4096。
+        let mut over = Vec::new();
+        write_varint(&mut over, 4097);
+        assert_eq!(
+            FieldReader::new(&over).string().unwrap_err(),
+            "read string: bad length: 4097"
+        );
+        let mut neg = Vec::new();
+        write_varint(&mut neg, -1);
+        assert_eq!(
+            FieldReader::new(&neg).string().unwrap_err(),
+            "read string: bad length: -1"
+        );
+        // 声明长度够但实际字节不足。
+        assert_eq!(
+            FieldReader::new(&[5, b'a']).string().unwrap_err(),
+            "read string: unexpected EOF"
+        );
+
+        // 字节数组上限 1024（1023 合法）。
+        assert_eq!(FieldReader::new(&[0]).bytes().unwrap(), Vec::<u8>::new());
+        let mut over = Vec::new();
+        write_varint(&mut over, 1024);
+        assert_eq!(
+            FieldReader::new(&over).bytes().unwrap_err(),
+            "read bytes: invalid size: 1024"
+        );
+
+        assert_eq!(
+            FieldReader::new(&[1, 2, 3]).long().unwrap_err(),
+            "read long: unexpected EOF"
+        );
+        assert_eq!(
+            FieldReader::new(&[1]).ushort().unwrap_err(),
+            "read unsigned short: unexpected EOF"
+        );
+        assert_eq!(
+            FieldReader::new(&[2]).boolean().unwrap_err(),
+            "read boolean: invalid value: 2"
+        );
+        assert_eq!(
+            FieldReader::new(&[]).boolean().unwrap_err(),
+            "read boolean: unexpected EOF"
+        );
+        assert_eq!(
+            FieldReader::new(&[0u8; 15]).uuid().unwrap_err(),
+            "read UUID: unexpected EOF"
+        );
+
+        // remaining/rest 只吃剩余部分，重复调用 rest 为空。
+        let mut r = FieldReader::new(&[0xaa, 0xbb, 0xcc]);
+        assert_eq!(r.remaining(), 3);
+        assert_eq!(r.rest(), vec![0xaa, 0xbb, 0xcc]);
+        assert_eq!(r.remaining(), 0);
+        assert!(r.rest().is_empty());
+    }
+
+    #[test]
+    fn packet_body_limits() {
+        assert_eq!(
+            decode_packet_body(&[]).unwrap_err(),
+            "read packet: bad length: 0"
+        );
+        let too_long = vec![0u8; MAX_PACKET_BODY_LENGTH + 1];
+        assert_eq!(
+            decode_packet_body(&too_long).unwrap_err(),
+            format!("read packet: bad length: {}", MAX_PACKET_BODY_LENGTH + 1)
+        );
+        // body 整体不超限，但 ID 之后的 data 超 MAX_PACKET_DATA_LENGTH。
+        let mut body = vec![0x01];
+        body.extend(std::iter::repeat_n(0u8, MAX_PACKET_DATA_LENGTH + 1));
+        assert_eq!(
+            decode_packet_body(&body).unwrap_err(),
+            format!("read packet: bad length: {}", MAX_PACKET_DATA_LENGTH + 1),
+            "data 长度判定是严格大于，MAX+1 才拒"
+        );
+
+        // 刚好等于上限仍可解析。
+        let mut body = vec![0x01];
+        body.extend(std::iter::repeat_n(0u8, MAX_PACKET_DATA_LENGTH - 1));
+        let p = decode_packet_body(&body).unwrap();
+        assert_eq!(p.id, 1);
+        assert_eq!(p.data.len(), MAX_PACKET_DATA_LENGTH - 1);
+
+        // 空 fields 的包体只有 ID。
+        let frame = encode_packet(0, &[]).unwrap();
+        assert_eq!(frame, vec![1, 0]);
+        // 超限的字段和直接被拒。
+        let big = vec![vec![0u8; MAX_PACKET_DATA_LENGTH + 1]];
+        assert_eq!(
+            encode_packet(1, &big).unwrap_err(),
+            format!("write packet: bad length: {}", MAX_PACKET_DATA_LENGTH + 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn async_frame_io() {
+        let frame = encode_packet(0x02, &[field_string("ping")]).unwrap();
+        let mut src: &[u8] = &frame;
+        let (packet, wire) = read_packet_with_length(&mut src).await.unwrap();
+        assert_eq!(packet.id, 0x02);
+        assert_eq!(wire, frame.len());
+
+        // 长度前缀为 0 / 超上限都报 bad length。
+        let mut bad: &[u8] = &[0x00];
+        assert_eq!(
+            read_frame(&mut bad, 1024).await.unwrap_err(),
+            "read packet: bad length: 0"
+        );
+        let body = encode_packet(1, &[]).unwrap();
+        let mut limited: &[u8] = &body;
+        assert!(read_frame(&mut limited, 0)
+            .await
+            .unwrap_err()
+            .starts_with("read packet: bad length:"));
+
+        // 正文被截断：长度前缀读完但数据不够。
+        let mut short: &[u8] = &body[..body.len() - 1];
+        let err = read_frame(&mut short, 1024).await.unwrap_err();
+        assert!(err.starts_with("read packet data:"), "{err}");
+
+        // 写出字节数与 encode 结果一致。
+        let mut out = Vec::new();
+        let n = write_packet_with_length(&mut out, 0x0f, &[field_boolean(true)])
+            .await
+            .unwrap();
+        assert_eq!(n, out.len());
+        assert_eq!(out, encode_packet(0x0f, &[field_boolean(true)]).unwrap());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
