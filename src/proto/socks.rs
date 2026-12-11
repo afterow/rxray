@@ -541,4 +541,208 @@ mod tests {
         let mut r: &[u8] = b"\x00";
         assert_eq!(read_until_nul(&mut r).await.unwrap(), "");
     }
+
+    /// `handshake_writes_ends` 错误文案门控：精确文案 + 前缀族 + 显式排除。
+    #[test]
+    fn handshake_writes_ends_classification() {
+        // 显式排除：未知版本由调用方在写 rejected 前过滤，任何后缀都不纳入
+        assert!(!handshake_writes_ends("unknown Socks version: 6"));
+        assert!(!handshake_writes_ends("unknown Socks version: 5"));
+
+        for msg in [
+            "UDP is not enabled.",
+            "TCP bind is not supported.",
+            "invalid username or password",
+            "no matching auth method",
+            "socks 4 is not allowed when auth is required.",
+        ] {
+            assert!(handshake_writes_ends(msg), "应命中精确文案: {msg}");
+        }
+
+        for msg in [
+            "insufficient header > unexpected EOF",
+            "failed to read auth methods > EOF",
+            "failed to read username and password for authentication > EOF",
+            "failed to read request > EOF",
+            "failed to read address > common/protocol: unknown address type: 9",
+            "failed to read domain for socks 4a > EOF",
+            "unknown command 9",
+            "unsupported command: 2",
+        ] {
+            assert!(handshake_writes_ends(msg), "应命中前缀: {msg}");
+        }
+
+        // 不相关文案、空串、前缀不在开头、缺句号的近似精确串都不命中
+        assert!(!handshake_writes_ends("connection ends"));
+        assert!(!handshake_writes_ends(""));
+        assert!(!handshake_writes_ends("xinsufficient header > EOF"));
+        assert!(!handshake_writes_ends("UDP is not enabled"));
+    }
+
+    #[test]
+    fn bad_credentials_predicate() {
+        assert!(is_bad_credentials(&io::Error::other(
+            "invalid username or password"
+        )));
+        assert!(!is_bad_credentials(&io::Error::other("EOF")));
+        // 必须整串相等，带后缀不算
+        assert!(!is_bad_credentials(&io::Error::other(
+            "invalid username or password x"
+        )));
+    }
+
+    /// `parse_udp` 三地址族与各类畸形输入。
+    #[test]
+    fn parse_udp_families_and_malformed() {
+        // IPv6
+        let mut d = vec![0, 0, 0, 4];
+        d.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        d.extend_from_slice(&853u16.to_be_bytes());
+        d.extend_from_slice(b"x");
+        let (h, p, pl) = parse_udp(&d).unwrap();
+        assert_eq!(h, "2001:db8::1");
+        assert_eq!(p, 853);
+        assert_eq!(pl, b"x");
+
+        // 域名（长度字节 + 域名 + 端口 + 空 payload）
+        let mut d = vec![0, 0, 0, 3, 11];
+        d.extend_from_slice(b"example.com");
+        d.extend_from_slice(&53u16.to_be_bytes());
+        let (h, p, pl) = parse_udp(&d).unwrap();
+        assert_eq!(h, "example.com");
+        assert_eq!(p, 53);
+        assert!(pl.is_empty());
+
+        // 畸形：过短 / RSV 非零 / 坏 atyp / 地址截断 / 端口截断
+        assert!(parse_udp(&[0, 0]).is_none());
+        assert!(parse_udp(&[0, 0, 1, 1, 1, 2, 3, 4, 0, 80]).is_none());
+        assert!(parse_udp(&[0, 0, 0, 9, 0, 80]).is_none());
+        assert!(parse_udp(&[0, 0, 0, 1, 1, 2]).is_none());
+        assert!(parse_udp(&[0, 0, 0, 1, 1, 2, 3, 4, 0]).is_none());
+
+        // 域名长度 0 合法，host 为空串
+        let (h, p, _) = parse_udp(&[0, 0, 0, 3, 0, 0, 80]).unwrap();
+        assert_eq!(h, "");
+        assert_eq!(p, 80);
+    }
+
+    /// `udp_header` 三地址族字节布局。
+    #[test]
+    fn udp_header_encodes_families() {
+        assert_eq!(
+            udp_header("1.2.3.4", 53),
+            vec![0, 0, 0, 1, 1, 2, 3, 4, 0, 53]
+        );
+
+        let h = udp_header("2001:db8::1", 853);
+        assert_eq!(&h[..4], &[0, 0, 0, 4]);
+        assert_eq!(
+            &h[4..20],
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        );
+        assert_eq!(&h[20..22], &853u16.to_be_bytes());
+
+        let h = udp_header("example.com", 53);
+        assert_eq!(&h[..5], &[0, 0, 0, 3, 11]);
+        assert_eq!(&h[5..16], b"example.com");
+        assert_eq!(&h[16..18], &53u16.to_be_bytes());
+
+        // 非法 IP 字符串回退域名分支
+        let h = udp_header("not-an-ip", 1);
+        assert_eq!(h[3], 3);
+        assert_eq!(h[4], "not-an-ip".len() as u8);
+    }
+
+    /// `Counting` 包装器按实际读写字节累计（握手统计口径含全部字节）。
+    #[tokio::test]
+    async fn counting_wrapper_tallies_read_and_write() {
+        use tokio::io::AsyncReadExt as _;
+        let (a, mut b) = tokio::io::duplex(128);
+        let mut c = Counting::new(a);
+        c.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        b.read_exact(&mut buf).await.unwrap();
+        b.write_all(b"world!").await.unwrap();
+        let mut rbuf = [0u8; 6];
+        c.read_exact(&mut rbuf).await.unwrap();
+        let (_inner, read, written) = c.finish();
+        assert_eq!(written, 5);
+        assert_eq!(read, 6);
+    }
+
+    /// SOCKS5 握手成功路径：CONNECT(1) 与 UDP ASSOCIATE(3)，校验请求字段与字节计数。
+    #[tokio::test]
+    async fn handshake5_connect_and_udp_happy_path() {
+        use tokio::io::AsyncReadExt as _;
+        for (cmd, expect_cmd) in [(1u8, 1u8), (3u8, 3u8)] {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (s, _) = l.accept().await.unwrap();
+                handshake_ex(s, &[], true).await
+            });
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(&[5, 1, 0]).await.unwrap(); // 方法协商：仅 0x00
+            c.write_all(&[5, cmd, 0, 1, 127, 0, 0, 1, 0, 80])
+                .await
+                .unwrap();
+            let mut method = [0u8; 2];
+            c.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 0]);
+
+            let (_s, req, read, written) = server.await.unwrap().unwrap();
+            assert_eq!(req.host, "127.0.0.1");
+            assert_eq!(req.port, 80);
+            assert_eq!(req.cmd, expect_cmd);
+            assert!(!req.socks4);
+            // 读：方法头 2 + 方法列表 1 + 请求头 3 + atyp 1 + IPv4 4 + 端口 2
+            assert_eq!(read, 2 + 1 + 3 + 1 + 4 + 2);
+            assert_eq!(written, 2); // 仅方法选择应答 [5,0]
+        }
+    }
+
+    /// SOCKS4 普通 IPv4 与 SOCKS4a 域名两条成功路径。
+    #[tokio::test]
+    async fn handshake4_connect_and_4a_domain() {
+        use tokio::io::AsyncReadExt as _;
+        // 普通 SOCKS4：127.0.0.1:80，userid 以 NUL 结束
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            handshake_ex(s, &[], true).await
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(&[4, 1, 0, 80, 127, 0, 0, 1, b'u', 0])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 8];
+        c.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [0, 90, 0, 0, 0, 0, 0, 0]);
+        let (_s, req, _, written) = server.await.unwrap().unwrap();
+        assert_eq!(req.host, "127.0.0.1");
+        assert_eq!(req.port, 80);
+        assert_eq!(req.cmd, 1);
+        assert!(req.socks4);
+        assert_eq!(written, 8);
+
+        // SOCKS4a：0.0.0.1 触发域名读取
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            handshake_ex(s, &[], true).await
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let mut pkt = vec![4, 1, 0, 80, 0, 0, 0, 1, b'u', 0];
+        pkt.extend_from_slice(b"example.com\x00");
+        c.write_all(&pkt).await.unwrap();
+        let mut reply = [0u8; 8];
+        c.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 90);
+        let (_s, req, _, _) = server.await.unwrap().unwrap();
+        assert_eq!(req.host, "example.com");
+        assert_eq!(req.port, 80);
+        assert!(req.socks4);
+    }
 }
