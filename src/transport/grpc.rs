@@ -362,4 +362,90 @@ mod tests {
         }
         assert_eq!(got, vec![b"aaa".to_vec(), b"bbbb".to_vec()]);
     }
+
+    #[test]
+    fn varint_roundtrips_boundaries() {
+        for v in [0usize, 1, 127, 128, 16383, 16384, 2097151, (1 << 28) - 1] {
+            let mut out = Vec::new();
+            write_varint(&mut out, v);
+            assert_eq!(read_varint(&out), Some((v, out.len())), "v={v}");
+        }
+    }
+
+    #[test]
+    fn read_varint_rejects_truncated_and_overlong() {
+        // 续位字节耗尽仍没有终止字节。
+        assert_eq!(read_varint(&[0x80]), None);
+        assert_eq!(read_varint(&[0xFF, 0xFF]), None);
+        // 5 个续位后就超过 28 位移位上限。
+        assert_eq!(read_varint(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x01]), None);
+        // 空输入。
+        assert_eq!(read_varint(&[]), None);
+        // 多余尾字节不影响 consumed 计数。
+        assert_eq!(read_varint(&[0x05, 0xEE, 0xEE]), Some((5, 1)));
+    }
+
+    #[test]
+    fn encode_hunk_matches_grpc_wire_layout() {
+        // 空载荷：flags=0、长度大端 2、Hunk = 0x0A 0x00。
+        assert_eq!(encode_hunk(b"").to_vec(), vec![0, 0, 0, 0, 2, 0x0A, 0x00]);
+        // 128 字节载荷需要两字节 varint。
+        let payload = vec![0x5Au8; 128];
+        let framed = encode_hunk(&payload);
+        let inner_len = 1 + 2 + 128;
+        assert_eq!(
+            &framed[..5],
+            &[0, 0, 0, (inner_len >> 8) as u8, inner_len as u8]
+        );
+        assert_eq!(framed[5], 0x0A);
+        assert_eq!(&framed[6..8], &[0x80, 0x01]);
+        assert_eq!(&framed[8..], &payload[..]);
+    }
+
+    #[test]
+    fn drain_frames_keeps_incomplete_data() {
+        // 不足 5 字节头部：原样留在缓冲里。
+        let mut buf = vec![0u8, 0, 0, 0];
+        assert!(drain_frames(&mut buf).is_empty());
+        assert_eq!(buf, vec![0u8, 0, 0, 0]);
+
+        // 头部完整但 body 不足：同样留着。
+        let framed = encode_hunk(b"abcdef").to_vec();
+        let mut buf = framed[..8].to_vec();
+        assert!(drain_frames(&mut buf).is_empty());
+        assert_eq!(buf, framed[..8]);
+        // 补齐后能取出。
+        buf.extend_from_slice(&framed[8..]);
+        assert_eq!(drain_frames(&mut buf), vec![b"abcdef".to_vec()]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn drain_frames_skips_malformed_messages() {
+        // 消息首字节不是 0x0A：整条丢弃，但后续帧继续解析。
+        let mut buf = vec![0u8, 0, 0, 0, 3, 0x08, 0x01, 0x02];
+        buf.extend_from_slice(&encode_hunk(b"ok"));
+        assert_eq!(drain_frames(&mut buf), vec![b"ok".to_vec()]);
+
+        // Hunk 内部声明 5 字节但消息体只有 1 字节：截到消息末尾（不 panic）。
+        let mut buf = vec![0u8, 0, 0, 0, 3, 0x0A, 0x05, b'x'];
+        assert_eq!(drain_frames(&mut buf), vec![b"x".to_vec()]);
+
+        // 帧头声明长度超过缓冲：整帧留在缓冲里等后续字节。
+        let mut buf = vec![0u8, 0, 0, 0, 6, 0x0A, 0x05, b'x'];
+        assert!(drain_frames(&mut buf).is_empty());
+        assert_eq!(buf.len(), 8, "不完整帧不能丢");
+
+        // 声明长度为 0：不产出条目。
+        let mut buf = vec![0u8, 0, 0, 0, 2, 0x0A, 0x00];
+        assert!(drain_frames(&mut buf).is_empty());
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn trailers_ok_marks_clean_end() {
+        let trailers = trailers_ok();
+        assert_eq!(trailers.get("grpc-status").unwrap(), "0");
+        assert_eq!(trailers.len(), 1);
+    }
 }
