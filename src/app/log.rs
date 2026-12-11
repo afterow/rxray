@@ -666,4 +666,303 @@ mod tests {
         let line = transport_listening_line(Some("  ws  "), ":9").unwrap();
         assert!(line.contains("websocket"));
     }
+
+    // 第 11 批：碰全局 LOG_LEVEL / WARN_QUEUE / WARN_CREATE_QUEUE 的用例共用一把锁，避免并行竞争。
+    static WARN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn drain_warn_queues() {
+        WARN_QUEUE.lock_ok().clear();
+        WARN_CREATE_QUEUE.lock_ok().clear();
+    }
+
+    fn warn_queue() -> Vec<String> {
+        WARN_QUEUE.lock_ok().clone()
+    }
+
+    fn outbound(json: &str) -> config::Outbound {
+        serde_json::from_str(json).expect("Outbound JSON 应可反序列化")
+    }
+
+    fn inbound(json: &str) -> config::Inbound {
+        serde_json::from_str(json).expect("Inbound JSON 应可反序列化")
+    }
+
+    #[test]
+    fn log_enabled_follows_threshold_and_none() {
+        let _g = WARN_TEST_LOCK.lock().unwrap();
+        let prev = LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+        set_log_level(LogLevel::Debug);
+        assert!(log_enabled(LogLevel::Debug));
+        assert!(log_enabled(LogLevel::Info));
+        assert!(log_enabled(LogLevel::Warning));
+        assert!(log_enabled(LogLevel::Error));
+        set_log_level(LogLevel::Warning);
+        assert!(!log_enabled(LogLevel::Debug));
+        assert!(!log_enabled(LogLevel::Info));
+        assert!(log_enabled(LogLevel::Warning));
+        assert!(log_enabled(LogLevel::Error));
+        set_log_level(LogLevel::Error);
+        assert!(!log_enabled(LogLevel::Warning));
+        assert!(log_enabled(LogLevel::Error));
+        set_log_level(LogLevel::None);
+        assert!(!log_enabled(LogLevel::Debug));
+        assert!(!log_enabled(LogLevel::Info));
+        assert!(!log_enabled(LogLevel::Warning));
+        assert!(!log_enabled(LogLevel::Error));
+        LOG_LEVEL.store(prev, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn deprecation_messages_match_official_wording() {
+        let _g = WARN_TEST_LOCK.lock().unwrap();
+        drain_warn_queues();
+        deprecation("SRC", "TGT");
+        assert_eq!(
+            warn_queue().last().unwrap(),
+            "common/errors: The feature SRC is deprecated, not recommended for using and might be removed. Please migrate to TGT as soon as possible."
+        );
+
+        drain_warn_queues();
+        deprecated_feature_before_removal("SRC", "TGT");
+        assert_eq!(
+            warn_queue().last().unwrap(),
+            "common/errors: This feature SRC is deprecated, will be removed soon and being migrated to TGT. Please update your config(s) according to release note and documentation before removal."
+        );
+
+        drain_warn_queues();
+        deprecated_feature("SRC", "TGT");
+        assert_eq!(
+            warn_queue().last().unwrap(),
+            "common/errors: This feature SRC is deprecated, will be removed soon and being migrated to TGT. Please update your config(s) according to release note and documentation."
+        );
+    }
+
+    #[test]
+    fn warn_network_branches() {
+        let _g = WARN_TEST_LOCK.lock().unwrap();
+        for (net, needle) in [
+            ("grpc", "XHTTP stream-up H2"),
+            ("ws", "XHTTP H2 & H3"),
+            ("websocket", "XHTTP H2 & H3"),
+            ("httpupgrade", "XHTTP H2 & H3"),
+        ] {
+            drain_warn_queues();
+            warn_network(net);
+            let q = warn_queue();
+            assert_eq!(q.len(), 1, "{net} 应产生一条告警");
+            assert!(q[0].contains(needle), "{net}: {}", q[0]);
+        }
+        for net in ["tcp", "quic", "kcp", ""] {
+            drain_warn_queues();
+            warn_network(net);
+            assert!(warn_queue().is_empty(), "{net} 不应告警");
+        }
+    }
+
+    #[test]
+    fn warn_protocol_branches() {
+        let _g = WARN_TEST_LOCK.lock().unwrap();
+        for (p, needle) in [
+            ("shadowsocks", "Shadowsocks"),
+            ("vmess", "VMess"),
+            ("trojan", "Trojan"),
+        ] {
+            drain_warn_queues();
+            warn_protocol(p);
+            let q = warn_queue();
+            assert_eq!(q.len(), 1);
+            assert!(q[0].contains(needle));
+        }
+        for p in ["freedom", "blackhole", "dns", ""] {
+            drain_warn_queues();
+            warn_protocol(p);
+            assert!(warn_queue().is_empty());
+        }
+    }
+
+    #[test]
+    fn warn_freedom_strategy_branches() {
+        let _g = WARN_TEST_LOCK.lock().unwrap();
+        // 非 freedom 协议直接跳过。
+        drain_warn_queues();
+        warn_freedom_strategy(&outbound(r#"{"protocol":"vmess"}"#));
+        assert!(warn_queue().is_empty());
+
+        // targetStrategy 非 asis/空 → 第一条迁移文案。
+        drain_warn_queues();
+        warn_freedom_strategy(&outbound(r#"{"protocol":"freedom","targetStrategy":"x"}"#));
+        let q = warn_queue();
+        assert_eq!(q.len(), 1);
+        assert!(q[0].contains("targetStrategy"));
+
+        // target 为 asis，settings.domainStrategy 非 asis → 第二条弃用文案。
+        drain_warn_queues();
+        warn_freedom_strategy(&outbound(
+            r#"{"protocol":"freedom","targetStrategy":"asis","settings":{"domainStrategy":"x"}}"#,
+        ));
+        let q = warn_queue();
+        assert_eq!(q.len(), 1);
+        assert!(q[0].contains("freedom.domainStrategy"));
+
+        // 两者都缺省/asis（含大小写）→ 不告警。
+        for json in [
+            r#"{"protocol":"freedom"}"#,
+            r#"{"protocol":"freedom","targetStrategy":"ASIS","settings":{"domainStrategy":"asis"}}"#,
+            r#"{"protocol":"freedom","targetStrategy":"asis","settings":{}}"#,
+        ] {
+            drain_warn_queues();
+            warn_freedom_strategy(&outbound(json));
+            assert!(warn_queue().is_empty(), "应无告警: {json}");
+        }
+    }
+
+    #[test]
+    fn warn_reality_port_branches() {
+        let _g = WARN_TEST_LOCK.lock().unwrap();
+        // 无 streamSettings。
+        drain_warn_queues();
+        warn_reality_port(&inbound(r#"{"protocol":"vless","port":8443}"#));
+        assert!(warn_queue().is_empty());
+
+        // 非 reality。
+        drain_warn_queues();
+        warn_reality_port(&inbound(
+            r#"{"protocol":"vless","port":8443,"streamSettings":{"security":"tls"}}"#,
+        ));
+        assert!(warn_queue().is_empty());
+
+        // reality + 443 不告警。
+        drain_warn_queues();
+        warn_reality_port(&inbound(
+            r#"{"protocol":"vless","port":443,"streamSettings":{"security":"reality"}}"#,
+        ));
+        assert!(warn_queue().is_empty());
+
+        // reality + 非 443（含大小写与缺省端口）→ 告警。
+        for json in [
+            r#"{"protocol":"vless","port":8443,"streamSettings":{"security":"Reality"}}"#,
+            r#"{"protocol":"vless","streamSettings":{"security":"reality"}}"#,
+        ] {
+            drain_warn_queues();
+            warn_reality_port(&inbound(json));
+            let q = warn_queue();
+            assert_eq!(q.len(), 1, "{json}");
+            assert!(q[0].contains("non-443 ports"));
+        }
+    }
+
+    #[test]
+    fn warn_transport_network_and_host_headers() {
+        let _g = WARN_TEST_LOCK.lock().unwrap();
+        // None 直接返回。
+        drain_warn_queues();
+        warn_transport(None);
+        assert!(warn_queue().is_empty());
+
+        // grpc 走 warn_network。
+        drain_warn_queues();
+        let ss: config::StreamSettings = serde_json::from_str(r#"{"network":"grpc"}"#).unwrap();
+        warn_transport(Some(&ss));
+        assert_eq!(warn_queue().len(), 1);
+        assert!(warn_queue()[0].contains("XHTTP stream-up H2"));
+
+        // ws/httpupgrade/xhttp 的 host 头（大小写不敏感）→ 迁移文案。
+        for (net, settings_key, header_key) in [
+            ("tcp", "wsSettings", "Host"),
+            ("tcp", "httpupgradeSettings", "host"),
+            ("tcp", "xhttpSettings", "HOST"),
+        ] {
+            drain_warn_queues();
+            let json = format!(
+                r#"{{"network":"{net}","{settings_key}":{{"headers":{{"{header_key}":"example.com"}}}}}}"#
+            );
+            let ss: config::StreamSettings = serde_json::from_str(&json).unwrap();
+            warn_transport(Some(&ss));
+            let q = warn_queue();
+            assert_eq!(q.len(), 1, "{json}");
+            assert!(q[0].contains(r#""host" in "headers""#), "{json}: {}", q[0]);
+        }
+
+        // 无 host 头且 network=tcp → 不告警。
+        drain_warn_queues();
+        let ss: config::StreamSettings =
+            serde_json::from_str(r#"{"network":"tcp","wsSettings":{"headers":{"path":"/ws"}}}"#)
+                .unwrap();
+        warn_transport(Some(&ss));
+        assert!(warn_queue().is_empty());
+
+        // ws 网络告警 + host 头告警共两条。
+        drain_warn_queues();
+        let ss: config::StreamSettings =
+            serde_json::from_str(r#"{"network":"ws","wsSettings":{"headers":{"host":"x"}}}"#)
+                .unwrap();
+        warn_transport(Some(&ss));
+        assert_eq!(warn_queue().len(), 2);
+    }
+
+    #[test]
+    fn inbound_has_stream_settings_and_stream_fallback() {
+        // settings.network 优先；缺失时回退 streamSettings.network；都缺省为 tcp。
+        let cases = [
+            (
+                r#"{"protocol":"dokodemo","settings":{"network":"udp"}}"#,
+                false,
+            ),
+            (
+                r#"{"protocol":"dokodemo","streamSettings":{"network":"tcp"}}"#,
+                true,
+            ),
+            // settings 显式 udp 时不回退到 streamSettings.tcp。
+            (
+                r#"{"protocol":"dokodemo","settings":{"network":"udp"},"streamSettings":{"network":"tcp"}}"#,
+                false,
+            ),
+            (r#"{"protocol":"vless"}"#, true),
+            (r#"{"protocol":"ss","settings":{"network":"kcp"}}"#, true),
+        ];
+        for (json, expect) in cases {
+            let ib = inbound(json);
+            assert_eq!(inbound_has_stream(&ib), expect, "{json}");
+        }
+    }
+
+    #[test]
+    fn flush_create_phase_merges_into_main_queue() {
+        let _g = WARN_TEST_LOCK.lock().unwrap();
+        drain_warn_queues();
+        warn_create_phase("create-phase-msg".to_string());
+        assert_eq!(WARN_CREATE_QUEUE.lock_ok().len(), 1);
+        assert!(WARN_QUEUE.lock_ok().is_empty());
+        flush_create_phase_warnings();
+        assert!(WARN_CREATE_QUEUE.lock_ok().is_empty());
+        assert!(WARN_QUEUE.lock_ok().iter().any(|m| m == "create-phase-msg"));
+    }
+
+    #[test]
+    fn flush_pending_warnings_drains_queue() {
+        let _g = WARN_TEST_LOCK.lock().unwrap();
+        drain_warn_queues();
+        warn_pending("pending-msg".to_string());
+        assert_eq!(WARN_QUEUE.lock_ok().len(), 1);
+        flush_pending_warnings(); // 内部临时降到 Warning 输出后恢复原级别。
+        assert!(WARN_QUEUE.lock_ok().is_empty());
+    }
+
+    #[test]
+    fn timestamps_have_official_shape() {
+        let ts = log_timestamp();
+        assert_eq!(ts.len(), 26, "{ts}");
+        assert_eq!(&ts[4..5], "/");
+        assert_eq!(&ts[7..8], "/");
+        assert_eq!(&ts[10..11], " ");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+        assert_eq!(&ts[19..20], ".");
+        assert!(ts.chars().filter(|c| c.is_ascii_digit()).count() == 20);
+
+        let ser = serial_timestamp();
+        assert_eq!(ser.len(), 26);
+        assert!(ser.ends_with(".000000"), "{ser}");
+        assert!(ser.chars().filter(|c| c.is_ascii_digit()).count() == 20);
+    }
 }
