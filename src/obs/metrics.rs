@@ -129,6 +129,7 @@ async fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn stats_value_matches_expvar_shape() {
@@ -142,5 +143,77 @@ mod tests {
         // v2rayN 要求三个桶都存在，即使为空。
         assert!(v["stats"]["inbound"].is_object());
         assert!(v["stats"]["user"].is_object());
+    }
+
+    /// 起回环服务端直接跑 `serve_conn`，客户端发原始请求并读回完整响应。
+    async fn call_serve_conn(request: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_conn(stream).await
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(request).await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        server.await.unwrap().unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[tokio::test]
+    async fn debug_vars_get_returns_200_json_with_content_length() {
+        let cfg: crate::config::Config = serde_json::from_str("{}").unwrap();
+        crate::stats::configure(&cfg);
+        let resp = call_serve_conn(b"GET /debug/vars HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("Content-Type: application/json; charset=utf-8"));
+        assert!(head.contains("Connection: close"));
+        let cl = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap();
+        assert_eq!(cl.trim(), body.len().to_string());
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(v["stats"]["inbound"].is_object());
+        assert!(v["stats"]["outbound"].is_object());
+        assert!(v["stats"]["user"].is_object());
+    }
+
+    #[tokio::test]
+    async fn unknown_path_returns_404() {
+        let resp = call_serve_conn(b"GET /nope HTTP/1.1\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"), "{resp}");
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, "404 page not found\n");
+    }
+
+    #[tokio::test]
+    async fn non_get_method_returns_405() {
+        let resp = call_serve_conn(b"POST /debug/vars HTTP/1.1\r\n\r\n").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{resp}"
+        );
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, "method not allowed\n");
+    }
+
+    #[tokio::test]
+    async fn query_string_is_stripped_before_route_match() {
+        let resp = call_serve_conn(b"GET /debug/vars?foo=bar HTTP/1.1\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        let resp = call_serve_conn(b"GET /nope?x=1 HTTP/1.1\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn empty_request_line_falls_back_to_405() {
+        let resp = call_serve_conn(b"\r\n\r\n").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{resp}"
+        );
     }
 }
