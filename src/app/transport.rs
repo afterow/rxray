@@ -1271,3 +1271,312 @@ pub(crate) async fn mux_acquire_vmess(
     }));
     Ok(worker)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conf::config::{
+        KcpBufferSize, KcpSettings, StreamSettings, TlsSettings, WsSettings,
+    };
+    use serde_json::json;
+
+    fn tls(v: serde_json::Value) -> TlsSettings {
+        serde_json::from_value(v).expect("TlsSettings 反序列化")
+    }
+
+    fn stream(v: serde_json::Value) -> StreamSettings {
+        serde_json::from_value(v).expect("StreamSettings 反序列化")
+    }
+
+    #[test]
+    fn out_tls_build_accepts_plain_and_known_fingerprints() {
+        assert!(check_out_tls_build(&tls(json!({}))).is_ok(), "无证书无指纹");
+        assert!(check_out_tls_build(&tls(json!({"fingerprint": "chrome"}))).is_ok());
+        assert!(
+            check_out_tls_build(&tls(json!({"fingerprint": "CHROME"}))).is_ok(),
+            "指纹大小写不敏感"
+        );
+        assert!(check_out_tls_build(&tls(json!({"fingerprint": "unsafe"}))).is_ok());
+        assert!(check_out_tls_build(&tls(json!({"fingerprint": "hellogolang"}))).is_ok());
+        assert!(
+            check_out_tls_build(&tls(json!({"fingerprint": ""}))).is_ok(),
+            "空串跳过校验"
+        );
+        assert!(check_out_tls_build(&tls(json!({
+            "certificates": [{"certificate": ["TUlJQ0VUQ0NBcmVnQXdJQkFnSUJBVEFOQmdrcWhraUc5dzBC"]}]
+        })))
+        .is_ok());
+    }
+
+    #[test]
+    fn out_tls_build_rejects_empty_cert_and_unknown_fingerprint() {
+        let err = check_out_tls_build(&tls(json!({"certificates": [{}]}))).unwrap_err();
+        assert_eq!(
+            err,
+            "infra/conf: failed to parse certificate > infra/conf: both file and bytes are empty."
+        );
+
+        // 给了空字节数组等价于没给。
+        let err =
+            check_out_tls_build(&tls(json!({"certificates": [{"certificate": []}]}))).unwrap_err();
+        assert!(err.contains("both file and bytes are empty"), "{err}");
+
+        let err = check_out_tls_build(&tls(json!({
+            "certificates": [{"certificateFile": "/nonexistent/rxray-cert.pem"}]
+        })))
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "infra/conf: failed to parse certificate > open /nonexistent/rxray-cert.pem: no such file or directory"
+        );
+
+        let err = check_out_tls_build(&tls(json!({"fingerprint": "Netscape"}))).unwrap_err();
+        assert_eq!(err, "infra/conf: unknown \"fingerprint\": netscape");
+
+        // 证书问题先于指纹报出（官方检查顺序）。
+        let err = check_out_tls_build(&tls(json!({
+            "certificates": [{}],
+            "fingerprint": "bogus"
+        })))
+        .unwrap_err();
+        assert!(
+            err.starts_with("infra/conf: failed to parse certificate"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn kcp_cfg_mapping_keeps_defaults_for_zero_and_none() {
+        let d = kcp_cfg_from(None);
+        assert_eq!((d.mtu, d.tti, d.uplink, d.downlink), (1350, 50, 5, 20));
+        assert_eq!(d.write_buffer, 2 * 1024 * 1024);
+        assert_eq!(d.cwnd_multiplier, 1);
+        assert!(!d.congestion);
+
+        let s: KcpSettings = serde_json::from_value(json!({
+            "mtu": 1200,
+            "tti": 20,
+            "uplinkCapacity": 9,
+            "downlinkCapacity": 30,
+            "writeBuffer": {"size": 4096},
+            "cwndMultiplier": 3,
+            "congestion": true,
+        }))
+        .unwrap();
+        let c = kcp_cfg_from(Some(&s));
+        assert_eq!((c.mtu, c.tti, c.uplink, c.downlink), (1200, 20, 9, 30));
+        assert_eq!(c.write_buffer, 4096);
+        assert_eq!(c.cwnd_multiplier, 3);
+        assert!(c.congestion);
+
+        // 0 视为未设置：writeBuffer.size=0 与 cwndMultiplier=0 都保留默认。
+        let zero = KcpSettings {
+            write_buffer: Some(KcpBufferSize { size: 0 }),
+            cwnd_multiplier: Some(0),
+            ..Default::default()
+        };
+        let c = kcp_cfg_from(Some(&zero));
+        assert_eq!(c.write_buffer, 2 * 1024 * 1024);
+        assert_eq!(c.cwnd_multiplier, 1);
+    }
+
+    #[test]
+    fn ws_cfg_mapping() {
+        let d = ws_cfg_from(None);
+        assert_eq!(d.path, "");
+        assert_eq!(d.host, None);
+        assert!(d.headers.is_empty());
+
+        let w: WsSettings = serde_json::from_value(json!({
+            "path": "/ray",
+            "host": "cdn.example.com",
+            "headers": {"X-Test": "1"}
+        }))
+        .unwrap();
+        let c = ws_cfg_from(Some(&w));
+        assert_eq!(c.path, "/ray");
+        assert_eq!(c.host.as_deref(), Some("cdn.example.com"));
+        assert_eq!(c.headers, vec![("X-Test".to_string(), "1".to_string())]);
+    }
+
+    #[test]
+    fn server_name_precedence() {
+        let plain = StreamSettings::default();
+        assert_eq!(tls_server_name("example.com:443", &plain), "example.com");
+        assert_eq!(tls_server_name("example.com", &plain), "example.com");
+        assert_eq!(tls_server_name("", &plain), "");
+
+        let with_tls = stream(json!({"tlsSettings": {"serverName": "tls.example"}}));
+        assert_eq!(tls_server_name("example.com:443", &with_tls), "tls.example");
+
+        // REALITY 的 serverName 优先于 tlsSettings。
+        let both = stream(json!({
+            "tlsSettings": {"serverName": "tls.example"},
+            "realitySettings": {"serverName": "reality.example"}
+        }));
+        assert_eq!(tls_server_name("example.com:443", &both), "reality.example");
+    }
+
+    #[test]
+    fn split_host_port_variants() {
+        assert_eq!(split_host_port("1.2.3.4:80").unwrap(), ("1.2.3.4", 80));
+        assert_eq!(split_host_port("[::1]:443").unwrap(), ("::1", 443));
+        assert_eq!(
+            split_host_port("example.com:8443").unwrap(),
+            ("example.com", 8443)
+        );
+
+        assert_eq!(
+            split_host_port("example.com:notaport")
+                .unwrap_err()
+                .to_string(),
+            "bad port in example.com:notaport"
+        );
+        assert_eq!(
+            split_host_port("example.com:70000")
+                .unwrap_err()
+                .to_string(),
+            "bad port in example.com:70000"
+        );
+        assert_eq!(
+            split_host_port("noport").unwrap_err().to_string(),
+            "bad addr noport"
+        );
+    }
+
+    #[test]
+    fn xhttp_version_decision() {
+        assert_eq!(
+            decide_xhttp_version(&stream(json!({}))),
+            "1.1",
+            "无 TLS 层走 h1"
+        );
+        assert_eq!(
+            decide_xhttp_version(&stream(json!({"security": "none"}))),
+            "1.1"
+        );
+        assert_eq!(
+            decide_xhttp_version(&stream(json!({"security": "reality"}))),
+            "2"
+        );
+
+        assert_eq!(
+            decide_xhttp_version(&stream(
+                json!({"security": "tls", "tlsSettings": {"alpn": ["http/1.1"]}})
+            )),
+            "1.1"
+        );
+        assert_eq!(
+            decide_xhttp_version(&stream(
+                json!({"security": "tls", "tlsSettings": {"alpn": ["h3"]}})
+            )),
+            "3"
+        );
+        assert_eq!(
+            decide_xhttp_version(&stream(
+                json!({"security": "tls", "tlsSettings": {"alpn": ["h2"]}})
+            )),
+            "2"
+        );
+        assert_eq!(
+            decide_xhttp_version(&stream(json!({"security": "tls"}))),
+            "2",
+            "缺 alpn 仍是配置意图 h2"
+        );
+        assert_eq!(
+            decide_xhttp_version(&stream(
+                json!({"security": "tls", "tlsSettings": {"alpn": ["h3", "h2"]}})
+            )),
+            "2",
+            "alpn 多元素时不算 h3/1.1"
+        );
+    }
+
+    #[test]
+    fn negotiated_alpn_gate() {
+        assert!(
+            native_tls_h2("reality", None),
+            "REALITY 不发 ALPN，沿用配置意图"
+        );
+        assert!(native_tls_h2("", None));
+        assert!(native_tls_h2("tls", Some("h2")));
+        assert!(!native_tls_h2("tls", Some("http/1.1")));
+        assert!(!native_tls_h2("tls", None), "未协商出 h2 必须降级");
+
+        assert!(!server_xhttp_h2(false, "reality", None));
+        assert!(server_xhttp_h2(true, "reality", None));
+        assert!(server_xhttp_h2(true, "tls", Some("h2")));
+        assert!(!server_xhttp_h2(true, "tls", None));
+    }
+
+    #[test]
+    fn grpc_dial_error_text() {
+        let head = "transport/internet/grpc: failed to dial gRPC > transport/internet/grpc: \
+Cannot dial gRPC > rpc error: code = Unavailable desc = connection error: desc = \"";
+
+        let e = std::io::Error::other(
+            "failed to dial to dest > dial tcp 127.0.0.1:19993: connect: connection refused",
+        );
+        let t = grpc_dial_text(&e, "127.0.0.1:19993");
+        assert_eq!(
+            t,
+            format!(
+                "{head}transport: Error while dialing: dial tcp 127.0.0.1:19993: connect: connection refused\""
+            )
+        );
+
+        let e = std::io::Error::other("grpc: handshake: frame too large");
+        let t = grpc_dial_text(&e, "s:1");
+        assert!(
+            t.contains("the frame header looked like an HTTP/1.1 header"),
+            "{t}"
+        );
+
+        let e = std::io::Error::other("grpc: ready: protocol error");
+        assert!(grpc_dial_text(&e, "s:1").contains("looked like an HTTP/1.1 header"));
+
+        let e = std::io::Error::other("grpc: handshake: EOF");
+        assert!(grpc_dial_text(&e, "s:1").contains("\"error reading server preface: EOF\""));
+
+        let e = std::io::Error::other("boom");
+        assert!(grpc_dial_text(&e, "s:1").contains("\"error reading server preface: boom\""));
+    }
+
+    #[test]
+    fn mux_pool_key_shape() {
+        let ss = StreamSettings::default();
+        let uuid: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x0a, 0x0b, 0x0c, 0x0d, 0xff, 0x10, 0x11, 0x12, 0x13, 0x14,
+            0x15, 0x16,
+        ];
+        let k = mux_pool_key("example.com:443", &uuid, None, &ss, None);
+        assert!(
+            k.starts_with("example.com:443|000102030a0b0c0dff10111213141516|"),
+            "{k}"
+        );
+        assert!(k.contains("|via=None"), "{k}");
+
+        let with_flow = mux_pool_key(
+            "example.com:443",
+            &uuid,
+            Some("xtls-rprx-vision"),
+            &ss,
+            Some("10.0.0.2".parse().unwrap()),
+        );
+        assert!(with_flow.contains("|xtls-rprx-vision|"), "{with_flow}");
+        assert!(with_flow.contains("via=Some(10.0.0.2)"), "{with_flow}");
+        // 同参数必须得到同一个键，否则连接池永不命中。
+        assert_eq!(k, mux_pool_key("example.com:443", &uuid, None, &ss, None));
+        // 源地址不同要分桶。
+        assert_ne!(
+            k,
+            mux_pool_key(
+                "example.com:443",
+                &uuid,
+                None,
+                &ss,
+                Some("10.0.0.2".parse().unwrap())
+            )
+        );
+    }
+}
