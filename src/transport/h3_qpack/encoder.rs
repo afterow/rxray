@@ -302,3 +302,63 @@ impl From<ParseError> for EncoderError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::BytesMut;
+
+    use super::*;
+
+    fn field(name: &[u8], value: &[u8]) -> HeaderField {
+        HeaderField::new(name.to_vec(), value.to_vec())
+    }
+
+    #[test]
+    fn encode_stateless_empty_block_only_writes_prefix() {
+        let mut block = BytesMut::new();
+        let size = encode_stateless(&mut block, std::iter::empty::<HeaderField>()).unwrap();
+        assert_eq!(size, 0);
+        // 至少写出 HeaderPrefix 的两个整数（Required Insert Count、Delta Base）。
+        assert!(!block.is_empty());
+    }
+
+    #[test]
+    fn encode_stateless_static_hit_reports_mem_size() {
+        let f = field(b":method", b"GET");
+        let expected = f.mem_size();
+        let mut block = BytesMut::new();
+        let size = encode_stateless(&mut block, [f]).unwrap();
+        assert_eq!(size as usize, expected);
+    }
+
+    #[test]
+    fn encode_stateless_sums_mem_size_across_fields() {
+        let fields = [
+            field(b":method", b"GET"),
+            field(b"x-custom", b"hello"),
+            field(b"content-type", b"application/json"),
+        ];
+        let expected: usize = fields.iter().map(|f| f.mem_size()).sum();
+        let mut block = BytesMut::new();
+        let size = encode_stateless(&mut block, fields.iter().cloned()).unwrap();
+        assert_eq!(size as usize, expected);
+    }
+
+    #[test]
+    fn encoder_new_starts_with_empty_table() {
+        let enc = Encoder::new(4096, 16);
+        assert_eq!(enc.total_inserted(), 0);
+    }
+
+    #[test]
+    fn set_dynamic_table_size_writes_update_instruction() {
+        let mut table = DynamicTable::new();
+        let mut buf = BytesMut::new();
+        set_dynamic_table_size(&mut table, &mut buf, 4096).unwrap();
+        let mut cur = buf.as_ref();
+        let update = DynamicTableSizeUpdate::decode(&mut cur)
+            .unwrap()
+            .expect("应解码出一条表容量更新指令");
+        assert_eq!(update.0, 4096);
+    }
+}
