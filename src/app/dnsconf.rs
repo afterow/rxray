@@ -904,4 +904,179 @@ mod tests {
         // 端口段非数字：补 :53 后仍非法。
         assert!(parse_dns_server("1.2.3.4:abc").is_none());
     }
+
+    // ---------- dns_rules_from_settings（dns 出站规则展开） ----------
+
+    use crate::proto::dns_out::RuleAction;
+    use serde_json::json;
+
+    fn settings_with_rules(rules: serde_json::Value) -> config::OutSettings {
+        config::OutSettings {
+            rules: Some(rules),
+            ..config::OutSettings::default()
+        }
+    }
+
+    fn legacy_settings(mode: Option<&str>, blocks: Option<Vec<i32>>) -> config::OutSettings {
+        config::OutSettings {
+            non_ip_query: mode.map(str::to_string),
+            block_types: blocks,
+            ..config::OutSettings::default()
+        }
+    }
+
+    #[test]
+    fn dns_rules_new_empty_array() {
+        let st = settings_with_rules(json!([]));
+        assert!(dns_rules_from_settings(&st).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dns_rules_new_direct_full_fields() {
+        let st = settings_with_rules(json!([
+            {"action": "direct", "qType": [1, 28], "domain": "example.com", "rCode": 3}
+        ]));
+        let rules = dns_rules_from_settings(&st).unwrap();
+        assert_eq!(rules.len(), 1);
+        let r = &rules[0];
+        assert_eq!(r.action, RuleAction::Direct);
+        assert_eq!(r.qtypes, vec![1u16, 28]);
+        assert_eq!(r.rcode, 3);
+        assert_eq!(r.domains.len(), 1);
+        // parse_dns 无前缀 → Keyword 子串匹配。
+        assert!(r.domains[0].matches("sub.example.com"));
+        assert!(!r.domains[0].matches("example.org"));
+    }
+
+    #[test]
+    fn dns_rules_new_action_case_insensitive() {
+        for (raw, want) in [
+            ("DROP", RuleAction::Drop),
+            ("ReTuRn", RuleAction::Return),
+            ("HIJACK", RuleAction::Hijack),
+        ] {
+            let st = settings_with_rules(json!([{"action": raw}]));
+            let rules = dns_rules_from_settings(&st).unwrap();
+            assert_eq!(rules[0].action, want, "action={raw}");
+        }
+    }
+
+    #[test]
+    fn dns_rules_new_unknown_action_errors() {
+        let st = settings_with_rules(json!([{"action": "bogus"}]));
+        let err = dns_rules_from_settings(&st).unwrap_err();
+        assert!(
+            err.contains("unknown action"),
+            "错误信息应含 unknown action：{err}"
+        );
+    }
+
+    #[test]
+    fn dns_rules_new_domain_array_with_prefixes() {
+        let st = settings_with_rules(json!([
+            {"action": "hijack", "domain": ["full:example.com", "keyword:foo"]}
+        ]));
+        let rules = dns_rules_from_settings(&st).unwrap();
+        assert_eq!(rules[0].domains.len(), 2);
+        assert!(rules[0].domains[0].matches("example.com"));
+        assert!(!rules[0].domains[0].matches("www.example.com")); // Full 精确匹配
+        assert!(rules[0].domains[1].matches("foobar")); // Keyword 子串匹配
+    }
+
+    #[test]
+    fn dns_rules_new_non_object_items_skipped() {
+        let st = settings_with_rules(json!([
+            "ignore-me", 42, null,
+            {"action": "drop"}
+        ]));
+        let rules = dns_rules_from_settings(&st).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].action, RuleAction::Drop);
+    }
+
+    #[test]
+    fn dns_rules_new_missing_optional_fields_default() {
+        let st = settings_with_rules(json!([{"action": "hijack"}]));
+        let rules = dns_rules_from_settings(&st).unwrap();
+        let r = &rules[0];
+        assert_eq!(r.action, RuleAction::Hijack);
+        assert!(r.qtypes.is_empty());
+        assert!(r.domains.is_empty());
+        assert_eq!(r.rcode, 0);
+    }
+
+    #[test]
+    fn dns_rules_legacy_no_settings_empty() {
+        let st = config::OutSettings::default();
+        assert!(dns_rules_from_settings(&st).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dns_rules_legacy_reject_default_hijack_then_return() {
+        let st = legacy_settings(Some("reject"), None);
+        let rules = dns_rules_from_settings(&st).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].action, RuleAction::Hijack);
+        assert_eq!(rules[0].qtypes, vec![1u16, 28]);
+        assert_eq!(rules[1].action, RuleAction::Return);
+        assert_eq!(rules[1].rcode, 5);
+    }
+
+    #[test]
+    fn dns_rules_legacy_drop_with_block_types() {
+        let st = legacy_settings(Some("drop"), Some(vec![28, 1]));
+        let rules = dns_rules_from_settings(&st).unwrap();
+        assert_eq!(rules.len(), 3);
+        // blockTypes 命中规则：drop 模式 → Drop/0，保留输入顺序。
+        assert_eq!(rules[0].action, RuleAction::Drop);
+        assert_eq!(rules[0].qtypes, vec![28u16, 1]);
+        assert_eq!(rules[0].rcode, 0);
+        // A/AAAA 兜底 Hijack。
+        assert_eq!(rules[1].action, RuleAction::Hijack);
+        assert_eq!(rules[1].qtypes, vec![1u16, 28]);
+        // 末尾模式规则 drop。
+        assert_eq!(rules[2].action, RuleAction::Drop);
+        assert!(rules[2].qtypes.is_empty());
+    }
+
+    #[test]
+    fn dns_rules_legacy_skip_mode_direct() {
+        let st = legacy_settings(Some("skip"), None);
+        let rules = dns_rules_from_settings(&st).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].action, RuleAction::Hijack);
+        assert_eq!(rules[1].action, RuleAction::Direct);
+        assert_eq!(rules[1].rcode, 0);
+    }
+
+    #[test]
+    fn dns_rules_legacy_reject_with_block_types_rcode5() {
+        let st = legacy_settings(Some("reject"), Some(vec![16]));
+        let rules = dns_rules_from_settings(&st).unwrap();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].action, RuleAction::Return);
+        assert_eq!(rules[0].qtypes, vec![16u16]);
+        assert_eq!(rules[0].rcode, 5);
+        assert_eq!(rules[1].action, RuleAction::Hijack);
+        assert_eq!(rules[2].action, RuleAction::Return);
+        assert_eq!(rules[2].rcode, 5);
+    }
+
+    #[test]
+    fn dns_rules_legacy_unknown_mode_falls_back_to_return5() {
+        let st = legacy_settings(Some("weird"), None);
+        let rules = dns_rules_from_settings(&st).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].action, RuleAction::Hijack);
+        assert_eq!(rules[1].action, RuleAction::Return);
+        assert_eq!(rules[1].rcode, 5);
+    }
+
+    #[test]
+    fn dns_rules_legacy_invalid_block_type_skipped() {
+        let st = legacy_settings(Some("drop"), Some(vec![-1, 28]));
+        let rules = dns_rules_from_settings(&st).unwrap();
+        // -1 转 u16 失败被跳过，只保留合法的 28。
+        assert_eq!(rules[0].qtypes, vec![28u16]);
+    }
 }
