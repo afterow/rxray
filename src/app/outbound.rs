@@ -580,3 +580,169 @@ pub(crate) fn udp_dispatcher_line(dest: &str, out_tag: &str, rule_tag: Option<&s
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn b64url(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    #[test]
+    fn parse_vless_enc_keys_single_and_multi() {
+        let k32 = [7u8; 32];
+        let keys = parse_vless_enc_keys(&b64url(&k32), &[32]).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0], k32);
+
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        let tail = format!("{}.{}", b64url(&k1), b64url(&k2));
+        let keys = parse_vless_enc_keys(&tail, &[32]).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], k1);
+        assert_eq!(keys[1], k2);
+    }
+
+    #[test]
+    fn parse_vless_enc_keys_short_segments_skipped() {
+        let k32 = [9u8; 32];
+        let tail = format!("short.{}", b64url(&k32)); // "short" 长度 <20 被跳过
+        let keys = parse_vless_enc_keys(&tail, &[32]).unwrap();
+        assert_eq!(keys.len(), 1);
+
+        // 全是短段或空串 → 没有有效 key。
+        assert!(parse_vless_enc_keys("short.also-short", &[32]).is_none());
+        assert!(parse_vless_enc_keys("", &[32]).is_none());
+    }
+
+    #[test]
+    fn parse_vless_enc_keys_bad_base64_and_length() {
+        // 长度足够但 base64 非法 → None。
+        let bad = "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!";
+        assert!(parse_vless_enc_keys(bad, &[32]).is_none());
+
+        // 解码长度不在 allowed → None；allowed 包含该长度则成功。
+        let k16 = [0u8; 16];
+        let s16 = b64url(&k16);
+        assert!(parse_vless_enc_keys(&s16, &[32]).is_none());
+        assert!(parse_vless_enc_keys(&s16, &[16]).is_some());
+    }
+
+    #[test]
+    fn direct_dial_lines_hit_false_ipv4() {
+        let lines = direct_dial_lines(7, "tcp:1.2.3.4:80", false);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0].1,
+            "[7] app/dispatcher: default route for tcp:1.2.3.4:80"
+        );
+        assert_eq!(
+            lines[1].1,
+            "[7] transport/internet/tcp: dialing TCP to tcp:1.2.3.4:80"
+        );
+        assert_eq!(lines[2].0, LogLevel::Debug);
+        assert!(lines[2].1.contains("dialing to tcp:1.2.3.4:80"));
+    }
+
+    #[test]
+    fn direct_dial_lines_hit_true_skips_default() {
+        let lines = direct_dial_lines(1, "tcp:1.2.3.4:80", true);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].1.contains("dialing TCP"));
+        assert_eq!(lines[1].0, LogLevel::Debug);
+    }
+
+    #[test]
+    fn direct_dial_lines_domain_has_no_debug() {
+        // 命中规则时域名目标只有 dialing TCP 一行（无 default route、无 IP Debug）。
+        let lines = direct_dial_lines(2, "tcp:example.com:80", true);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].1.contains("dialing TCP"));
+
+        // 未命中时域名目标多一条 default route，但仍无 Debug。
+        let lines = direct_dial_lines(2, "tcp:example.com:80", false);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|(lvl, _)| *lvl != LogLevel::Debug));
+    }
+
+    #[test]
+    fn direct_dial_lines_ipv6_and_no_prefix() {
+        let lines = direct_dial_lines(3, "tcp:[::1]:443", true);
+        assert_eq!(lines.len(), 2); // IPv6 字面量 → Debug
+        assert_eq!(lines[1].0, LogLevel::Debug);
+
+        let lines2 = direct_dial_lines(4, "1.2.3.4:80", true); // 无 tcp: 前缀
+        assert_eq!(lines2.len(), 2);
+        assert_eq!(lines2[1].0, LogLevel::Debug);
+    }
+
+    #[test]
+    fn udp_access_detour_arrow() {
+        assert_eq!(udp_access_detour("in", "out", true), "in -> out");
+        assert_eq!(udp_access_detour("in", "out", false), "in >> out");
+    }
+
+    #[test]
+    fn balancer_empty_returns_zero() {
+        assert_eq!(balancer_pick_index("roundRobin", &[], 0), 0);
+        assert_eq!(balancer_pick_index("leastLoad", &[], 5), 0);
+    }
+
+    #[test]
+    fn balancer_round_robin() {
+        let c = [(0u64, 0u32), (0, 0), (0, 0)];
+        assert_eq!(balancer_pick_index("roundRobin", &c, 0), 0);
+        assert_eq!(balancer_pick_index("roundRobin", &c, 1), 1);
+        assert_eq!(balancer_pick_index("roundRobin", &c, 2), 2);
+        assert_eq!(balancer_pick_index("roundRobin", &c, 3), 0);
+        assert_eq!(balancer_pick_index("ROUNDROBIN", &c, 5), 2); // 大小写不敏感
+    }
+
+    #[test]
+    fn balancer_least_load() {
+        let c = [(5u64, 100u32), (1, 200), (3, 50)];
+        assert_eq!(balancer_pick_index("leastLoad", &c, 0), 1);
+        // 最小 inflight 在 index2。
+        let tie = [(2u64, 0u32), (2, 0), (1, 0)];
+        assert_eq!(balancer_pick_index("leastLoad", &tie, 0), 2);
+        // 并列时取首个。
+        let tie2 = [(2u64, 0u32), (2, 0)];
+        assert_eq!(balancer_pick_index("leastLoad", &tie2, 0), 0);
+    }
+
+    #[test]
+    fn balancer_least_ping() {
+        let c = [(0u64, 100u32), (0, 50), (0, 200)];
+        assert_eq!(balancer_pick_index("leastPing", &c, 0), 1);
+        // 全部 rtt=MAX 时落到随机，结果仍在候选范围内。
+        let max = [(0u64, u32::MAX), (0, u32::MAX), (0, u32::MAX)];
+        assert!(balancer_pick_index("leastPing", &max, 0) < 3);
+    }
+
+    #[test]
+    fn balancer_unknown_strategy_random_in_range() {
+        let c = [(0u64, 1u32), (0, 2), (0, 3)];
+        for _ in 0..20 {
+            assert!(balancer_pick_index("random", &c, 0) < 3);
+        }
+    }
+
+    #[test]
+    fn udp_dispatcher_three_states() {
+        assert_eq!(
+            udp_dispatcher_line("udp:1.2.3.4:53", "out", None),
+            "app/dispatcher: default route for udp:1.2.3.4:53"
+        );
+        assert_eq!(
+            udp_dispatcher_line("udp:1.2.3.4:53", "out", Some("")),
+            "app/dispatcher: taking detour [out] for [udp:1.2.3.4:53]"
+        );
+        assert_eq!(
+            udp_dispatcher_line("udp:1.2.3.4:53", "out", Some("rule1")),
+            "app/dispatcher: Hit route rule: [rule1] so taking detour [out] for [udp:1.2.3.4:53]"
+        );
+    }
+}
