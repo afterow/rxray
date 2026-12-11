@@ -8,13 +8,14 @@ use serde_json::{json, Value};
 
 use crate::pbjson::{encode_message, to_json_string};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Str,
     Bool,
     Int,
 }
 
+#[derive(Debug)]
 struct Flags {
     vals: HashMap<&'static str, String>,
     pos: Vec<String>,
@@ -1302,4 +1303,241 @@ async fn source_ip_block(args: &[String]) -> Result<(), String> {
     .await?;
     println!("{out}\n");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn defs() -> Vec<(&'static str, Kind)> {
+        vec![
+            ("server", Kind::Str),
+            ("s", Kind::Str),
+            ("json", Kind::Bool),
+            ("t", Kind::Int),
+        ]
+    }
+
+    fn flags(vals: &[(&'static str, &'static str)]) -> Flags {
+        let mut m = HashMap::new();
+        for (k, v) in vals {
+            m.insert(*k, v.to_string());
+        }
+        Flags {
+            vals: m,
+            pos: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parse_empty_args() {
+        let f = Flags::parse(&[], &defs()).unwrap();
+        assert!(f.vals.is_empty());
+        assert!(f.pos.is_empty());
+    }
+
+    #[test]
+    fn parse_long_short_bool_int() {
+        let f = Flags::parse(
+            &args(&["--server=h:1", "-s", "h:2", "--json", "-t", "5"]),
+            &defs(),
+        )
+        .unwrap();
+        assert_eq!(f.str("server"), "h:1");
+        assert_eq!(f.str("s"), "h:2");
+        assert!(f.boolean("json"));
+        assert_eq!(f.int("t", 3), 5);
+    }
+
+    #[test]
+    fn parse_dash_equivalence() {
+        // `-name=value` 与 `--name=value` 等价，canonical 到定义里的名字。
+        let f = Flags::parse(&args(&["-server=h:9"]), &defs()).unwrap();
+        assert_eq!(f.str("server"), "h:9");
+    }
+
+    #[test]
+    fn parse_bool_inline_and_bad_value() {
+        let f = Flags::parse(&args(&["--json=false"]), &defs()).unwrap();
+        assert!(!f.boolean("json"));
+        let err = Flags::parse(&args(&["--json=maybe"]), &defs()).unwrap_err();
+        assert!(err.contains("invalid boolean value"));
+    }
+
+    #[test]
+    fn parse_unknown_flag_errors() {
+        let err = Flags::parse(&args(&["--nope"]), &defs()).unwrap_err();
+        assert!(err.contains("flag provided but not defined: -nope"));
+    }
+
+    #[test]
+    fn parse_str_missing_value_errors() {
+        let err = Flags::parse(&args(&["--server"]), &defs()).unwrap_err();
+        assert!(err.contains("flag needs an argument: -server"));
+    }
+
+    #[test]
+    fn parse_stops_at_first_positional() {
+        // Go flag：遇到第一个非 flag 参数即停止，其余原样进位置参数。
+        let f = Flags::parse(&args(&["stats", "--json"]), &defs()).unwrap();
+        assert!(f.vals.is_empty());
+        assert_eq!(f.pos, vec!["stats".to_string(), "--json".to_string()]);
+    }
+
+    #[test]
+    fn parse_double_dash_separator() {
+        let f = Flags::parse(&args(&["--", "--json"]), &defs()).unwrap();
+        assert!(f.vals.is_empty());
+        assert_eq!(f.pos, vec!["--json".to_string()]);
+    }
+
+    #[test]
+    fn accessors_str_bool_int() {
+        let f = flags(&[("server", "h:1"), ("json", "true"), ("t", "7")]);
+        assert_eq!(f.str("server"), "h:1");
+        assert_eq!(f.str("missing"), "");
+        assert!(f.boolean("json"));
+        assert!(!f.boolean("server")); // 非 "true" 一律 false
+        assert_eq!(f.int("t", 3), 7);
+        assert_eq!(f.int("missing", 3), 3);
+        // 非法整数回退默认值。
+        let bad = flags(&[("t", "abc")]);
+        assert_eq!(bad.int("t", 3), 3);
+    }
+
+    #[test]
+    fn shared_defs_common_then_extra() {
+        let d = shared_defs(&[("b", Kind::Str), ("r", Kind::Bool)]);
+        assert_eq!(d.len(), 7);
+        assert_eq!(d[0], ("s", Kind::Str));
+        assert!(d.contains(&("server", Kind::Str)));
+        assert!(d.contains(&("timeout", Kind::Int)));
+        assert!(d.contains(&("json", Kind::Bool)));
+        assert_eq!(d[5], ("b", Kind::Str));
+        assert_eq!(d[6], ("r", Kind::Bool));
+    }
+
+    #[test]
+    fn server_of_priority_and_default() {
+        assert_eq!(server_of(&flags(&[("server", "s:1"), ("s", "s:2")])), "s:1");
+        assert_eq!(server_of(&flags(&[("server", ""), ("s", "s:2")])), "s:2");
+        assert_eq!(server_of(&flags(&[("s", "s:2")])), "s:2");
+        assert_eq!(server_of(&flags(&[])), "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn timeout_of_default_priority_and_clamp() {
+        assert_eq!(timeout_of(&flags(&[])), 3);
+        assert_eq!(timeout_of(&flags(&[("timeout", "10"), ("t", "5")])), 10);
+        assert_eq!(timeout_of(&flags(&[("t", "5")])), 5);
+        assert_eq!(timeout_of(&flags(&[("timeout", "-2")])), 0);
+        // 非法 timeout 回退默认 3，且因 timeout 键存在不再看 t。
+        assert_eq!(timeout_of(&flags(&[("timeout", "abc"), ("t", "9")])), 3);
+    }
+
+    #[test]
+    fn code_name_table_and_unknown() {
+        let expected = [
+            "OK",
+            "Canceled",
+            "Unknown",
+            "InvalidArgument",
+            "DeadlineExceeded",
+            "NotFound",
+            "AlreadyExists",
+            "PermissionDenied",
+            "ResourceExhausted",
+            "FailedPrecondition",
+            "Aborted",
+            "OutOfRange",
+            "Unimplemented",
+            "Internal",
+            "Unavailable",
+            "DataLoss",
+            "Unauthenticated",
+        ];
+        for (i, name) in expected.iter().enumerate() {
+            assert_eq!(code_name(i as u32), *name);
+        }
+        assert_eq!(code_name(17), "Unknown");
+        assert_eq!(code_name(999), "Unknown");
+    }
+
+    #[test]
+    fn rpc_error_format() {
+        assert_eq!(
+            rpc_error(5, "nope"),
+            "rpc error: code = NotFound desc = nope"
+        );
+    }
+
+    #[test]
+    fn percent_decode_cases() {
+        assert_eq!(percent_decode("%41"), "A");
+        assert_eq!(percent_decode("%20"), " ");
+        assert_eq!(percent_decode("100%25"), "100%");
+        assert_eq!(percent_decode("%41%42"), "AB");
+        assert_eq!(percent_decode("%61"), "a"); // 小写 hex
+        assert_eq!(percent_decode("abc"), "abc");
+        // 非法 hex 与不完整转义按原样逐字节保留。
+        assert_eq!(percent_decode("%ZZ"), "%ZZ");
+        assert_eq!(percent_decode("a%4"), "a%4");
+        assert_eq!(percent_decode("%4"), "%4");
+    }
+
+    #[test]
+    fn is_flag_error_prefixes() {
+        assert!(is_flag_error("flag provided but not defined: -x"));
+        assert!(is_flag_error(
+            "invalid boolean value \"x\" for -j: parse error"
+        ));
+        assert!(is_flag_error("flag needs an argument: -server"));
+        assert!(!is_flag_error("connection refused"));
+        assert!(!is_flag_error(""));
+    }
+
+    #[test]
+    fn usage_line_delegates_to_api_help() {
+        let stats = usage_line("stats");
+        assert!(!stats.is_empty());
+        let expected = crate::cmdhelp_api::api_help(&["stats".to_string()])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        assert_eq!(stats, expected);
+        assert_eq!(usage_line("bogus"), "");
+    }
+
+    #[test]
+    fn write_row_index_zero_uses_indent_prefix() {
+        let mut sb = String::new();
+        write_row(&mut sb, 0, 0, &["a", "b"], &[]);
+        assert!(sb.starts_with("    a"));
+        assert!(sb.ends_with('\n'));
+        assert_eq!(&sb[4..18], &format!("{:<14}", "a"));
+        assert_eq!(&sb[18..32], &format!("{:<14}", "b"));
+
+        let mut sb2 = String::new();
+        write_row(&mut sb2, 2, 0, &["z"], &[]);
+        assert!(sb2.starts_with("      z")); // indent 2 + 4 空格
+    }
+
+    #[test]
+    fn write_row_positive_index_and_custom_width() {
+        let mut sb = String::new();
+        write_row(&mut sb, 1, 2, &["x"], &["%-6s".to_string()]);
+        assert_eq!(sb, " 2   x     \n");
+
+        // formats 长度不足时，缺失列回退默认宽 14。
+        let mut sb2 = String::new();
+        write_row(&mut sb2, 0, 0, &["a", "b"], &["%-6s".to_string()]);
+        assert_eq!(&sb2[4..10], &format!("{:<6}", "a"));
+        assert_eq!(&sb2[10..24], &format!("{:<14}", "b"));
+    }
 }
