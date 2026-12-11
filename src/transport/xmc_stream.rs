@@ -864,6 +864,181 @@ pub async fn accept(
 }
 
 #[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use crate::xmc_protocol;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn constant_time_eq_basic_cases() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"same-bytes", b"same-bytes"));
+        assert!(!constant_time_eq(b"same-bytes", b"same-bytez"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+        assert!(!constant_time_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn custom_payload_ids_swap_by_side() {
+        // 客户端发 serverbound、收 clientbound；服务端相反。
+        assert_eq!(local_custom_payload_id(true), CUSTOM_PAYLOAD_SERVERBOUND);
+        assert_eq!(remote_custom_payload_id(true), CUSTOM_PAYLOAD_CLIENTBOUND);
+        assert_eq!(local_custom_payload_id(false), CUSTOM_PAYLOAD_CLIENTBOUND);
+        assert_eq!(remote_custom_payload_id(false), CUSTOM_PAYLOAD_SERVERBOUND);
+        assert_ne!(CUSTOM_PAYLOAD_CLIENTBOUND, CUSTOM_PAYLOAD_SERVERBOUND);
+    }
+
+    fn custom_payload_packet(channel: &str, payload: &[u8]) -> McPacket {
+        let mut data = xmc_protocol::field_string(channel);
+        data.extend_from_slice(payload);
+        McPacket {
+            id: CUSTOM_PAYLOAD_CLIENTBOUND,
+            data,
+        }
+    }
+
+    #[test]
+    fn parse_custom_payload_extracts_channel_body() {
+        let pkt = custom_payload_packet(PACKET_CHANNEL, b"proxied");
+        assert_eq!(
+            parse_custom_payload(&pkt).unwrap(),
+            Some(b"proxied".to_vec())
+        );
+
+        // 其它通道整包忽略。
+        let pkt = custom_payload_packet("minecraft:brand", b"zzz");
+        assert_eq!(parse_custom_payload(&pkt).unwrap(), None);
+
+        // 空 payload 也算空数据，不报错。
+        let pkt = custom_payload_packet(PACKET_CHANNEL, b"");
+        assert_eq!(parse_custom_payload(&pkt).unwrap(), Some(Vec::new()));
+
+        // 字段本身损坏（长度为负）时报错。
+        let broken = McPacket {
+            id: CUSTOM_PAYLOAD_CLIENTBOUND,
+            data: vec![0xFF, 0xFF, 0xFF, 0xFF, 0x0F],
+        };
+        assert!(parse_custom_payload(&broken).is_err());
+    }
+
+    fn login_success_data(count: i32, name: &str, signed: bool) -> Vec<u8> {
+        let mut data = xmc_protocol::field_uuid(&[0xAB; 16]);
+        data.extend(xmc_protocol::field_string("Steve"));
+        data.push(count as u8); // 0..=2 的 varint 就是单字节
+        data.extend(xmc_protocol::field_string(name));
+        data.extend(xmc_protocol::field_string("dGV4dHVyZXM="));
+        data.extend(xmc_protocol::field_boolean(signed));
+        data.extend(xmc_protocol::field_string("c2ln"));
+        data
+    }
+
+    #[test]
+    fn read_login_success_accepts_valid_profile() {
+        let pkt = McPacket {
+            id: 0x02,
+            data: login_success_data(1, "textures", true),
+        };
+        let p = read_login_success(&pkt).unwrap();
+        assert_eq!(p.uuid, [0xAB; 16]);
+        assert_eq!(p.username, "Steve");
+        assert_eq!(p.textures_value, "dGV4dHVyZXM=");
+        assert_eq!(p.textures_signature, "c2ln");
+    }
+
+    #[test]
+    fn read_login_success_rejects_bad_properties() {
+        for (count, name, signed) in [
+            (0, "textures", true),
+            (2, "textures", true),
+            (1, "skin", true),
+            (1, "textures", false),
+        ] {
+            let pkt = McPacket {
+                id: 0x02,
+                data: login_success_data(count, name, signed),
+            };
+            assert_eq!(
+                read_login_success(&pkt).unwrap_err(),
+                "invalid login profile properties",
+                "count={count} name={name} signed={signed}"
+            );
+        }
+        // 字段截断。
+        let pkt = McPacket {
+            id: 0x02,
+            data: vec![0x01],
+        };
+        assert!(read_login_success(&pkt)
+            .unwrap_err()
+            .starts_with("read packet field"));
+    }
+
+    #[test]
+    fn status_response_is_valid_json() {
+        let v: serde_json::Value = serde_json::from_str(STATUS_RESPONSE).unwrap();
+        assert_eq!(v["version"]["protocol"], 775);
+        assert_eq!(v["players"]["max"], 20);
+        assert_eq!(v["enforcesSecureChat"], true);
+    }
+
+    #[tokio::test]
+    async fn crypto_writer_and_reader_are_inverse() {
+        let key = [0x33u8; 16];
+        let iv = [0x44u8; 16];
+        let plain: Vec<u8> = (0..300usize).map(|i| i as u8).collect();
+
+        let (client, mut server) = tokio::io::duplex(2048);
+        let mut w = CryptoWriter {
+            inner: client,
+            cipher: Cfb8::new(&key, &iv),
+            pending: Vec::new(),
+            pos: 0,
+        };
+        w.write_all(&plain).await.unwrap();
+        w.flush().await.unwrap();
+        drop(w);
+
+        // 对端拿到的是密文，长度不变且与明文不同。
+        let mut ct = Vec::new();
+        server.read_to_end(&mut ct).await.unwrap();
+        assert_eq!(ct.len(), plain.len());
+        assert_ne!(ct, plain);
+
+        // 用同一 key/iv 的 CryptoReader 解回来。
+        let (mut sink, reader_side) = tokio::io::duplex(2048);
+        sink.write_all(&ct).await.unwrap();
+        drop(sink);
+        let mut r = CryptoReader {
+            inner: reader_side,
+            cipher: Cfb8::new(&key, &iv),
+        };
+        let mut got = vec![0u8; plain.len()];
+        r.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, plain);
+        // 读完之后再读应得到 EOF。
+        let mut rest = [0u8; 1];
+        assert_eq!(r.read(&mut rest).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn crypto_writer_empty_write_is_zero() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut w = CryptoWriter {
+            inner: client,
+            cipher: Cfb8::new(&[1u8; 16], &[2u8; 16]),
+            pending: Vec::new(),
+            pos: 0,
+        };
+        assert_eq!(w.write(&[]).await.unwrap(), 0);
+        w.flush().await.unwrap();
+        drop(w);
+        let mut all = Vec::new();
+        server.read_to_end(&mut all).await.unwrap();
+        assert!(all.is_empty(), "空写不应产生任何字节");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
