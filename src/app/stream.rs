@@ -224,3 +224,42 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsStream<S> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_legacy(m: &SsMethod) -> bool {
+        matches!(m, SsMethod::Legacy(_))
+    }
+
+    fn is_v2022(m: &SsMethod) -> bool {
+        matches!(m, SsMethod::V2022(_))
+    }
+
+    #[test]
+    fn ss_method_legacy_family_routed_to_legacy() {
+        for name in ["aes-256-gcm", "aes-128-gcm", "chacha20-ietf-poly1305"] {
+            let m = SsMethod::parse(name).unwrap_or_else(|| panic!("{name} 应解析为经典方法"));
+            assert!(is_legacy(&m), "{name} 应走 Legacy 分支");
+        }
+    }
+
+    #[test]
+    fn ss_method_2022_family_routed_to_v2022() {
+        for name in [
+            "2022-blake3-aes-256-gcm",
+            "2022-blake3-aes-128-gcm",
+            "2022-blake3-chacha20-poly1305",
+        ] {
+            let m = SsMethod::parse(name).unwrap_or_else(|| panic!("{name} 应解析为 2022 方法"));
+            assert!(is_v2022(&m), "{name} 应走 V2022 分支");
+        }
+    }
+
+    #[test]
+    fn ss_method_unknown_or_empty_returns_none() {
+        assert!(SsMethod::parse("not-a-real-method").is_none());
+        assert!(SsMethod::parse("").is_none());
+    }
+}

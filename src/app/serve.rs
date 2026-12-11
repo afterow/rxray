@@ -661,3 +661,68 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     let _ = client.flush().await;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_is_plain_tcp_accepts_empty_tcp_raw() {
+        let ss = StreamSettings::default();
+        assert!(net_is_plain_tcp("", &ss));
+        assert!(net_is_plain_tcp("tcp", &ss));
+        assert!(net_is_plain_tcp("raw", &ss));
+    }
+
+    #[test]
+    fn net_is_plain_tcp_rejects_other_networks() {
+        let ss = StreamSettings::default();
+        for net in [
+            "udp",
+            "ws",
+            "grpc",
+            "kcp",
+            "quic",
+            "httpupgrade",
+            "xhttp",
+            "TCP",
+            "tcp ",
+        ] {
+            assert!(
+                !net_is_plain_tcp(net, &ss),
+                "network {net:?} 不应视为明文 TCP"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_header_len_trojan_by_address_family() {
+        // IPv4 目标 trojan 头 68；IPv6 80；域名 64+(1+len)。
+        assert_eq!(plain_header_len(true, "1.2.3.4"), 68);
+        assert_eq!(plain_header_len(true, "2001:db8::1"), 80);
+        assert_eq!(
+            plain_header_len(true, "example.com"),
+            64 + 1 + "example.com".len() as u64
+        );
+        assert_eq!(plain_header_len(true, ""), 65); // 空 host 走域名分支 1+0
+    }
+
+    #[test]
+    fn plain_header_len_vless_by_address_family() {
+        // IPv4 目标 vless 头 26；IPv6 38；域名 22+(1+len)。
+        assert_eq!(plain_header_len(false, "1.2.3.4"), 26);
+        assert_eq!(plain_header_len(false, "2001:db8::1"), 38);
+        assert_eq!(
+            plain_header_len(false, "example.com"),
+            22 + 1 + "example.com".len() as u64
+        );
+        assert_eq!(plain_header_len(false, ""), 23);
+    }
+
+    #[test]
+    fn plain_header_len_trojan_always_larger_than_vless() {
+        for host in ["1.2.3.4", "2001:db8::1", "example.com", "a"] {
+            assert!(plain_header_len(true, host) > plain_header_len(false, host));
+        }
+    }
+}
