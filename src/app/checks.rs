@@ -771,3 +771,96 @@ fn json_kind_name(v: &serde_json::Value) -> &'static str {
         serde_json::Value::Object(_) => "object",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn warp_b64_decode_empty_and_hello() {
+        assert_eq!(warp_b64_decode(""), Some(Vec::new()));
+        // "Hello" 的标准 base64 去掉填充 = SGVsbG8。
+        assert_eq!(warp_b64_decode("SGVsbG8"), Some(b"Hello".to_vec()));
+        assert_eq!(warp_b64_decode("AA=="), Some(vec![0u8]));
+        assert_eq!(warp_b64_decode("TQ=="), Some(vec![77u8])); // 'M'
+    }
+
+    #[test]
+    fn warp_b64_decode_ignores_whitespace() {
+        assert_eq!(warp_b64_decode("SG Vs\nbG8\t"), Some(b"Hello".to_vec()));
+    }
+
+    #[test]
+    fn warp_b64_decode_illegal_and_padding_stop() {
+        assert_eq!(warp_b64_decode("SGV!bG8"), None);
+        // 遇 '=' 立即停止，其后内容忽略。
+        assert_eq!(warp_b64_decode("SGVsbG8=garbage"), Some(b"Hello".to_vec()));
+    }
+
+    #[test]
+    fn warp_b64_illegal_empty_and_valid() {
+        assert_eq!(warp_b64_illegal(""), Some(0));
+        assert_eq!(warp_b64_illegal("SGVsbG8="), None); // 长度 8，4 的倍数
+        assert_eq!(warp_b64_illegal("ABCD"), None);
+        assert_eq!(warp_b64_illegal("A==="), None);
+    }
+
+    #[test]
+    fn warp_b64_illegal_reports_index() {
+        assert_eq!(warp_b64_illegal("SGV!bG8"), Some(3));
+        // 字符检查优先于长度检查："ab!" 长度 3 非 4 倍数，但先报非法下标 2。
+        assert_eq!(warp_b64_illegal("ab!"), Some(2));
+    }
+
+    #[test]
+    fn warp_b64_illegal_whitespace_and_length() {
+        // 与 decode 不同：illegal 把空白也视为非法字符。
+        assert_eq!(warp_b64_illegal("SGV bG8"), Some(3));
+        // 无非法字符但长度不是 4 的倍数，报 0。
+        assert_eq!(warp_b64_illegal("SGVsbG8"), Some(0));
+        assert_eq!(warp_b64_illegal("ABC"), Some(0));
+    }
+
+    #[test]
+    fn warp_b64_pos_first_illegal_and_last_valid() {
+        assert_eq!(warp_b64_pos("SGV!bG8"), 3);
+        assert_eq!(warp_b64_pos("ab!"), 2);
+        // 全合法时返回最后一个下标（不检查长度倍数）。
+        assert_eq!(warp_b64_pos("SGVsbG8="), 7);
+        assert_eq!(warp_b64_pos("ABC"), 2);
+        assert_eq!(warp_b64_pos(""), 0);
+    }
+
+    #[test]
+    fn warp_pem_body_single_and_multiline() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nSGVsbG8=\n-----END PRIVATE KEY-----\n";
+        assert_eq!(warp_pem_body(pem), "SGVsbG8=");
+
+        let multi = "-----BEGIN X-----\nAAAA\nBBBB\n-----END X-----\n";
+        assert_eq!(warp_pem_body(multi), "AAAABBBB");
+    }
+
+    #[test]
+    fn warp_pem_body_skips_headers_blank_and_trims() {
+        let pem = "-----BEGIN X-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,abc\n\n  AAAA  \n-----END X-----\n";
+        assert_eq!(warp_pem_body(pem), "AAAA");
+    }
+
+    #[test]
+    fn warp_pem_body_no_begin_and_stops_at_end() {
+        assert_eq!(warp_pem_body("SGVsbG8=\n"), "");
+        let pem = "-----BEGIN X-----\nAAAA\n-----END X-----\nBBBB\n";
+        assert_eq!(warp_pem_body(pem), "AAAA");
+    }
+
+    #[test]
+    fn json_kind_name_all_variants() {
+        assert_eq!(json_kind_name(&json!(null)), "null");
+        assert_eq!(json_kind_name(&json!(true)), "bool");
+        assert_eq!(json_kind_name(&json!(1)), "number");
+        assert_eq!(json_kind_name(&json!("s")), "string");
+        assert_eq!(json_kind_name(&json!([1, 2])), "array");
+        assert_eq!(json_kind_name(&json!({"a": 1})), "object");
+    }
+}
