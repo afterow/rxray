@@ -377,3 +377,490 @@ pub fn open_error(path: &str, e: &std::io::Error) -> String {
     };
     format!("open {path}: {reason}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- 线格式编码小工具（测试侧手工拼 protobuf） ----------
+
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return out;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn tag(num: u32, wire: u8) -> Vec<u8> {
+        varint(((num as u64) << 3) | wire as u64)
+    }
+
+    fn field_varint(num: u32, v: u64) -> Vec<u8> {
+        let mut out = tag(num, 0);
+        out.extend_from_slice(&varint(v));
+        out
+    }
+
+    fn field_bytes(num: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = tag(num, 2);
+        out.extend_from_slice(&varint(payload.len() as u64));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn field_fixed64(num: u32, v: u64) -> Vec<u8> {
+        let mut out = tag(num, 1);
+        out.extend_from_slice(&v.to_le_bytes());
+        out
+    }
+
+    fn field_fixed32(num: u32, v: u32) -> Vec<u8> {
+        let mut out = tag(num, 5);
+        out.extend_from_slice(&v.to_le_bytes());
+        out
+    }
+
+    fn typed(id: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = field_bytes(1, id.as_bytes());
+        out.extend_from_slice(&field_bytes(2, value));
+        out
+    }
+
+    // ---------- read_varint ----------
+
+    #[test]
+    fn read_varint_basic_values() {
+        for (bytes, want) in [
+            (vec![0x00], 0u64),
+            (vec![0x01], 1),
+            (vec![0x7f], 127),
+            (vec![0x80, 0x01], 128),
+            (
+                vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+                u64::MAX,
+            ),
+        ] {
+            let mut pos = 0;
+            assert_eq!(read_varint(&bytes, &mut pos), Some(want));
+            assert_eq!(pos, bytes.len());
+        }
+    }
+
+    #[test]
+    fn read_varint_advances_pos_and_stops_at_terminator() {
+        let buf = [0x05, 0x09];
+        let mut pos = 0;
+        assert_eq!(read_varint(&buf, &mut pos), Some(5));
+        assert_eq!(pos, 1);
+        assert_eq!(read_varint(&buf, &mut pos), Some(9));
+        assert_eq!(pos, 2);
+    }
+
+    #[test]
+    fn read_varint_truncated_returns_none() {
+        let mut pos = 0;
+        assert_eq!(read_varint(&[0x80], &mut pos), None); // 续位但无后续字节
+        let mut pos2 = 0;
+        assert_eq!(read_varint(&[], &mut pos2), None); // 空缓冲
+    }
+
+    #[test]
+    fn read_varint_too_many_bytes_returns_none() {
+        // 第 10 个字节仍带续位，shift 达到 64 → 拒绝。
+        let buf = [0x80u8; 10];
+        let mut pos = 0;
+        assert_eq!(read_varint(&buf, &mut pos), None);
+    }
+
+    // ---------- fields 拆分 ----------
+
+    #[test]
+    fn fields_all_wire_types() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&field_varint(1, 42));
+        buf.extend_from_slice(&field_fixed64(2, 0x1122_3344_5566_7788));
+        buf.extend_from_slice(&field_bytes(3, b"hi"));
+        buf.extend_from_slice(&field_fixed32(4, 0xdead_beef));
+        let fs = fields(&buf).unwrap();
+        assert_eq!(fs.len(), 4);
+        assert!(matches!(&fs[0], (1, Raw::Varint(42))));
+        assert!(matches!(&fs[1], (2, Raw::Fixed64)));
+        match &fs[2] {
+            (3, Raw::Bytes(b)) => assert_eq!(b, b"hi"),
+            other => panic!("期望 field3 Bytes(hi)，实际 {other:?}"),
+        }
+        assert!(matches!(&fs[3], (4, Raw::Fixed32)));
+    }
+
+    #[test]
+    fn fields_empty_buf_is_empty_vec() {
+        assert_eq!(fields(&[]).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn fields_reject_unknown_wire_type() {
+        // wire type 3（start group，已废弃）→ None。
+        let buf = tag(1, 3);
+        assert!(fields(&buf).is_none());
+    }
+
+    #[test]
+    fn fields_reject_field_number_zero() {
+        let buf = field_varint(0, 1);
+        assert!(fields(&buf).is_none());
+    }
+
+    #[test]
+    fn fields_reject_truncated_payloads() {
+        // varint 值缺字节
+        assert!(fields(&[0x08, 0x80]).is_none());
+        // fixed64 缺字节
+        assert!(fields(&tag(1, 1)).is_none());
+        // fixed32 缺字节
+        assert!(fields(&tag(1, 5)).is_none());
+        // length-delimited 声明长度超出缓冲
+        let mut bad = tag(3, 2);
+        bad.extend_from_slice(&varint(100));
+        bad.extend_from_slice(b"short");
+        assert!(fields(&bad).is_none());
+    }
+
+    // ---------- get_bytes / all_bytes / get_str ----------
+
+    #[test]
+    fn get_bytes_returns_last_occurrence_and_ignores_other_types() {
+        let fs = vec![
+            (1u32, Raw::Bytes(b"first".to_vec())),
+            (1u32, Raw::Varint(9)),
+            (1u32, Raw::Bytes(b"last".to_vec())),
+            (2u32, Raw::Bytes(b"other".to_vec())),
+        ];
+        assert_eq!(get_bytes(&fs, 1), Some(b"last".as_slice()));
+        assert_eq!(get_bytes(&fs, 2), Some(b"other".as_slice()));
+        assert_eq!(get_bytes(&fs, 9), None);
+    }
+
+    #[test]
+    fn all_bytes_preserves_order_and_filters() {
+        let fs = vec![
+            (1u32, Raw::Bytes(b"a".to_vec())),
+            (2u32, Raw::Bytes(b"x".to_vec())),
+            (1u32, Raw::Bytes(b"b".to_vec())),
+            (1u32, Raw::Fixed32),
+        ];
+        let all = all_bytes(&fs, 1);
+        assert_eq!(all, vec![b"a".as_slice(), b"b".as_slice()]);
+        assert!(all_bytes(&fs, 3).is_empty());
+    }
+
+    #[test]
+    fn get_str_lossy_utf8() {
+        let fs = vec![(1u32, Raw::Bytes(vec![0xff, 0xfe]))];
+        // 非法 UTF-8 走 lossy，不 panic。
+        assert_eq!(get_str(&fs, 1).unwrap().chars().count(), 2);
+        assert_eq!(get_str(&fs, 9), None);
+    }
+
+    // ---------- parse_typed / parse_stream / parse_handler / PbConfig::parse ----------
+
+    #[test]
+    fn parse_typed_full_and_defaults() {
+        let raw = typed("xray.proxy.freedom.Config", &[1, 2, 3]);
+        let t = parse_typed(&raw).unwrap();
+        assert_eq!(t.id, "xray.proxy.freedom.Config");
+        assert_eq!(t.value, vec![1, 2, 3]);
+
+        // 空消息 → 空 id/value，不报错。
+        let empty = parse_typed(&[]).unwrap();
+        assert!(empty.id.is_empty());
+        assert!(empty.value.is_empty());
+    }
+
+    #[test]
+    fn parse_stream_transports_security_and_type() {
+        // transport_settings(field2) 是 TransportConfig：其 field2=settings(Typed)。
+        let transport_inner = typed("xray.transport.internet.TCPConfig", &[]);
+        let transport = field_bytes(2, &transport_inner);
+        let mut stream = field_bytes(2, &transport);
+        stream.extend_from_slice(&field_bytes(3, b"tls")); // security_type
+        let sec = typed("xray.transport.internet.TLSConfig", &[9]);
+        stream.extend_from_slice(&field_bytes(4, &sec)); // security_settings
+
+        let s = parse_stream(&stream).unwrap();
+        assert_eq!(s.transports.len(), 1);
+        assert_eq!(s.transports[0].id, "xray.transport.internet.TCPConfig");
+        assert_eq!(s.security_type, "tls");
+        assert_eq!(s.security.len(), 1);
+        assert_eq!(s.security[0].id, "xray.transport.internet.TLSConfig");
+        assert!(!s.is_empty());
+    }
+
+    #[test]
+    fn parse_stream_empty_is_empty() {
+        let s = parse_stream(&[]).unwrap();
+        assert!(s.is_empty());
+        assert!(s.transports.is_empty() && s.security.is_empty() && s.security_type.is_empty());
+    }
+
+    #[test]
+    fn parse_handler_inbound_uses_receiver_field3() {
+        // 三层嵌套：handler.field2 = ReceiverConfig(TypedMessage)，其 value.field3 = StreamConfig。
+        let stream = field_bytes(3, b"tls"); // StreamConfig.security_type
+        let receiver_cfg = field_bytes(3, &stream); // ReceiverConfig.field3 = stream_settings
+        let receiver = typed("xray.app.proxyman.ReceiverConfig", &receiver_cfg);
+        let mut h = field_bytes(2, &receiver); // handler 的 field2 = receiver/sender
+        h.extend_from_slice(&field_bytes(
+            3,
+            &typed("xray.proxy.socks.ClientConfig", &[]),
+        ));
+        let handler = parse_handler(&h, 2).unwrap();
+        assert_eq!(handler.proxy.id, "xray.proxy.socks.ClientConfig");
+        assert_eq!(handler.stream.security_type, "tls");
+    }
+
+    #[test]
+    fn parse_handler_outbound_uses_sender_field2() {
+        // SenderConfig 的 stream_settings 在 field2（与 Receiver 的 field3 不同）。
+        let stream = field_bytes(3, b"tls");
+        let sender_cfg = field_bytes(2, &stream); // SenderConfig.field2 = stream_settings
+        let sender = typed("xray.app.proxyman.SenderConfig", &sender_cfg);
+        let h = field_bytes(2, &sender);
+        let handler = parse_handler(&h, 2).unwrap();
+        assert_eq!(handler.stream.security_type, "tls");
+    }
+
+    #[test]
+    fn parse_handler_without_proxy_defaults() {
+        let handler = parse_handler(&[], 2).unwrap();
+        assert!(handler.proxy.id.is_empty());
+        assert!(handler.stream.is_empty());
+    }
+
+    #[test]
+    fn pbconfig_parse_inbounds_outbounds_apps_extensions() {
+        let inbound = field_bytes(2, &typed("xray.app.proxyman.ReceiverConfig", &[]));
+        let outbound = field_bytes(2, &typed("xray.app.proxyman.SenderConfig", &[]));
+        let app = typed("xray.app.dispatcher.Config", &[]);
+        let ext = typed("xray.app.log.Config", &[]);
+
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&field_bytes(1, &inbound)); // inbounds
+        cfg.extend_from_slice(&field_bytes(2, &outbound)); // outbounds
+        cfg.extend_from_slice(&field_bytes(4, &app)); // apps
+        cfg.extend_from_slice(&field_bytes(6, &ext)); // extensions
+
+        let parsed = PbConfig::parse(&cfg).unwrap();
+        assert_eq!(parsed.inbounds.len(), 1);
+        assert_eq!(parsed.outbounds.len(), 1);
+        assert_eq!(parsed.apps.len(), 1);
+        assert_eq!(parsed.extensions.len(), 1);
+        assert_eq!(parsed.apps[0].id, "xray.app.dispatcher.Config");
+        assert_eq!(parsed.extensions[0].id, "xray.app.log.Config");
+    }
+
+    #[test]
+    fn pbconfig_parse_rejects_bad_wire() {
+        assert!(PbConfig::parse(&[0x08, 0x80]).is_none());
+    }
+
+    // ---------- check 对外校验 ----------
+
+    /// 构造一个只含指定 app 类型的顶层配置（无 handler）。
+    fn config_with_apps(app_ids: &[&str]) -> Vec<u8> {
+        let mut cfg = Vec::new();
+        for id in app_ids {
+            cfg.extend_from_slice(&field_bytes(4, &typed(id, &[])));
+        }
+        cfg
+    }
+
+    #[test]
+    fn check_empty_config_ok() {
+        assert!(check(&[]).is_ok());
+    }
+
+    #[test]
+    fn check_valid_registered_apps_ok() {
+        let cfg = config_with_apps(&[
+            "xray.app.dispatcher.Config",
+            "xray.app.dns.Config",
+            "xray.app.log.Config",
+        ]);
+        assert!(check(&cfg).is_ok());
+    }
+
+    #[test]
+    fn check_unregistered_app_returns_create_not_found() {
+        let cfg = config_with_apps(&["xray.app.notreal.Config"]);
+        let err = check(&cfg).unwrap_err();
+        match err {
+            PbError::Create(msg) => assert_eq!(msg, NOT_FOUND),
+            PbError::Decode => panic!("应为 Create 错误"),
+        }
+    }
+
+    #[test]
+    fn check_invalid_wire_returns_decode() {
+        let err = check(&[0x0a, 0x05, 0x00]).unwrap_err(); // length 声明 5 但只有 1 字节
+        assert!(matches!(err, PbError::Decode));
+    }
+
+    #[test]
+    fn check_dependency_unresolved_when_handlers_without_proxyman() {
+        // 有 inbound handler、有 app（非 proxyman），但没有 proxyman app → 依赖未解析。
+        let inbound = field_bytes(2, &typed("xray.app.proxyman.ReceiverConfig", &[]));
+        let mut cfg = config_with_apps(&["xray.app.dns.Config"]);
+        cfg.extend_from_slice(&field_bytes(1, &inbound));
+        let err = check(&cfg).unwrap_err();
+        match err {
+            PbError::Create(msg) => {
+                assert!(msg.contains("not all dependencies are resolved"), "{msg}")
+            }
+            PbError::Decode => panic!("应为 Create 错误"),
+        }
+    }
+
+    #[test]
+    fn check_inbound_unknown_proxy_not_found() {
+        let inbound = field_bytes(3, &typed("xray.proxy.fake.Config", &[]));
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&field_bytes(1, &inbound));
+        let err = check(&cfg).unwrap_err();
+        match err {
+            PbError::Create(msg) => assert_eq!(msg, NOT_FOUND),
+            PbError::Decode => panic!("应为 Create 错误"),
+        }
+    }
+
+    #[test]
+    fn check_outbound_server_type_rejected_before_stream() {
+        // socks.ServerConfig 属于 NOT_OUTBOUND，应先报「not an outbound handler」。
+        let outbound = field_bytes(3, &typed("xray.proxy.socks.ServerConfig", &[]));
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&field_bytes(2, &outbound));
+        let err = check(&cfg).unwrap_err();
+        match err {
+            PbError::Create(msg) => {
+                assert!(
+                    msg.contains("app/proxyman/outbound: not an outbound handler"),
+                    "{msg}"
+                );
+            }
+            PbError::Decode => panic!("应为 Create 错误"),
+        }
+    }
+
+    #[test]
+    fn check_inbound_stream_unknown_transport_wrapped() {
+        // inbound handler 带 stream，transport 的 typed id 不在 schema → 套 inbound 前缀。
+        // 层级：StreamConfig.field2 = TransportConfig，TransportConfig.field2 = settings TypedMessage。
+        let transport_settings = typed("xray.transport.internet.FakeTransport", &[]);
+        let transport_config = field_bytes(2, &transport_settings);
+        let stream = field_bytes(2, &transport_config);
+        let receiver_cfg = field_bytes(3, &stream); // ReceiverConfig.field3
+        let receiver = typed("xray.app.proxyman.ReceiverConfig", &receiver_cfg);
+        let inbound = field_bytes(2, &receiver);
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&field_bytes(1, &inbound));
+        let err = check(&cfg).unwrap_err();
+        match err {
+            PbError::Create(msg) => {
+                assert!(
+                    msg.starts_with("app/proxyman/inbound: failed to parse stream config"),
+                    "{msg}"
+                );
+                assert!(msg.contains(NOT_FOUND), "{msg}");
+            }
+            PbError::Decode => panic!("应为 Create 错误"),
+        }
+    }
+
+    #[test]
+    fn check_outbound_stream_unknown_security_type_wrapped() {
+        // outbound handler 的 security_type 未知 → 套 outbound 前缀。
+        let stream = field_bytes(3, b"fake-security"); // StreamConfig.security_type
+        let sender_cfg = field_bytes(2, &stream); // SenderConfig.field2
+        let sender = typed("xray.app.proxyman.SenderConfig", &sender_cfg);
+        let outbound = field_bytes(2, &sender);
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&field_bytes(2, &outbound));
+        let err = check(&cfg).unwrap_err();
+        match err {
+            PbError::Create(msg) => {
+                assert!(
+                    msg.starts_with("app/proxyman/outbound: failed to parse stream settings"),
+                    "{msg}"
+                );
+                assert!(msg.contains(NOT_FOUND), "{msg}");
+            }
+            PbError::Decode => panic!("应为 Create 错误"),
+        }
+    }
+
+    #[test]
+    fn check_security_settings_typed_name_not_validated() {
+        // security_settings(field4) 内的 typed id 即使未知也不报错（官方按 security_type 决定实现）；
+        // security_type 留空以跳过类型名校验，proxy 用合法的 socks.ClientConfig。
+        let sec = typed("xray.transport.internet.FakeSecuritySettings", &[]);
+        let stream = field_bytes(4, &sec); // StreamConfig.field4 security_settings
+        let sender_cfg = field_bytes(2, &stream); // SenderConfig.field2
+        let sender = typed("xray.app.proxyman.SenderConfig", &sender_cfg);
+        let mut handler = field_bytes(2, &sender);
+        handler.extend_from_slice(&field_bytes(
+            3,
+            &typed("xray.proxy.socks.ClientConfig", &[]),
+        ));
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&field_bytes(2, &handler));
+        assert!(check(&cfg).is_ok());
+    }
+
+    // ---------- 文案辅助 ----------
+
+    #[test]
+    fn only_one_error_text() {
+        assert_eq!(
+            only_one_error(),
+            "core: Only one protobuf config file is allowed"
+        );
+    }
+
+    #[test]
+    fn open_error_matches_os_kinds() {
+        let nf = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(
+            open_error("/tmp/x.pb", &nf),
+            "open /tmp/x.pb: no such file or directory"
+        );
+
+        let perm = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            open_error("/tmp/y.pb", &perm),
+            "open /tmp/y.pb: permission denied"
+        );
+
+        let other = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+        let msg = open_error("/tmp/z.pb", &other);
+        assert!(msg.starts_with("open /tmp/z.pb: "));
+        assert!(!msg.contains("no such file"));
+    }
+
+    #[test]
+    fn registered_list_covers_known_types() {
+        assert!(is_registered("xray.app.proxyman.InboundConfig"));
+        assert!(is_registered("xray.proxy.vless.outbound.Config"));
+        assert!(!is_registered("xray.proxy.fake.Config"));
+        // 注册表不应有重复项，且覆盖注释所述的 51 个以上（含 headers 子包）。
+        assert!(REGISTERED.len() >= 51);
+        let mut dedup = REGISTERED.to_vec();
+        dedup.sort_unstable();
+        dedup.dedup();
+        assert_eq!(dedup.len(), REGISTERED.len(), "REGISTERED 存在重复类型");
+    }
+}
