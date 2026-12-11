@@ -268,14 +268,21 @@ pub fn get(name: &str, reset: bool) -> Option<u64> {
     }
     let mut m = map().lock_ok();
     for (key, c) in m.iter_mut() {
-        if name.contains("uplink") && name.starts_with(key.as_str()) {
+        // 必须以 `key>>>traffic>>>` 为边界，避免 tag 前缀冲突
+        // （如 `web` 误匹配 `web2` 的统计名；旧写法还会让命中结果随 HashMap
+        // 遍历顺序不确定）。
+        let traffic_prefix = format!("{key}>>>traffic>>>");
+        if !name.starts_with(&traffic_prefix) {
+            continue;
+        }
+        if name.contains("uplink") {
             return Some(if reset {
                 c.uplink.swap(0, Ordering::Relaxed)
             } else {
                 c.uplink.load(Ordering::Relaxed)
             });
         }
-        if name.contains("downlink") && name.starts_with(key.as_str()) {
+        if name.contains("downlink") {
             return Some(if reset {
                 c.downlink.swap(0, Ordering::Relaxed)
             } else {
@@ -614,6 +621,9 @@ pub fn users_stats(include_traffic: bool) -> Vec<UserStat> {
 mod tests {
     use super::*;
 
+    /// 串行化会写全局 LEVELS 的测试（configure 会 clear，直接 insert 的用例也依赖它）。
+    static LEVEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[tokio::test]
     async fn outbound_meter_counts_on_socket_io() {
         // 出站统计必须包在 transport 上实时累加：写一次记 uplink、读一次记 downlink，
@@ -655,6 +665,7 @@ mod tests {
 
     #[test]
     fn user_stats_follow_policy_levels() {
+        let _level_guard = LEVEL_TEST_LOCK.lock().unwrap();
         // 官方口径：`policy.levels.<level>.statsUser*` 全关时不注册计数器。
         let cfg: crate::config::Config = serde_json::from_str(
             r#"{"policy":{"levels":{"0":{"statsUserUplink":true,"statsUserDownlink":true,"statsUserOnline":true}}}}"#,
@@ -687,5 +698,233 @@ mod tests {
         let all = query("outbound>>>stats-test-out", false);
         assert!(all.iter().any(|(n, v)| n.ends_with("uplink") && *v == 10));
         assert!(query("nope", false).is_empty());
+    }
+
+    // 第 10 批：用唯一 b10 前缀隔离全局静态表；不调用 configure，避免并行测试互相清空 LEVELS。
+
+    #[test]
+    fn query_pattern_filters_and_reset_swaps_to_zero() {
+        let tag = "b10-query";
+        add_inbound_raw(tag, 11, 22);
+        let got = query(&format!("inbound>>>{tag}"), false);
+        assert!(
+            got.iter().any(|(n, v)| n.ends_with("uplink") && *v == 11),
+            "{got:?}"
+        );
+        assert!(
+            got.iter().any(|(n, v)| n.ends_with("downlink") && *v == 22),
+            "{got:?}"
+        );
+        // reset=true 取出旧值并把计数器清零。
+        let reset = query(&format!("inbound>>>{tag}"), true);
+        assert!(reset.iter().any(|(n, v)| n.ends_with("uplink") && *v == 11));
+        assert!(reset
+            .iter()
+            .any(|(n, v)| n.ends_with("downlink") && *v == 22));
+        let after = query(&format!("inbound>>>{tag}"), false);
+        assert!(after.iter().all(|(_, v)| *v == 0), "{after:?}");
+        // 不匹配模式返回空。
+        assert!(query("inbound>>>b10-no-such-tag-xyz", false).is_empty());
+    }
+
+    #[test]
+    fn query_empty_pattern_returns_sorted_all() {
+        let tag = "b10-empty";
+        add_outbound(tag, 3, 4);
+        let all = query("", false);
+        assert!(
+            all.iter()
+                .any(|(n, v)| n.contains(tag) && n.ends_with("uplink") && *v == 3),
+            "{all:?}"
+        );
+        // query 结果按名字字典序排序。
+        let names: Vec<&String> = all.iter().map(|(n, _)| n).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn get_reads_uplink_downlink_and_missing_returns_zero() {
+        let tag = "b10-get";
+        add_inbound_raw(tag, 5, 7);
+        assert_eq!(
+            get(&format!("inbound>>>{tag}>>>traffic>>>uplink"), false),
+            Some(5)
+        );
+        assert_eq!(
+            get(&format!("inbound>>>{tag}>>>traffic>>>downlink"), false),
+            Some(7)
+        );
+        // 无匹配计数器时官方 GetStats 也返回 0（Some(0)）。
+        assert_eq!(
+            get("inbound>>>b10-missing>>>traffic>>>uplink", false),
+            Some(0)
+        );
+        // 空名字直接 None。
+        assert_eq!(get("", false), None);
+    }
+
+    #[test]
+    fn get_reset_returns_old_then_zero() {
+        let tag = "b10-get-reset";
+        add_inbound_raw(tag, 9, 0);
+        let name = format!("inbound>>>{tag}>>>traffic>>>uplink");
+        assert_eq!(get(&name, true), Some(9));
+        assert_eq!(get(&name, false), Some(0));
+    }
+
+    #[test]
+    fn visit_splits_scope_and_tag() {
+        let tag = "b10-visit";
+        add_inbound_raw(tag, 1, 2);
+        let row = visit()
+            .into_iter()
+            .find(|(s, t, _, _)| s == "inbound" && t == tag);
+        assert_eq!(row, Some(("inbound".to_string(), tag.to_string(), 1, 2)));
+    }
+
+    #[test]
+    fn announce_registers_zero_traffic_counters() {
+        let tag = "b10-ann-in";
+        announce_inbound(tag);
+        let got = query(&format!("inbound>>>{tag}"), false);
+        assert!(
+            got.iter().any(|(n, v)| n.ends_with("uplink") && *v == 0),
+            "{got:?}"
+        );
+        assert!(
+            got.iter().any(|(n, v)| n.ends_with("downlink") && *v == 0),
+            "{got:?}"
+        );
+        let tag2 = "b10-ann-out";
+        announce_outbound(tag2);
+        let got2 = query(&format!("outbound>>>{tag2}"), false);
+        assert!(got2.iter().any(|(n, _)| n.ends_with("uplink")));
+        assert!(got2.iter().any(|(n, _)| n.ends_with("downlink")));
+    }
+
+    #[test]
+    fn transport_metered_tag_skips_payload_layer_add() {
+        let tag = "b10-metered";
+        mark_inbound_transport_metered(tag);
+        add_inbound(tag, 100, 200); // 已声明 transport 层自记账，payload 层跳过。
+        assert!(query(&format!("inbound>>>{tag}"), false).is_empty());
+        // raw 入口不受标记影响，供 transport 层自己累加。
+        add_inbound_raw(tag, 100, 200);
+        let got = query(&format!("inbound>>>{tag}"), false);
+        assert!(got.iter().any(|(n, v)| n.ends_with("uplink") && *v == 100));
+    }
+
+    #[test]
+    fn online_guard_registers_and_removes_ips() {
+        let email = "b10-online@example.com";
+        assert_eq!(online_count(email), None);
+        let g1 = OnlineGuard::new(email, "10.0.0.1");
+        assert_eq!(online_count(email), Some(1));
+        let g2 = OnlineGuard::new(email, "10.0.0.2");
+        assert_eq!(online_count(email), Some(2));
+        let ips = online_ips(email).expect("在线表应存在");
+        assert_eq!(ips.len(), 2);
+        assert!(ips.iter().any(|(ip, _)| ip == "10.0.0.1"));
+        assert!(ips.iter().any(|(ip, _)| ip == "10.0.0.2"));
+        assert!(all_online_users().iter().any(|e| e == email));
+        drop(g1);
+        assert_eq!(online_count(email), Some(1));
+        drop(g2);
+        assert_eq!(online_count(email), None);
+        assert!(!all_online_users().iter().any(|e| e == email));
+        // disabled 守卫不登记，Drop 也不影响在线表。
+        let disabled = OnlineGuard::disabled();
+        drop(disabled);
+        assert_eq!(online_count(email), None);
+        // 空 email 不登记。
+        let g0 = OnlineGuard::new("", "1.1.1.1");
+        drop(g0);
+        assert_eq!(online_count(""), None);
+    }
+
+    #[test]
+    fn user_level_flags_gate_online_and_traffic() {
+        let _level_guard = LEVEL_TEST_LOCK.lock().unwrap();
+        // 直接写 LEVELS，避免 configure 清空并行测试依赖的 level0。
+        levels().lock().unwrap().insert(
+            77,
+            UserFlags {
+                uplink: false,
+                downlink: false,
+                online: true,
+            },
+        );
+        assert!(tracks_online(77));
+        let email = "b10-lvl77@example.com";
+        add_user(email, 77, 5, 5); // 双向统计关闭 → 丢弃。
+        assert!(query(&format!("user>>>{email}"), false).is_empty());
+        levels().lock().unwrap().insert(
+            78,
+            UserFlags {
+                uplink: true,
+                downlink: true,
+                online: false,
+            },
+        );
+        assert!(!tracks_online(78));
+        let email2 = "b10-lvl78@example.com";
+        add_user(email2, 78, 3, 4);
+        let got = query(&format!("user>>>{email2}"), false);
+        assert!(got.iter().any(|(n, v)| n.ends_with("uplink") && *v == 3));
+        assert!(got.iter().any(|(n, v)| n.ends_with("downlink") && *v == 4));
+    }
+
+    #[test]
+    fn users_stats_lists_ips_and_optional_traffic() {
+        let _level_guard = LEVEL_TEST_LOCK.lock().unwrap();
+        let email = "b10-users@example.com";
+        levels().lock().unwrap().insert(
+            88,
+            UserFlags {
+                uplink: true,
+                downlink: true,
+                online: true,
+            },
+        );
+        let _guard = OnlineGuard::new(email, "10.0.0.9");
+        add_user(email, 88, 30, 40);
+        let with = users_stats(true)
+            .into_iter()
+            .find(|u| u.email == email)
+            .expect("用户行应存在");
+        assert_eq!(with.ips.len(), 1);
+        assert_eq!(with.ips[0].0, "10.0.0.9");
+        assert_eq!(with.uplink, 30);
+        assert_eq!(with.downlink, 40);
+        let without = users_stats(false)
+            .into_iter()
+            .find(|u| u.email == email)
+            .expect("用户行应存在");
+        assert_eq!(without.uplink, 0);
+        assert_eq!(without.downlink, 0);
+        assert_eq!(without.ips.len(), 1);
+    }
+
+    #[test]
+    fn get_does_not_match_prefix_tag() {
+        // 回归：tag `b10-prefix` 不得误匹配 `b10-prefix-extra` 的统计名。
+        add_inbound_raw("b10-prefix", 1, 0);
+        add_inbound_raw("b10-prefix-extra", 2, 0);
+        assert_eq!(
+            get("inbound>>>b10-prefix-extra>>>traffic>>>uplink", false),
+            Some(2)
+        );
+        assert_eq!(
+            get("inbound>>>b10-prefix>>>traffic>>>uplink", false),
+            Some(1)
+        );
+        // 更长 tag 的 downlink 也精确命中自己。
+        add_inbound_raw("b10-prefix-extra", 0, 3);
+        assert_eq!(
+            get("inbound>>>b10-prefix-extra>>>traffic>>>downlink", false),
+            Some(3)
+        );
     }
 }
