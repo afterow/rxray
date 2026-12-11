@@ -338,3 +338,181 @@ impl From<TryFromIntError> for DecoderError {
         DecoderError::BufSize(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::BytesMut;
+
+    use super::*;
+    use crate::h3_qpack::encode_stateless;
+
+    fn field(name: &[u8], value: &[u8]) -> HeaderField {
+        HeaderField::new(name.to_vec(), value.to_vec())
+    }
+
+    fn decode_block(block: &[u8]) -> Decoded {
+        let mut cur = block;
+        decode_stateless(&mut cur, u64::MAX).unwrap()
+    }
+
+    fn prefix_only() -> BytesMut {
+        let mut block = BytesMut::new();
+        HeaderPrefix::new(0, 0, 0, 0).encode(&mut block);
+        block
+    }
+
+    #[test]
+    fn decode_stateless_empty_block() {
+        let block = prefix_only();
+        let decoded = decode_block(block.as_ref());
+        assert!(decoded.fields.is_empty());
+        assert_eq!(decoded.mem_size, 0);
+        assert!(!decoded.dyn_ref);
+    }
+
+    #[test]
+    fn stateless_roundtrip_static_name_ref_and_literal() {
+        let fields = [
+            field(b":method", b"GET"),
+            // 名字命中静态表（content-type=44），但值不精确匹配任何静态条目。
+            field(b"content-type", b"text/plain; charset=utf-8"),
+            field(b"x-custom", b"hello-world"),
+        ];
+        let mut block = BytesMut::new();
+        let encoded_size = encode_stateless(&mut block, fields.iter().cloned()).unwrap();
+        let decoded = decode_block(block.as_ref());
+        assert_eq!(decoded.fields.len(), 3);
+        for (got, want) in decoded.fields.iter().zip(fields.iter()) {
+            assert_eq!(got.name, want.name);
+            assert_eq!(got.value, want.value);
+        }
+        assert_eq!(decoded.mem_size, encoded_size);
+        assert!(!decoded.dyn_ref);
+    }
+
+    #[test]
+    fn decode_stateless_static_indexed() {
+        let mut block = prefix_only();
+        Indexed::Static(25).encode(&mut block); // :status 200
+        let decoded = decode_block(block.as_ref());
+        assert_eq!(decoded.fields.len(), 1);
+        assert_eq!(&decoded.fields[0].name[..], b":status");
+        assert_eq!(&decoded.fields[0].value[..], b"200");
+    }
+
+    #[test]
+    fn decode_stateless_literal_with_static_name_ref() {
+        let mut block = prefix_only();
+        LiteralWithNameRef::new_static(44, b"application/json")
+            .encode(&mut block)
+            .unwrap();
+        let decoded = decode_block(block.as_ref());
+        assert_eq!(decoded.fields.len(), 1);
+        assert_eq!(&decoded.fields[0].name[..], b"content-type");
+        assert_eq!(&decoded.fields[0].value[..], b"application/json");
+    }
+
+    #[test]
+    fn decode_stateless_full_literal() {
+        let mut block = prefix_only();
+        Literal::new(b"x-foo".to_vec(), b"bar".to_vec())
+            .encode(&mut block)
+            .unwrap();
+        let decoded = decode_block(block.as_ref());
+        assert_eq!(&decoded.fields[0].name[..], b"x-foo");
+        assert_eq!(&decoded.fields[0].value[..], b"bar");
+    }
+
+    #[test]
+    fn decode_stateless_rejects_dynamic_indexed() {
+        let mut block = prefix_only();
+        Indexed::Dynamic(0).encode(&mut block);
+        let mut cur = block.as_ref();
+        assert!(matches!(
+            decode_stateless(&mut cur, u64::MAX),
+            Err(DecoderError::MissingRefs(0))
+        ));
+    }
+
+    #[test]
+    fn decode_stateless_rejects_dynamic_name_ref() {
+        let mut block = prefix_only();
+        LiteralWithNameRef::new_dynamic(0, b"v")
+            .encode(&mut block)
+            .unwrap();
+        let mut cur = block.as_ref();
+        assert!(matches!(
+            decode_stateless(&mut cur, u64::MAX),
+            Err(DecoderError::MissingRefs(0))
+        ));
+    }
+
+    #[test]
+    fn decode_stateless_rejects_postbase_indexed() {
+        let mut block = prefix_only();
+        IndexedWithPostBase(0).encode(&mut block);
+        let mut cur = block.as_ref();
+        assert!(matches!(
+            decode_stateless(&mut cur, u64::MAX),
+            Err(DecoderError::MissingRefs(0))
+        ));
+    }
+
+    #[test]
+    fn decode_stateless_rejects_postbase_name_ref() {
+        let mut block = prefix_only();
+        LiteralWithPostBaseNameRef::new(0, b"v")
+            .encode(&mut block)
+            .unwrap();
+        let mut cur = block.as_ref();
+        assert!(matches!(
+            decode_stateless(&mut cur, u64::MAX),
+            Err(DecoderError::MissingRefs(0))
+        ));
+    }
+
+    #[test]
+    fn decode_stateless_rejects_unknown_static_index() {
+        let mut block = prefix_only();
+        Indexed::Static(99).encode(&mut block); // 静态表仅 0..98
+        let mut cur = block.as_ref();
+        assert!(matches!(
+            decode_stateless(&mut cur, u64::MAX),
+            Err(DecoderError::InvalidStaticIndex(99))
+        ));
+    }
+
+    #[test]
+    fn decode_stateless_rejects_oversized_header() {
+        let mut block = prefix_only();
+        Literal::new(b"x-big".to_vec(), b"0123456789".to_vec())
+            .encode(&mut block)
+            .unwrap();
+        let mut cur = block.as_ref();
+        let err = decode_stateless(&mut cur, 1).unwrap_err();
+        assert!(matches!(err, DecoderError::HeaderTooLong(_)));
+    }
+
+    #[test]
+    fn ack_header_encodes_ack_instruction() {
+        let mut buf = BytesMut::new();
+        ack_header(0x1234, &mut buf);
+        let mut cur = buf.as_ref();
+        let ack = HeaderAck::decode(&mut cur).unwrap().unwrap();
+        assert_eq!(ack.0, 0x1234);
+    }
+
+    #[test]
+    fn stream_canceled_encodes_cancel_instruction() {
+        let mut buf = BytesMut::new();
+        stream_canceled(0xABCD, &mut buf);
+        let mut cur = buf.as_ref();
+        let cancel = StreamCancel::decode(&mut cur).unwrap().unwrap();
+        assert_eq!(cancel.0, 0xABCD);
+    }
+
+    #[test]
+    fn decoder_new_constructs_without_panic() {
+        let _dec = Decoder::new(4096, 16);
+    }
+}
