@@ -325,3 +325,267 @@ impl StreamCancel {
         prefix_int::encode(6, 0b01, self.0, buf);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    fn roundtrip<T, F, G>(encode: F, decode: G) -> T
+    where
+        F: FnOnce(&mut BytesMut),
+        G: FnOnce(&mut &[u8]) -> Result<Option<T>, ParseError>,
+    {
+        let mut buf = BytesMut::new();
+        encode(&mut buf);
+        let mut slice: &[u8] = &buf;
+        decode(&mut slice)
+            .expect("解码不应报错")
+            .expect("完整输入应返回 Some")
+    }
+
+    #[test]
+    fn encoder_instruction_discriminates_first_byte() {
+        assert!(matches!(
+            EncoderInstruction::decode(0x80),
+            EncoderInstruction::InsertWithNameRef
+        ));
+        assert!(matches!(
+            EncoderInstruction::decode(0xff),
+            EncoderInstruction::InsertWithNameRef
+        ));
+        assert!(matches!(
+            EncoderInstruction::decode(0x40),
+            EncoderInstruction::InsertWithoutNameRef
+        ));
+        assert!(matches!(
+            EncoderInstruction::decode(0x7f),
+            EncoderInstruction::InsertWithoutNameRef
+        ));
+        assert!(matches!(
+            EncoderInstruction::decode(0x00),
+            EncoderInstruction::Duplicate
+        ));
+        assert!(matches!(
+            EncoderInstruction::decode(0x1f),
+            EncoderInstruction::Duplicate
+        ));
+        assert!(matches!(
+            EncoderInstruction::decode(0x20),
+            EncoderInstruction::DynamicTableSizeUpdate
+        ));
+        assert!(matches!(
+            EncoderInstruction::decode(0x3f),
+            EncoderInstruction::DynamicTableSizeUpdate
+        ));
+        // 掩码按优先级覆盖全部 256 个首字节，Unknown 仅防御性保留。
+        for b in 0u8..=255 {
+            assert!(
+                !matches!(EncoderInstruction::decode(b), EncoderInstruction::Unknown),
+                "编码器指令首字节 {b:#04x} 落入 Unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn decoder_instruction_discriminates_first_byte() {
+        assert!(matches!(
+            DecoderInstruction::decode(0x00),
+            DecoderInstruction::InsertCountIncrement
+        ));
+        assert!(matches!(
+            DecoderInstruction::decode(0x3f),
+            DecoderInstruction::InsertCountIncrement
+        ));
+        assert!(matches!(
+            DecoderInstruction::decode(0x80),
+            DecoderInstruction::HeaderAck
+        ));
+        assert!(matches!(
+            DecoderInstruction::decode(0xff),
+            DecoderInstruction::HeaderAck
+        ));
+        assert!(matches!(
+            DecoderInstruction::decode(0x40),
+            DecoderInstruction::StreamCancel
+        ));
+        assert!(matches!(
+            DecoderInstruction::decode(0x7f),
+            DecoderInstruction::StreamCancel
+        ));
+        for b in 0u8..=255 {
+            assert!(
+                !matches!(DecoderInstruction::decode(b), DecoderInstruction::Unknown),
+                "解码器指令首字节 {b:#04x} 落入 Unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn insert_with_name_ref_roundtrip() {
+        for idx in [0usize, 13] {
+            let decoded = roundtrip(
+                |buf| {
+                    InsertWithNameRef::new_static(idx, b"v".as_slice())
+                        .encode(buf)
+                        .unwrap()
+                },
+                |s| InsertWithNameRef::decode(s),
+            );
+            assert_eq!(
+                decoded,
+                InsertWithNameRef::Static {
+                    index: idx,
+                    value: b"v".to_vec()
+                }
+            );
+
+            let decoded = roundtrip(
+                |buf| {
+                    InsertWithNameRef::new_dynamic(idx, b"v".as_slice())
+                        .encode(buf)
+                        .unwrap()
+                },
+                |s| InsertWithNameRef::decode(s),
+            );
+            assert_eq!(
+                decoded,
+                InsertWithNameRef::Dynamic {
+                    index: idx,
+                    value: b"v".to_vec()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn insert_without_name_ref_roundtrip() {
+        let decoded = roundtrip(
+            |buf| {
+                InsertWithoutNameRef::new(b"name".as_slice(), b"value".as_slice())
+                    .encode(buf)
+                    .unwrap()
+            },
+            |s| InsertWithoutNameRef::decode(s),
+        );
+        assert_eq!(decoded.name, b"name");
+        assert_eq!(decoded.value, b"value");
+    }
+
+    #[test]
+    fn duplicate_and_capacity_roundtrip() {
+        let dup = roundtrip(|buf| Duplicate(100).encode(buf), |s| Duplicate::decode(s));
+        assert_eq!(dup.0, 100);
+
+        let cap = roundtrip(
+            |buf| DynamicTableSizeUpdate(2048).encode(buf),
+            |s| DynamicTableSizeUpdate::decode(s),
+        );
+        assert_eq!(cap.0, 2048);
+    }
+
+    #[test]
+    fn decoder_instructions_roundtrip() {
+        let inc = roundtrip(
+            |buf| InsertCountIncrement(64).encode(buf),
+            |s| InsertCountIncrement::decode(s),
+        );
+        assert_eq!(inc.0, 64);
+
+        let ack = roundtrip(|buf| HeaderAck(12345).encode(buf), |s| HeaderAck::decode(s));
+        assert_eq!(ack.0, 12345);
+
+        let cancel = roundtrip(
+            |buf| StreamCancel(99).encode(buf),
+            |s| StreamCancel::decode(s),
+        );
+        assert_eq!(cancel.0, 99);
+    }
+
+    #[test]
+    fn truncated_input_returns_none() {
+        // 空缓冲：所有指令都应返回 Ok(None)（流指令的「尚不完整」约定）。
+        let mut empty: &[u8] = &[];
+        assert!(InsertWithNameRef::decode(&mut empty).unwrap().is_none());
+        let mut empty: &[u8] = &[];
+        assert!(InsertWithoutNameRef::decode(&mut empty).unwrap().is_none());
+        let mut empty: &[u8] = &[];
+        assert!(Duplicate::decode(&mut empty).unwrap().is_none());
+        let mut empty: &[u8] = &[];
+        assert!(DynamicTableSizeUpdate::decode(&mut empty)
+            .unwrap()
+            .is_none());
+        let mut empty: &[u8] = &[];
+        assert!(InsertCountIncrement::decode(&mut empty).unwrap().is_none());
+        let mut empty: &[u8] = &[];
+        assert!(HeaderAck::decode(&mut empty).unwrap().is_none());
+        let mut empty: &[u8] = &[];
+        assert!(StreamCancel::decode(&mut empty).unwrap().is_none());
+
+        // 完整编码后砍掉最后一个字节（value 载荷不完整）→ None 而非 Err。
+        let mut buf = BytesMut::new();
+        InsertWithNameRef::new_static(3usize, b"long-value".as_slice())
+            .encode(&mut buf)
+            .unwrap();
+        let truncated = &buf[..buf.len() - 1];
+        let mut slice: &[u8] = truncated;
+        assert!(InsertWithNameRef::decode(&mut slice).unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_prefix_flags_are_rejected() {
+        // InsertWithNameRef 要求 flags 高两位为 10/11；0x00 为 00 → InvalidPrefix。
+        let mut buf: &[u8] = &[0x00];
+        assert!(matches!(
+            InsertWithNameRef::decode(&mut buf),
+            Err(ParseError::InvalidPrefix(0))
+        ));
+
+        // Duplicate 要求 flags=000；0x20 高三位为 001 → InvalidPrefix(1)。
+        let mut buf: &[u8] = &[0x20];
+        assert!(matches!(
+            Duplicate::decode(&mut buf),
+            Err(ParseError::InvalidPrefix(1))
+        ));
+
+        // DynamicTableSizeUpdate 要求 flags=001；0x00 → InvalidPrefix(0)。
+        let mut buf: &[u8] = &[0x00];
+        assert!(matches!(
+            DynamicTableSizeUpdate::decode(&mut buf),
+            Err(ParseError::InvalidPrefix(0))
+        ));
+
+        // InsertCountIncrement 要求 flags=00；0x40（size=6 高两位 01）→ InvalidPrefix(1)。
+        let mut buf: &[u8] = &[0x40];
+        assert!(matches!(
+            InsertCountIncrement::decode(&mut buf),
+            Err(ParseError::InvalidPrefix(1))
+        ));
+
+        // HeaderAck 要求 flags=1；0x00（size=7 高一位 0）→ InvalidPrefix(0)。
+        let mut buf: &[u8] = &[0x00];
+        assert!(matches!(
+            HeaderAck::decode(&mut buf),
+            Err(ParseError::InvalidPrefix(0))
+        ));
+
+        // StreamCancel 要求 flags=01；0x00 → InvalidPrefix(0)。
+        let mut buf: &[u8] = &[0x00];
+        assert!(matches!(
+            StreamCancel::decode(&mut buf),
+            Err(ParseError::InvalidPrefix(0))
+        ));
+    }
+
+    #[test]
+    fn insert_count_increment_over_64_is_overflow() {
+        // 编码 65（超过代码允许的 64 上限），解码应报 Overflow。
+        let mut buf = BytesMut::new();
+        InsertCountIncrement(65).encode(&mut buf);
+        let mut slice: &[u8] = &buf;
+        assert!(matches!(
+            InsertCountIncrement::decode(&mut slice),
+            Err(ParseError::Integer(IntError::Overflow))
+        ));
+    }
+}
