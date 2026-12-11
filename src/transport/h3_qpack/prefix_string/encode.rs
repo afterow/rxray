@@ -403,3 +403,178 @@ impl HpackStringEncode for Vec<u8> {
         encoder.ends()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 把表项还原成「bit_count 位」的整数：整字节部分在左，末字节只取低 rem 位。
+    fn code_value(e: &EncodeValue) -> u64 {
+        let rem = (e.bit_count % 8) as usize;
+        let mut v = 0u64;
+        for b in &e.buffer[..e.buffer.len() - 1] {
+            v = (v << 8) | *b as u64;
+        }
+        let last = *e.buffer.last().unwrap() as u64;
+        let (shift, tail) = if rem == 0 {
+            (8usize, last)
+        } else {
+            (rem, last & PAD_RIGHT[rem] as u64)
+        };
+        (v << shift) | tail
+    }
+
+    fn bits_of(e: &EncodeValue) -> (u64, usize) {
+        (code_value(e), e.bit_count as usize)
+    }
+
+    #[test]
+    fn pad_tables_match_bit_formulas() {
+        for i in 0..=8u32 {
+            assert_eq!(
+                PAD_RIGHT[i as usize],
+                ((1u16 << i) - 1) as u8,
+                "PAD_RIGHT[{i}]"
+            );
+            assert_eq!(
+                PAD_LEFT[i as usize],
+                (255u16 << (8 - i)) as u8,
+                "PAD_LEFT[{i}]"
+            );
+        }
+    }
+
+    #[test]
+    fn hpack_table_shape_and_trailing_padding() {
+        assert_eq!(HPACK_STRING.len(), 256);
+        for (code, e) in HPACK_STRING.iter().enumerate() {
+            assert!(
+                (5..=30).contains(&e.bit_count),
+                "code {code} bit_count={}",
+                e.bit_count
+            );
+            assert_eq!(
+                e.buffer.len(),
+                (e.bit_count as usize).div_ceil(8),
+                "code {code} 字节数应刚好装下 {} 位",
+                e.bit_count
+            );
+            // 末字节只有低 rem 位是有效位，高位必须是 0（前置补零）。
+            let rem = (e.bit_count % 8) as usize;
+            if rem != 0 {
+                let last = *e.buffer.last().unwrap();
+                assert!(
+                    last >> rem == 0,
+                    "code {code} 末字节高位有脏数据: {last:#010b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hpack_table_is_prefix_free() {
+        for (a, ea) in HPACK_STRING.iter().enumerate() {
+            let (va, la) = bits_of(ea);
+            for (b, eb) in HPACK_STRING.iter().enumerate() {
+                if a == b {
+                    continue;
+                }
+                let (vb, lb) = bits_of(eb);
+                let (short, ls, long, ll) = if la <= lb {
+                    (va, la, vb, lb)
+                } else {
+                    (vb, lb, va, la)
+                };
+                let prefix = long >> (ll - ls);
+                assert_ne!(prefix, short, "code {a} 与 {b} 存在前缀关系");
+            }
+        }
+    }
+
+    #[test]
+    fn write_bits_single_byte_window() {
+        // 整字节落点。
+        let mut out = [0xFFu8; 2];
+        let pos = BitWindow {
+            byte: 0,
+            bit: 0,
+            count: 8,
+        };
+        write_bits(&mut out, &pos, 0xAB);
+        assert_eq!(out, [0xAB, 0xFF]);
+
+        // 偏移 4 位写 4 位：窗口外的高 4 位保持 1，低 4 位写入值。
+        let mut out = [0xFFu8; 2];
+        let pos = BitWindow {
+            byte: 0,
+            bit: 4,
+            count: 4,
+        };
+        write_bits(&mut out, &pos, 0x00);
+        assert_eq!(out, [0xF0, 0xFF], "窗口是低 4 位，高位保持 1");
+        // 写入全 1 时整字节保持 0xFF（与「未使用位保持 1」不变量一致）。
+        let mut out = [0xFFu8; 2];
+        write_bits(&mut out, &pos, 0x0F);
+        assert_eq!(out, [0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn write_bits_keeps_outside_bits_ones() {
+        // 枚举所有不跨字节/跨字节的窗口，逐位校验「写入值 + 窗外保持 1」。
+        for bit in 0..8u32 {
+            for count in 1..=8u32 {
+                if bit == 0 && count == 8 {
+                    continue; // 已有单独用例
+                }
+                for value in [0x00u8, 0xFFu8, 0x5Au8, 0xA5u8] {
+                    let mut out = [0xFFu8; 3];
+                    let pos = BitWindow {
+                        byte: 0,
+                        bit,
+                        count,
+                    };
+                    write_bits(&mut out, &pos, value);
+                    let start = bit as usize;
+                    let end = start + count as usize;
+                    for i in 0..24usize {
+                        let got = (out[i / 8] >> (7 - i % 8)) & 1;
+                        let want = if (start..end).contains(&i) {
+                            (value >> (count as usize - 1 - (i - start))) & 1
+                        } else {
+                            1
+                        };
+                        assert_eq!(
+                            got, want,
+                            "bit={bit} count={count} value={value:#04x} 第 {i} 位不符"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ends_trims_to_used_bytes() {
+        assert_eq!(Vec::<u8>::new().hpack_encode().unwrap(), Vec::<u8>::new());
+        // 单个字符：输出长度必须等于该码位宽的字节数，不能带多余的 0xFF 填充字节。
+        for code in 0..=255u8 {
+            let out = vec![code].hpack_encode().unwrap();
+            let want = (HPACK_STRING[code as usize].bit_count as usize).div_ceil(8);
+            assert_eq!(out.len(), want, "code {code} 输出长度");
+        }
+        // 'a' 是 5 位码，应压成 1 字节。
+        assert_eq!(vec![b'a'].hpack_encode().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn encodes_consecutive_codes_without_gaps() {
+        // 两个 5 位码拼成 10 位 → 2 字节，第二字节低 6 位仍是填充 1 之外的零写区。
+        let out = vec![b'a', b'c'].hpack_encode().unwrap();
+        assert_eq!(out.len(), 2);
+        let (va, _) = bits_of(&HPACK_STRING[b'a' as usize]);
+        let (vc, _) = bits_of(&HPACK_STRING[b'c' as usize]);
+        let want = ((va & 0x1F) << 5 | (vc & 0x1F)) as u16;
+        let got = ((out[0] as u16) << 8 | out[1] as u16) >> 6;
+        assert_eq!(got, want, "两个 5 位码应左对齐拼在前 10 位");
+    }
+}
