@@ -302,3 +302,74 @@ pub fn unknown_topic(path: &[String]) -> String {
         path.join(" ")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn help_for_top_level_commands() {
+        for cmd in [
+            "run", "version", "base64", "convert", "tls", "uuid", "x25519", "wg", "mldsa65",
+            "mlkem768", "vlessenc",
+        ] {
+            let text = help_for(&args(&[cmd])).unwrap_or_else(|| panic!("缺少顶层命令帮助：{cmd}"));
+            assert!(!text.is_empty(), "{cmd} 帮助文本不应为空");
+        }
+    }
+
+    #[test]
+    fn help_for_subcommands() {
+        for path in [
+            ["base64", "encode"].as_slice(),
+            ["base64", "decode"].as_slice(),
+            ["convert", "pb"].as_slice(),
+            ["convert", "json"].as_slice(),
+            ["tls", "cert"].as_slice(),
+            ["tls", "ping"].as_slice(),
+            ["tls", "hash"].as_slice(),
+            ["tls", "ech"].as_slice(),
+        ] {
+            let text = help_for(&args(path))
+                .unwrap_or_else(|| panic!("缺少子命令帮助：{}", path.join(" ")));
+            assert!(!text.is_empty());
+        }
+    }
+
+    #[test]
+    fn help_for_unknown_topics_return_none() {
+        assert!(help_for(&args(&[])).is_none());
+        assert!(help_for(&args(&["bogus"])).is_none());
+        assert!(help_for(&args(&["tls", "unknown"])).is_none());
+        assert!(help_for(&args(&["base64", "bogus"])).is_none());
+        assert!(help_for(&args(&["convert", "xml"])).is_none());
+    }
+
+    #[test]
+    fn help_for_api_dispatch() {
+        // `api` 前缀转发给 cmdhelp_api。
+        assert!(help_for(&args(&["api"])).is_some());
+        assert!(help_for(&args(&["api", "stats"])).is_some());
+        assert!(help_for(&args(&["api", "statssys"])).is_some());
+        assert!(help_for(&args(&["api", "bogus"])).is_none());
+        // 多余参数不匹配任何 api 子命令。
+        assert!(help_for(&args(&["api", "stats", "extra"])).is_none());
+    }
+
+    #[test]
+    fn unknown_topic_text() {
+        assert_eq!(
+            unknown_topic(&args(&[])),
+            "xray help : unknown help topic. Run 'xray help'."
+        );
+        assert_eq!(
+            unknown_topic(&args(&["tls", "cert"])),
+            "xray help tls cert: unknown help topic. Run 'xray help'."
+        );
+        assert!(unknown_topic(&args(&["foo"])).contains("foo"));
+    }
+}
