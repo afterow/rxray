@@ -620,3 +620,297 @@ pub(crate) fn fetch_http_content(target: &str) -> Result<Vec<u8>, String> {
         return Ok(resp.body);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- is_remote_source / canonical_target ----------
+
+    #[test]
+    fn is_remote_source_schemes_and_special() {
+        assert!(is_remote_source("http://x/a"));
+        assert!(is_remote_source("https://x/a"));
+        assert!(is_remote_source("http+unix:///x.sock/api"));
+        assert!(is_remote_source("@abstract-sock"));
+        assert!(is_remote_source("/run/x.sock:/api")); // 绝对路径含 :/
+        assert!(!is_remote_source(""));
+        assert!(!is_remote_source("relative/path"));
+        assert!(!is_remote_source("plain-file"));
+    }
+
+    #[test]
+    fn canonical_target_passthrough_and_deprecated_prefix() {
+        // 非 http+unix:// 原样返回。
+        assert_eq!(canonical_target("/run/x.sock:/api"), "/run/x.sock:/api");
+        assert_eq!(canonical_target("http://x/a"), "http://x/a");
+        // 弃用前缀：`.sock/` 处把斜杠换成冒号。
+        assert_eq!(
+            canonical_target("http+unix:///run/x.sock/api/v1"),
+            "/run/x.sock:/api/v1"
+        );
+        // 没有 `.sock/` 分隔时仅去掉前缀。
+        assert_eq!(canonical_target("http+unix:///run/x.sock"), "/run/x.sock");
+    }
+
+    // ---------- split_http_unix ----------
+
+    #[test]
+    fn split_http_unix_plain_target() {
+        assert_eq!(
+            split_http_unix("http://x/a"),
+            ("http://x/a".into(), String::new())
+        );
+        assert_eq!(split_http_unix(""), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn split_http_unix_socket_path_with_api() {
+        assert_eq!(
+            split_http_unix("/run/x.sock:/api/v1"),
+            ("http://localhost/api/v1".into(), "/run/x.sock".into())
+        );
+        assert_eq!(
+            split_http_unix("@abstract:/api"),
+            ("http://localhost/api".into(), "@abstract".into())
+        );
+    }
+
+    #[test]
+    fn split_http_unix_socket_path_without_api() {
+        assert_eq!(
+            split_http_unix("/run/x.sock"),
+            ("http://localhost/".into(), "/run/x.sock".into())
+        );
+    }
+
+    // ---------- resolve_socket_path ----------
+
+    #[test]
+    fn resolve_socket_path_non_padded_unchanged() {
+        assert_eq!(resolve_socket_path("/run/x.sock"), "/run/x.sock");
+        assert_eq!(resolve_socket_path("@abstract"), "@abstract");
+    }
+
+    #[test]
+    fn resolve_socket_path_double_at_strips_one_and_pads() {
+        let out = resolve_socket_path("@@foo");
+        // 去掉第一个 @ 后剩 "@foo"，再补零到 108 字节。
+        assert!(out.starts_with("@foo"));
+        assert_eq!(out.len(), 108);
+        assert!(out.as_bytes()[4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn resolve_socket_path_long_name_truncated() {
+        let long = format!("@@{}", "a".repeat(200));
+        let out = resolve_socket_path(&long);
+        assert_eq!(out.len(), 108);
+    }
+
+    // ---------- Url::parse ----------
+
+    #[test]
+    fn url_parse_basic_and_default_ports() {
+        let u = Url::parse("http://example.com/path?q=1").unwrap();
+        assert_eq!(u.scheme, "http");
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.port, 80);
+        assert_eq!(u.path, "/path?q=1");
+
+        let u = Url::parse("https://example.com").unwrap();
+        assert_eq!(u.port, 443);
+        assert_eq!(u.path, "/");
+    }
+
+    #[test]
+    fn url_parse_explicit_port() {
+        let u = Url::parse("http://example.com:8080/api").unwrap();
+        assert_eq!(u.port, 8080);
+        assert_eq!(u.path, "/api");
+    }
+
+    #[test]
+    fn url_parse_ipv6_bracketed() {
+        let u = Url::parse("http://[::1]:8080/api").unwrap();
+        assert_eq!(u.host, "::1");
+        assert_eq!(u.port, 8080);
+        assert_eq!(u.path, "/api");
+
+        let u = Url::parse("https://[2001:db8::1]/").unwrap();
+        assert_eq!(u.host, "2001:db8::1");
+        assert_eq!(u.port, 443);
+    }
+
+    #[test]
+    fn url_parse_errors() {
+        assert!(Url::parse("example.com/path").is_err()); // 无 scheme
+        assert!(Url::parse("ftp://example.com").is_err()); // 不支持的 scheme
+        assert!(Url::parse("http:///path").is_err()); // 空 host
+        assert!(Url::parse("http://host:99999").is_err()); // 端口超 u16
+        assert!(Url::parse("http://[::1/path").is_err()); // 缺 ]
+    }
+
+    #[test]
+    fn url_parse_non_numeric_port_treated_as_host() {
+        // 实际行为：非数字端口段不报错，整体当作 host（复刻宽松解析）。
+        let u = Url::parse("http://host:abc/").unwrap();
+        assert_eq!(u.host, "host:abc");
+        assert_eq!(u.port, 80);
+    }
+
+    // ---------- Url::host_header ----------
+
+    #[test]
+    fn url_host_header_default_and_custom() {
+        assert_eq!(Url::parse("http://h.com/").unwrap().host_header(), "h.com");
+        assert_eq!(Url::parse("https://h.com/").unwrap().host_header(), "h.com");
+        assert_eq!(
+            Url::parse("http://h.com:8080/").unwrap().host_header(),
+            "h.com:8080"
+        );
+        assert_eq!(
+            Url::parse("https://h.com:8443/").unwrap().host_header(),
+            "h.com:8443"
+        );
+    }
+
+    #[test]
+    fn url_host_header_ipv6() {
+        // 非默认端口加方括号；默认端口分支直接返回 host（与 Go Host 行为一致）。
+        assert_eq!(
+            Url::parse("http://[::1]:8080/").unwrap().host_header(),
+            "[::1]:8080"
+        );
+        assert_eq!(
+            Url::parse("https://[::1]:8443/").unwrap().host_header(),
+            "[::1]:8443"
+        );
+        assert_eq!(Url::parse("http://[::1]/").unwrap().host_header(), "::1");
+    }
+
+    // ---------- io_err_text ----------
+
+    #[test]
+    fn io_err_text_known_kinds() {
+        assert_eq!(
+            io_err_text(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+            "connect: connection refused"
+        );
+        assert_eq!(
+            io_err_text(&std::io::Error::from(std::io::ErrorKind::TimedOut)),
+            "i/o timeout"
+        );
+        assert_eq!(
+            io_err_text(&std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+            "unexpected EOF"
+        );
+    }
+
+    #[test]
+    fn io_err_text_strips_os_error_suffix() {
+        let e = std::io::Error::from_raw_os_error(2);
+        let text = io_err_text(&e);
+        assert!(!text.contains("(os error"), "应去掉 os error 后缀：{text}");
+    }
+
+    // ---------- find_header_end ----------
+
+    #[test]
+    fn find_header_end_finds_blank_line() {
+        let buf = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab";
+        let end = find_header_end(buf).unwrap();
+        assert_eq!(&buf[end..end + 4], b"\r\n\r\n");
+        assert_eq!(&buf[end + 4..], b"ab"); // 头结束后是 body
+        assert_eq!(find_header_end(b"no headers"), None);
+        assert_eq!(find_header_end(b""), None);
+        // 仅 \n\n 不构成 HTTP 头结束。
+        assert_eq!(find_header_end(b"a: b\n\n"), None);
+    }
+
+    // ---------- decode_chunked ----------
+
+    #[test]
+    fn decode_chunked_single_block() {
+        let buf = b"5\r\nHello\r\n0\r\n\r\n";
+        let (out, done) = decode_chunked(buf).unwrap();
+        assert_eq!(out, b"Hello");
+        assert!(done);
+    }
+
+    #[test]
+    fn decode_chunked_multiple_blocks() {
+        let buf = b"5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n";
+        let (out, done) = decode_chunked(buf).unwrap();
+        assert_eq!(out, b"Hello World");
+        assert!(done);
+    }
+
+    #[test]
+    fn decode_chunked_extension_and_hex_size() {
+        let buf = b"5;foo=bar\r\nHello\r\nA\r\n0123456789\r\n0\r\n\r\n";
+        let (out, done) = decode_chunked(buf).unwrap();
+        assert_eq!(out, b"Hello0123456789");
+        assert!(done);
+    }
+
+    #[test]
+    fn decode_chunked_incomplete_returns_none() {
+        // 声明 5 字节但数据不足。
+        assert!(decode_chunked(b"5\r\nHel").is_none());
+        // 块尾缺少 CRLF。
+        assert!(decode_chunked(b"5\r\nHelloXX").is_none());
+        // 空终止块立即完成（不要求尾部 trailer）。
+        let (_, done) = decode_chunked(b"0\r\n").unwrap();
+        assert!(done);
+    }
+
+    // ---------- resolve_redirect ----------
+
+    fn base() -> Url {
+        Url::parse("http://example.com:8080/base/path").unwrap()
+    }
+
+    #[test]
+    fn resolve_redirect_absolute_and_protocol_relative() {
+        let b = base();
+        assert_eq!(
+            resolve_redirect(&b, "https://other.com/x"),
+            Some("https://other.com/x".into())
+        );
+        assert_eq!(
+            resolve_redirect(&b, "//cdn.example.com/a"),
+            Some("http://cdn.example.com/a".into())
+        );
+    }
+
+    #[test]
+    fn resolve_redirect_root_relative_uses_base_host_port() {
+        let b = base();
+        assert_eq!(
+            resolve_redirect(&b, "/new/path"),
+            Some("http://example.com:8080/new/path".into())
+        );
+    }
+
+    #[test]
+    fn resolve_redirect_relative_path_unsupported() {
+        // 代码只处理绝对 URL、协议相对与根相对；普通相对路径返回 None。
+        let b = base();
+        assert_eq!(resolve_redirect(&b, "sub/page"), None);
+    }
+
+    // ---------- Response::header ----------
+
+    #[test]
+    fn response_header_case_insensitive_and_missing() {
+        let resp = Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: vec![],
+        };
+        assert_eq!(resp.header("content-type"), Some("application/json"));
+        assert_eq!(resp.header("CONTENT-TYPE"), Some("application/json"));
+        assert_eq!(resp.header("x-missing"), None);
+    }
+}
