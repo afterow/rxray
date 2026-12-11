@@ -515,4 +515,130 @@ mod tests {
     fn decoder_new_constructs_without_panic() {
         let _dec = Decoder::new(4096, 16);
     }
+
+    fn enc_dec_pair() -> (crate::h3_qpack::Encoder, Decoder) {
+        (
+            crate::h3_qpack::Encoder::new(4096, 100),
+            Decoder::new(4096, 100),
+        )
+    }
+
+    #[test]
+    fn encoder_decoder_dynamic_roundtrip_with_feedback_loop() {
+        let (mut enc, mut dec) = enc_dec_pair();
+        let fields = [
+            HeaderField::new(":method".to_string(), "GET".to_string()),
+            HeaderField::new("x-dyn-one".to_string(), "v1".to_string()),
+            HeaderField::new("x-dyn-two".to_string(), "v2".to_string()),
+        ];
+        let mut block = Vec::new();
+        let mut ebuf = Vec::new();
+        let required = enc.encode(1, &mut block, &mut ebuf, fields.iter()).unwrap();
+        assert!(required > 0, "自定义头应产生动态引用");
+        assert!(!ebuf.is_empty(), "应写出编码器插入指令");
+
+        // encoder 流尚未到达：解码必须阻塞在 MissingRefs，而不是静默解出空。
+        let mut early = block.as_slice();
+        assert!(matches!(
+            dec.decode_header(&mut early),
+            Err(DecoderError::MissingRefs(_))
+        ));
+
+        // 喂入 encoder 指令，Decoder 回 InsertCountIncrement，再把反馈喂回 Encoder。
+        let mut feedback = Vec::new();
+        dec.on_encoder_recv(&mut ebuf.as_slice(), &mut feedback)
+            .unwrap();
+        assert!(
+            !feedback.is_empty(),
+            "有新插入时必须回 InsertCountIncrement"
+        );
+        enc.on_decoder_recv(&mut feedback.as_slice()).unwrap();
+
+        let mut block_cur = block.as_slice();
+        let decoded = dec.decode_header(&mut block_cur).unwrap();
+        assert!(decoded.dyn_ref);
+        assert_eq!(decoded.fields.len(), fields.len());
+        for (got, want) in decoded.fields.iter().zip(fields.iter()) {
+            assert_eq!(got.name, want.name);
+            assert_eq!(got.value, want.value);
+        }
+    }
+
+    #[test]
+    fn encoder_decoder_ack_releases_block_and_duplicate_ack_errors() {
+        let (mut enc, mut dec) = enc_dec_pair();
+        let fields = [HeaderField::new("x-ack".to_string(), "v".to_string())];
+        let mut block = Vec::new();
+        let mut ebuf = Vec::new();
+        enc.encode(7, &mut block, &mut ebuf, fields.iter()).unwrap();
+
+        let mut feedback = Vec::new();
+        dec.on_encoder_recv(&mut ebuf.as_slice(), &mut feedback)
+            .unwrap();
+        enc.on_decoder_recv(&mut feedback.as_slice()).unwrap();
+        dec.decode_header(&mut block.as_slice()).unwrap();
+
+        // 首次 HeaderAck：untrack 成功，归还块引用。
+        let mut ack = Vec::new();
+        ack_header(7, &mut ack);
+        enc.on_decoder_recv(&mut ack.as_slice()).unwrap();
+
+        // 重复 ack 同一流：块已释放，untrack 报 UnknownStreamId，经 EncoderError 传播。
+        let mut ack2 = Vec::new();
+        ack_header(7, &mut ack2);
+        assert!(enc.on_decoder_recv(&mut ack2.as_slice()).is_err());
+    }
+
+    #[test]
+    fn encoder_decoder_stream_cancel_is_tolerant() {
+        let (mut enc, _dec) = enc_dec_pair();
+        let fields = [HeaderField::new("x-c".to_string(), "v".to_string())];
+        let mut block = Vec::new();
+        let mut ebuf = Vec::new();
+        enc.encode(3, &mut block, &mut ebuf, fields.iter()).unwrap();
+
+        // 对已编码的流取消：第一次 untrack 成功、第二次容错忽略，整体 Ok。
+        let mut cancel = Vec::new();
+        stream_canceled(3, &mut cancel);
+        enc.on_decoder_recv(&mut cancel.as_slice()).unwrap();
+
+        // 对从未登记的流取消也不报错（StreamCancel 按 RFC 容错处理）。
+        let mut cancel2 = Vec::new();
+        stream_canceled(99, &mut cancel2);
+        enc.on_decoder_recv(&mut cancel2.as_slice()).unwrap();
+    }
+
+    #[test]
+    fn decoder_on_encoder_recv_empty_input() {
+        let mut dec = Decoder::new(4096, 100);
+        let mut empty: &[u8] = &[];
+        let mut out = Vec::new();
+        let n = dec.on_encoder_recv(&mut empty, &mut out).unwrap();
+        assert_eq!(n, 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn encoder_decoder_static_only_block_needs_no_encoder_stream() {
+        let (mut enc, dec) = enc_dec_pair();
+        let fields = [
+            HeaderField::new(":method".to_string(), "GET".to_string()),
+            HeaderField::new(":path".to_string(), "/".to_string()),
+            HeaderField::new(":scheme".to_string(), "https".to_string()),
+            HeaderField::new(":status".to_string(), "200".to_string()),
+        ];
+        let mut block = Vec::new();
+        let mut ebuf = Vec::new();
+        let required = enc.encode(2, &mut block, &mut ebuf, fields.iter()).unwrap();
+        assert_eq!(required, 0, "纯静态头不产生动态引用");
+        assert!(ebuf.is_empty(), "纯静态头不写编码器插入指令");
+
+        let decoded = dec.decode_header(&mut block.as_slice()).unwrap();
+        assert!(!decoded.dyn_ref);
+        assert_eq!(decoded.fields.len(), 4);
+        for (got, want) in decoded.fields.iter().zip(fields.iter()) {
+            assert_eq!(got.name, want.name);
+            assert_eq!(got.value, want.value);
+        }
+    }
 }
