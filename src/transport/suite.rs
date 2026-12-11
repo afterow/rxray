@@ -183,3 +183,160 @@ impl RecordAead {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_SUITES: [Suite; 3] = [
+        Suite::Aes128GcmSha256,
+        Suite::Aes256GcmSha384,
+        Suite::Chacha20Poly1305Sha256,
+    ];
+
+    fn key_for(suite: Suite) -> Vec<u8> {
+        vec![0x42u8; suite.key_len()]
+    }
+
+    // ---------- 套件常量与映射 ----------
+
+    #[test]
+    fn suite_ids_match_rfc8446() {
+        assert_eq!(Suite::Aes128GcmSha256.id(), 0x1301);
+        assert_eq!(Suite::Aes256GcmSha384.id(), 0x1302);
+        assert_eq!(Suite::Chacha20Poly1305Sha256.id(), 0x1303);
+    }
+
+    #[test]
+    fn suite_from_id_roundtrip_and_unknown() {
+        for s in ALL_SUITES {
+            assert_eq!(Suite::from_id(s.id()), Some(s));
+        }
+        assert_eq!(Suite::from_id(0x0000), None);
+        assert_eq!(Suite::from_id(0x1304), None);
+        assert_eq!(Suite::from_id(0xFFFF), None);
+    }
+
+    #[test]
+    fn suite_orders_match_go_crypto_tls() {
+        // 官方客户端/服务端通告顺序固定为 AES-128、AES-256、ChaCha20。
+        assert_eq!(Suite::CLIENT_ORDER, ALL_SUITES);
+        assert_eq!(Suite::SERVER_ORDER, ALL_SUITES);
+    }
+
+    #[test]
+    fn suite_hash_and_key_lengths() {
+        assert_eq!(Suite::Aes128GcmSha256.hash_len(), 32);
+        assert_eq!(Suite::Aes256GcmSha384.hash_len(), 48);
+        assert_eq!(Suite::Chacha20Poly1305Sha256.hash_len(), 32);
+
+        assert_eq!(Suite::Aes128GcmSha256.key_len(), 16);
+        assert_eq!(Suite::Aes256GcmSha384.key_len(), 32);
+        assert_eq!(Suite::Chacha20Poly1305Sha256.key_len(), 32);
+    }
+
+    // ---------- 哈希与 HKDF ----------
+
+    #[test]
+    fn transcript_hash_empty_known_vectors() {
+        // SHA-256("") 与 SHA-384("") 的标准空摘要。
+        let sha256_empty = Suite::Aes128GcmSha256.transcript_hash(b"");
+        assert_eq!(
+            hex::encode(&sha256_empty),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let sha384_empty = Suite::Aes256GcmSha384.transcript_hash(b"");
+        assert_eq!(
+            hex::encode(&sha384_empty),
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+        );
+    }
+
+    #[test]
+    fn transcript_hash_length_and_suite_distinction() {
+        let data = b"tls13 transcript";
+        let h256 = Suite::Aes128GcmSha256.transcript_hash(data);
+        let h384 = Suite::Aes256GcmSha384.transcript_hash(data);
+        assert_eq!(h256.len(), 32);
+        assert_eq!(h384.len(), 48);
+        assert_ne!(h256, h384);
+        // 同套件确定性。
+        assert_eq!(Suite::Aes128GcmSha256.transcript_hash(data), h256);
+    }
+
+    #[test]
+    fn hkdf_extract_length_determinism_and_sensitivity() {
+        for s in ALL_SUITES {
+            let prk = s.hkdf_extract(b"salt", b"ikm");
+            assert_eq!(prk.len(), s.hash_len());
+            assert_eq!(s.hkdf_extract(b"salt", b"ikm"), prk);
+            // 不同 IKM 必须得到不同 PRK。
+            assert_ne!(s.hkdf_extract(b"salt", b"other-ikm"), prk);
+        }
+    }
+
+    #[test]
+    fn expand_label_length_determinism_and_sensitivity() {
+        for s in ALL_SUITES {
+            // PRK 长度必须匹配套件哈希输出（Sha384=48，Sha256=32）。
+            let secret = vec![0x11u8; s.hash_len()];
+            let out16 = s.expand_label(&secret, "key", b"ctx", 16);
+            assert_eq!(out16.len(), 16);
+            let out32 = s.expand_label(&secret, "key", b"ctx", 32);
+            assert_eq!(out32.len(), 32);
+            // 确定性。
+            assert_eq!(s.expand_label(&secret, "key", b"ctx", 16), out16);
+            // 不同 label / context 产出不同密钥材料。
+            assert_ne!(s.expand_label(&secret, "iv", b"ctx", 16), out16);
+            assert_ne!(s.expand_label(&secret, "key", b"other", 16), out16);
+        }
+    }
+
+    // ---------- 记录层 AEAD ----------
+
+    #[test]
+    fn record_aead_roundtrip_all_suites() {
+        let nonce = [0x01u8; 12];
+        let plaintext = b"hello tls record";
+        let aad = b"record-header";
+        for s in ALL_SUITES {
+            let aead = RecordAead::new(s, &key_for(s));
+            let cipher = aead.encrypt(&nonce, plaintext, aad);
+            // GCM/ChaCha 都带 16 字节认证标签。
+            assert_eq!(cipher.len(), plaintext.len() + 16);
+            assert_ne!(&cipher[..plaintext.len()], plaintext);
+            let decrypted = aead
+                .decrypt(&nonce, &cipher, aad)
+                .expect("正确 nonce/aad 应解密成功");
+            assert_eq!(decrypted, plaintext);
+        }
+    }
+
+    #[test]
+    fn record_aead_rejects_tampered_ciphertext() {
+        let nonce = [0x02u8; 12];
+        for s in ALL_SUITES {
+            let aead = RecordAead::new(s, &key_for(s));
+            let mut cipher = aead.encrypt(&nonce, b"secret payload", b"aad");
+            let last = cipher.len() - 1;
+            cipher[last] ^= 0xFF; // 翻转标签/密文末字节
+            assert!(aead.decrypt(&nonce, &cipher, b"aad").is_none());
+        }
+    }
+
+    #[test]
+    fn record_aead_rejects_wrong_aad_and_nonce() {
+        let nonce = [0x03u8; 12];
+        for s in ALL_SUITES {
+            let aead = RecordAead::new(s, &key_for(s));
+            let cipher = aead.encrypt(&nonce, b"payload", b"correct-aad");
+            // 错误 AAD。
+            assert!(aead.decrypt(&nonce, &cipher, b"wrong-aad").is_none());
+            // 错误 nonce。
+            let wrong_nonce = [0x04u8; 12];
+            assert!(aead
+                .decrypt(&wrong_nonce, &cipher, b"correct-aad")
+                .is_none());
+        }
+    }
+}
