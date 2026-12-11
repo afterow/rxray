@@ -297,16 +297,19 @@ impl RoundTrip {
             if self.srtt > rtt {
                 delta = self.srtt - rtt;
             }
-            self.variation = (3 * self.variation + delta) / 4;
-            self.srtt = (7 * self.srtt + rtt) / 8;
+            // 用 u64 做中间运算：srtt/variation 接近 0x7FFF_FFFF 时 u32 会溢出。
+            self.variation = ((3 * u64::from(self.variation) + u64::from(delta)) / 4) as u32;
+            self.srtt = ((7 * u64::from(self.srtt) + u64::from(rtt)) / 8) as u32;
             if self.srtt < self.min_rtt {
                 self.srtt = self.min_rtt;
             }
         }
-        let mut rto = if self.min_rtt < 4 * self.variation {
-            self.srtt + 4 * self.variation
+        // 同上：大 rtt 样本下 4*variation 会撑破 u32，这里饱和处理后再走上限。
+        let variation4 = self.variation.saturating_mul(4);
+        let mut rto = if self.min_rtt < variation4 {
+            self.srtt.saturating_add(variation4)
         } else {
-            self.srtt + self.variation
+            self.srtt.saturating_add(self.variation)
         };
         if rto > 10000 {
             rto = 10000;
@@ -1243,5 +1246,164 @@ mod tests {
         buf.extend(serialize_data(3, 0, 2, 1, 1, b"bb"));
         let segs = parse_packet(&buf);
         assert_eq!(segs.len(), 2);
+    }
+
+    #[test]
+    fn config_defaults_and_derived_sizes() {
+        let c = KcpConfig::default();
+        assert_eq!(c.mtu, 1350);
+        assert_eq!(c.tti, 50);
+        assert_eq!(c.uplink, 5);
+        assert_eq!(c.downlink, 20);
+        assert_eq!(c.write_buffer, 2 * 1024 * 1024);
+        assert_eq!(c.cwnd_multiplier, 1);
+        assert!(!c.congestion);
+
+        assert_eq!(c.mss(), 1350 - DATA_OVERHEAD);
+        // 5MB/s / 1350 / 20 包每毫秒 ≈ 194，向上取整有余量。
+        assert_eq!(c.sending_in_flight(), 5 * 1024 * 1024 / 1350 / 20);
+        assert_eq!(c.receiving_in_flight(), 20 * 1024 * 1024 / 1350 / 20);
+        assert_eq!(c.sending_buffer(), 2 * 1024 * 1024 / 1350);
+
+        // 极低带宽也有下限 8。
+        let tiny = KcpConfig {
+            uplink: 0,
+            downlink: 0,
+            ..KcpConfig::default()
+        };
+        assert_eq!(tiny.sending_in_flight(), 8);
+        assert_eq!(tiny.receiving_in_flight(), 8);
+    }
+
+    #[test]
+    fn parse_packet_handles_empty_and_truncated() {
+        assert!(parse_packet(&[]).is_empty());
+        assert!(parse_packet(&[0, 1, 2]).is_empty(), "不足 4 字节头部");
+
+        // DATA 头 4 字节后剩 13 字节（差 1 字节够 14）→ 不产出。
+        let mut data = serialize_data(1, 0, 0, 0, 0, b"x");
+        data.truncate(4 + 13);
+        assert!(parse_packet(&data).is_empty());
+
+        // DATA 声明长度大于实际负载 → 整段丢弃。
+        let mut data = serialize_data(1, 0, 0, 0, 0, b"abcdef");
+        data.pop();
+        assert!(parse_packet(&data).is_empty());
+
+        // ACK 声明 3 个序号但只剩 2 个 → 丢弃。
+        let mut ack = serialize_ack(1, 0, 1, 1, 1, &[1, 2, 3]);
+        ack.truncate(ack.len() - 4);
+        assert!(parse_packet(&ack).is_empty());
+
+        // CMD 头 4 字节后不足 12 字节 → 丢弃。
+        let mut cmd = serialize_cmd(1, CMD_PING, 0, 1, 2, 3);
+        cmd.truncate(4 + 11);
+        assert!(parse_packet(&cmd).is_empty());
+    }
+
+    #[test]
+    fn parse_packet_stops_at_partial_tail() {
+        // 两个完整 DATA + 半个 DATA：只返回前两个。
+        let mut buf = serialize_data(5, 0, 1, 0, 0, b"a");
+        buf.extend(serialize_data(5, 0, 2, 1, 1, b"bb"));
+        let tail = serialize_data(5, 0, 3, 2, 2, b"ccc");
+        buf.extend_from_slice(&tail[..tail.len() - 1]);
+        let segs = parse_packet(&buf);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[1].conv(), 5);
+    }
+
+    #[test]
+    fn segment_conv_and_close_flag() {
+        let d = Segment::Data {
+            conv: 11,
+            opt: OPT_CLOSE,
+            ts: 0,
+            number: 0,
+            sending_next: 0,
+            payload: vec![],
+        };
+        assert_eq!(d.conv(), 11);
+        assert!(d.is_close());
+
+        let a = Segment::Ack {
+            conv: 12,
+            opt: 0,
+            receiving_window: 0,
+            receiving_next: 0,
+            timestamp: 0,
+            numbers: vec![],
+        };
+        assert_eq!(a.conv(), 12);
+        assert!(!a.is_close());
+
+        let c = Segment::Cmd {
+            conv: 13,
+            cmd: CMD_TERMINATE,
+            opt: OPT_CLOSE | 0x10,
+            sending_next: 0,
+            receiving_next: 0,
+            peer_rto: 0,
+        };
+        assert_eq!(c.conv(), 13);
+        assert!(c.is_close(), "opt 其它位不应影响 close 判断");
+    }
+
+    #[test]
+    fn round_trip_first_sample_sets_baseline() {
+        let mut rt = RoundTrip::new(10);
+        assert_eq!(rt.rto, 100);
+        assert_eq!(rt.min_rtt, 10);
+        rt.update(50, 1000);
+        assert_eq!(rt.srtt, 50);
+        assert_eq!(rt.variation, 25);
+        // min_rtt(10) < 4*var(100) → srtt + 4*var = 150，再 *5/4。
+        assert_eq!(rt.rto, 187);
+        assert_eq!(rt.updated, 1000);
+    }
+
+    #[test]
+    fn round_trip_smooths_and_floors_at_min_rtt() {
+        let mut rt = RoundTrip::new(100);
+        rt.update(50, 0);
+        assert_eq!(rt.srtt, 50, "首个样本直接取 rtt");
+        rt.update(10, 10);
+        // (7*50+10)/8 = 45 → 低于 min_rtt(100) 被抬回。
+        assert_eq!(rt.srtt, 100);
+        // variation = (3*(50/2) + |10-50|)/4 = (75+40)/4 = 28。
+        assert_eq!(rt.variation, 28);
+
+        // rtt 超过 0x7FFF_FFFF 的样本直接忽略。
+        let before = (rt.srtt, rt.variation, rt.rto);
+        rt.update(u32::MAX, 20);
+        assert_eq!((rt.srtt, rt.variation, rt.rto), before);
+    }
+
+    #[test]
+    fn round_trip_rto_capped() {
+        let mut rt = RoundTrip::new(1);
+        rt.update(0x7FFF_FFFF, 0);
+        assert_eq!(rt.srtt, 0x7FFF_FFFF);
+        assert_eq!(rt.variation, 0x7FFF_FFFF / 2);
+        // 4*variation 溢出 u32，饱和后仍会被 10000 上限压住，再 *5/4。
+        assert_eq!(rt.rto, 12_500);
+    }
+
+    #[test]
+    fn peer_rto_update_is_rate_limited() {
+        let mut rt = RoundTrip::new(50);
+        // current - updated < 3000 时忽略。
+        rt.update_peer_rto(999, 2999);
+        assert_eq!(rt.rto, 100);
+        assert_eq!(rt.updated, 0);
+        // 满 3000 才采纳。
+        rt.update_peer_rto(777, 3000);
+        assert_eq!(rt.rto, 777);
+        assert_eq!(rt.updated, 3000);
+        // 之后 2999ms 内的更新再次被忽略。
+        rt.update_peer_rto(555, 5999);
+        assert_eq!(rt.rto, 777);
+        rt.update_peer_rto(555, 6000);
+        assert_eq!(rt.rto, 555);
     }
 }
