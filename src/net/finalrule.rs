@@ -510,4 +510,110 @@ mod tests {
             assert_eq!(default_rule_for_tag(name), DefaultRule::None, "{name}");
         }
     }
+
+    #[test]
+    fn go_duration_seconds_under_minute() {
+        assert_eq!(go_duration(0), "0s");
+        assert_eq!(go_duration(45), "45s");
+        assert_eq!(go_duration(59), "59s");
+    }
+
+    #[test]
+    fn go_duration_minutes_and_seconds() {
+        assert_eq!(go_duration(60), "1m0s");
+        assert_eq!(go_duration(68), "1m8s");
+        assert_eq!(go_duration(90), "1m30s");
+        assert_eq!(go_duration(125), "2m5s");
+        // 现状：只做分/秒拆分，不向上转小时。
+        assert_eq!(go_duration(3600), "60m0s");
+    }
+
+    #[test]
+    fn parse_cidr_plain_address_defaults_mask() {
+        let v4 = parse_cidr("1.2.3.4").unwrap();
+        assert_eq!(v4.base, ip("1.2.3.4"));
+        assert_eq!(v4.prefix, 32);
+        let v6 = parse_cidr("::1").unwrap();
+        assert_eq!(v6.base, ip("::1"));
+        assert_eq!(v6.prefix, 128);
+    }
+
+    #[test]
+    fn parse_cidr_explicit_prefix_and_clamp() {
+        let c = parse_cidr("10.0.0.0/24").unwrap();
+        assert_eq!(c.base, ip("10.0.0.0"));
+        assert_eq!(c.prefix, 24);
+        // 超位宽前缀被 clamp 到地址族上限，不报错。
+        assert_eq!(parse_cidr("10.0.0.0/99").unwrap().prefix, 32);
+        assert_eq!(parse_cidr("2001:db8::/200").unwrap().prefix, 128);
+    }
+
+    #[test]
+    fn parse_cidr_geoip_and_invalid() {
+        assert!(parse_cidr("geoip:cn").is_none());
+        assert!(parse_cidr("not-an-ip/24").is_none());
+        assert!(parse_cidr("1.2.3.4/abc").is_none());
+        assert!(parse_cidr("1.2.3.4/").is_none());
+    }
+
+    #[test]
+    fn parse_ports_single_and_list() {
+        assert_eq!(parse_ports("53"), Some(vec![(53u16, 53u16)]));
+        assert_eq!(parse_ports("53,443"), Some(vec![(53, 53), (443, 443)]));
+        assert_eq!(parse_ports(" 80 , 443 "), Some(vec![(80, 80), (443, 443)]));
+    }
+
+    #[test]
+    fn parse_ports_range_normalizes_order() {
+        assert_eq!(parse_ports("1000-1002"), Some(vec![(1000u16, 1002u16)]));
+        // 起大于止时归一为 (lo, hi)。
+        assert_eq!(parse_ports("2000-1000"), Some(vec![(1000u16, 2000u16)]));
+        assert_eq!(
+            parse_ports("53,1000-1001"),
+            Some(vec![(53u16, 53u16), (1000, 1001)])
+        );
+    }
+
+    #[test]
+    fn parse_ports_empty_and_invalid() {
+        assert_eq!(parse_ports(""), None);
+        assert_eq!(parse_ports("  , "), None);
+        assert_eq!(parse_ports("abc"), None);
+        assert_eq!(parse_ports("80,xyz"), None); // 任一段非法整体失败
+        assert_eq!(parse_ports("70000"), None); // 超 u16
+    }
+
+    #[test]
+    fn parse_delay_default_and_empty() {
+        assert_eq!(parse_delay(None), (30, 90));
+        assert_eq!(parse_delay(Some("")), (30, 90));
+    }
+
+    #[test]
+    fn parse_delay_range_single_invalid_and_floor() {
+        assert_eq!(parse_delay(Some("10-20")), (10, 20));
+        assert_eq!(parse_delay(Some("7")), (7, 7));
+        assert_eq!(parse_delay(Some("abc")), (30, 90)); // 非法回落默认
+        assert_eq!(parse_delay(Some("0-0")), (1, 1)); // 下限 max(1)
+        assert_eq!(parse_delay(Some("20-10")), (10, 20)); // 乱序归一
+    }
+
+    #[test]
+    fn random_between_boundary_and_range() {
+        // max <= min 时直接返回 min 秒。
+        assert_eq!(random_between(5, 5), Duration::from_secs(5));
+        assert_eq!(random_between(10, 5), Duration::from_secs(10));
+        for _ in 0..50 {
+            let d = random_between(0, 100);
+            assert!((0..=100).contains(&d.as_secs()));
+        }
+    }
+
+    #[test]
+    fn default_blocked_wrapper_matches_private() {
+        assert!(default_blocked(ip("127.0.0.1")));
+        assert!(default_blocked(ip("10.1.2.3")));
+        assert!(!default_blocked(ip("8.8.8.8")));
+        assert!(!default_blocked(ip("1.1.1.1")));
+    }
 }
