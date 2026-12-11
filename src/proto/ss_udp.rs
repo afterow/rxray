@@ -434,6 +434,170 @@ async fn resolve_target(host: &str, port: u16) -> Option<(std::net::IpAddr, u16)
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    // ---------- encode_addr / parse_addr 地址头编解码（SIP002 / SOCKS 风格） ----------
+
+    #[test]
+    fn encode_ipv4_layout() {
+        // ATYP=1 + 4 字节地址 + 2 字节大端端口，共 7 字节。
+        let out = encode_addr("192.168.1.10", 8388);
+        // 8388 = 0x20C4，大端为 [0x20, 0xC4]。
+        assert_eq!(out, vec![1, 192, 168, 1, 10, 0x20, 0xc4]);
+        assert_eq!(out.len(), 7);
+    }
+
+    #[test]
+    fn encode_ipv6_layout() {
+        // ATYP=4 + 16 字节地址 + 2 字节大端端口，共 19 字节。
+        let out = encode_addr("2001:db8::1", 443);
+        assert_eq!(out[0], 4);
+        assert_eq!(
+            &out[1..17],
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]
+        );
+        assert_eq!(&out[17..19], &[0x01, 0xbb]);
+        assert_eq!(out.len(), 19);
+    }
+
+    #[test]
+    fn encode_domain_layout() {
+        // ATYP=3 + 1 字节长度 + 域名 + 2 字节端口。
+        let out = encode_addr("example.com", 80);
+        assert_eq!(out[0], 3);
+        assert_eq!(out[1], 11);
+        assert_eq!(&out[2..13], b"example.com");
+        assert_eq!(&out[13..15], &[0x00, 0x50]);
+        assert_eq!(out.len(), 15);
+    }
+
+    #[test]
+    fn encode_domain_uses_ascii_bytes() {
+        // 非 IP 字面量一律走域名分支，按 UTF-8 字节原样写入（不做 DNS 解析）。
+        let out = encode_addr("localhost", 1080);
+        assert_eq!(out[0], 3);
+        assert_eq!(&out[2..2 + "localhost".len()], b"localhost");
+    }
+
+    #[test]
+    fn roundtrip_ipv4_ports() {
+        for (host, port) in [
+            ("127.0.0.1", 0u16),
+            ("127.0.0.1", 1),
+            ("10.0.0.255", 65535),
+            ("8.8.8.8", 53),
+        ] {
+            let out = encode_addr(host, port);
+            let (got_host, got_port, consumed) = parse_addr(&out).expect("IPv4 地址应可解析");
+            assert_eq!(got_host, host);
+            assert_eq!(got_port, port);
+            assert_eq!(consumed, 7);
+        }
+    }
+
+    #[test]
+    fn roundtrip_ipv6_addresses() {
+        for (host, port) in [
+            ("::1", 443u16),
+            ("2001:db8::1", 8443),
+            ("fe80::1", 53),
+            ("::", 0),
+        ] {
+            let out = encode_addr(host, port);
+            let (got_host, got_port, consumed) = parse_addr(&out).expect("IPv6 地址应可解析");
+            assert_eq!(got_host, host);
+            assert_eq!(got_port, port);
+            assert_eq!(consumed, 19);
+        }
+    }
+
+    #[test]
+    fn roundtrip_domain_names() {
+        for (host, port) in [
+            ("localhost", 1080u16),
+            ("a.b.c.example.org", 443),
+            ("x.io", 65535),
+        ] {
+            let out = encode_addr(host, port);
+            let (got_host, got_port, consumed) = parse_addr(&out).expect("域名应可解析");
+            assert_eq!(got_host, host);
+            assert_eq!(got_port, port);
+            assert_eq!(consumed, 2 + host.len() + 2);
+        }
+    }
+
+    #[test]
+    fn parse_empty_buffer_is_none() {
+        assert_eq!(parse_addr(&[]), None);
+    }
+
+    #[test]
+    fn parse_unknown_atyp_is_none() {
+        // 0x02 是已废弃的 IPv6 旧类型，0x05/0xff 未定义，均不得误解析。
+        for atyp in [2u8, 5, 0xff] {
+            let mut buf = vec![atyp; 20];
+            buf[1..5].fill(0x7f);
+            assert_eq!(parse_addr(&buf), None, "ATYP={atyp:#04x} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn parse_truncated_ipv4_is_none() {
+        // ATYP=1 至少需要 7 字节（1+4+2）。
+        assert_eq!(parse_addr(&[1, 127, 0, 0, 1, 0x1f]), None); // 仅 6 字节，缺端口末字节
+        assert_eq!(parse_addr(&[1, 127, 0, 0]), None);
+        assert_eq!(parse_addr(&[1]), None);
+    }
+
+    #[test]
+    fn parse_truncated_ipv6_is_none() {
+        // ATYP=4 至少需要 19 字节（1+16+2）。
+        let mut buf = vec![4u8; 18];
+        assert_eq!(parse_addr(&buf), None);
+        buf.truncate(1);
+        assert_eq!(parse_addr(&buf), None);
+    }
+
+    #[test]
+    fn parse_truncated_domain_is_none() {
+        // 声明长度 10，但缓冲里域名/端口字节不足。
+        let mut buf = vec![3u8, 10];
+        buf.extend_from_slice(b"short"); // 仅 5 字节，远不足 10+2
+        assert_eq!(parse_addr(&buf), None);
+
+        // 长度为 0 的域名仍需 2 字节端口；只有 ATYP+len 也不够。
+        assert_eq!(parse_addr(&[3, 0]), None);
+    }
+
+    #[test]
+    fn parse_consumes_only_address_header_and_keeps_payload() {
+        // 地址头后紧跟 UDP 载荷：parse_addr 只消费地址头，剩余字节原样保留，
+        // 供上层 `&plain[off..]` 取载荷（echo 测试也依赖这一偏移）。
+        let mut buf = encode_addr("127.0.0.1", 8388);
+        buf.extend_from_slice(b"hello-payload");
+        let (host, port, off) = parse_addr(&buf).expect("应解析");
+        assert_eq!((host.as_str(), port, off), ("127.0.0.1", 8388, 7));
+        assert_eq!(&buf[off..], b"hello-payload");
+
+        // 域名分支同样如此。
+        let mut buf = encode_addr("example.com", 443);
+        buf.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let (_, _, off) = parse_addr(&buf).expect("应解析");
+        assert_eq!(&buf[off..], &[0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn parse_ipv4_matches_std_ipaddr_format() {
+        // 解析结果必须与 std 的 Ipv4Addr 显示一致（前导零/规范化由 std 负责）。
+        let out = encode_addr("0.0.0.0", 0);
+        let (host, port, _) = parse_addr(&out).unwrap();
+        assert_eq!(host, Ipv4Addr::UNSPECIFIED.to_string());
+        assert_eq!(port, 0);
+
+        let out = encode_addr("::1", 0);
+        let (host, _, _) = parse_addr(&out).unwrap();
+        assert_eq!(host, Ipv6Addr::LOCALHOST.to_string());
+    }
 
     /// 极简 legacy-ss 中继，原样回写 `addr | payload`，
     /// 便于测试断言客户端会剥掉回复头。
