@@ -434,6 +434,68 @@ VM 噪声大（rxray 三轮 125–227），这组数字只作本机相对回归�
 要下结论需在更大机器/CI runner 复跑。当前无错误、无丢包，且 TCP 数据面静态审计无白捡优化，
 不据此改动数据面代码。
 
+## 内存占用对比基线与 mem_bench 工具（2026-12-12 建）
+
+工具：`testenv/tools/mem_bench.py`（不进 CI，手动跑；复用 `throughput_bench.py` 的配置/HTTP 服务/端口工具）。
+同一套 socks→freedom 配置分别启动当前 master 的 release 与官方 `testenv/bin/xray`（26.11.9），
+采集二进制体积、启动到监听耗时、空闲 RSS、负载峰值（20ms 轮询 `/proc/<pid>/status` VmRSS
++ 内核 VmHWM）、负载后回落 RSS；`--chain` 时 vmess client+server 两个进程 RSS 求和，
+`--async N` 用进程内 asyncio SOCKS5 客户端替代 curl 子进程。
+
+```
+python3 testenv/tools/mem_bench.py --concurrency 16 --size-mb 16 --rounds 2      # 明文链 curl 并发
+python3 testenv/tools/mem_bench.py --async 128 --size-mb 8 --rounds 2             # 明文链高并发
+python3 testenv/tools/mem_bench.py --chain --async 64 --size-mb 8 --rounds 2      # vmess 加密链
+```
+
+2026-12-12 当前 master `fcd2791` release（低内存参数重建）对比官方 26.11.9，本机 2 核 4GB：
+
+| 场景 | rxray 空闲/峰值 RSS | 官方空闲/峰值 RSS | rxray/官方峰值 |
+| --- | --- | --- | --- |
+| 明文 socks→freedom，curl 16×16MB | 11.5 / 11.5 MB | 28.8 / 28.8 MB | 0.40x |
+| 明文 socks→freedom，asyncio 128×8MB | 14.0 / 21.4 MB | 28.6 / 34.1 MB | 0.63x |
+| vmess 链（client+server），curl 16×16MB | 25.2 / 25.2 MB | 59.6 / 60.0 MB | 0.42x |
+| vmess 链（client+server），asyncio 64×8MB | 33.0 / 108.1 MB | 61.9 / 132.4 MB | 0.82x |
+
+启动到 socks 监听两边均约 50–56ms（冷启动偶发 136ms 为首次页缓存噪声）；二进制体积
+rxray release 42.4MB（thin LTO + strip）vs 官方 33.8MB，磁盘体积不代表驻留内存。
+
+同日干净重跑吞吐（`throughput_bench.py --both --direct --chain --size-mb 32 --rounds 3`）：
+
+| 实现 | 吞吐中位 MB/s | 延迟中位 ms |
+| --- | --- | --- |
+| direct（python http.server，共同瓶颈） | 2052.3 | 0.55 |
+| rxray socks→freedom | 2463.6 | 0.53 |
+| 官方 socks→freedom | 2213.5 | 0.55 |
+| rxray vmess 链 | 2398.3 | 0.57 |
+| 官方 vmess 链 | 2366.9 | 0.54 |
+
+**结论：回环吞吐/延迟与官方持平或略优（vmess 链差异在轮次噪声内），RSS 在空闲与高并发
+场景均低于官方（空闲约 0.4–0.5x，加密链 64 并发峰值约 0.82x），没有可测的性能/内存缺口，
+不做无测量支撑的分配器替换、缓冲调大或运行时改动。** 真实差距若存在，只可能在高 BDP 长肥
+管道、公网丢包、长连接池与真机并发，需 CI runner / tc-netem / 真机复测，本机回环无法覆盖。
+
+**工具修复（别再踩）**：
+
+1. `write_chain_server_config` 原先不给 freedom 配 `finalRules`。rxray 按 **vmess 协议入站**
+   对私网/保留地址做默认 finalRule 兜底阻断（对齐官方 `session.Inbound.Name=协议名` 口径，
+   见 `src/app/run.rs` 的 `block_private` 与 `src/net/finalrule.rs`）；asyncio 客户端发
+   ATYP=IPv4 的目标 `127.0.0.1` 会被黑洞 30–90s，表现为 asyncio 波次卡死、90s 超时。
+   curl `socks5h://` 发的是域名型目标（ATYP=domain），服务端 IP 判定不命中，所以
+   「curl 能跑、asyncio 卡死」。已在链服务端配置显式加 `finalRules: allow tcp 127.0.0.0/8,::1/128`，
+   显式规则优先于默认兜底，官方 xray 同样识别，两边口径一致。
+2. 跑基准前先 `pgrep -x rxray; pgrep -x xray` 清残留。2026-12-12 06:27 首次 `--chain` 数字
+   被 12-10 旧会话残留进程占用硬编码端口 28400/28500 污染：新起进程日志只有 started、
+   没有 accepted，curl 实际打到旧进程；清理后重跑才有效。`mem_bench.py` 的 asyncio 负载
+   已加 90s 超时与错误计数，避免黑洞时无限挂起。
+3. rxray 访问日志（`from ... accepted ...`）在 curl 客户端下不落盘、asyncio 客户端下正常，
+   不能用「日志里有没有 accepted」判断 curl 流量是否经过代理；以 curl 返回码/速度与
+   服务端 `blocked` 警告为准。
+
+**口径限制**：回环转发极快，峰值 RSS 主要反映运行时基线与并发连接缓冲，不等于公网长连接
+内存；Go 运行时倾向保留已分配堆（scavenge 慢），负载后回落 RSS 偏高不代表泄漏；
+`VmHWM` 是内核记录的进程生命周期峰值，比 20ms 轮询更准，两值都打印便于交叉验证。
+
 ## rustls 可选 aws-lc-rs feature 与低内存编译（2026-12-11）
 
 QUIC/h3/masque/hysteria 服务端的 rustls 栈默认用 ring（仅 X25519/P-256/P-384）。`Cargo.toml` 的可选

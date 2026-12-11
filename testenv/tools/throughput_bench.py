@@ -217,7 +217,14 @@ def write_chain_server_config(path: str, vmess_port: int) -> None:
             "protocol": "vmess",
             "settings": {"clients": [{"id": CHAIN_UUID}]},
         }],
-        "outbounds": [{"protocol": "freedom", "settings": {}}],
+        # 显式放行回环目标：rxray 按 vmess 协议入站对私网/保留地址做默认 finalRule
+        # 兜底阻断（对齐官方 session.Inbound.Name=协议名 的口径），而基准目标就是本机
+        # HTTP 源；IP 型目标（asyncio 客户端发 ATYP=IPv4）会被黑洞 30–90s。
+        # 显式 finalRule 优先于默认兜底，官方 xray 同样识别该规则，两边口径一致。
+        "outbounds": [{"protocol": "freedom", "settings": {
+            "finalRules": [
+                {"action": "allow", "network": "tcp", "ip": ["127.0.0.0/8", "::1/128"]},
+            ]}}],
     }
     with open(path, "w") as f:
         json.dump(cfg, f)
