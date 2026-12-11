@@ -626,3 +626,154 @@ pub(crate) async fn socks_udp_assoc_pump(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_from_json(json: &str) -> crate::config::Config {
+        serde_json::from_str(json).expect("测试配置应可反序列化")
+    }
+
+    fn sa(s: &str) -> std::net::SocketAddr {
+        s.parse().expect("合法 SocketAddr")
+    }
+
+    #[test]
+    fn dialer_hop_socks_with_credentials() {
+        let cfg = cfg_from_json(
+            r#"{"outbounds":[{"tag":"hop","protocol":"socks","settings":{"address":"1.2.3.4","port":1080,"user":"u","pass":"p"}}]}"#,
+        );
+        let hop = resolve_dialer_hop(&cfg, "hop").expect("应命中中转出站");
+        assert_eq!(
+            hop,
+            crate::sockopt::DialerHop {
+                kind: crate::sockopt::DialerHopKind::Socks,
+                addr: "1.2.3.4:1080".to_string(),
+                user: Some("u".to_string()),
+                pass: Some("p".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn dialer_hop_http_kind_without_credentials() {
+        let cfg = cfg_from_json(
+            r#"{"outbounds":[{"tag":"h","protocol":"http","settings":{"address":"proxy.example.com","port":3128}}]}"#,
+        );
+        let hop = resolve_dialer_hop(&cfg, "h").expect("应命中");
+        assert_eq!(hop.kind, crate::sockopt::DialerHopKind::Http);
+        assert_eq!(hop.addr, "proxy.example.com:3128");
+        assert_eq!(hop.user, None);
+        assert_eq!(hop.pass, None);
+    }
+
+    #[test]
+    fn dialer_hop_tag_falls_back_to_protocol() {
+        let cfg = cfg_from_json(
+            r#"{"outbounds":[{"protocol":"socks","settings":{"address":"1.2.3.4","port":1080}}]}"#,
+        );
+        // 无 tag 时用 protocol 作为查找键。
+        assert!(resolve_dialer_hop(&cfg, "socks").is_some());
+        assert!(resolve_dialer_hop(&cfg, "other").is_none());
+    }
+
+    #[test]
+    fn dialer_hop_missing_tag_returns_none() {
+        let cfg = cfg_from_json(
+            r#"{"outbounds":[{"tag":"hop","protocol":"socks","settings":{"address":"1.2.3.4","port":1080}}]}"#,
+        );
+        assert!(resolve_dialer_hop(&cfg, "nope").is_none());
+    }
+
+    #[test]
+    fn dialer_hop_unsupported_protocol_returns_none() {
+        let cfg = cfg_from_json(
+            r#"{"outbounds":[{"tag":"v","protocol":"vmess","settings":{"address":"1.2.3.4","port":1080}}]}"#,
+        );
+        assert!(resolve_dialer_hop(&cfg, "v").is_none());
+    }
+
+    #[test]
+    fn dialer_hop_missing_address_port_or_settings_returns_none() {
+        let no_addr = cfg_from_json(
+            r#"{"outbounds":[{"tag":"a","protocol":"socks","settings":{"port":1080}}]}"#,
+        );
+        assert!(resolve_dialer_hop(&no_addr, "a").is_none());
+
+        let no_port = cfg_from_json(
+            r#"{"outbounds":[{"tag":"b","protocol":"socks","settings":{"address":"1.2.3.4"}}]}"#,
+        );
+        assert!(resolve_dialer_hop(&no_port, "b").is_none());
+
+        let no_settings = cfg_from_json(r#"{"outbounds":[{"tag":"c","protocol":"socks"}]}"#);
+        assert!(resolve_dialer_hop(&no_settings, "c").is_none());
+    }
+
+    #[test]
+    fn dialer_hop_ipv6_address_is_bracketed() {
+        let cfg = cfg_from_json(
+            r#"{"outbounds":[{"tag":"h","protocol":"socks","settings":{"address":"2001:db8::1","port":1080}}]}"#,
+        );
+        let hop = resolve_dialer_hop(&cfg, "h").unwrap();
+        assert_eq!(hop.addr, "[2001:db8::1]:1080");
+    }
+
+    #[test]
+    fn dialer_hop_array_address_takes_first() {
+        let cfg = cfg_from_json(
+            r#"{"outbounds":[{"tag":"h","protocol":"socks","settings":{"address":["1.2.3.4","5.6.7.8"],"port":1080}}]}"#,
+        );
+        let hop = resolve_dialer_hop(&cfg, "h").unwrap();
+        assert_eq!(hop.addr, "1.2.3.4:1080");
+    }
+
+    #[test]
+    fn udp_bnd_unspecified_ip_filled_from_peer() {
+        let out = socks_udp_resolve_bnd(sa("0.0.0.0:1080"), Some(sa("1.2.3.4:5000"))).unwrap();
+        assert_eq!(out.ip(), "1.2.3.4".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(out.port(), 1080);
+    }
+
+    #[test]
+    fn udp_bnd_ipv6_unspecified_filled_from_peer() {
+        let out = socks_udp_resolve_bnd(sa("[::]:1080"), Some(sa("[::1]:5000"))).unwrap();
+        assert_eq!(out.ip(), "::1".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(out.port(), 1080);
+    }
+
+    #[test]
+    fn udp_bnd_specified_ip_is_not_overwritten() {
+        let out = socks_udp_resolve_bnd(sa("1.2.3.4:1080"), Some(sa("5.6.7.8:5000"))).unwrap();
+        assert_eq!(out.ip(), "1.2.3.4".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(out.port(), 1080);
+    }
+
+    #[test]
+    fn udp_bnd_port_zero_errors_even_with_peer() {
+        let err = socks_udp_resolve_bnd(sa("0.0.0.0:0"), Some(sa("1.2.3.4:5000"))).unwrap_err();
+        assert!(err.to_string().contains("port 0"));
+    }
+
+    #[test]
+    fn udp_bnd_port_zero_without_peer_errors() {
+        assert!(socks_udp_resolve_bnd(sa("1.2.3.4:0"), None).is_err());
+    }
+
+    #[test]
+    fn udp_bnd_unspecified_without_peer_kept() {
+        // 无 peer 且端口非 0：IP 保持未指定，不报错。
+        let out = socks_udp_resolve_bnd(sa("0.0.0.0:1080"), None).unwrap();
+        assert!(out.ip().is_unspecified());
+        assert_eq!(out.port(), 1080);
+    }
+
+    #[test]
+    fn udp_outbound_chain_exact_text() {
+        let text = socks_udp_outbound_chain("middle-err", "inner-err");
+        assert_eq!(
+            text,
+            "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/socks: middle-err > proxy/socks: inner-err"
+        );
+    }
+}
