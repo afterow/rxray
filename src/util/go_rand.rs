@@ -745,4 +745,103 @@ mod tests {
         GoRand::new(42).shuffle(64, |i, j| b.swap(i, j));
         assert_eq!(a, b);
     }
+
+    fn order_after(seed: i64, n: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut r = GoRand::new(seed);
+        r.shuffle(n, |a, b| order.swap(a, b));
+        order
+    }
+
+    #[test]
+    fn cooked_table_shape() {
+        assert_eq!(COOKED.len(), RNG_LEN);
+        assert_eq!(RNG_LEN - RNG_TAP, 607 - 273);
+        // 表里不应有全零段落（否则异或后大量重复）。
+        assert!(COOKED.iter().any(|v| *v != 0));
+    }
+
+    #[test]
+    fn seed_zero_falls_back_to_default() {
+        // Go 的 `rngSource.Seed`：seed 取模后为 0 时替换成 89482311。
+        assert_eq!(order_after(0, 32), order_after(89482311, 32));
+        assert_eq!(
+            order_after(INT32MAX, 32),
+            order_after(0, 32),
+            "INT32MAX 取模后归零，同样走默认 seed"
+        );
+    }
+
+    #[test]
+    fn negative_seed_is_normalized() {
+        // 负数先加 INT32MAX 再播种：-1 与 INT32MAX-1 等价。
+        assert_eq!(order_after(-1, 32), order_after(INT32MAX - 1, 32));
+        assert_eq!(order_after(-12345, 32), order_after(INT32MAX - 12345, 32));
+    }
+
+    #[test]
+    fn shuffle_small_n_is_noop() {
+        for n in [0usize, 1] {
+            let mut calls = 0;
+            let mut r = GoRand::new(7);
+            r.shuffle(n, |_, _| calls += 1);
+            assert_eq!(calls, 0, "n={n} 不应调用 swap");
+        }
+    }
+
+    #[test]
+    fn shuffle_two_elements_swaps_once() {
+        let mut order = vec![0usize, 1];
+        let mut calls = 0;
+        let mut r = GoRand::new(9);
+        r.shuffle(2, |a, b| {
+            calls += 1;
+            order.swap(a, b);
+        });
+        assert_eq!(calls, 1);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1], "必须是排列");
+    }
+
+    #[test]
+    fn shuffle_is_permutation() {
+        let n = 1000;
+        let order = order_after(0x5EED, n);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn int63_is_non_negative_and_deterministic() {
+        let mut a = GoRand::new(123);
+        let mut b = GoRand::new(123);
+        for i in 0..64 {
+            let x = a.int63();
+            assert!(x >= 0, "int63 第 {i} 个值 {x} 为负");
+            assert_eq!(x, b.int63(), "同 seed 序列必须一致");
+        }
+        // uint32 取 int63 的高 32 位，同样确定。
+        let mut c = GoRand::new(123);
+        let mut d = GoRand::new(123);
+        for _ in 0..32 {
+            assert_eq!(c.uint32(), d.uint32());
+        }
+    }
+
+    #[test]
+    fn int31n_stays_in_range() {
+        let mut r = GoRand::new(0xABCDEF);
+        for n in 2..=64i32 {
+            for _ in 0..20 {
+                let v = r.int31n(n);
+                assert!((0..n).contains(&v), "int31n({n})={v} 越界");
+            }
+        }
+        // n=1 时恒为 0（Go 的 int31n(1) 返回 0）。
+        for _ in 0..8 {
+            assert_eq!(r.int31n(1), 0);
+        }
+    }
 }
