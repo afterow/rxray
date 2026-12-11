@@ -240,4 +240,156 @@ mod tests {
         assert_eq!(list[0].1[2].0, FULL);
         assert_eq!(list[0].1[2].2, vec!["cn".to_string(), "ads".to_string()]);
     }
+
+    #[test]
+    fn read_varint_single_and_multi_byte() {
+        let mut i = 0;
+        assert_eq!(read_varint(&[0x00], &mut i), Some(0));
+        assert_eq!(i, 1);
+
+        let mut i = 0;
+        assert_eq!(read_varint(&[0x7f], &mut i), Some(127));
+
+        let mut i = 0;
+        assert_eq!(read_varint(&[0x80, 0x01], &mut i), Some(128));
+        assert_eq!(i, 2);
+
+        // 0xff 0xff 0x7f = 127 + (127<<7) + (127<<14) = 2^21-1
+        let mut i = 0;
+        assert_eq!(
+            read_varint(&[0xff, 0xff, 0x7f], &mut i),
+            Some((1 << 21) - 1)
+        );
+        assert_eq!(i, 3);
+    }
+
+    #[test]
+    fn read_varint_truncated_and_overlong() {
+        let mut i = 0;
+        assert_eq!(read_varint(&[], &mut i), None);
+        assert_eq!(i, 0);
+
+        // 高位仍是 1 但字节已耗尽。
+        let mut i = 0;
+        assert_eq!(read_varint(&[0x80], &mut i), None);
+        assert_eq!(i, 1);
+
+        // 连续 10 个续位字节：shift 超过 63 后放弃。
+        let overlong = [0x80u8; 10];
+        let mut i = 0;
+        assert_eq!(read_varint(&overlong, &mut i), None);
+        assert!(i <= overlong.len());
+    }
+
+    #[test]
+    fn walk_visits_varint_and_bytes_fields() {
+        let mut msg = Vec::new();
+        msg.extend(encode_varint(1 << 3)); // field 1, wire 0
+        msg.extend(encode_varint(300));
+        msg.extend(field_bytes(2, b"hi")); // field 2, wire 2
+
+        let mut hits: Vec<(u64, u8, Option<(usize, usize)>, u64)> = Vec::new();
+        walk(&msg, |f, w, r, v| hits.push((f, w, r, v)));
+
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, 1);
+        assert_eq!(hits[0].1, 0);
+        assert_eq!(hits[0].2, None);
+        assert_eq!(hits[0].3, 300);
+
+        assert_eq!(hits[1].0, 2);
+        assert_eq!(hits[1].1, 2);
+        let (s, e) = hits[1].2.expect("bytes 字段应给出区间");
+        assert_eq!(&msg[s..e], b"hi");
+    }
+
+    #[test]
+    fn walk_skips_fixed_width_fields() {
+        // field 1 wire 5（fixed32，4 字节）后接 field 2 varint。
+        let mut msg = Vec::new();
+        msg.extend(encode_varint((1 << 3) | 5));
+        msg.extend([0xaa, 0xbb, 0xcc, 0xdd]);
+        msg.extend(encode_varint(2 << 3));
+        msg.extend(encode_varint(7));
+        // field 3 wire 1（fixed64，8 字节）后接 field 4 varint。
+        msg.extend(encode_varint((3 << 3) | 1));
+        msg.extend([0u8; 8]);
+        msg.extend(encode_varint(4 << 3));
+        msg.extend(encode_varint(9));
+
+        let mut fields = Vec::new();
+        walk(&msg, |f, _, _, _| fields.push(f));
+        assert_eq!(fields, vec![2, 4]);
+    }
+
+    #[test]
+    fn walk_stops_on_invalid_wire_or_truncation() {
+        // wire 3 非法：walk 直接返回，之前的字段仍会回调。
+        let mut msg = Vec::new();
+        msg.extend(encode_varint(1 << 3));
+        msg.extend(encode_varint(1));
+        msg.extend(encode_varint((5 << 3) | 3));
+        let mut fields = Vec::new();
+        walk(&msg, |f, _, _, _| fields.push(f));
+        assert_eq!(fields, vec![1]);
+
+        // 长度超出剩余字节：该字段不回调。
+        let mut bad = Vec::new();
+        bad.extend(encode_varint((1 << 3) | 2));
+        bad.extend(encode_varint(99));
+        bad.extend_from_slice(b"short");
+        let mut n = 0;
+        walk(&bad, |_, _, _, _| n += 1);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn parse_domain_defaults_and_attrs() {
+        // 空消息：类型回落 SUBSTR、值为空、无属性。
+        assert_eq!(parse_domain(&[]), (SUBSTR, String::new(), Vec::new()));
+
+        // 属性为空串时不入列；未知字段忽略。
+        let msg = {
+            let mut m = domain_msg(2, "x.test", &[]);
+            m.extend(field_bytes(9, b"ignored"));
+            m.extend(field_bytes(3, &field_bytes(1, b"")));
+            m
+        };
+        let (kind, value, attrs) = parse_domain(&msg);
+        assert_eq!(kind, DOMAIN);
+        assert_eq!(value, "x.test");
+        assert!(attrs.is_empty());
+    }
+
+    #[test]
+    fn parse_domain_regex_kind_and_multiple_attrs() {
+        let msg = domain_msg(1, "^a\\.b$", &["ads", "cn"]);
+        let (kind, value, attrs) = parse_domain(&msg);
+        assert_eq!(kind, REGEX);
+        assert_eq!(value, "^a\\.b$");
+        assert_eq!(attrs, vec!["ads".to_string(), "cn".to_string()]);
+    }
+
+    #[test]
+    fn parse_dat_skips_empty_code_and_foreign_fields() {
+        // 第一条 entry 的 code 为空 → 整条丢弃。
+        let empty_code = field_bytes(1, &field_bytes(2, &domain_msg(0, "a.test", &[])));
+        // 非 field 1 的顶层字段忽略。
+        let foreign = field_bytes(7, b"x");
+        let good = site_msg("GOOD", &[domain_msg(0, "good.test", &[])]);
+        let dat: Vec<u8> = [empty_code, foreign, good].concat();
+
+        let list = parse_dat(&dat);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, "GOOD");
+        assert_eq!(list[0].1.len(), 1);
+        assert_eq!(list[0].1[0].1, "good.test");
+    }
+
+    #[test]
+    fn parse_dat_empty_input() {
+        assert!(parse_dat(&[]).is_empty());
+        // 只有顶层非 1 字段也返回空表。
+        assert!(parse_dat(&field_bytes(3, b"z")).is_empty());
+    }
 }
