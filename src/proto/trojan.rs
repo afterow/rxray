@@ -219,4 +219,110 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("oversize payload"));
     }
+
+    #[test]
+    fn password_hex_known_answer() {
+        // SHA-224 标准已知向量，锁定摘要算法与十六进制编码
+        assert_eq!(
+            password_hex("password"),
+            "d63dc919e201d7bc4c825630d2cf25fdc93d4b2f0d46706d29038d01"
+        );
+        assert_eq!(
+            password_hex(""),
+            "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+        );
+    }
+
+    /// CONNECT 请求帧：`hex(sha224)` + CRLF + 0x01 + 地址 + 端口 + CRLF，三地址族。
+    #[tokio::test]
+    async fn connect_request_shape_all_addr_families() {
+        // (host, port, atyp, 地址段字节数：IPv4=4 / IPv6=16 / 域名=1 长度字节+域名)
+        let cases = [
+            ("1.2.3.4", 443u16, 0x01u8, 4usize),
+            ("2001:db8::1", 443, 0x04, 16),
+            ("example.com", 443, 0x03, 12),
+        ];
+        for (host, port, atyp, addr_field_len) in cases {
+            let (mut w, mut r) = tokio::io::duplex(1024);
+            let h = tokio::spawn(async move {
+                write_request(&mut w, "password", host, port).await.unwrap();
+            });
+            let total = 56 + 2 + 1 + 1 + addr_field_len + 2 + 2;
+            let mut got = vec![0u8; total];
+            r.read_exact(&mut got).await.unwrap();
+            h.await.unwrap();
+
+            assert_eq!(&got[..56], password_hex("password").as_bytes());
+            assert_eq!(&got[56..58], b"\r\n");
+            assert_eq!(got[58], 0x01, "CONNECT 命令字节");
+            assert_eq!(got[59], atyp);
+            let port_off = 60 + addr_field_len;
+            assert_eq!(u16::from_be_bytes([got[port_off], got[port_off + 1]]), port);
+            assert_eq!(&got[port_off + 2..port_off + 4], b"\r\n");
+            if atyp == 0x03 {
+                assert_eq!(got[60] as usize, host.len(), "域名长度字节");
+                assert_eq!(&got[61..61 + host.len()], host.as_bytes());
+            } else if atyp == 0x01 {
+                assert_eq!(&got[60..64], &[1, 2, 3, 4]);
+            }
+        }
+    }
+
+    /// 写出侧超长 payload 在写任何字节前拒绝（与读侧 8192 上限对称）。
+    #[tokio::test]
+    async fn write_packet_rejects_oversize_payload() {
+        let (mut w, mut r) = tokio::io::duplex(64);
+        let payload = vec![0u8; MAX_PACKET + 1];
+        let err = write_packet(&mut w, "example.com", 53, &payload)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("oversize payload"));
+        // 拒绝时未向流写入任何字节：对端读到 EOF
+        drop(w);
+        let mut buf = [0u8; 1];
+        assert_eq!(r.read(&mut buf).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_packet_rejects_bad_atyp() {
+        let (mut w, mut r) = tokio::io::duplex(64);
+        w.write_all(&[0x02]).await.unwrap();
+        let err = read_packet(&mut r).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("bad atyp"));
+    }
+
+    #[tokio::test]
+    async fn read_packet_rejects_missing_crlf() {
+        let (mut w, mut r) = tokio::io::duplex(64);
+        // atyp=IPv4 + 4 字节地址 + 端口 + 长度 0 + 错误的两字节尾
+        let raw = [0x01, 127, 0, 0, 1, 0, 53, 0, 0, 0x00, 0x00];
+        w.write_all(&raw).await.unwrap();
+        let err = read_packet(&mut r).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("missing CRLF"));
+    }
+
+    #[tokio::test]
+    async fn read_packet_truncated_header_eof() {
+        let (mut w, mut r) = tokio::io::duplex(64);
+        w.write_all(&[0x01, 1, 2, 3]).await.unwrap(); // IPv4 地址缺最后 1 字节
+        drop(w);
+        let err = read_packet(&mut r).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// 恰好 8192 字节的 payload 应被接受并原样往返（边界值）。
+    #[tokio::test]
+    async fn packet_boundary_max_size_round_trip() {
+        let (mut w, mut r) = tokio::io::duplex(16384);
+        let payload = vec![0xABu8; MAX_PACKET];
+        write_packet(&mut w, "1.2.3.4", 53, &payload).await.unwrap();
+        let (host, port, got) = read_packet(&mut r).await.unwrap();
+        assert_eq!(host, "1.2.3.4");
+        assert_eq!(port, 53);
+        assert_eq!(got.len(), MAX_PACKET);
+        assert!(got.iter().all(|b| *b == 0xAB));
+    }
 }
