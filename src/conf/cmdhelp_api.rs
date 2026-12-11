@@ -521,3 +521,59 @@ pub fn api_help(path: &[String]) -> Option<&'static str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn api_help_root() {
+        let text = api_help(&args(&[])).expect("api 根帮助应存在");
+        assert!(!text.is_empty());
+    }
+
+    #[test]
+    fn api_help_all_known_subcommands() {
+        let subs = [
+            "adi",
+            "ado",
+            "adrules",
+            "adu",
+            "bi",
+            "bo",
+            "inbounduser",
+            "inboundusercount",
+            "lsi",
+            "lso",
+            "lsrules",
+            "restartlogger",
+            "rmi",
+            "rmo",
+            "rmrules",
+            "rmu",
+            "sib",
+            "stats",
+            "statsgetallonlineusers",
+            "statsonline",
+            "statsonlineiplist",
+            "statsquery",
+            "statssys",
+        ];
+        for sub in subs {
+            let text =
+                api_help(&args(&[sub])).unwrap_or_else(|| panic!("缺少 api 子命令帮助：{sub}"));
+            assert!(!text.is_empty(), "{sub} 帮助不应为空");
+        }
+    }
+
+    #[test]
+    fn api_help_unknown_and_extra_args() {
+        assert!(api_help(&args(&["bogus"])).is_none());
+        assert!(api_help(&args(&["stats", "extra"])).is_none());
+        assert!(api_help(&args(&["", "stats"])).is_none());
+    }
+}
