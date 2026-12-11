@@ -42,12 +42,15 @@ impl ConnSlot {
             killed: AtomicBool::new(false),
             notify: Notify::new(),
         });
-        let mut table = registry().lock_ok();
-        let list = table.entry(tag.to_string()).or_default();
+        let mut registry = registry().lock_ok();
+        let list = registry.slots.entry(tag.to_string()).or_default();
         // 每次有新连接时顺手回收已结束连接，避免 Weak 随历史连接数无限累积。
         list.retain(|w| w.strong_count() > 0);
         // 从创建起就登记，尚未鉴权（没有 email）的连接也能被 rmi 取消。
         list.push(Arc::downgrade(&slot));
+        if registry.closed_tags.contains(tag) {
+            slot.kill();
+        }
         slot
     }
 
@@ -88,23 +91,40 @@ impl ConnSlot {
     }
 }
 
+struct Registry {
+    slots: SlotTable,
+    /// `rmi` 与 accept 并发时，`close_tag` 之后才创建的 slot 也必须立即取消。
+    /// 同名入站通过 `adi` 重启时由 `open_tag` 清除。
+    closed_tags: std::collections::HashSet<String>,
+}
+
 type SlotTable = std::collections::HashMap<String, Vec<Weak<ConnSlot>>>;
 
-fn registry() -> &'static Mutex<SlotTable> {
-    static REG: OnceLock<Mutex<SlotTable>> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(SlotTable::new()))
+fn registry() -> &'static Mutex<Registry> {
+    static REG: OnceLock<Mutex<Registry>> = OnceLock::new();
+    REG.get_or_init(|| {
+        Mutex::new(Registry {
+            slots: SlotTable::new(),
+            closed_tags: std::collections::HashSet::new(),
+        })
+    })
 }
 
 impl Drop for ConnSlot {
     fn drop(&mut self) {
-        let mut table = registry().lock_ok();
-        if let Some(list) = table.get_mut(&self.tag) {
+        let mut registry = registry().lock_ok();
+        if let Some(list) = registry.slots.get_mut(&self.tag) {
             list.retain(|w| w.strong_count() > 0);
             if list.is_empty() {
-                table.remove(&self.tag);
+                registry.slots.remove(&self.tag);
             }
         }
     }
+}
+
+/// 同名动态入站通过 `adi` 重新开始监听时，开启新的连接 generation。
+pub(crate) fn open_tag(tag: &str) {
+    registry().lock_ok().closed_tags.remove(tag);
 }
 
 pub(crate) fn bind_arc(slot: &Arc<ConnSlot>, email: &str) {
@@ -143,8 +163,8 @@ pub(crate) fn close_user(tag: &str, email: &str) {
     }
     // 锁内只整理 Weak；upgrade 放到锁外，避免最后一个 Arc 在此析构时重入 Drop。
     let live: Vec<Weak<ConnSlot>> = {
-        let mut table = registry().lock_ok();
-        let Some(list) = table.get_mut(tag) else {
+        let mut registry = registry().lock_ok();
+        let Some(list) = registry.slots.get_mut(tag) else {
             return;
         };
         list.retain(|w| w.strong_count() > 0);
@@ -162,8 +182,9 @@ pub(crate) fn close_user(tag: &str, email: &str) {
 /// `rmi`：这个入站的所有连接全部取消（官方 `RemoveInbound` 同样是取消入站 ctx）。
 pub(crate) fn close_tag(tag: &str) {
     let slots = {
-        let mut table = registry().lock_ok();
-        table.remove(tag).unwrap_or_default()
+        let mut registry = registry().lock_ok();
+        registry.closed_tags.insert(tag.to_string());
+        registry.slots.remove(tag).unwrap_or_default()
     };
     for weak in slots {
         if let Some(slot) = weak.upgrade() {
@@ -244,6 +265,7 @@ mod tests {
         let len = registry()
             .lock()
             .unwrap()
+            .slots
             .get("in-churn")
             .map(Vec::len)
             .unwrap_or(0);
@@ -281,10 +303,22 @@ mod tests {
         }
         let live = ConnSlot::new(tag);
         let table = registry().lock().unwrap();
-        assert_eq!(table.get(tag).map(Vec::len), Some(1));
-        assert!(table.get(tag).unwrap()[0].strong_count() > 0);
+        assert_eq!(table.slots.get(tag).map(Vec::len), Some(1));
+        assert!(table.slots.get(tag).unwrap()[0].strong_count() > 0);
         drop(table);
         close_tag(tag);
         assert!(live.killed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn rmi_cancels_slot_created_after_close_until_reopen() {
+        let tag = "in-late-after-rmi";
+        close_tag(tag);
+        let late = ConnSlot::new(tag);
+        assert!(late.killed.load(Ordering::SeqCst));
+        open_tag(tag);
+        let reopened = ConnSlot::new(tag);
+        assert!(!reopened.killed.load(Ordering::SeqCst));
+        close_tag(tag);
     }
 }

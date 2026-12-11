@@ -1479,6 +1479,7 @@ pub(crate) async fn spawn_inbound_listeners(
                                     // `failed to match an user > proxy/shadowsocks: Not Found`；
                                     // 两种都先 drain 掉剩余字节（`drain.WithError`），再打 connection ends 与 rejected 行。
                                     let mut prefix: Vec<u8> = Vec::new();
+                                    let mut legacy_user: Option<(String, u32)> = None;
                                     let handshake_deadline = tokio::time::Instant::now()
                                         + crate::app::policy::handshake_timeout();
                                     if let SsMethod::Legacy(m) = &method {
@@ -1511,11 +1512,22 @@ pub(crate) async fn spawn_inbound_listeners(
                                             }
                                         }
                                         let handshake_timed_out = why.as_deref() == Some("i/o timeout");
+                                        if why.is_none() {
+                                            legacy_user = ss_snap
+                                                .entries
+                                                .iter()
+                                                .find(|u| {
+                                                    shadowsocks::user_matches(
+                                                        *m,
+                                                        &u.password,
+                                                        &head,
+                                                    )
+                                                })
+                                                .map(|u| (u.email.clone(), u.level));
+                                        }
                                         let inner = match why {
                                             Some(e) => Some(format!("proxy/shadowsocks: failed to read 50 bytes > {e}")),
-                                            None if !ss_psks
-                                                .iter()
-                                                .any(|p| shadowsocks::user_matches(*m, p, &head)) => Some(
+                                            None if legacy_user.is_none() => Some(
                                                 "proxy/shadowsocks: failed to match an user > proxy/shadowsocks: Not Found"
                                                     .to_string(),
                                             ),
@@ -1603,8 +1615,13 @@ pub(crate) async fn spawn_inbound_listeners(
                                                 .unwrap_or((ss_email.clone(), ss_level)),
                                             None => (ss_email.clone(), ss_level),
                                         },
-                                        SsStream::Legacy(_) => (ss_email.clone(), ss_level),
+                                        SsStream::Legacy(_) => legacy_user
+                                            .clone()
+                                            .unwrap_or_else(|| (ss_email.clone(), ss_level)),
                                     };
+                                    // 必须在进入长时间转发前绑定：此后 `rmu` 才能取消
+                                    // 这条 SS 连接；绑定前发生的撤权也会由 slot 补判。
+                                    crate::obs::conn_slot::bind_current(&email);
                                     let _online = if crate::stats::tracks_online(level) && !email.is_empty() {
                                         crate::stats::OnlineGuard::new(&email, &ss_peer.to_string())
                                     } else {

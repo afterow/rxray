@@ -900,6 +900,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             } else {
                                 match state.start_dynamic_inbound(&inbound).await {
                                     Ok(handles) => {
+                                        crate::obs::conn_slot::open_tag(&tag);
                                         state.data().inbounds.push(inbound);
                                         state.register_dynamic(tag, handles);
                                     }
