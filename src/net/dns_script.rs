@@ -425,3 +425,135 @@ fn install_timeout(lua: &Lua, started: Instant) {
 pub(crate) fn clear_timeout(lua: &Lua) {
     lua.remove_hook();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().expect("合法 IP")
+    }
+
+    #[test]
+    fn dns_script_new_valid_name_and_matches() {
+        let s = DnsScript::new("return 1".to_string(), "dns-test".to_string()).unwrap();
+        assert_eq!(s.name(), "dns-test");
+        assert!(s.matches("return 1"));
+        assert!(!s.matches("return 2"));
+    }
+
+    #[test]
+    fn dns_script_new_syntax_error_is_err() {
+        assert!(DnsScript::new("function broken(".to_string(), "bad".to_string()).is_err());
+    }
+
+    #[test]
+    fn lua_value_string_passthrough_string() {
+        let lua = Lua::new();
+        let v = Value::String(lua.create_string("hello").unwrap());
+        assert_eq!(lua_value_string(&v), "hello");
+    }
+
+    #[test]
+    fn lua_value_string_non_string_uses_debug() {
+        assert!(lua_value_string(&Value::Integer(42)).contains("42"));
+        assert!(lua_value_string(&Value::Boolean(true)).contains("true"));
+        assert!(lua_value_string(&Value::Nil).contains("Nil"));
+    }
+
+    #[test]
+    fn build_state_strips_dangerous_globals() {
+        let lua = build_state("sandbox-test").unwrap();
+        for dead in [
+            "dofile",
+            "loadfile",
+            "load",
+            "loadstring",
+            "getfenv",
+            "setfenv",
+            "collectgarbage",
+            "module",
+        ] {
+            let v = lua.globals().get::<Value>(dead).unwrap();
+            assert!(matches!(v, Value::Nil), "{dead} 应被置为 nil");
+        }
+    }
+
+    #[test]
+    fn build_state_keeps_string_and_math() {
+        let lua = build_state("sandbox-test").unwrap();
+        let upper: String = lua.load("return string.upper('abc')").eval().unwrap();
+        assert_eq!(upper, "ABC");
+        let floor: f64 = lua.load("return math.floor(3.7)").eval().unwrap();
+        assert_eq!(floor, 3.0);
+    }
+
+    #[test]
+    fn lua_ip_string_and_family() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let v4 = lua.create_userdata(LuaIp(ip("127.0.0.1")))?;
+        lua.globals().set("v4", v4)?;
+        let s: String = lua.load("return v4:String()").eval()?;
+        assert_eq!(s, "127.0.0.1");
+        assert!(lua.load("return v4:IsIPv4()").eval::<bool>()?);
+        assert!(!lua.load("return v4:IsIPv6()").eval::<bool>()?);
+
+        let v6 = lua.create_userdata(LuaIp(ip("::1")))?;
+        lua.globals().set("v6", v6)?;
+        assert!(lua.load("return v6:IsIPv6()").eval::<bool>()?);
+        assert!(!lua.load("return v6:IsIPv4()").eval::<bool>()?);
+        let s6: String = lua.load("return v6:String()").eval()?;
+        assert_eq!(s6, "::1");
+        Ok(())
+    }
+
+    #[test]
+    fn lua_ip_equal() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let a = lua.create_userdata(LuaIp(ip("1.2.3.4")))?;
+        let b = lua.create_userdata(LuaIp(ip("1.2.3.4")))?;
+        let c = lua.create_userdata(LuaIp(ip("5.6.7.8")))?;
+        lua.globals().set("a", a)?;
+        lua.globals().set("b", b)?;
+        lua.globals().set("c", c)?;
+        assert!(lua.load("return a:Equal(b)").eval::<bool>()?);
+        assert!(!lua.load("return a:Equal(c)").eval::<bool>()?);
+        // 非 userdata 参数（字符串）返回 false，不报错。
+        assert!(!lua.load("return a:Equal('1.2.3.4')").eval::<bool>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn lua_ips_len_string_and_one_based_index() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let ips = LuaIps(vec![ip("1.1.1.1"), ip("8.8.8.8")]);
+        let ud = lua.create_userdata(ips)?;
+        lua.globals().set("ips", ud)?;
+
+        assert_eq!(lua.load("return ips:Len()").eval::<i64>()?, 2);
+        assert_eq!(lua.load("return #ips").eval::<i64>()?, 2); // MetaMethod::Len
+        let joined: String = lua.load("return ips:String()").eval()?;
+        assert_eq!(joined, "1.1.1.1,8.8.8.8");
+
+        let first: String = lua.load("return ips[1]:String()").eval()?;
+        assert_eq!(first, "1.1.1.1");
+        let second: String = lua.load("return ips[2]:String()").eval()?;
+        assert_eq!(second, "8.8.8.8");
+        Ok(())
+    }
+
+    #[test]
+    fn lua_ips_index_out_of_range_and_zero_are_nil() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let ips = LuaIps(vec![ip("1.1.1.1")]);
+        let ud = lua.create_userdata(ips)?;
+        lua.globals().set("ips", ud)?;
+
+        let beyond: Option<Value> = lua.load("return ips[3]").eval()?;
+        assert!(beyond.is_none());
+        let zero: Option<Value> = lua.load("return ips[0]").eval()?;
+        assert!(zero.is_none());
+        Ok(())
+    }
+}
