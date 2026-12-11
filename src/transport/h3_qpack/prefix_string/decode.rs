@@ -349,3 +349,69 @@ impl HpackStringDecode for Vec<u8> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_ok(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        for item in bytes.to_vec().hpack_decode() {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn empty_input_yields_no_symbols() {
+        let empty: Vec<u8> = Vec::new();
+        let mut it = empty.hpack_decode();
+        assert!(it.next().is_none());
+    }
+
+    #[test]
+    fn decodes_multiple_symbols_until_end() {
+        // RFC 7541 C.4.1 "no-cache" 的 Huffman 载荷。
+        let payload = [0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf];
+        assert_eq!(collect_ok(&payload).unwrap(), b"no-cache");
+    }
+
+    #[test]
+    fn seven_bits_of_padding_is_allowed() {
+        // "www.example.com" 的载荷 89 位 + 7 位填充 = 96 位，刚好是合法上界。
+        let payload = [
+            0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+        ];
+        assert_eq!(collect_ok(&payload).unwrap(), b"www.example.com");
+    }
+
+    #[test]
+    fn eight_bits_of_padding_is_rejected() {
+        // 'a' 是 5 位码，后面再补整整 8 位 1：超出 7 位填充上限。
+        let bytes = vec![0x1f, 0xff];
+        let mut it = bytes.hpack_decode();
+        assert_eq!(it.next().map(|r| r.unwrap()), Some(b'a'));
+        match it.next() {
+            Some(Err(Error::MissingBits(_))) => {}
+            other => panic!("应报 MissingBits，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eos_prefix_is_reported_as_error() {
+        // 30 位全 1 即 EOS；30 个 1 落在 4 字节里。
+        let bytes = vec![0xff, 0xff, 0xff, 0b1111_1100];
+        let mut it = bytes.hpack_decode();
+        assert!(matches!(it.next(), Some(Err(_))), "EOS 必须报错");
+    }
+
+    #[test]
+    fn single_byte_roundtrips_through_iter() {
+        use super::super::encode::HpackStringEncode;
+        for b in 0..=255u8 {
+            let encoded = vec![b].hpack_encode().unwrap();
+            let out = collect_ok(&encoded).expect("编码结果必须能解回");
+            assert_eq!(out, vec![b], "字节 {b} 往返不一致");
+        }
+    }
+}
