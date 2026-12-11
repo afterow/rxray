@@ -110,4 +110,104 @@ mod tests {
         m.put_front(id, b"e".to_vec());
         assert_eq!(m.pop(id).queue, vec![b"e".to_vec()]);
     }
+
+    #[test]
+    fn send_ttl_constant_is_four_seconds() {
+        // 官方 SendManager 暂存 TTL 固定 4s，锁定常量避免误改。
+        assert_eq!(SEND_TTL, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn push_queue_cap_drops_overflow() {
+        let m = SendManager::new();
+        let id = [1u8; 8];
+        // QUEUE_LEN=128：推入 130 包，超出部分静默丢弃，前 128 个保序保留。
+        for i in 0..130u16 {
+            m.push(id, vec![i as u8]);
+        }
+        let slot = m.pop(id);
+        assert_eq!(slot.queue.len(), 128);
+        assert_eq!(slot.queue[0], vec![0u8]);
+        assert_eq!(slot.queue[127], vec![127u8]);
+        assert!(slot.stash.is_empty());
+    }
+
+    #[test]
+    fn push_and_pop_isolate_client_ids() {
+        let m = SendManager::new();
+        let id1 = [1u8; 8];
+        let id2 = [2u8; 8];
+        m.push(id1, b"one".to_vec());
+        m.push(id2, b"two".to_vec());
+        let s1 = m.pop(id1);
+        assert_eq!(s1.queue, vec![b"one".to_vec()]);
+        // 取走 id1 不影响 id2。
+        let s2 = m.pop(id2);
+        assert_eq!(s2.queue, vec![b"two".to_vec()]);
+        // 再次 pop 已排空的 id1 返回空槽。
+        let s1_again = m.pop(id1);
+        assert!(s1_again.queue.is_empty());
+        assert!(s1_again.stash.is_empty());
+    }
+
+    #[test]
+    fn pop_unknown_id_returns_empty_slot() {
+        let m = SendManager::new();
+        let slot = m.pop([99u8; 8]);
+        assert!(slot.queue.is_empty());
+        assert!(slot.stash.is_empty());
+    }
+
+    #[test]
+    fn pop_drains_queue_and_stash() {
+        let m = SendManager::new();
+        let id = [3u8; 8];
+        m.push(id, b"a".to_vec());
+        m.stash(id, b"s".to_vec());
+        let first = m.pop(id);
+        assert_eq!(first.queue, vec![b"a".to_vec()]);
+        assert_eq!(first.stash, vec![b"s".to_vec()]);
+        // drain/take 后第二次 pop 全空。
+        let second = m.pop(id);
+        assert!(second.queue.is_empty());
+        assert!(second.stash.is_empty());
+    }
+
+    #[test]
+    fn stash_and_put_front_on_unknown_id_are_noop() {
+        let m = SendManager::new();
+        let unknown = [77u8; 8];
+        // 没有任何 push/pop 建立条目时，stash 与 put_front 都静默忽略。
+        m.stash(unknown, b"x".to_vec());
+        m.put_front(unknown, b"y".to_vec());
+        let slot = m.pop(unknown);
+        assert!(slot.queue.is_empty());
+        assert!(slot.stash.is_empty());
+    }
+
+    #[test]
+    fn put_front_prepends_to_queue_head() {
+        let m = SendManager::new();
+        let id = [5u8; 8];
+        m.push(id, b"a".to_vec());
+        m.push(id, b"b".to_vec());
+        m.put_front(id, b"z".to_vec());
+        let slot = m.pop(id);
+        assert_eq!(
+            slot.queue,
+            vec![b"z".to_vec(), b"a".to_vec(), b"b".to_vec()]
+        );
+    }
+
+    #[test]
+    fn stash_and_queue_coexist_in_one_pop() {
+        let m = SendManager::new();
+        let id = [6u8; 8];
+        m.push(id, b"a".to_vec()); // 先建立条目
+        m.stash(id, b"c".to_vec()); // stash 只保留首个
+        m.push(id, b"b".to_vec());
+        let slot = m.pop(id);
+        assert_eq!(slot.queue, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(slot.stash, vec![b"c".to_vec()]);
+    }
 }
