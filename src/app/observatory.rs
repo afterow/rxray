@@ -609,3 +609,140 @@ common/retry: all retry attempts failed",
         Err("malformed HTTP response".to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn concurrent_enabled_defaults_false() {
+        assert!(!observatory_concurrent_enabled(&json!({})));
+        assert!(!observatory_concurrent_enabled(&json!({"other": 1})));
+        // 非布尔值（字符串/数字/null）一律按缺省 false。
+        assert!(!observatory_concurrent_enabled(
+            &json!({"enableConcurrency": "true"})
+        ));
+        assert!(!observatory_concurrent_enabled(
+            &json!({"enableConcurrency": 1})
+        ));
+        assert!(!observatory_concurrent_enabled(
+            &json!({"enableConcurrency": null})
+        ));
+    }
+
+    #[test]
+    fn concurrent_enabled_bool_values() {
+        assert!(observatory_concurrent_enabled(
+            &json!({"enableConcurrency": true})
+        ));
+        assert!(!observatory_concurrent_enabled(
+            &json!({"enableConcurrency": false})
+        ));
+    }
+
+    #[test]
+    fn url_parts_http_default_port_and_root_path() {
+        let (authority, host, path) = observatory_url_parts("http://example.com").unwrap();
+        assert_eq!(authority, "example.com:80");
+        assert_eq!(host, "example.com");
+        assert_eq!(path, "/");
+
+        let (authority, host, path) = observatory_url_parts("https://example.com").unwrap();
+        assert_eq!(authority, "example.com:443");
+        assert_eq!(host, "example.com");
+        assert_eq!(path, "/");
+    }
+
+    #[test]
+    fn url_parts_explicit_port_and_path_query() {
+        let (authority, host, path) =
+            observatory_url_parts("http://example.com:8080/x/y?z=1").unwrap();
+        assert_eq!(authority, "example.com:8080"); // 显式端口原样保留，不补默认端口
+        assert_eq!(host, "example.com");
+        assert_eq!(path, "/x/y?z=1"); // query 随 path 保留
+
+        let (authority, host, path) = observatory_url_parts("https://1.2.3.4:8443/").unwrap();
+        assert_eq!(authority, "1.2.3.4:8443");
+        assert_eq!(host, "1.2.3.4");
+        assert_eq!(path, "/");
+    }
+
+    #[test]
+    fn url_parts_ipv6_authority_keeps_brackets() {
+        // rsplit_once 取最后一个冒号，host 保留 IPv6 方括号（不做去括号归一）。
+        let (authority, host, path) = observatory_url_parts("https://[::1]:8443/p").unwrap();
+        assert_eq!(authority, "[::1]:8443");
+        assert_eq!(host, "[::1]");
+        assert_eq!(path, "/p");
+    }
+
+    #[test]
+    fn url_parts_rejects_non_http() {
+        assert!(observatory_url_parts("ftp://example.com/x").is_none());
+        assert!(observatory_url_parts("example.com").is_none());
+        assert!(observatory_url_parts("http:/example.com").is_none()); // 缺双斜杠
+        assert!(observatory_url_parts("").is_none());
+    }
+
+    #[test]
+    fn sort_targets_lexicographic_by_tag() {
+        let mut targets = vec![
+            ObsTarget::Freedom("p3".to_string()),
+            ObsTarget::Freedom("p1".to_string()),
+            ObsTarget::Freedom("p2".to_string()),
+        ];
+        observatory_sort_targets(&mut targets);
+        let tags: Vec<&str> = targets.iter().map(|t| t.tag()).collect();
+        assert_eq!(tags, vec!["p1", "p2", "p3"]);
+    }
+
+    #[test]
+    fn sort_targets_empty_and_single() {
+        let mut empty: Vec<ObsTarget> = Vec::new();
+        observatory_sort_targets(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut one = vec![ObsTarget::Freedom("only".to_string())];
+        observatory_sort_targets(&mut one);
+        assert_eq!(one[0].tag(), "only");
+    }
+
+    fn io_err(msg: &str) -> std::io::Error {
+        std::io::Error::other(msg)
+    }
+
+    #[test]
+    fn tls_err_plain_http_response() {
+        for msg in [
+            "corrupt message",
+            "invalid content",
+            "unexpected eof",
+            "CORRUPT MESSAGE",
+        ] {
+            let text = observatory_tls_err_text(&io_err(msg));
+            assert!(text.contains("http: server gave HTTP response to HTTPS client"));
+            assert!(text.ends_with(HTTPS_FAIL));
+        }
+    }
+
+    #[test]
+    fn tls_err_unknown_ca() {
+        for msg in [
+            "certificate verify failed",
+            "unknown issuer",
+            "invalid peer certificate",
+        ] {
+            let text = observatory_tls_err_text(&io_err(msg));
+            assert!(text.contains("x509: certificate signed by unknown authority"));
+            assert!(text.ends_with(HTTPS_FAIL));
+        }
+    }
+
+    #[test]
+    fn tls_err_generic_remote_error() {
+        let text = observatory_tls_err_text(&io_err("connection reset by peer"));
+        assert!(text.contains("remote error: tls: connection reset by peer"));
+        assert!(text.ends_with(HTTPS_FAIL));
+    }
+}
