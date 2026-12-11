@@ -621,4 +621,88 @@ mod tests {
         let mut u = Unpad::new(uuid());
         assert_eq!(u.push(b"\x08\x00raw-mux-frame"), b"\x08\x00raw-mux-frame");
     }
+
+    #[test]
+    fn pad_block_layout_with_uuid() {
+        let uuid = [0xABu8; 16];
+        let mut once = Some(uuid);
+        let out = pad_block(&mut once, CMD_CONTINUE, b"hello", 3);
+        // 16(uuid) + 1(cmd) + 2(len) + 2(padding) + 5 + 3
+        assert_eq!(out.len(), 29);
+        assert_eq!(&out[..16], &uuid);
+        assert_eq!(out[16], CMD_CONTINUE);
+        assert_eq!(&out[17..19], &5u16.to_be_bytes());
+        assert_eq!(&out[19..21], &3u16.to_be_bytes());
+        assert_eq!(&out[21..26], b"hello");
+        assert_eq!(&out[26..29], &[0u8; 3]);
+        // uuid 只随首块发送一次。
+        assert!(once.is_none());
+        let second = pad_block(&mut once, CMD_END, b"x", 0);
+        assert_eq!(second.len(), 6);
+        assert_eq!(second[0], CMD_END);
+        assert_eq!(&second[1..3], &1u16.to_be_bytes());
+        assert_eq!(&second[3..5], &0u16.to_be_bytes());
+        assert_eq!(second[5], b'x');
+    }
+
+    #[test]
+    fn pad_block_without_uuid_and_empty_content() {
+        let mut once = None;
+        let out = pad_block(&mut once, CMD_DIRECT, b"", 4);
+        assert_eq!(out.len(), 1 + 2 + 2 + 4);
+        assert_eq!(out[0], CMD_DIRECT);
+        assert_eq!(&out[1..3], &0u16.to_be_bytes());
+        assert_eq!(&out[3..5], &4u16.to_be_bytes());
+        assert_eq!(&out[5..], &[0u8; 4]);
+    }
+
+    #[test]
+    fn pad_block_length_fields_are_big_endian_u16() {
+        let mut once = None;
+        let content = vec![0x5Au8; 300];
+        let out = pad_block(&mut once, CMD_CONTINUE, &content, 0);
+        assert_eq!(out.len(), 5 + 300);
+        assert_eq!(&out[1..3], &300u16.to_be_bytes());
+        assert_eq!(&out[3..5], &0u16.to_be_bytes());
+        assert!(out[5..].iter().all(|b| *b == 0x5A));
+    }
+
+    #[test]
+    fn cipher_name_maps_tls13_suites() {
+        let mut s = VisionState::new();
+        let cases = [
+            (0x1301u16, "TLS_AES_128_GCM_SHA256"),
+            (0x1302, "TLS_AES_256_GCM_SHA384"),
+            (0x1303, "TLS_CHACHA20_POLY1305_SHA256"),
+            (0x1304, "TLS_AES_128_CCM_SHA256"),
+            (0x1305, "TLS_AES_128_CCM_8_SHA256"),
+        ];
+        for (code, name) in cases {
+            s.cipher = code;
+            assert_eq!(s.cipher_name(), name, "0x{code:04x}");
+        }
+    }
+
+    #[test]
+    fn cipher_name_falls_back_for_legacy_cipher() {
+        let mut s = VisionState::new();
+        s.cipher = 0xC02F;
+        assert_eq!(s.cipher_name(), "old cipher 0xc02f");
+        s.cipher = 0;
+        assert_eq!(s.cipher_name(), "old cipher 0x0000");
+    }
+
+    #[test]
+    fn vision_state_new_defaults() {
+        let s = VisionState::new();
+        assert!(!s.is_tls);
+        assert!(!s.is_tls12_or_above);
+        assert!(!s.enable_xtls);
+        assert_eq!(s.cipher, 0);
+        assert_eq!(s.number_of_packet_to_filter, 8);
+        assert_eq!(s.remaining_server_hello, -1);
+        // Default 与 new 等价。
+        let d = VisionState::default();
+        assert_eq!(d.number_of_packet_to_filter, 8);
+    }
 }
