@@ -1627,3 +1627,265 @@ impl crate::route::BalancerPicker for Ctx {
         self.pick_for_script(tag)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::*;
+
+    /// 最小 Ctx：三个 freedom 出站（direct/member1/member2），无路由、无 DNS 解析。
+    /// 与 `app/tests.rs` 的 `ctx_build` 同口径，这里在模块内自建以便测私有方法。
+    fn minimal_ctx() -> Ctx {
+        Ctx {
+            proxies: vec![],
+            misc: vec![],
+            redirect: None,
+            freedom_tags: vec![
+                "direct".to_string(),
+                "member1".to_string(),
+                "member2".to_string(),
+            ],
+            first_outbound: Some("direct".to_string()),
+            default_tag: "direct".to_string(),
+            router: None,
+            resolver: std::sync::Arc::new(net::dns::Resolver::new(vec![])),
+            domain_strategy: "AsIs".to_string(),
+            final_rules: net::finalrule::RuleSet::from_config(&[]),
+            fragments: Default::default(),
+            noises: vec![],
+            udp_tags: vec![],
+            udp_filters: Default::default(),
+            send_throughs: Default::default(),
+            freedom_sockopts: Default::default(),
+            freedom_obfs: Default::default(),
+            freedom_dialers: Default::default(),
+            freedom_dialer_tags: vec![],
+            sniffings: Default::default(),
+            proxy_inbound_tags: vec![],
+        }
+    }
+
+    #[test]
+    fn summary_not_hit_returns_all_none() {
+        let ctx = minimal_ctx();
+        let (hit, rule, out) = ctx.summary_from_decision(
+            &Target::Direct,
+            (route::Action::Direct, false, Some("r".to_string())),
+        );
+        assert!(!hit);
+        assert_eq!(rule, None);
+        assert_eq!(out, None);
+    }
+
+    #[test]
+    fn summary_direct_action_uses_direct_tag() {
+        let ctx = minimal_ctx();
+        let (hit, rule, out) = ctx.summary_from_decision(
+            &Target::Direct,
+            (route::Action::Direct, true, Some("rule-1".to_string())),
+        );
+        assert!(hit);
+        assert_eq!(rule.as_deref(), Some("rule-1"));
+        assert_eq!(out.as_deref(), Some("direct"));
+    }
+
+    #[test]
+    fn summary_proxy_action_known_and_unknown() {
+        let mut ctx = minimal_ctx();
+        ctx.misc.push((
+            "misc1".to_string(),
+            MiscOutbound::Blackhole { response: None },
+        ));
+
+        // freedom_tags 里的成员算已知出站
+        let (_, _, out) = ctx.summary_from_decision(
+            &Target::Direct,
+            (route::Action::Proxy("member1".to_string()), true, None),
+        );
+        assert_eq!(out.as_deref(), Some("member1"));
+
+        // misc 出站也算已知
+        let (_, _, out) = ctx.summary_from_decision(
+            &Target::Direct,
+            (route::Action::Proxy("misc1".to_string()), true, None),
+        );
+        assert_eq!(out.as_deref(), Some("misc1"));
+
+        // 不在任何 handler 列表里的 tag 不产出 outTag（官方 non existing outTag 口径）
+        let (_, _, out) = ctx.summary_from_decision(
+            &Target::Direct,
+            (route::Action::Proxy("ghost".to_string()), true, None),
+        );
+        assert_eq!(out, None);
+    }
+
+    #[test]
+    fn summary_balancer_target_variants() {
+        let ctx = minimal_ctx();
+        let bal = route::Action::Balancer("b1".to_string());
+
+        // freedom 成员目标：直接取 tag
+        let (_, _, out) = ctx.summary_from_decision(
+            &Target::DirectTag("member2".to_string()),
+            (bal.clone(), true, None),
+        );
+        assert_eq!(out.as_deref(), Some("member2"));
+
+        // 回落 direct 目标：取 default_tag
+        let (_, _, out) = ctx.summary_from_decision(&Target::Direct, (bal.clone(), true, None));
+        assert_eq!(out.as_deref(), Some("direct"));
+
+        // misc 目标：取它自己的 tag
+        let (_, _, out) = ctx.summary_from_decision(
+            &Target::Misc(
+                MiscOutbound::Blackhole { response: None },
+                "misc1".to_string(),
+            ),
+            (bal.clone(), true, None),
+        );
+        assert_eq!(out.as_deref(), Some("misc1"));
+
+        // block / blockDelay / missing 都没有可用出站 tag
+        for (label, target) in [
+            ("block", Target::Block),
+            (
+                "block-delay",
+                Target::BlockDelay(std::time::Duration::from_secs(1)),
+            ),
+            ("missing", Target::MissingTag("gone".to_string())),
+        ] {
+            let (_, _, out) = ctx.summary_from_decision(&target, (bal.clone(), true, None));
+            assert_eq!(out, None, "{label} 不应产出 outTag");
+        }
+    }
+
+    #[test]
+    fn summary_block_action_returns_none_out_but_keeps_rule() {
+        let ctx = minimal_ctx();
+        let (hit, rule, out) = ctx.summary_from_decision(
+            &Target::Block,
+            (route::Action::Block, true, Some("block-rule".to_string())),
+        );
+        assert!(hit);
+        assert_eq!(rule.as_deref(), Some("block-rule"));
+        assert_eq!(out, None);
+    }
+
+    #[test]
+    fn balancer_tag_roundrobin_freedom_candidates() {
+        let ctx = minimal_ctx();
+        let sel = vec!["member1".to_string(), "member2".to_string()];
+        assert_eq!(
+            ctx.balancer_tag(&sel, "roundRobin", 0).as_deref(),
+            Some("member1")
+        );
+        assert_eq!(
+            ctx.balancer_tag(&sel, "roundRobin", 1).as_deref(),
+            Some("member2")
+        );
+        // seq 取模轮转
+        assert_eq!(
+            ctx.balancer_tag(&sel, "roundRobin", 2).as_deref(),
+            Some("member1")
+        );
+        assert_eq!(
+            ctx.balancer_tag(&sel, "roundRobin", 3).as_deref(),
+            Some("member2")
+        );
+    }
+
+    #[test]
+    fn balancer_tag_unknown_selector_skipped() {
+        let ctx = minimal_ctx();
+        // 全部未知：无候选
+        assert_eq!(
+            ctx.balancer_tag(&["nope".to_string()], "roundRobin", 0),
+            None
+        );
+        assert_eq!(ctx.balancer_tag(&[], "roundRobin", 0), None);
+        // 未知被跳过，已知候选仍可选
+        let sel = vec!["nope".to_string(), "member1".to_string()];
+        assert_eq!(
+            ctx.balancer_tag(&sel, "roundRobin", 0).as_deref(),
+            Some("member1")
+        );
+    }
+
+    #[test]
+    fn balancer_tag_leastload_picks_first_when_all_zero() {
+        let ctx = minimal_ctx();
+        let sel = vec!["member1".to_string(), "member2".to_string()];
+        // freedom 候选在途都是 0，min_by_key 稳定取第一个；seq 不参与 leastLoad
+        assert_eq!(
+            ctx.balancer_tag(&sel, "leastLoad", 99).as_deref(),
+            Some("member1")
+        );
+    }
+
+    #[test]
+    fn freedom_accessors_empty_and_dialer_tag_hit() {
+        let mut ctx = minimal_ctx();
+        assert!(ctx.freedom_sockopt("direct").is_none());
+        assert!(ctx.freedom_obfs("direct").is_none());
+        assert!(ctx.freedom_hop("direct").is_none());
+        assert!(ctx.freedom_dialer_tag("direct").is_none());
+
+        ctx.freedom_dialer_tags = vec!["hop1".to_string()];
+        assert_eq!(ctx.freedom_dialer_tag("hop1"), Some("hop1"));
+        assert_eq!(ctx.freedom_dialer_tag("other"), None);
+    }
+
+    #[test]
+    fn fragment_for_falls_back_to_default_tag() {
+        let mut ctx = minimal_ctx();
+        assert!(ctx.fragment_for("unknown").is_none());
+
+        ctx.fragments.insert(
+            "direct".to_string(),
+            freedom_fragment::FragmentCfg::default(),
+        );
+        // 未知 tag 回落到 default_tag=direct
+        assert!(ctx.fragment_for("unknown").is_some());
+
+        ctx.fragments.insert(
+            "member1".to_string(),
+            freedom_fragment::FragmentCfg::default(),
+        );
+        assert!(ctx.fragment_for("member1").is_some());
+    }
+
+    #[test]
+    fn sniffing_for_empty_and_present() {
+        let mut ctx = minimal_ctx();
+        assert!(ctx.sniffing_for("socks-in").is_none());
+        ctx.sniffings
+            .insert("socks-in".to_string(), sniff::SniffCfg::default());
+        assert!(ctx.sniffing_for("socks-in").is_some());
+        assert!(ctx.sniffing_for("other-in").is_none());
+    }
+
+    #[test]
+    fn route_methods_without_router_return_defaults() {
+        let ctx = minimal_ctx();
+        assert!(!ctx.route_pick("a.test", 443, "tcp", "socks-in"));
+        assert!(ctx
+            .route_hit_rule(
+                "a.test",
+                443,
+                "tcp",
+                "socks-in",
+                &route::RouteMeta::default()
+            )
+            .is_none());
+        let (hit, rule, out) = ctx.route_summary(
+            "a.test",
+            443,
+            "tcp",
+            "socks-in",
+            &route::RouteMeta::default(),
+        );
+        assert!(!hit);
+        assert!(rule.is_none());
+        assert!(out.is_none());
+    }
+}
