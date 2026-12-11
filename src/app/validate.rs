@@ -2585,3 +2585,372 @@ pub(crate) fn vless_encryption_startup_check(cfg: &Config) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conf::config::{Fallback, IntRange, RealitySettings};
+    use serde_json::json;
+
+    fn fb(dest: &str, xver: u8, path: Option<&str>) -> Fallback {
+        Fallback {
+            dest: dest.to_string(),
+            xver,
+            path: path.map(|p| p.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fallback_dest_kind_inference() {
+        assert_eq!(fallback_dest_kind(""), None);
+        assert_eq!(
+            fallback_dest_kind("serve-ws-none"),
+            Some(FallbackDestKind::Serve)
+        );
+        assert_eq!(
+            fallback_dest_kind("/var/run/x.sock"),
+            Some(FallbackDestKind::Unix)
+        );
+        assert_eq!(
+            fallback_dest_kind("@abstract"),
+            Some(FallbackDestKind::Unix)
+        );
+        assert_eq!(fallback_dest_kind("@@padded"), Some(FallbackDestKind::Unix));
+        // 纯数字按端口处理。
+        assert_eq!(fallback_dest_kind("443"), Some(FallbackDestKind::Tcp));
+        assert_eq!(fallback_dest_kind("0"), Some(FallbackDestKind::Tcp));
+        assert_eq!(
+            fallback_dest_kind("1.2.3.4:80"),
+            Some(FallbackDestKind::Tcp)
+        );
+        assert_eq!(fallback_dest_kind("[::1]:80"), Some(FallbackDestKind::Tcp));
+        assert_eq!(
+            fallback_dest_kind("example.com:443"),
+            Some(FallbackDestKind::Tcp)
+        );
+        assert_eq!(
+            fallback_dest_kind("70000"),
+            None,
+            "超出 u16 的纯数字不是端口"
+        );
+        assert_eq!(fallback_dest_kind(":80"), None, "空主机名不可拨号");
+        assert_eq!(fallback_dest_kind("example.com"), None, "缺端口");
+        assert_eq!(fallback_dest_kind("::1:80"), None, "IPv6 必须带方括号");
+    }
+
+    #[test]
+    fn validate_fallbacks_check_order() {
+        assert!(validate_fallbacks(&[]).is_ok());
+        assert!(validate_fallbacks(&[
+            fb("443", 2, Some("/ws")),
+            fb("@sock", 0, None),
+            fb("1.2.3.4:80", 1, Some("")),
+        ])
+        .is_ok());
+
+        let err = validate_fallbacks(&[fb("443", 0, Some("ws"))]).unwrap_err();
+        assert!(
+            err.contains("\"path\" must be empty or start with \"/\""),
+            "{err}"
+        );
+
+        let err = validate_fallbacks(&[fb("not-a-dest", 0, None)]).unwrap_err();
+        assert!(
+            err.contains("please fill in a valid value for every \"dest\""),
+            "{err}"
+        );
+
+        let err = validate_fallbacks(&[fb("443", 3, None)]).unwrap_err();
+        assert!(err.contains("\"xver\" only accepts 0, 1, 2"), "{err}");
+
+        // 官方循环体顺序是 path -> dest -> xver：三处都错时先报 path。
+        let err = validate_fallbacks(&[fb("bad", 9, Some("bad"))]).unwrap_err();
+        assert!(err.contains("\"path\""), "{err}");
+    }
+
+    #[test]
+    fn reality_dest_text_follows_target_inference() {
+        assert_eq!(reality_dest_text(&json!(null)), "0");
+        assert_eq!(reality_dest_text(&json!(443)), "443");
+        assert_eq!(reality_dest_text(&json!(0)), "0");
+        assert_eq!(
+            reality_dest_text(&json!(70000)),
+            "",
+            "超 u16 数字解不出 target"
+        );
+        assert_eq!(
+            reality_dest_text(&json!("example.com:443")),
+            "example.com:443"
+        );
+        assert_eq!(reality_dest_text(&json!(true)), "");
+    }
+
+    #[test]
+    fn reality_settings_json_round_trips_fields() {
+        let empty = reality_settings_json(&RealitySettings::default());
+        assert_eq!(empty, json!({}), "默认值不产生任何字段");
+
+        let rs = RealitySettings {
+            server_name: Some("example.com".into()),
+            public_key: Some("pk".into()),
+            dest: Some(json!("dest.example:443")),
+            target: Some(json!("target.example:443")),
+            server_names: vec!["a.example".into()],
+            short_ids: vec!["ab".into()],
+            max_time_diff: 5000,
+            xver: Some(json!(1)),
+            ..Default::default()
+        };
+        let v = reality_settings_json(&rs);
+        assert_eq!(v["serverName"], json!("example.com"));
+        assert_eq!(v["publicKey"], json!("pk"));
+        assert_eq!(v["dest"], json!("target.example:443"), "target 优先于 dest");
+        assert_eq!(v["serverNames"], json!(["a.example"]));
+        assert_eq!(v["shortIds"], json!(["ab"]));
+        assert_eq!(v["maxTimeDiff"], json!(5000));
+        assert_eq!(v["xver"], json!(1));
+    }
+
+    #[test]
+    fn uuid_official_length_and_hex_rules() {
+        assert!(check_uuid_official("").is_err());
+        assert!(
+            check_uuid_official("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_ok(),
+            "30 字符走 SHA1 派生"
+        );
+        assert!(
+            check_uuid_official("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err(),
+            "31 字符非法"
+        );
+        assert!(check_uuid_official("0123456789abcdef0123456789abcdef").is_ok());
+        assert!(check_uuid_official("01234567-89ab-cdef-0123-456789abcdef").is_ok());
+
+        let err = check_uuid_official("0123456789abcdef0123456789abcdeg").unwrap_err();
+        assert_eq!(err, "encoding/hex: invalid byte: U+0067 'g'");
+        // 35 字符进分组解析但末组只剩 11 位，长度不够即整串非法。
+        assert_eq!(
+            check_uuid_official("01234567-89ab-cdef-0123-456789abcde").unwrap_err(),
+            "common/uuid: invalid UUID: 01234567-89ab-cdef-0123-456789abcde"
+        );
+    }
+
+    #[test]
+    fn domain_strategy_and_ip_literal() {
+        assert!(is_domain_strategy(""));
+        assert!(is_domain_strategy("ASIS"));
+        assert!(is_domain_strategy("UseIPv6v4"));
+        assert!(is_domain_strategy("forceip"));
+        assert!(!is_domain_strategy("useipv5"));
+        assert!(!is_domain_strategy(" asis"));
+
+        assert!(is_ip_literal("1.2.3.4"));
+        assert!(is_ip_literal("::1"));
+        assert!(!is_ip_literal("1.2.3.4:80"));
+        assert!(!is_ip_literal("example.com"));
+    }
+
+    #[test]
+    fn base64_corrupt_index_matches_go() {
+        // 合法输入。
+        assert_eq!(go_b64_corrupt_index(b"aGVsbG8=", false, true), None);
+        assert_eq!(go_b64_corrupt_index(b"", false, true), None);
+        assert_eq!(
+            go_b64_corrupt_index(b"\r\n\n", false, true),
+            None,
+            "纯换行视作空"
+        );
+        assert_eq!(
+            go_b64_corrupt_index(b"\n\naGVsbG8=\n", false, true),
+            None,
+            "换行被跳过"
+        );
+        // Raw 编码允许省略填充。
+        assert_eq!(go_b64_corrupt_index(b"aGVsbG8", false, false), None);
+        // 标准编码缺填充时报在四个字符的起点。
+        assert_eq!(go_b64_corrupt_index(b"aGVsbG8", false, true), Some(4));
+        // 首字符非法。
+        assert_eq!(go_b64_corrupt_index(b"****", false, true), Some(0));
+        assert_eq!(go_b64_corrupt_index(b"\taGVsbG8=", false, true), Some(0));
+        // URL 与标准字母表不通用。
+        assert_eq!(go_b64_corrupt_index(b"-_-_", false, true), Some(0));
+        assert_eq!(go_b64_corrupt_index(b"-_-_", true, false), None);
+        assert_eq!(go_b64_corrupt_index(b"+/+/", true, false), Some(0));
+    }
+
+    #[test]
+    fn wireguard_key_errors() {
+        assert_eq!(
+            parse_wireguard_key_error("").unwrap(),
+            "key must not be empty"
+        );
+        // 64 位 hex 直接通过，不走 base64。
+        let hex64 = "0".repeat(64);
+        assert_eq!(parse_wireguard_key_error(&hex64), None);
+        assert_eq!(
+            parse_wireguard_key_error(
+                "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+            ),
+            None
+        );
+        // 43 字符 + 一个尾部 '=' 是标准 Raw 长度。
+        let b64 = format!("{}=", "A".repeat(43));
+        assert_eq!(parse_wireguard_key_error(&b64), None);
+        let err = parse_wireguard_key_error("!!!").unwrap();
+        assert_eq!(
+            err,
+            "failed to deserialize key > illegal base64 data at input byte 0"
+        );
+    }
+
+    #[test]
+    fn base64_checks_and_normalization() {
+        assert!(go_base64_check("aGVsbG8=").is_ok());
+        assert_eq!(
+            go_base64_check("aGVsbG8").unwrap_err(),
+            "illegal base64 data at input byte 4"
+        );
+        // URL 安全字母表检查会先把 +/ 归一化。
+        assert!(go_base64_url_check("a-b_").is_ok());
+        assert!(go_base64_url_check("a+b/").is_ok());
+        assert!(go_base64_url_check("a+b/==").is_ok());
+        assert!(go_base64_url_check("a*b").is_err());
+
+        assert_eq!(hex_decode("0aFF").unwrap(), vec![0x0a, 0xff]);
+        assert!(hex_decode("0").is_err());
+        assert!(hex_decode("zz").is_err());
+        assert!(go_hex_check("0aFF").is_ok());
+        assert_eq!(
+            go_hex_check("abc").unwrap_err(),
+            "encoding/hex: odd length hex string"
+        );
+        assert_eq!(
+            go_hex_check("0g").unwrap_err(),
+            "encoding/hex: invalid byte: U+0067 'g'"
+        );
+    }
+
+    #[test]
+    fn split_host_port_and_port_errors() {
+        assert_eq!(
+            go_split_host_port("1.2.3.4:80").unwrap(),
+            ("1.2.3.4".to_string(), "80".to_string())
+        );
+        assert_eq!(
+            go_split_host_port("[::1]:443").unwrap(),
+            ("::1".to_string(), "443".to_string())
+        );
+        assert_eq!(
+            go_split_host_port("example.com:").unwrap(),
+            ("example.com".to_string(), String::new())
+        );
+        assert_eq!(
+            go_split_host_port("1.2.3.4").unwrap_err(),
+            "address 1.2.3.4: missing port in address"
+        );
+        assert_eq!(
+            go_split_host_port("::1:80").unwrap_err(),
+            "address ::1:80: too many colons in address"
+        );
+        assert_eq!(
+            go_split_host_port("[::1]80").unwrap_err(),
+            "address [::1]80: missing port in address"
+        );
+        assert_eq!(
+            go_split_host_port("[::1").unwrap_err(),
+            "address [::1: missing ']' in address"
+        );
+
+        assert_eq!(go_port_from_string("443").unwrap(), 443);
+        assert_eq!(go_port_from_string("0").unwrap(), 0);
+        assert_eq!(go_port_from_string("65535").unwrap(), 65535);
+        assert_eq!(
+            go_port_from_string("65536").unwrap_err(),
+            "common/net: invalid port range: 65536"
+        );
+        assert_eq!(
+            go_port_from_string("http").unwrap_err(),
+            "common/net: invalid port range: http"
+        );
+        assert_eq!(
+            go_port_from_string("-1").unwrap_err(),
+            "common/net: invalid port range: -1"
+        );
+    }
+
+    #[test]
+    fn freedom_range_parsing() {
+        assert_eq!(freedom_range_string("114").unwrap(), (114, 114));
+        assert_eq!(freedom_range_string("114-514").unwrap(), (114, 514));
+        assert_eq!(freedom_range_string("-1919--810").unwrap(), (-1919, -810));
+        assert_eq!(freedom_range_string("").unwrap(), (0, 0));
+        assert!(freedom_range_string("1-2-3").is_err());
+        assert_eq!(
+            freedom_range_string("abc").unwrap_err(),
+            "infra/conf: invalid range string: abc"
+        );
+
+        assert_eq!(freedom_range_value(&IntRange::Int(7)).unwrap(), (7, 7));
+        assert_eq!(
+            freedom_range_value(&IntRange::Str("1-2".into())).unwrap(),
+            (1, 2)
+        );
+        assert_eq!(
+            freedom_range_value(&IntRange::Pair { from: 3, to: 9 }).unwrap(),
+            (3, 9)
+        );
+        let bad = freedom_range_value(&IntRange::Str("x".into())).unwrap_err();
+        assert!(bad.starts_with("Invalid integer range"), "{bad}");
+        assert!(freedom_range_value(&IntRange::Any(json!(null))).is_err());
+    }
+
+    #[test]
+    fn json_kind_and_duration_errors() {
+        assert_eq!(go_json_kind(&json!(null)), "null");
+        assert_eq!(go_json_kind(&json!(true)), "bool");
+        assert_eq!(go_json_kind(&json!(1)), "number");
+        assert_eq!(go_json_kind(&json!("x")), "string");
+        assert_eq!(go_json_kind(&json!([])), "array");
+        assert_eq!(go_json_kind(&json!({})), "object");
+        assert_eq!(go_json_number(&json!(1.50)).as_deref(), Some("1.5"));
+        assert_eq!(go_json_number(&json!("1")), None);
+
+        assert!(go_duration_field(&json!("1.5s")).is_ok());
+        assert!(go_duration_field(&json!("0")).is_ok());
+        assert_eq!(
+            go_duration_field(&json!(5)).unwrap_err(),
+            "invalid duration: 5"
+        );
+        assert!(go_duration_field(&json!("bogus")).is_err());
+    }
+
+    #[test]
+    fn dns_qtype_expansion() {
+        assert_eq!(expand_dns_qtypes(&json!(1)).unwrap(), vec![1]);
+        assert_eq!(expand_dns_qtypes(&json!("28")).unwrap(), vec![28]);
+        assert_eq!(expand_dns_qtypes(&json!("1-3")).unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            expand_dns_qtypes(&json!([1, "2-4"])).unwrap(),
+            vec![1, 2, 3, 4]
+        );
+        assert!(expand_dns_qtypes(&json!("bogus")).is_err());
+        assert!(expand_dns_qtypes(&json!([65, "x"])).is_err());
+    }
+
+    #[test]
+    fn private_domain_detection() {
+        assert!(is_private_domain("localhost"));
+        assert!(is_private_domain("LOCALHOST."));
+        assert!(is_private_domain("printer.local"));
+        assert!(is_private_domain("box.home.arpa"));
+        assert!(is_private_domain("a.example"));
+        // 单标签域名：首字符必须是小写字母，末字符是字母或数字。
+        assert!(is_private_domain("router"));
+        assert!(is_private_domain("r2d2"));
+        assert!(!is_private_domain("-bad"));
+        assert!(!is_private_domain("1st"));
+        assert!(!is_private_domain("has_underscore"));
+        assert!(!is_private_domain("google.com"));
+        assert!(!is_private_domain(""));
+    }
+}
