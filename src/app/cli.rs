@@ -279,3 +279,329 @@ pub(crate) fn pick_configs(paths: Vec<String>, verbose: bool) -> Result<Vec<Stri
     }
     Ok(vec![discover_config(verbose)?])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// 测试辅助：把 `&[&str]` 转成函数要求的 `&[String]`（经 `&args![...]` 传参）。
+    macro_rules! args {
+        ($($x:expr),* $(,)?) => {
+            [$($x.to_string()),*]
+        };
+    }
+
+    // ---------- parse_gen_flags ----------
+
+    #[test]
+    fn gen_flags_empty() {
+        assert_eq!(parse_gen_flags(&args![], false), Ok((String::new(), false)));
+    }
+
+    #[test]
+    fn gen_flags_input_forms() {
+        assert_eq!(
+            parse_gen_flags(&args!["-i", "abc"], false),
+            Ok(("abc".into(), false))
+        );
+        assert_eq!(
+            parse_gen_flags(&args!["-i=abc"], false),
+            Ok(("abc".into(), false))
+        );
+        assert_eq!(
+            parse_gen_flags(&args!["--input", "x"], false),
+            Ok(("x".into(), false))
+        );
+        assert_eq!(
+            parse_gen_flags(&args!["-input", "y"], false),
+            Ok(("y".into(), false))
+        );
+    }
+
+    #[test]
+    fn gen_flags_input_missing_value_errors() {
+        let err = parse_gen_flags(&args!["-i"], false).unwrap_err();
+        assert!(err.contains("flag needs an argument"), "{err}");
+    }
+
+    #[test]
+    fn gen_flags_std_encoding_allowed_and_denied() {
+        assert_eq!(
+            parse_gen_flags(&args!["-i", "k", "--std-encoding"], true),
+            Ok(("k".into(), true))
+        );
+        assert_eq!(
+            parse_gen_flags(&args!["--std-encoding"], true),
+            Ok((String::new(), true))
+        );
+        // allow_std=false 时该开关视为未知 flag。
+        let err = parse_gen_flags(&args!["--std-encoding"], false).unwrap_err();
+        assert!(err.contains("unknown flag"), "{err}");
+    }
+
+    #[test]
+    fn gen_flags_unknown_flag_and_later_override() {
+        assert!(parse_gen_flags(&args!["--bogus"], false).is_err());
+        // 重复 -i 以后者为准。
+        assert_eq!(
+            parse_gen_flags(&args!["-i=a", "-i=b"], false),
+            Ok(("b".into(), false))
+        );
+    }
+
+    // ---------- parse_run_flags ----------
+
+    #[test]
+    fn run_flags_empty_is_run() {
+        assert_eq!(
+            parse_run_flags(&args![], false),
+            Ok(Command::Run(Vec::new()))
+        );
+    }
+
+    #[test]
+    fn run_flags_collects_config_paths() {
+        assert_eq!(
+            parse_run_flags(&args!["-c", "a.json", "-c", "b.json"], false),
+            Ok(Command::Run(vec!["a.json".into(), "b.json".into()]))
+        );
+        assert_eq!(
+            parse_run_flags(&args!["-c=a.json"], false),
+            Ok(Command::Run(vec!["a.json".into()]))
+        );
+        assert_eq!(
+            parse_run_flags(&args!["--config", "x.json"], false),
+            Ok(Command::Run(vec!["x.json".into()]))
+        );
+    }
+
+    #[test]
+    fn run_flags_test_and_dump_priority() {
+        assert_eq!(
+            parse_run_flags(&args!["-test"], false),
+            Ok(Command::Test(Vec::new()))
+        );
+        assert_eq!(
+            parse_run_flags(&args!["-dump"], false),
+            Ok(Command::Dump(Vec::new()))
+        );
+        // dump 优先于 test（官方先看 dump flag）。
+        assert_eq!(
+            parse_run_flags(&args!["-dump", "-test"], false),
+            Ok(Command::Dump(Vec::new()))
+        );
+        // 传入 test=true 且无 dump → Test。
+        assert_eq!(
+            parse_run_flags(&args![], true),
+            Ok(Command::Test(Vec::new()))
+        );
+    }
+
+    #[test]
+    fn run_flags_confdir_and_format() {
+        assert_eq!(
+            parse_run_flags(&args!["-confdir", "/d", "-format", "toml"], false),
+            Ok(Command::Run(Vec::new()))
+        );
+        assert_eq!(
+            parse_run_flags(&args!["-confdir=/d"], false),
+            Ok(Command::Run(Vec::new()))
+        );
+    }
+
+    #[test]
+    fn run_flags_unknown_and_missing_value() {
+        let err = parse_run_flags(&args!["-unknown"], false).unwrap_err();
+        assert!(err.contains("flag provided but not defined"), "{err}");
+        let err = parse_run_flags(&args!["-c"], false).unwrap_err();
+        assert!(err.contains("flag needs an argument"), "{err}");
+    }
+
+    // ---------- parse_args_from 子命令分发 ----------
+
+    #[test]
+    fn args_empty_defaults_to_run() {
+        assert_eq!(parse_args_from(vec![]), Ok(Command::Run(Vec::new())));
+    }
+
+    #[test]
+    fn args_version_variants() {
+        for a in ["version", "-version", "--version"] {
+            assert_eq!(parse_args_from(vec![a.into()]), Ok(Command::Version), "{a}");
+        }
+    }
+
+    #[test]
+    fn args_help_variants_pass_remaining() {
+        assert_eq!(
+            parse_args_from(vec!["help".into()]),
+            Ok(Command::Help(Vec::new()))
+        );
+        assert_eq!(
+            parse_args_from(vec!["-h".into()]),
+            Ok(Command::Help(Vec::new()))
+        );
+        assert_eq!(
+            parse_args_from(vec!["--help".into(), "x".into()]),
+            Ok(Command::Help(vec!["x".into()]))
+        );
+    }
+
+    #[test]
+    fn args_run_subcommand() {
+        assert_eq!(
+            parse_args_from(vec!["run".into()]),
+            Ok(Command::Run(Vec::new()))
+        );
+        assert_eq!(
+            parse_args_from(vec!["run".into(), "-c".into(), "a.json".into()]),
+            Ok(Command::Run(vec!["a.json".into()]))
+        );
+    }
+
+    #[test]
+    fn args_generator_commands() {
+        assert_eq!(
+            parse_args_from(vec!["uuid".into(), "-i".into(), "abc".into()]),
+            Ok(Command::Uuid("abc".into()))
+        );
+        assert_eq!(
+            parse_args_from(vec![
+                "x25519".into(),
+                "-i".into(),
+                "k".into(),
+                "--std-encoding".into()
+            ]),
+            Ok(Command::X25519 {
+                std_encoding: true,
+                input: "k".into()
+            })
+        );
+        assert_eq!(
+            parse_args_from(vec!["x25519".into(), "-i".into(), "k".into()]),
+            Ok(Command::X25519 {
+                std_encoding: false,
+                input: "k".into()
+            })
+        );
+        assert_eq!(
+            parse_args_from(vec!["wg".into(), "-i".into(), "w".into()]),
+            Ok(Command::Wg("w".into()))
+        );
+        assert_eq!(
+            parse_args_from(vec!["mlkem768".into(), "-i".into(), "m".into()]),
+            Ok(Command::MlKem768("m".into()))
+        );
+        assert_eq!(
+            parse_args_from(vec!["mldsa65".into(), "-i".into(), "d".into()]),
+            Ok(Command::MlDsa65("d".into()))
+        );
+        assert_eq!(
+            parse_args_from(vec!["vlessenc".into()]),
+            Ok(Command::VlessEnc)
+        );
+    }
+
+    #[test]
+    fn args_passthrough_subcommands() {
+        assert_eq!(
+            parse_args_from(vec!["base64".into(), "encode".into(), "abc".into()]),
+            Ok(Command::Base64(vec!["encode".into(), "abc".into()]))
+        );
+        assert_eq!(
+            parse_args_from(vec!["tls".into(), "cert".into(), "x".into()]),
+            Ok(Command::Tls(vec!["cert".into(), "x".into()]))
+        );
+        assert_eq!(
+            parse_args_from(vec!["api".into(), "x".into()]),
+            Ok(Command::Api(vec!["x".into()]))
+        );
+        assert_eq!(
+            parse_args_from(vec!["convert".into(), "x".into()]),
+            Ok(Command::Convert(vec!["x".into()]))
+        );
+    }
+
+    #[test]
+    fn args_legacy_dash_form_and_unknown_command() {
+        // 旧式：开关直接跟在可执行文件后（首参以 - 开头）。
+        assert_eq!(
+            parse_args_from(vec!["-c".into(), "a.json".into()]),
+            Ok(Command::Run(vec!["a.json".into()]))
+        );
+        let err = parse_args_from(vec!["unknowncmd".into()]).unwrap_err();
+        assert!(err.contains("unknown command"), "{err}");
+    }
+
+    // ---------- confdir_exts ----------
+
+    #[test]
+    fn confdir_exts_by_format() {
+        assert_eq!(confdir_exts("json"), &["json", "jsonc"]);
+        assert_eq!(confdir_exts("toml"), &["toml"]);
+        assert_eq!(confdir_exts("yaml"), &["yaml", "yml"]);
+        assert_eq!(confdir_exts("yml"), &["yaml", "yml"]);
+        // 未知/空/auto 收全部后缀。
+        let all = ["json", "jsonc", "toml", "yaml", "yml"];
+        assert_eq!(confdir_exts("auto"), &all);
+        assert_eq!(confdir_exts(""), &all);
+        assert_eq!(confdir_exts("weird"), &all);
+    }
+
+    // ---------- collect_confdir ----------
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rxray-cli-test-{tag}-{}-{n}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn file_names(paths: &[String]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn collect_confdir_filters_and_sorts() {
+        let dir = make_temp_dir("sort");
+        for name in ["b.json", "a.jsonc", "c.toml", "d.txt", "e.JSON"] {
+            std::fs::write(dir.join(name), b"{}").unwrap();
+        }
+        let found = collect_confdir(&dir.display().to_string(), &["json", "jsonc"]).unwrap();
+        // 只收小写 json/jsonc；.JSON 大小写敏感被排除，.toml/.txt 不在白名单。
+        assert_eq!(file_names(&found), vec!["a.jsonc", "b.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_confdir_empty_dir() {
+        let dir = make_temp_dir("empty");
+        let found = collect_confdir(&dir.display().to_string(), &["json"]).unwrap();
+        assert!(found.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_confdir_missing_dir_errors() {
+        let err = collect_confdir("/nonexistent/rxray-cli-test-dir", &["json"]).unwrap_err();
+        assert!(err.contains("confdir"), "{err}");
+    }
+}
