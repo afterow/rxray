@@ -404,3 +404,243 @@ impl Literal {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    fn bytes(buf: &BytesMut) -> &[u8] {
+        buf.as_ref()
+    }
+
+    #[test]
+    fn first_byte_discriminates_representation() {
+        // 0x80 高位 1 → Indexed；0x10 高四位 0001 → PostBase；0x40 高两位 01 → NameRef；
+        // 0x00 高四位 0 → PostBaseNameRef；0x20 高三位 001 → Literal；其余 Unknown。
+        assert!(matches!(
+            HeaderBlockField::decode(0x80),
+            HeaderBlockField::Indexed
+        ));
+        assert!(matches!(
+            HeaderBlockField::decode(0xff),
+            HeaderBlockField::Indexed
+        ));
+        assert!(matches!(
+            HeaderBlockField::decode(0x10),
+            HeaderBlockField::IndexedWithPostBase
+        ));
+        assert!(matches!(
+            HeaderBlockField::decode(0x1f),
+            HeaderBlockField::IndexedWithPostBase
+        ));
+        assert!(matches!(
+            HeaderBlockField::decode(0x40),
+            HeaderBlockField::LiteralWithNameRef
+        ));
+        assert!(matches!(
+            HeaderBlockField::decode(0x5f),
+            HeaderBlockField::LiteralWithNameRef
+        ));
+        assert!(matches!(
+            HeaderBlockField::decode(0x00),
+            HeaderBlockField::LiteralWithPostBaseNameRef
+        ));
+        assert!(matches!(
+            HeaderBlockField::decode(0x0f),
+            HeaderBlockField::LiteralWithPostBaseNameRef
+        ));
+        assert!(matches!(
+            HeaderBlockField::decode(0x20),
+            HeaderBlockField::Literal
+        ));
+        assert!(matches!(
+            HeaderBlockField::decode(0x3f),
+            HeaderBlockField::Literal
+        ));
+        // 0x40-0x7f 高两位为 01，整段都是 LiteralWithNameRef（N/T 位在低 6 位）。
+        assert!(matches!(
+            HeaderBlockField::decode(0x60),
+            HeaderBlockField::LiteralWithNameRef
+        ));
+        assert!(matches!(
+            HeaderBlockField::decode(0x7f),
+            HeaderBlockField::LiteralWithNameRef
+        ));
+    }
+
+    #[test]
+    fn first_byte_never_unknown_for_any_byte() {
+        // 当前掩码按优先级覆盖了全部 256 个首字节（0x80-ff / 0x10-1f / 0x40-7f /
+        // 0x00-0f / 0x20-3f），Unknown 仅为防御性保留；穷尽一遍防止掩码改动后漏分类。
+        for b in 0u8..=255 {
+            assert!(
+                !matches!(HeaderBlockField::decode(b), HeaderBlockField::Unknown),
+                "首字节 {b:#04x} 落入 Unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_static_and_dynamic_roundtrip() {
+        for idx in [0usize, 1, 62, 63, 64, 1000] {
+            let mut buf = BytesMut::new();
+            Indexed::Static(idx).encode(&mut buf);
+            let mut slice = bytes(&buf);
+            assert_eq!(Indexed::decode(&mut slice).unwrap(), Indexed::Static(idx));
+
+            let mut buf = BytesMut::new();
+            Indexed::Dynamic(idx).encode(&mut buf);
+            let mut slice = bytes(&buf);
+            assert_eq!(Indexed::decode(&mut slice).unwrap(), Indexed::Dynamic(idx));
+        }
+    }
+
+    #[test]
+    fn indexed_rejects_wrong_prefix_flags() {
+        // 首字节 0x00：size=6 前缀 flags=0b00，既非 11(静态) 也非 10(动态)。
+        let mut buf: &[u8] = &[0x00];
+        assert!(matches!(
+            Indexed::decode(&mut buf),
+            Err(ParseError::InvalidPrefix(0b00))
+        ));
+    }
+
+    #[test]
+    fn indexed_with_post_base_roundtrip() {
+        for idx in [0usize, 15, 16, 100] {
+            let mut buf = BytesMut::new();
+            IndexedWithPostBase(idx).encode(&mut buf);
+            let mut slice = bytes(&buf);
+            assert_eq!(
+                IndexedWithPostBase::decode(&mut slice).unwrap(),
+                IndexedWithPostBase(idx)
+            );
+        }
+    }
+
+    #[test]
+    fn literal_with_name_ref_static_dynamic_roundtrip() {
+        for idx in [0usize, 13] {
+            let mut buf = BytesMut::new();
+            LiteralWithNameRef::new_static(idx, b"value".as_slice())
+                .encode(&mut buf)
+                .unwrap();
+            let mut slice = bytes(&buf);
+            assert_eq!(
+                LiteralWithNameRef::decode(&mut slice).unwrap(),
+                LiteralWithNameRef::Static {
+                    index: idx,
+                    value: b"value".to_vec()
+                }
+            );
+
+            let mut buf = BytesMut::new();
+            LiteralWithNameRef::new_dynamic(idx, b"value".as_slice())
+                .encode(&mut buf)
+                .unwrap();
+            let mut slice = bytes(&buf);
+            assert_eq!(
+                LiteralWithNameRef::decode(&mut slice).unwrap(),
+                LiteralWithNameRef::Dynamic {
+                    index: idx,
+                    value: b"value".to_vec()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn literal_with_post_base_name_ref_roundtrip() {
+        let mut buf = BytesMut::new();
+        LiteralWithPostBaseNameRef::new(7usize, b"v".as_slice())
+            .encode(&mut buf)
+            .unwrap();
+        let mut slice = bytes(&buf);
+        let decoded = LiteralWithPostBaseNameRef::decode(&mut slice).unwrap();
+        assert_eq!(decoded.index, 7);
+        assert_eq!(decoded.value, b"v");
+    }
+
+    #[test]
+    fn literal_with_literal_name_roundtrip() {
+        let mut buf = BytesMut::new();
+        Literal::new(b"content-type".as_slice(), b"text/plain".as_slice())
+            .encode(&mut buf)
+            .unwrap();
+        let mut slice = bytes(&buf);
+        let decoded = Literal::decode(&mut slice).unwrap();
+        assert_eq!(decoded.name, b"content-type");
+        assert_eq!(decoded.value, b"text/plain");
+    }
+
+    #[test]
+    fn literal_rejects_bad_first_byte_and_empty() {
+        // 空缓冲：连首字节都没有。
+        let mut empty: &[u8] = &[];
+        assert!(matches!(
+            Literal::decode(&mut empty),
+            Err(ParseError::Integer(prefix_int::Error::UnexpectedEnd))
+        ));
+
+        // 首字节 0x80（Indexed 判别位），不是 Literal 的 001 前缀。
+        let mut bad: &[u8] = &[0x80];
+        assert!(matches!(
+            Literal::decode(&mut bad),
+            Err(ParseError::InvalidPrefix(0x80))
+        ));
+    }
+
+    #[test]
+    fn header_prefix_encode_decode_roundtrip() {
+        for (enc_count, sign, delta) in [(1usize, false, 0usize), (3, true, 5), (100, false, 12)] {
+            let prefix = HeaderPrefix {
+                encoded_insert_count: enc_count,
+                sign_negative: sign,
+                delta_base: delta,
+            };
+            let mut buf = BytesMut::new();
+            prefix.encode(&mut buf);
+            let mut slice = bytes(&buf);
+            let decoded = HeaderPrefix::decode(&mut slice).unwrap();
+            assert_eq!(decoded.encoded_insert_count, enc_count);
+            assert_eq!(decoded.sign_negative, sign);
+            assert_eq!(decoded.delta_base, delta);
+        }
+    }
+
+    #[test]
+    fn header_prefix_new_and_get_agree_on_positive_base() {
+        // required=5、base=3（required > base → 负向 S=1，delta=5-3-1=1）。
+        let p = HeaderPrefix::new(5, 3, 10, 1024);
+        assert!(p.sign_negative);
+        assert_eq!(p.delta_base, 1);
+        // 用 total_inserted=10、max_table_size=1024 还原 required/base。
+        let (required, base) = p.get(10, 1024).unwrap();
+        assert_eq!(required, 5);
+        assert_eq!(base, 3);
+
+        // required=2、base=5（required <= base → 正向，delta=5-2=3）。
+        let p = HeaderPrefix::new(2, 5, 10, 1024);
+        assert!(!p.sign_negative);
+        assert_eq!(p.delta_base, 3);
+        let (required, base) = p.get(10, 1024).unwrap();
+        assert_eq!(required, 2);
+        assert_eq!(base, 5);
+    }
+
+    #[test]
+    fn header_prefix_zero_table_size_yields_zero_base() {
+        let p = HeaderPrefix::new(5, 3, 10, 0);
+        assert_eq!(p.encoded_insert_count, 0);
+        let (required, base) = p.get(10, 0).unwrap();
+        assert_eq!((required, base), (0, 0));
+    }
+
+    #[test]
+    fn header_prefix_decode_truncated_is_error() {
+        // 只有 Required Insert Count 首字节，缺 Delta Base。
+        let mut buf: &[u8] = &[0x01];
+        assert!(HeaderPrefix::decode(&mut buf).is_err());
+    }
+}
