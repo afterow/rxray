@@ -129,4 +129,114 @@ mod tests {
         assert!(m.feed(key, 0, 2, &vec![0u8; 4096]).is_none());
         assert!(m.feed(key, 1, 2, b"x").is_none());
     }
+
+    fn key(id: u8, frag: u8) -> FragKey {
+        FragKey {
+            client_id: [id; 8],
+            frag_id: frag,
+        }
+    }
+
+    fn entry_count(m: &FragManager) -> usize {
+        m.m.lock().unwrap().len()
+    }
+
+    #[test]
+    fn rejects_single_fragment_requests_without_state() {
+        let m = FragManager::new();
+        assert!(m.feed(key(1, 1), 0, 1, b"x").is_none(), "frag_n=1 不重组");
+        assert!(m.feed(key(1, 2), 0, 0, b"x").is_none(), "frag_n=0 不重组");
+        assert_eq!(entry_count(&m), 0, "被拒的请求不应留下状态");
+    }
+
+    #[test]
+    fn accepts_exact_size_budget_and_rejects_overflow() {
+        let m = FragManager::new();
+        let k = key(2, 1);
+        assert!(m.feed(k, 0, 2, &vec![9u8; FRAG_SIZE - 1]).is_none());
+        let out = m.feed(k, 1, 2, &[1u8]).expect("合计恰好 4096 应拼出整包");
+        assert_eq!(out.len(), FRAG_SIZE);
+        assert_eq!(out[FRAG_SIZE - 1], 1);
+
+        // 4096 + 1 超限：第二片被拒，组停留在只收到 1 片的状态。
+        let k2 = key(2, 2);
+        assert!(m.feed(k2, 0, 2, &vec![0u8; FRAG_SIZE]).is_none());
+        assert!(m.feed(k2, 1, 2, &[1u8]).is_none());
+    }
+
+    #[test]
+    fn empty_fragments_assemble_to_empty_packet() {
+        let m = FragManager::new();
+        let k = key(3, 1);
+        assert!(m.feed(k, 0, 2, b"").is_none());
+        let out = m.feed(k, 1, 2, b"");
+        assert_eq!(out.as_deref(), Some(&b""[..]));
+    }
+
+    #[test]
+    fn keys_are_isolated() {
+        let m = FragManager::new();
+        let (a, b) = (key(4, 1), key(4, 2));
+        assert!(m.feed(a, 0, 2, b"aa").is_none());
+        assert!(m.feed(b, 0, 2, b"bb").is_none());
+        assert_eq!(m.feed(a, 1, 2, b"AA").as_deref(), Some(&b"aaAA"[..]));
+        assert_eq!(m.feed(b, 1, 2, b"BB").as_deref(), Some(&b"bbBB"[..]));
+    }
+
+    #[test]
+    fn expired_entry_is_discarded_on_next_feed() {
+        let m = FragManager::new();
+        let k = key(5, 1);
+        assert!(m.feed(k, 0, 2, b"old").is_none());
+        // 手工把 deadline 拨到过去，模拟超过 4s TTL。
+        {
+            let mut map = m.m.lock().unwrap();
+            map.get_mut(&k).unwrap().deadline = Instant::now() - Duration::from_millis(1);
+        }
+        // 过期组被清掉，第二片重新开一组（只剩 1 片，不会完成）。
+        assert!(m.feed(k, 1, 2, b"new").is_none());
+        assert_eq!(entry_count(&m), 1);
+        assert_eq!(m.feed(k, 0, 2, b"new0").as_deref(), Some(&b"new0new"[..]));
+    }
+
+    #[test]
+    fn accepted_fragment_refreshes_deadline() {
+        let m = FragManager::new();
+        let k = key(6, 1);
+        assert!(m.feed(k, 0, 3, b"a").is_none());
+        let first = m.m.lock().unwrap().get(&k).unwrap().deadline;
+        std::thread::sleep(Duration::from_millis(2));
+        // 总数不一致被拒，不续期。
+        assert!(m.feed(k, 1, 2, b"b").is_none());
+        let after_reject = m.m.lock().unwrap().get(&k).unwrap().deadline;
+        assert_eq!(after_reject, first, "被拒的片不应续期");
+        // 正常收到第 2 片（3 片未集齐），应续期。
+        assert!(m.feed(k, 1, 3, b"b").is_none());
+        let after_accept = m.m.lock().unwrap().get(&k).unwrap().deadline;
+        assert!(after_accept > first, "被接受的片应续期");
+        assert_eq!(m.feed(k, 2, 3, b"c").as_deref(), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn evicts_oldest_group_when_at_capacity() {
+        let m = FragManager::new();
+        // 塞满 FRAG_COUNT 组互不相干的半包。
+        for i in 0..FRAG_COUNT {
+            let k = FragKey {
+                client_id: (i as u64).to_be_bytes(),
+                frag_id: 1,
+            };
+            assert!(m.feed(k, 0, 2, b"x").is_none());
+        }
+        assert_eq!(entry_count(&m), FRAG_COUNT);
+        // 再来一组新的：容量满，丢 deadline 最早的一组，总数不增长。
+        let extra = FragKey {
+            client_id: u64::MAX.to_be_bytes(),
+            frag_id: 1,
+        };
+        assert!(m.feed(extra, 0, 2, b"y").is_none());
+        assert_eq!(entry_count(&m), FRAG_COUNT, "满额后淘汰一组，长度保持上限");
+        // 新组本身仍然可用。
+        assert_eq!(m.feed(extra, 1, 2, b"Y").as_deref(), Some(&b"yY"[..]));
+    }
 }
