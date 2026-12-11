@@ -751,4 +751,220 @@ mod tests {
             vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
         }
     }
+
+    use serde_json::{json, Value};
+
+    #[test]
+    fn parse_range_none_null_and_empty_string() {
+        assert_eq!(parse_range(None).unwrap(), (0, 0));
+        assert_eq!(parse_range(Some(&Value::Null)).unwrap(), (0, 0));
+        assert_eq!(parse_range(Some(&json!(""))).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn parse_range_number_plain_and_interval() {
+        assert_eq!(parse_range(Some(&json!(10))).unwrap(), (10, 10));
+        assert_eq!(parse_range(Some(&json!("20"))).unwrap(), (20, 20));
+        assert_eq!(parse_range(Some(&json!("10-20"))).unwrap(), (10, 20));
+        assert_eq!(parse_range(Some(&json!("100-200"))).unwrap(), (100, 200));
+    }
+
+    #[test]
+    fn parse_range_negative_bounds() {
+        assert_eq!(parse_range(Some(&json!("-114-514"))).unwrap(), (-114, 514));
+        assert_eq!(
+            parse_range(Some(&json!("-1919--810"))).unwrap(),
+            (-1919, -810)
+        );
+        assert_eq!(parse_range(Some(&json!("-5--3"))).unwrap(), (-5, -3));
+    }
+
+    #[test]
+    fn parse_range_invalid_and_wrong_type() {
+        assert!(parse_range(Some(&json!("abc"))).is_err());
+        assert!(parse_range(Some(&json!("1-2-3"))).is_err());
+        assert!(parse_range(Some(&json!([1, 2]))).is_err());
+        assert!(parse_range(Some(&json!(true))).is_err());
+    }
+
+    #[test]
+    fn parse_ports_number_string_and_empty() {
+        assert_eq!(parse_ports(Some(&json!(80))).unwrap(), vec![80u16]);
+        assert_eq!(
+            parse_ports(Some(&json!("80,443"))).unwrap(),
+            vec![80u16, 443]
+        );
+        assert_eq!(
+            parse_ports(Some(&json!(" 80 , 443 "))).unwrap(),
+            vec![80u16, 443]
+        );
+        assert_eq!(parse_ports(Some(&json!(""))).unwrap(), Vec::<u16>::new());
+        assert_eq!(parse_ports(None).unwrap(), Vec::<u16>::new());
+        assert_eq!(parse_ports(Some(&Value::Null)).unwrap(), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn parse_ports_range_expands() {
+        assert_eq!(
+            parse_ports(Some(&json!("1000-1002"))).unwrap(),
+            vec![1000, 1001, 1002]
+        );
+        assert_eq!(
+            parse_ports(Some(&json!("80,1000-1001,443"))).unwrap(),
+            vec![80, 1000, 1001, 443]
+        );
+        // 起 > 止的区间在 Rust 里为空，不报错也不产出。
+        assert_eq!(
+            parse_ports(Some(&json!("100-50"))).unwrap(),
+            Vec::<u16>::new()
+        );
+    }
+
+    #[test]
+    fn parse_ports_rejects_bad() {
+        assert!(parse_ports(Some(&json!([80]))).is_err()); // 数组官方不接受
+        assert!(parse_ports(Some(&json!(70000))).is_err()); // 超 u16
+        assert!(parse_ports(Some(&json!("abc"))).is_err());
+        assert!(parse_ports(Some(&json!("99999"))).is_err());
+    }
+
+    #[test]
+    fn parse_prefix_plain_address_adds_mask() {
+        let (addr, bits) = parse_prefix("1.2.3.4").unwrap();
+        assert_eq!(addr.to_string(), "1.2.3.4");
+        assert_eq!(bits, 32);
+        let (addr6, bits6) = parse_prefix("::1").unwrap();
+        assert_eq!(addr6.to_string(), "::1");
+        assert_eq!(bits6, 128);
+    }
+
+    #[test]
+    fn parse_prefix_with_explicit_mask() {
+        let (addr, bits) = parse_prefix("10.0.0.0/24").unwrap();
+        assert_eq!(addr.to_string(), "10.0.0.0");
+        assert_eq!(bits, 24);
+        let (addr6, bits6) = parse_prefix("2001:db8::/32").unwrap();
+        assert_eq!(addr6.to_string(), "2001:db8::");
+        assert_eq!(bits6, 32);
+    }
+
+    #[test]
+    fn parse_prefix_rejects_invalid() {
+        assert!(parse_prefix("1.2.3.4/33").is_err()); // IPv4 超 32
+        assert!(parse_prefix("2001:db8::/129").is_err()); // IPv6 超 128
+        assert!(parse_prefix("not-an-ip").is_err());
+        assert!(parse_prefix("1.2.3.4/abc").is_err());
+    }
+
+    #[test]
+    fn rand_in_bounds_and_range() {
+        assert_eq!(rand_in(5, 5), 5);
+        assert_eq!(rand_in(10, 5), 10); // max <= min 时返回 min（调用方约定 min<=max）
+        for _ in 0..50 {
+            let x = rand_in(0, 100);
+            assert!((0..=100).contains(&x));
+        }
+    }
+
+    #[test]
+    fn from_conf_mode_flags() {
+        // 现状刻画：mode 缺失或为空串时，"".split(',') 产生空段并落到非法分支报错；
+        // udphop 配置必须显式给出至少一个合法 mode。
+        assert!(UdpHopSettings::from_conf(Some(&json!({}))).is_err());
+        assert!(UdpHopSettings::from_conf(Some(&json!({"mode": ""}))).is_err());
+
+        let all = UdpHopSettings::from_conf(Some(&json!({
+            "mode": "intervallocal,intervalremote,perconnremote"
+        })))
+        .unwrap();
+        assert!(all.local && all.remote && all.remote_once);
+
+        let lower = UdpHopSettings::from_conf(Some(&json!({"mode": "IntervalLocal"}))).unwrap();
+        assert!(lower.local);
+        assert!(!lower.remote && !lower.remote_once);
+
+        let one = UdpHopSettings::from_conf(Some(&json!({"mode": "intervalremote"}))).unwrap();
+        assert!(one.remote);
+        assert!(!one.local && !one.remote_once);
+
+        assert!(UdpHopSettings::from_conf(Some(&json!({"mode": "bogus"}))).is_err());
+    }
+
+    #[test]
+    fn from_conf_interval_validation() {
+        // 数字 3 解析成 (3,3)，低于下限 5；mode 必须合法才能走到 interval 校验。
+        assert!(
+            UdpHopSettings::from_conf(Some(&json!({"mode": "intervalremote", "interval": 3})))
+                .is_err()
+        );
+        let range = UdpHopSettings::from_conf(Some(
+            &json!({"mode": "intervalremote", "interval": "10-20"}),
+        ))
+        .unwrap();
+        assert_eq!(range.interval_min, 10);
+        assert_eq!(range.interval_max, 20);
+        // 合法 mode 但缺省 interval：回落 30-30。
+        let def = UdpHopSettings::from_conf(Some(&json!({"mode": "intervalremote"}))).unwrap();
+        assert_eq!((def.interval_min, def.interval_max), (30, 30));
+    }
+
+    #[test]
+    fn from_conf_remote_ips_and_ports_normalized() {
+        let s = UdpHopSettings::from_conf(Some(&json!({
+            "mode": "intervalremote",
+            "remoteIPs": ["10.0.0.1", "2001:db8::1", "10.0.0.0/24"],
+            "remotePorts": "80,443"
+        })))
+        .unwrap();
+        assert_eq!(
+            s.remote_ips,
+            vec!["10.0.0.1/32", "2001:db8::1/128", "10.0.0.0/24"]
+        );
+        assert_eq!(s.remote_ports, vec![80u16, 443]);
+
+        // remoteIPs 必须是数组。
+        assert!(UdpHopSettings::from_conf(Some(
+            &json!({"mode": "intervalremote", "remoteIPs": "10.0.0.1"})
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn from_conf_non_object_and_null() {
+        assert!(UdpHopSettings::from_conf(Some(&json!("str"))).is_err());
+        assert!(UdpHopSettings::from_conf(Some(&json!(123))).is_err());
+        // Null 被当成空对象，随后在 mode 解析处因空段报错（现状）。
+        assert!(UdpHopSettings::from_conf(Some(&Value::Null)).is_err());
+    }
+
+    #[test]
+    fn from_mask_chain_empty_skip_single_multi() {
+        assert!(from_mask_chain(&[]).unwrap().is_none());
+
+        let non_hop = vec![crate::config::MaskEntry {
+            kind: "other".to_string(),
+            settings: None,
+        }];
+        assert!(from_mask_chain(&non_hop).unwrap().is_none());
+
+        let single = vec![crate::config::MaskEntry {
+            kind: "udphop".to_string(),
+            settings: Some(json!({"mode": "intervalremote"})),
+        }];
+        let got = from_mask_chain(&single).unwrap();
+        assert!(got.is_some());
+        assert_eq!(got.unwrap().interval_min, 30);
+
+        let multi = vec![
+            crate::config::MaskEntry {
+                kind: "udphop".to_string(),
+                settings: Some(json!({"mode": "intervalremote"})),
+            },
+            crate::config::MaskEntry {
+                kind: "udphop".to_string(),
+                settings: Some(json!({"mode": "intervalremote"})),
+            },
+        ];
+        assert!(from_mask_chain(&multi).is_err());
+    }
 }
