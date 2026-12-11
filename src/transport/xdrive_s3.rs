@@ -626,4 +626,258 @@ mod tests {
         assert!(missing(404, xml));
         assert!(!missing(403, xml));
     }
+
+    fn xdrive(json: &str) -> crate::conf::config::XdriveSettings {
+        serde_json::from_str(json).expect("XdriveSettings JSON 应可反序列化")
+    }
+
+    #[test]
+    fn region_of_defaults_and_passthrough() {
+        assert_eq!(region_of(""), "us-east-1");
+        assert_eq!(region_of("eu-west-1"), "eu-west-1");
+        assert_eq!(region_of("us-east-1"), "us-east-1");
+    }
+
+    #[test]
+    fn sha256_hex_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn hmac_sha256_known_vector() {
+        let mac = hmac(b"key", "The quick brown fox jumps over the lazy dog");
+        assert_eq!(
+            hex::encode(mac),
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        );
+    }
+
+    #[test]
+    fn encode_query_sorts_and_escapes() {
+        let pairs = vec![
+            ("b".to_string(), "2".to_string()),
+            ("a".to_string(), "1".to_string()),
+        ];
+        assert_eq!(encode_query(&pairs), "a=1&b=2");
+        let pairs2 = vec![("k".to_string(), "a b+c&d".to_string())];
+        // 空格 → %20、+ → %2B、& → %26，避免查询参数注入。
+        assert_eq!(encode_query(&pairs2), "k=a%20b%2Bc%26d");
+    }
+
+    #[test]
+    fn xml_tag_extracts_and_missing() {
+        assert_eq!(xml_tag("<A>hello</A>", "A"), Some("hello".to_string()));
+        // 嵌套时取外层闭合标签前的全部内容。
+        assert_eq!(
+            xml_tag("<A><B>x</B></A>", "A"),
+            Some("<B>x</B>".to_string())
+        );
+        assert_eq!(xml_tag("<A>x", "A"), None);
+        assert_eq!(xml_tag("<B>x</B>", "A"), None);
+    }
+
+    #[test]
+    fn xml_tags_collects_all() {
+        assert_eq!(xml_tags("<K>a</K><K>b</K>", "K"), vec!["a", "b"]);
+        // 第二个标签缺闭合时中断，保留已完整的第一个。
+        assert_eq!(xml_tags("<K>a</K><K>b", "K"), vec!["a"]);
+        assert!(xml_tags("", "K").is_empty());
+    }
+
+    #[test]
+    fn response_error_with_and_without_code() {
+        assert_eq!(
+            response_error("PUT", 500, b"<Error><Code>X</Code></Error>"),
+            r#"S3 PUT answered 500 ("X")"#
+        );
+        assert_eq!(
+            response_error("GET", 403, b"<Error><Message>x</Message></Error>"),
+            "S3 GET answered 403"
+        );
+        assert_eq!(response_error("DELETE", 404, b""), "S3 DELETE answered 404");
+    }
+
+    #[test]
+    fn retryable_status_classification() {
+        for s in [429u16, 500, 502, 503, 599] {
+            assert!(retryable_status(s), "{s} 应可重试");
+        }
+        for s in [200u16, 204, 400, 403, 404, 600] {
+            assert!(!retryable_status(s), "{s} 不应重试");
+        }
+    }
+
+    #[test]
+    fn jitter_stays_in_half_range() {
+        let b = Duration::from_millis(200);
+        for _ in 0..50 {
+            let j = jitter(b);
+            assert!(j >= b / 2 && j < b, "jitter={j:?} 应落在 [100ms,200ms)");
+        }
+        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn s3_config_from_settings_validation_and_defaults() {
+        // 缺 s3 对象。
+        let err = S3Config::from_settings(&xdrive(r#"{"secrets":["a","b"]}"#)).unwrap_err();
+        assert!(err.contains(r#"needs an "s3" object"#), "{err}");
+
+        // secrets 数量必须 2~3。
+        for sec in [r#"["a"]"#, r#"["a","b","c","d"]"#] {
+            let err =
+                S3Config::from_settings(&xdrive(&format!(r#"{{"secrets":{sec},"s3":{{}}}}"#)))
+                    .unwrap_err();
+            assert!(err.contains("AccessKeyID"), "{err}");
+        }
+
+        // 正常两密钥 + 缺省 region/pathStyle/token，remoteFolder 尾斜杠被裁剪后补回。
+        let cfg = S3Config::from_settings(&xdrive(
+            r#"{
+            "secrets":["ak","sk"],
+            "remoteFolder":"folder/sub/",
+            "s3":{"endpoint":"http://h:9000","bucket":"b"}
+        }"#,
+        ))
+        .unwrap();
+        assert_eq!(cfg.region, "us-east-1");
+        assert!(cfg.path_style);
+        assert_eq!(cfg.access_key, "ak");
+        assert_eq!(cfg.secret_key, "sk");
+        assert_eq!(cfg.token, "");
+        assert_eq!(cfg.folder_prefix, "folder/sub/");
+
+        // 三密钥 + 显式 region/pathStyle=false；无 remoteFolder 时前缀为 "/"。
+        let cfg2 = S3Config::from_settings(&xdrive(
+            r#"{
+            "secrets":["ak","sk","tok"],
+            "s3":{"endpoint":"https://h","bucket":"b","region":"eu-west-1","pathStyle":false}
+        }"#,
+        ))
+        .unwrap();
+        assert_eq!(cfg2.region, "eu-west-1");
+        assert!(!cfg2.path_style);
+        assert_eq!(cfg2.token, "tok");
+        assert_eq!(cfg2.folder_prefix, "/");
+    }
+
+    #[test]
+    fn s3_config_base_path_and_virtual_host() {
+        // path-style：桶名挂路径，endpoint 自带路径保留并补斜杠。
+        let cfg = S3Config::from_settings(&xdrive(
+            r#"{
+            "secrets":["ak","sk"],
+            "s3":{"endpoint":"http://s3.example.com:9000/data/","bucket":"bkt"}
+        }"#,
+        ))
+        .unwrap();
+        let (host, path) = cfg.base().unwrap();
+        assert_eq!(host, "http://s3.example.com:9000");
+        assert_eq!(path, "/data/bkt/");
+
+        // virtual-host-style：桶名挂 host 前缀。
+        let cfg2 = S3Config::from_settings(&xdrive(
+            r#"{
+            "secrets":["ak","sk"],
+            "s3":{"endpoint":"https://s3.example.com","bucket":"bkt","pathStyle":false}
+        }"#,
+        ))
+        .unwrap();
+        let (host2, path2) = cfg2.base().unwrap();
+        assert_eq!(host2, "https://bkt.s3.example.com");
+        assert_eq!(path2, "/");
+
+        // 缺 scheme 报错。
+        let cfg3 = S3Config::from_settings(&xdrive(
+            r#"{
+            "secrets":["a","b"],
+            "s3":{"endpoint":"s3.example.com","bucket":"b"}
+        }"#,
+        ))
+        .unwrap();
+        assert!(cfg3.base().is_err());
+    }
+
+    #[test]
+    fn s3_config_object_key_prefix_and_limits() {
+        let cfg = S3Config::from_settings(&xdrive(
+            r#"{
+            "secrets":["a","b"],
+            "remoteFolder":"pre",
+            "s3":{"endpoint":"http://h","bucket":"b"}
+        }"#,
+        ))
+        .unwrap();
+        assert_eq!(cfg.object_key("a/b.seg").unwrap(), "pre/a/b.seg");
+        assert!(cfg.object_key("../x").is_err());
+        assert!(cfg.object_key("a\\b").is_err());
+        assert!(cfg.object_key("a//b").is_err());
+        // 前缀 + 名称超过 1024 字节报错。
+        let long = "a".repeat(1024);
+        assert!(cfg.object_key(&long).is_err());
+    }
+
+    #[test]
+    fn sign_assembles_aws4_headers() {
+        // 带 session token：SignedHeaders 含 x-amz-security-token。
+        let x = xdrive(
+            r#"{
+            "secrets":["ak","sk","tok"],
+            "s3":{"endpoint":"http://s3.example.com:9000","bucket":"bkt","region":"us-east-1"}
+        }"#,
+        );
+        let storage = S3Storage::build(&x).unwrap();
+        let mut headers = Vec::new();
+        let auth = storage.sign(
+            "GET",
+            "s3.example.com:9000",
+            "/bkt/k",
+            "",
+            None,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            &mut headers,
+        );
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=ak/"));
+        assert!(auth.contains(
+            "/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature="
+        ));
+        let sig = auth.rsplit("Signature=").next().unwrap();
+        assert_eq!(sig.len(), 64);
+        assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(headers.iter().any(|(k, _)| k == "X-Amz-Date"));
+        assert!(headers.iter().any(|(k, _)| k == "X-Amz-Content-Sha256"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "X-Amz-Security-Token" && v == "tok"));
+
+        // 无 token 的 PUT：content-type 排在 SignedHeaders 最前，且不带 security-token。
+        let x2 = xdrive(
+            r#"{
+            "secrets":["ak","sk"],
+            "s3":{"endpoint":"http://h","bucket":"b"}
+        }"#,
+        );
+        let storage2 = S3Storage::build(&x2).unwrap();
+        let mut headers2 = Vec::new();
+        let auth2 = storage2.sign(
+            "PUT",
+            "h",
+            "/b/k",
+            "",
+            Some("application/octet-stream"),
+            "hash",
+            &mut headers2,
+        );
+        assert!(auth2.contains(
+            "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature="
+        ));
+        assert!(!headers2.iter().any(|(k, _)| k == "X-Amz-Security-Token"));
+    }
 }
