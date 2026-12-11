@@ -824,6 +824,487 @@ mod tests {
         let s = server_schedule().unwrap();
         assert_eq!(s.len(), 6 + 33);
         // 第 0 个 turn 的 variant 总长 = 44，login ack 前缀 9 字节时仍可放下。
+
         assert_eq!(s[0].variants[0].total(), 44);
+    }
+
+    fn turn_with(variants: Vec<PaddingVariant>, min: usize, max: usize) -> PaddingTurn {
+        PaddingTurn {
+            variants,
+            min_length: min,
+            max_length: max,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn delay_range_ms_and_pick() {
+        let d = DelayRange::ms(3, 7);
+        assert_eq!(d.min_ms, 3);
+        assert_eq!(d.max_ms, 7);
+        // 相等区间走确定性分支，不触随机。
+        assert_eq!(DelayRange::ms(5, 5).pick().unwrap().as_millis(), 5);
+        // 倒置区间报错。
+        assert!(DelayRange::ms(9, 1)
+            .pick()
+            .unwrap_err()
+            .contains("invalid range"));
+        // 正常区间采样落在闭区间内。
+        for _ in 0..50 {
+            let ms = DelayRange::ms(10, 20).pick().unwrap().as_millis();
+            assert!((10..=20).contains(&ms));
+        }
+    }
+
+    #[test]
+    fn variant_total_and_constructors() {
+        let v = variant_from_chunks(&[2, 26, 16]);
+        assert_eq!(v.total(), 44);
+        assert!(v.delays.is_empty());
+        assert_eq!(
+            PaddingVariant {
+                chunks: vec![],
+                delays: vec![]
+            }
+            .total(),
+            0
+        );
+
+        let p = paced_variant(&[10, 20, 30], &[(1, DelayRange::ms(1, 5))]);
+        assert_eq!(p.chunks, vec![10, 20, 30]);
+        assert_eq!(p.delays.len(), 3);
+        assert_eq!(p.delays[0].min_ms, 0);
+        assert_eq!(p.delays[1].min_ms, 1);
+        assert_eq!(p.delays[1].max_ms, 5);
+        assert_eq!(p.delays[2].max_ms, 0);
+
+        let ps = play_start_variant(&[100, 200, 300, 400]);
+        assert_eq!(ps.chunks, vec![100, 200, 300, 400]);
+        assert_eq!(ps.delays.len(), 4);
+        assert_eq!(ps.delays[2].min_ms, 1);
+        assert_eq!(ps.delays[2].max_ms, 5); // mid = 4/2 = 2
+        assert_eq!(ps.delays[3].min_ms, 9);
+        assert_eq!(ps.delays[3].max_ms, 20); // last
+
+        let reg = registry_variant();
+        assert_eq!(reg.chunks.len(), 30);
+        assert_eq!(reg.delays.len(), 30);
+        assert_eq!(reg.delays[28].min_ms, 1);
+        assert_eq!(reg.delays[28].max_ms, 4);
+        assert_eq!(reg.delays[29].min_ms, 44);
+        assert_eq!(reg.delays[29].max_ms, 61);
+    }
+
+    #[test]
+    fn schedules_structure() {
+        let startup = startup_schedule();
+        assert_eq!(startup.len(), 6);
+        assert_eq!(startup[0].direction, Direction::ClientToServer);
+        for i in 1..startup.len() {
+            assert_ne!(startup[i].direction, startup[i - 1].direction);
+        }
+        assert_eq!(startup[0].variants[0].total(), 44);
+        assert_eq!(startup[3].variants[0].chunks.len(), 30); // registry
+
+        let play = play_join_schedule();
+        assert_eq!(play.len(), 33);
+        assert_eq!(play[0].direction, Direction::ClientToServer);
+        for i in 1..play.len() {
+            assert_ne!(play[i].direction, play[i - 1].direction);
+        }
+        assert_eq!(full_schedule().len(), 39);
+        assert_eq!(startup_len(), 6);
+    }
+
+    #[test]
+    fn play_turns_fields() {
+        let c = client_play_turn(6, 883);
+        assert_eq!(c.direction, Direction::ClientToServer);
+        assert_eq!(c.min_length, 6);
+        assert_eq!(c.max_length, 883);
+        assert_eq!(c.start_delay.min_ms, 1);
+        assert_eq!(c.start_delay.max_ms, 30);
+        assert_eq!(c.write_chunk_length, 1024);
+
+        let s = server_play_turn(346, 58638);
+        assert_eq!(s.direction, Direction::ServerToClient);
+        assert_eq!(s.min_length, 346);
+        assert_eq!(s.max_length, 58638);
+        assert_eq!(s.chunk_delay.min_ms, 1);
+        assert_eq!(s.chunk_delay.max_ms, 4);
+        assert_eq!(s.write_chunk_min_length, 32 * 1024);
+        assert_eq!(s.write_chunk_length, MAX_PADDING_CHUNK_LENGTH);
+    }
+
+    #[test]
+    fn random_index_bounds() {
+        assert!(random_index(0).is_err());
+        assert_eq!(random_index(1).unwrap(), 0);
+        for _ in 0..100 {
+            assert!(random_index(20).unwrap() < 20);
+        }
+    }
+
+    #[test]
+    fn client_schedule_sets_burst_ranges() {
+        let expected: [[(usize, usize); 2]; 3] = [
+            [(6, 44), (877, 883)],
+            [(6, 45), (884, 887)],
+            [(2, 19), (851, 851)],
+        ];
+        for _ in 0..40 {
+            let s = client_schedule().unwrap();
+            assert_eq!(s.len(), 39);
+            for (k, turn_idx) in [6usize, 8, 16].iter().enumerate() {
+                let t = &s[*turn_idx];
+                let pair = (t.send_min_length, t.send_max_length);
+                assert!(
+                    expected[k].contains(&pair),
+                    "turn {turn_idx} send 范围 {pair:?} 不在预设集合"
+                );
+                assert!(t.send_min_length <= t.send_max_length);
+            }
+        }
+    }
+
+    #[test]
+    fn server_schedule_sets_branch_ranges() {
+        for _ in 0..40 {
+            let s = server_schedule().unwrap();
+            assert_eq!(s.len(), 39);
+            for (i, b) in SERVER_PLAY_BRANCHES.iter().enumerate() {
+                let turn_idx = startup_len() + 1 + i * 2; // 7,9,...,37
+                let t = &s[turn_idx];
+                let pair = (t.send_min_length, t.send_max_length);
+                assert!(
+                    pair == b.small || pair == b.large,
+                    "turn {turn_idx} send 范围 {pair:?} 不在 small/large 分支"
+                );
+                assert!(t.send_min_length <= t.send_max_length);
+            }
+        }
+    }
+
+    #[test]
+    fn turn_bounds_plain_range() {
+        assert_eq!(turn_bounds(&turn_with(vec![], 10, 20)).unwrap(), (10, 20));
+        assert!(turn_bounds(&turn_with(vec![], 0, 20)).is_err());
+        assert!(turn_bounds(&turn_with(vec![], 20, 10)).is_err());
+        assert!(turn_bounds(&turn_with(vec![], 10, MAX_PADDING_TURN_LENGTH + 1)).is_err());
+    }
+
+    #[test]
+    fn turn_bounds_variants() {
+        let v1 = variant_from_chunks(&[10, 20]); // total 30
+        let v2 = variant_from_chunks(&[5]); // total 5
+        assert_eq!(
+            turn_bounds(&turn_with(vec![v1.clone(), v2.clone()], 0, 0)).unwrap(),
+            (5, 30)
+        );
+        // variants 与长度区间互斥。
+        assert!(turn_bounds(&turn_with(vec![v1.clone()], 10, 20))
+            .unwrap_err()
+            .contains("cannot be combined"));
+        // 空 chunks。
+        assert!(turn_bounds(&turn_with(
+            vec![PaddingVariant {
+                chunks: vec![],
+                delays: vec![]
+            }],
+            0,
+            0
+        ))
+        .unwrap_err()
+        .contains("no chunks"));
+        // delays 数量不匹配。
+        let bad_delay = PaddingVariant {
+            chunks: vec![10, 20],
+            delays: vec![DelayRange::ZERO],
+        };
+        assert!(turn_bounds(&turn_with(vec![bad_delay], 0, 0))
+            .unwrap_err()
+            .contains("chunks and 1 delays"));
+        // chunk 长度非法。
+        assert!(
+            turn_bounds(&turn_with(vec![variant_from_chunks(&[0])], 0, 0))
+                .unwrap_err()
+                .contains("invalid length")
+        );
+        assert!(turn_bounds(&turn_with(
+            vec![variant_from_chunks(&[MAX_PADDING_CHUNK_LENGTH + 1])],
+            0,
+            0
+        ))
+        .is_err());
+        // delay 倒置。
+        let bad_d = PaddingVariant {
+            chunks: vec![10],
+            delays: vec![DelayRange::ms(5, 1)],
+        };
+        assert!(turn_bounds(&turn_with(vec![bad_d], 0, 0))
+            .unwrap_err()
+            .contains("invalid delay"));
+        // 单 variant 总长度超 turn 上限（每块合法但总和超大）。
+        let huge = variant_from_chunks(&vec![MAX_PADDING_CHUNK_LENGTH; 200]);
+        assert!(turn_bounds(&turn_with(vec![huge], 0, 0))
+            .unwrap_err()
+            .contains("too long"));
+        // send_variants 越界 / 合法。
+        let mut t = turn_with(vec![v1], 0, 0);
+        t.send_variants = vec![1];
+        assert!(turn_bounds(&t)
+            .unwrap_err()
+            .contains("invalid send variant index"));
+        let mut t2 = turn_with(vec![v2], 0, 0);
+        t2.send_variants = vec![0];
+        assert!(turn_bounds(&t2).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_empty_and_bad_first_direction() {
+        assert!(validate_schedule(&[], 0)
+            .unwrap_err()
+            .contains("empty padding schedule"));
+        let wrong_first = vec![PaddingTurn {
+            direction: Direction::ServerToClient,
+            ..Default::default()
+        }];
+        assert!(validate_schedule(&wrong_first, 1)
+            .unwrap_err()
+            .contains("not client-to-server"));
+    }
+
+    #[test]
+    fn validate_rejects_bad_delays_and_chunks() {
+        let base = || PaddingTurn {
+            direction: Direction::ClientToServer,
+            min_length: 10,
+            max_length: 20,
+            ..Default::default()
+        };
+        let mut t = base();
+        t.start_delay = DelayRange::ms(5, 1);
+        assert!(validate_schedule(&[t], 0)
+            .unwrap_err()
+            .contains("invalid start delay"));
+
+        let mut t = base();
+        t.chunk_delay = DelayRange::ms(5, 1);
+        assert!(validate_schedule(&[t], 0)
+            .unwrap_err()
+            .contains("invalid chunk delay"));
+
+        let mut t = base();
+        t.write_chunk_length = 100;
+        t.write_chunk_min_length = 200;
+        assert!(validate_schedule(&[t], 0)
+            .unwrap_err()
+            .contains("invalid write chunk range"));
+
+        // variants 与生成 write chunks 互斥。
+        let mut t = base();
+        t.variants = vec![variant_from_chunks(&[10])];
+        t.write_chunk_length = 1024;
+        assert!(validate_schedule(&[t], 0)
+            .unwrap_err()
+            .contains("combines variants with generated write chunks"));
+    }
+
+    #[test]
+    fn validate_rejects_send_range_and_direction() {
+        // send range 与 variants 互斥。
+        let mut t = PaddingTurn {
+            direction: Direction::ClientToServer,
+            // variants 模式下 min/max 必须为 0，否则 turn_bounds 先报互斥。
+            variants: vec![variant_from_chunks(&[10])],
+            ..Default::default()
+        };
+        t.send_min_length = 1;
+        t.send_max_length = 10;
+        assert!(validate_schedule(&[t], 0)
+            .unwrap_err()
+            .contains("combines variants with a send range"));
+
+        // send 范围越界。
+        let mut t = PaddingTurn {
+            direction: Direction::ClientToServer,
+            min_length: 10,
+            max_length: 20,
+            ..Default::default()
+        };
+        t.send_min_length = 5;
+        t.send_max_length = 20;
+        assert!(validate_schedule(&[t], 0)
+            .unwrap_err()
+            .contains("invalid send range"));
+
+        // 相邻 turn 同方向。
+        let a = PaddingTurn {
+            direction: Direction::ClientToServer,
+            min_length: 10,
+            max_length: 20,
+            ..Default::default()
+        };
+        let b = a.clone();
+        assert!(validate_schedule(&[a, b], 0)
+            .unwrap_err()
+            .contains("same direction"));
+    }
+
+    #[test]
+    fn validate_first_turn_prefix_and_trim() {
+        // 首 turn 太短。
+        let t = PaddingTurn {
+            direction: Direction::ClientToServer,
+            min_length: 5,
+            max_length: 10,
+            ..Default::default()
+        };
+        assert!(validate_schedule(&[t], 9)
+            .unwrap_err()
+            .contains("too short for 9 prefix bytes"));
+
+        // 首 turn variants 无法容纳前缀（切到 chunk 内部）。
+        let t = PaddingTurn {
+            direction: Direction::ClientToServer,
+            variants: vec![variant_from_chunks(&[2, 26, 16])],
+            ..Default::default()
+        };
+        assert!(validate_schedule(&[t], 9)
+            .unwrap_err()
+            .contains("splits chunk"));
+
+        // 合法前缀 2 恰好跳过首个 chunk。
+        let t = PaddingTurn {
+            direction: Direction::ClientToServer,
+            variants: vec![variant_from_chunks(&[2, 26, 16])],
+            ..Default::default()
+        };
+        assert!(validate_schedule(&[t], 2).is_ok());
+    }
+
+    #[test]
+    fn validate_accepts_built_schedules() {
+        assert!(validate_schedule(&client_schedule().unwrap(), 0).is_ok());
+        assert!(validate_schedule(&server_schedule().unwrap(), 0).is_ok());
+    }
+
+    #[test]
+    fn trim_prefix_skips_whole_chunks() {
+        let v = variant_from_chunks(&[2, 26, 16]);
+        let (chunks, delays) = trim_prefix(&v, 0).unwrap();
+        assert_eq!(chunks, vec![2, 26, 16]);
+        assert_eq!(delays.len(), 3); // 无 delays 时补全 ZERO
+
+        let (chunks, _) = trim_prefix(&v, 2).unwrap();
+        assert_eq!(chunks, vec![26, 16]);
+        let (chunks, _) = trim_prefix(&v, 28).unwrap();
+        assert_eq!(chunks, vec![16]);
+
+        // 落在 chunk 内部、等于或超过总和都报错。
+        assert!(trim_prefix(&v, 3).unwrap_err().contains("splits chunk"));
+        assert!(trim_prefix(&v, 44)
+            .unwrap_err()
+            .contains("no padding record"));
+        assert!(trim_prefix(&v, 100)
+            .unwrap_err()
+            .contains("no padding record"));
+    }
+
+    #[test]
+    fn trim_prefix_slices_delays() {
+        let v = PaddingVariant {
+            chunks: vec![2, 26, 16],
+            delays: vec![
+                DelayRange::ms(1, 1),
+                DelayRange::ms(2, 2),
+                DelayRange::ms(3, 3),
+            ],
+        };
+        let (chunks, delays) = trim_prefix(&v, 2).unwrap();
+        assert_eq!(chunks, vec![26, 16]);
+        assert_eq!(delays.len(), 2);
+        assert_eq!(delays[0].min_ms, 2);
+        assert_eq!(delays[1].max_ms, 3);
+    }
+
+    #[test]
+    fn select_variant_plain_and_indexed() {
+        // 无 variants、min==max 走确定性 target。
+        let t = turn_with(vec![], 100, 100);
+        let (target, chunks, delays) = select_variant(&t, 0).unwrap();
+        assert_eq!(target, 100);
+        assert!(chunks.is_empty() && delays.is_empty());
+
+        // 无 variants 但有 send 范围：改用 send 区间，采样合法。
+        let mut t = turn_with(vec![], 10, 100);
+        t.send_min_length = 50;
+        t.send_max_length = 60;
+        for _ in 0..20 {
+            let (target, _, _) = select_variant(&t, 0).unwrap();
+            assert!((50..=60).contains(&target));
+        }
+
+        // 单 variant：random_index(1)=0，target=total，prefix=0 返回全部 chunks。
+        let v = variant_from_chunks(&[10, 20]);
+        let t = turn_with(vec![v.clone()], 0, 0);
+        let (target, chunks, _) = select_variant(&t, 0).unwrap();
+        assert_eq!(target, 30);
+        assert_eq!(chunks, vec![10, 20]);
+
+        // send_variants 指定索引。
+        let v0 = variant_from_chunks(&[10]);
+        let v1 = variant_from_chunks(&[20, 5]);
+        let mut t = turn_with(vec![v0, v1], 0, 0);
+        t.send_variants = vec![1];
+        let (target, chunks, _) = select_variant(&t, 0).unwrap();
+        assert_eq!(target, 25);
+        assert_eq!(chunks, vec![20, 5]);
+
+        // prefix 使 trim 失败。
+        let t = turn_with(vec![variant_from_chunks(&[2, 26])], 0, 0);
+        assert!(select_variant(&t, 3).is_err());
+    }
+
+    #[test]
+    fn random_target_equal_and_range() {
+        assert_eq!(random_target(7, 7).unwrap(), 7);
+        for _ in 0..100 {
+            let n = random_target(1, 100).unwrap();
+            assert!((1..=100).contains(&n));
+        }
+    }
+
+    #[test]
+    fn default_chunks_splits_record() {
+        assert_eq!(default_chunks(100, 30), vec![30, 30, 30, 10]);
+        assert_eq!(default_chunks(30, 30), vec![30]);
+        assert_eq!(default_chunks(0, 30), Vec::<usize>::new());
+        assert_eq!(default_chunks(10, 30), vec![10]);
+        assert_eq!(default_chunks(120, 40), vec![40, 40, 40]);
+        for (record, chunk) in [(1000usize, 128usize), (1, 48000), (48000, 48000)] {
+            let chunks = default_chunks(record, chunk);
+            assert_eq!(chunks.iter().sum::<usize>(), record);
+            assert!(chunks.iter().all(|c| *c <= chunk));
+        }
+    }
+
+    #[test]
+    fn accepts_length_plain_and_variants() {
+        let t = turn_with(vec![], 10, 20);
+        assert!(accepts_length(&t, 10));
+        assert!(accepts_length(&t, 20));
+        assert!(!accepts_length(&t, 9));
+        assert!(!accepts_length(&t, 21));
+
+        let t = turn_with(
+            vec![variant_from_chunks(&[10, 20]), variant_from_chunks(&[44])],
+            0,
+            0,
+        );
+        assert!(accepts_length(&t, 30));
+        assert!(accepts_length(&t, 44));
+        assert!(!accepts_length(&t, 31));
+        assert!(!accepts_length(&t, 10));
     }
 }
