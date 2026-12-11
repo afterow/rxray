@@ -818,6 +818,121 @@ async fn local_addresses_v6_first(tun: &MasqueH2) -> Option<[u8; 16]> {
 }
 
 #[cfg(test)]
+mod ip_tests {
+    use super::*;
+
+    fn v4(first: u8, total: u16, len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        b[0] = first;
+        if len >= 4 {
+            b[2..4].copy_from_slice(&total.to_be_bytes());
+        }
+        b
+    }
+
+    fn v6(plen: u16, len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        b[0] = 0x60;
+        if len >= 6 {
+            b[4..6].copy_from_slice(&plen.to_be_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn to_ip_addr_by_length() {
+        assert_eq!(
+            to_ip_addr(&[10, 0, 0, 2]),
+            std::net::IpAddr::from([10, 0, 0, 2])
+        );
+        let mut v6 = [0u8; 16];
+        v6[15] = 1;
+        assert_eq!(
+            to_ip_addr(&v6),
+            std::net::IpAddr::from(std::net::Ipv6Addr::from(v6))
+        );
+
+        // 非 4/16 字节一律退化成 0.0.0.0（不会 panic）。
+        for len in [0usize, 1, 3, 5, 8, 15, 17, 32] {
+            assert_eq!(
+                to_ip_addr(&vec![0xaa; len]),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                "len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn ip_total_len_short_buffers_pass_through() {
+        assert_eq!(ip_total_len(&[]), 0);
+        assert_eq!(ip_total_len(&[0x45; 19]), 19, "不足 20 字节不解析");
+        // 版本 6 但不足 40 字节。
+        assert_eq!(ip_total_len(&v6(100, 30)), 30);
+        // 版本 5 之类未知版本原样返回。
+        assert_eq!(ip_total_len(&v4(0x55, 40, 24)), 24);
+    }
+
+    #[test]
+    fn ip_total_len_v4() {
+        // 声明 28 字节，实际 40 字节缓冲 → 只取 28。
+        assert_eq!(ip_total_len(&v4(0x45, 28, 40)), 28);
+        // 声明 28，缓冲只有 24 → 截断到 24。
+        assert_eq!(ip_total_len(&v4(0x45, 28, 24)), 24);
+        // total 小于头长时退到 ihl（20）。
+        assert_eq!(ip_total_len(&v4(0x45, 0, 40)), 20);
+        // 带 4 字节选项：ihl=6 → 24。
+        assert_eq!(ip_total_len(&v4(0x46, 0, 40)), 24);
+    }
+
+    #[test]
+    fn ip_total_len_v6() {
+        // 40 字节头 + 20 载荷，缓冲正好 → 60。
+        assert_eq!(ip_total_len(&v6(20, 60)), 60);
+        // 载荷 0 → 只算头。
+        assert_eq!(ip_total_len(&v6(0, 40)), 40);
+        // 声明超出缓冲 → 截断。
+        assert_eq!(ip_total_len(&v6(100, 50)), 50);
+    }
+
+    #[test]
+    fn go_dial_chain_wraps_known_errno_kinds() {
+        let out = MasqueOutbound::new(MasqueClientSettings {
+            address: "example.com".into(),
+            port: 443,
+            ..Default::default()
+        });
+        for (kind, go) in [
+            (
+                std::io::ErrorKind::ConnectionRefused,
+                "connect: connection refused",
+            ),
+            (std::io::ErrorKind::TimedOut, "i/o timeout"),
+            (
+                std::io::ErrorKind::NetworkUnreachable,
+                "connect: network is unreachable",
+            ),
+            (
+                std::io::ErrorKind::HostUnreachable,
+                "connect: no route to host",
+            ),
+        ] {
+            let wrapped = out.go_dial_chain(std::io::Error::new(kind, "raw"));
+            assert_eq!(wrapped.kind(), kind, "错误种类要保留");
+            assert_eq!(
+                wrapped.to_string(),
+                format!(
+                    "failed to establish CONNECT-IP tunnel > transport/internet/masque: failed to dial to dest > dial tcp example.com:443: {go}"
+                )
+            );
+        }
+
+        // 其它种类原样返回，不套 masque 前缀。
+        let plain = out.go_dial_chain(std::io::Error::other("raw"));
+        assert_eq!(plain.to_string(), "raw");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
