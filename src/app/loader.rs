@@ -240,3 +240,101 @@ pub(crate) fn load_checked_paths(paths: &[String]) -> Result<Config, String> {
     validate_config(&cfg).map_err(|e| wrap_validate_err(e, &label))?;
     Ok(cfg)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_versions_equal_with_padding() {
+        assert_eq!(compare_versions("1.2.3", "1.2.3").unwrap(), 0);
+        assert_eq!(compare_versions("1.2", "1.2.0").unwrap(), 0);
+        assert_eq!(compare_versions("1", "1.0.0").unwrap(), 0);
+        assert_eq!(compare_versions("1.2.3.0", "1.2.3").unwrap(), 0);
+    }
+
+    #[test]
+    fn compare_versions_less_than() {
+        assert_eq!(compare_versions("1.2.3", "1.2.4").unwrap(), -1);
+        // 逐段整数比较：1.9 < 1.10（字符串字典序会误判成 1.9 > 1.10）。
+        assert_eq!(compare_versions("1.9", "1.10").unwrap(), -1);
+        assert_eq!(compare_versions("1.0.0", "2.0.0").unwrap(), -1);
+        assert_eq!(compare_versions("1.2.3", "1.2.3.4").unwrap(), -1);
+    }
+
+    #[test]
+    fn compare_versions_greater_than() {
+        assert_eq!(compare_versions("2.0.0", "1.9.9").unwrap(), 1);
+        assert_eq!(compare_versions("1.10.0", "1.9.0").unwrap(), 1);
+        assert_eq!(compare_versions("1.2.3.4", "1.2.3").unwrap(), 1);
+    }
+
+    #[test]
+    fn compare_versions_invalid_component_errors() {
+        let e = compare_versions("1.x.0", "1.0.0").unwrap_err();
+        assert!(e.contains("invalid version component x"), "{e}");
+        let e2 = compare_versions("1.0", "a.b").unwrap_err();
+        assert!(e2.contains("invalid version component a"), "{e2}");
+        assert!(compare_versions("", "1.0").is_err());
+    }
+
+    #[test]
+    fn compare_versions_leading_zeros_numeric() {
+        // Rust 整数解析接受前导零，"1.02" 按 2 比较。
+        assert_eq!(compare_versions("1.02", "1.2").unwrap(), 0);
+    }
+
+    #[test]
+    fn wrap_json_parse_err_wraps_prefixed() {
+        let out = wrap_json_parse_err(
+            "parse /tmp/c.json: unexpected token".to_string(),
+            "/tmp/c.json",
+        );
+        assert!(out.starts_with(
+            "infra/conf/serial: failed to decode config: &{Name:/tmp/c.json Format:json} > "
+        ));
+        let parts: Vec<&str> = out.split(" > ").collect();
+        assert_eq!(parts.len(), 3, "{out}");
+        assert!(parts[1].contains("failed to"));
+        assert_eq!(parts[2], "unexpected token");
+    }
+
+    #[test]
+    fn wrap_json_parse_err_passthrough_without_prefix() {
+        let e = "some other error".to_string();
+        assert_eq!(wrap_json_parse_err(e.clone(), "/tmp/c.json"), e);
+    }
+
+    #[test]
+    fn wrap_validate_err_create_raw() {
+        // 注意：strip_prefix 保留冒号后的前导空格，当前实现原样返回。
+        assert_eq!(
+            wrap_validate_err("CREATE_RAW: bad".to_string(), "l"),
+            " bad"
+        );
+    }
+
+    #[test]
+    fn wrap_validate_err_create_any() {
+        assert_eq!(
+            wrap_validate_err("CREATE_ANY: bad".to_string(), "l"),
+            "main: failed to create server >  bad"
+        );
+    }
+
+    #[test]
+    fn wrap_validate_err_create() {
+        assert_eq!(
+            wrap_validate_err("CREATE: bad".to_string(), "l"),
+            "main: failed to create server > proxy/masque:  bad"
+        );
+    }
+
+    #[test]
+    fn wrap_validate_err_default_load_chain() {
+        assert_eq!(
+            wrap_validate_err("boom".to_string(), "a.json b.json"),
+            "main: failed to load config files: [a.json b.json] > boom"
+        );
+    }
+}
