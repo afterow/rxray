@@ -152,6 +152,7 @@ impl AsyncWrite for VmessStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt as _;
 
     #[test]
     fn body_option_flags_roundtrip() {
@@ -181,5 +182,103 @@ mod tests {
             option
         )
         .is_ok());
+    }
+
+    /// 直接构造适配器字面量（字段在同模块测试内可见），无需真实 VMess 对端。
+    fn make_stream() -> (
+        VmessStream,
+        UnboundedReceiver<Vec<u8>>,
+        UnboundedSender<Vec<u8>>,
+    ) {
+        let (up_tx, up_rx) = unbounded_channel::<Vec<u8>>();
+        let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
+        let s = VmessStream {
+            up: up_tx,
+            down: down_rx,
+            pending: None,
+            eof: false,
+        };
+        (s, up_rx, down_tx)
+    }
+
+    #[tokio::test]
+    async fn poll_write_forwards_bytes_to_up_channel() {
+        let (mut s, mut up_rx, _down_tx) = make_stream();
+        let n = s.write(b"hello").await.unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(up_rx.recv().await.unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn poll_write_broken_pipe_when_up_receiver_dropped() {
+        let (mut s, up_rx, _down_tx) = make_stream();
+        drop(up_rx);
+        let err = s.write(b"x").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn poll_read_delivers_down_chunk() {
+        let (mut s, _up_rx, down_tx) = make_stream();
+        down_tx.send(b"abc".to_vec()).unwrap();
+        let mut buf = [0u8; 16];
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(&buf[..3], b"abc");
+    }
+
+    #[tokio::test]
+    async fn poll_read_splits_oversized_chunk_into_pending() {
+        let (mut s, _up_rx, down_tx) = make_stream();
+        down_tx.send(vec![1u8, 2, 3, 4, 5]).unwrap();
+        let mut buf = [0u8; 2];
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(&buf[..2], &[1, 2]);
+        // 剩余字节进入 pending，下一次 read 优先取 pending。
+        let mut buf2 = [0u8; 16];
+        let n2 = s.read(&mut buf2).await.unwrap();
+        assert_eq!(n2, 3);
+        assert_eq!(&buf2[..3], &[3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn poll_read_pending_takes_precedence_over_channel() {
+        let (mut s, _up_rx, down_tx) = make_stream();
+        s.pending = Some(b"p".to_vec());
+        down_tx.send(b"c".to_vec()).unwrap();
+        let mut buf = [0u8; 16];
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(&buf[..1], b"p");
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(&buf[..1], b"c");
+    }
+
+    #[tokio::test]
+    async fn poll_read_eof_latches_after_down_closed() {
+        let (mut s, _up_rx, down_tx) = make_stream();
+        drop(down_tx);
+        let mut buf = [0u8; 16];
+        assert_eq!(s.read(&mut buf).await.unwrap(), 0);
+        // eof 锁存：通道关闭后再次读取仍返回 0，不报错。
+        assert_eq!(s.read(&mut buf).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn poll_read_pending_when_no_data_blocks() {
+        use std::time::Duration;
+        let (mut s, _up_rx, _down_tx) = make_stream();
+        let mut buf = [0u8; 16];
+        let res = tokio::time::timeout(Duration::from_millis(50), s.read(&mut buf)).await;
+        assert!(res.is_err(), "无下行数据时 poll_read 应返回 Pending 并挂起");
+    }
+
+    #[tokio::test]
+    async fn poll_flush_and_shutdown_are_ok() {
+        let (mut s, _up_rx, _down_tx) = make_stream();
+        s.flush().await.unwrap();
+        s.shutdown().await.unwrap();
     }
 }
