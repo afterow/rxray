@@ -59,7 +59,7 @@ pub(crate) fn usage() -> &'static str {
 /// `log.loglevel` 消费：官方按 debug/info/warning/error/none 过滤，未知值按 info 处理（不报错）。
 pub(crate) static LOG_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum LogLevel {
     None = 0,
     Error = 1,
@@ -502,4 +502,168 @@ pub(crate) fn print_serial_log(path: &str) {
 /// 合并期官方 `infra/conf: [<file>] updated/appended/prepend ...` 的 Info 行（批次 312）。
 pub(crate) fn print_conf_info(msg: &str) {
     println!("{} [Info] infra/conf: {msg}", serial_timestamp());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_arch_mapping() {
+        assert_eq!(go_arch("x86_64"), "amd64");
+        assert_eq!(go_arch("aarch64"), "arm64");
+        // 未知架构原样透传。
+        assert_eq!(go_arch("armv7"), "armv7");
+        assert_eq!(go_arch("riscv64"), "riscv64");
+        assert_eq!(go_arch(""), "");
+    }
+
+    #[test]
+    fn version_statement_shape() {
+        let out = version_statement();
+        assert!(out.starts_with("Xray 26.11.9 (rxray, Rust core) rxray-0.1.0 ("));
+        assert!(out.contains(&format!(
+            "{}/{}",
+            std::env::consts::OS,
+            go_arch(std::env::consts::ARCH)
+        )));
+        assert!(out.contains("A unified platform for anti-censorship."));
+    }
+
+    #[test]
+    fn usage_lists_commands() {
+        let u = usage();
+        assert!(u.starts_with("Xray is a platform for building proxies."));
+        assert!(u.contains("Usage:"));
+        for cmd in [
+            "run", "version", "api", "base64", "convert", "tls", "uuid", "x25519", "wg", "mldsa65",
+            "mlkem768", "vlessenc",
+        ] {
+            assert!(u.contains(cmd), "usage 缺少命令 {cmd}");
+        }
+        assert!(u.contains("xray help <command>"));
+    }
+
+    #[test]
+    fn socks_connect_line_format() {
+        assert_eq!(
+            socks_connect_line("1.2.3.4", 8080),
+            "proxy/socks: TCP Connect request to tcp:1.2.3.4:8080"
+        );
+        // 主机名与 IPv6 不做括号化，直接拼接（固化当前行为）。
+        assert_eq!(
+            socks_connect_line("::1", 443),
+            "proxy/socks: TCP Connect request to tcp:::1:443"
+        );
+    }
+
+    #[test]
+    fn log_level_from_known() {
+        assert_eq!(log_level_from(Some("debug")), LogLevel::Debug);
+        assert_eq!(log_level_from(Some("info")), LogLevel::Info);
+        assert_eq!(log_level_from(Some("error")), LogLevel::Error);
+        assert_eq!(log_level_from(Some("none")), LogLevel::None);
+        assert_eq!(log_level_from(Some("warning")), LogLevel::Warning);
+        assert_eq!(log_level_from(Some("warn")), LogLevel::Warning);
+    }
+
+    #[test]
+    fn log_level_from_case_insensitive() {
+        assert_eq!(log_level_from(Some("DEBUG")), LogLevel::Debug);
+        assert_eq!(log_level_from(Some("Info")), LogLevel::Info);
+        assert_eq!(log_level_from(Some("Warning")), LogLevel::Warning);
+    }
+
+    #[test]
+    fn log_level_from_defaults_to_warning() {
+        // 空串、None 与未知值（含 trace/verbose）一律落到 Warning。
+        assert_eq!(log_level_from(None), LogLevel::Warning);
+        assert_eq!(log_level_from(Some("")), LogLevel::Warning);
+        assert_eq!(log_level_from(Some("trace")), LogLevel::Warning);
+        assert_eq!(log_level_from(Some("verbose")), LogLevel::Warning);
+        assert_eq!(log_level_from(Some("unknown")), LogLevel::Warning);
+    }
+
+    #[test]
+    fn network_has_stream_none_and_blank() {
+        assert!(network_has_stream(None));
+        assert!(network_has_stream(Some("")));
+        assert!(network_has_stream(Some("   ")));
+    }
+
+    #[test]
+    fn network_has_stream_tcp_raw() {
+        assert!(network_has_stream(Some("tcp")));
+        assert!(network_has_stream(Some("raw")));
+        assert!(network_has_stream(Some("udp,tcp")));
+        assert!(network_has_stream(Some("tcp,udp")));
+        assert!(network_has_stream(Some(" tcp , raw ")));
+    }
+
+    #[test]
+    fn network_has_stream_pure_udp() {
+        assert!(!network_has_stream(Some("udp")));
+        assert!(!network_has_stream(Some("udp,udp")));
+        assert!(!network_has_stream(Some(" udp , ")));
+        assert!(!network_has_stream(Some("udp,")));
+    }
+
+    #[test]
+    fn network_has_stream_other_transports() {
+        // kcp/grpc/xhttp/hysteria 都包成 conn/listener，仍有 stream worker。
+        assert!(network_has_stream(Some("kcp")));
+        assert!(network_has_stream(Some("grpc")));
+        assert!(network_has_stream(Some("xhttp")));
+        assert!(network_has_stream(Some("hysteria")));
+        assert!(network_has_stream(Some("udp,kcp")));
+    }
+
+    #[test]
+    fn transport_listening_line_ws() {
+        let line = transport_listening_line(Some("ws"), "127.0.0.1:8080").unwrap();
+        assert!(line.contains("websocket"));
+        assert!(line.contains("127.0.0.1:8080"));
+        let line2 = transport_listening_line(Some("websocket"), ":443").unwrap();
+        assert!(line2.contains("websocket"));
+        assert!(line2.contains(":443"));
+    }
+
+    #[test]
+    fn transport_listening_line_httpupgrade() {
+        let line = transport_listening_line(Some("httpupgrade"), ":80").unwrap();
+        assert!(line.contains("httpupgrade"));
+        assert!(line.contains(":80"));
+    }
+
+    #[test]
+    fn transport_listening_line_xhttp() {
+        let line = transport_listening_line(Some("xhttp"), ":443").unwrap();
+        assert!(line.contains("splithttp"));
+        let line2 = transport_listening_line(Some("splithttp"), ":443").unwrap();
+        assert!(line2.contains("splithttp"));
+    }
+
+    #[test]
+    fn transport_listening_line_grpc_returns_none() {
+        assert!(transport_listening_line(Some("grpc"), ":80").is_none());
+        assert!(transport_listening_line(Some("gun"), ":80").is_none());
+    }
+
+    #[test]
+    fn transport_listening_line_default_tcp() {
+        // None 与未知传输（含 kcp）都走默认 tcp 监听行。
+        let line = transport_listening_line(None, ":8080").unwrap();
+        assert!(line.contains("transport/internet/tcp"));
+        assert!(line.contains(":8080"));
+        let line2 = transport_listening_line(Some("tcp"), ":8080").unwrap();
+        assert!(line2.contains("transport/internet/tcp"));
+        let line3 = transport_listening_line(Some("kcp"), ":8080").unwrap();
+        assert!(line3.contains("transport/internet/tcp"));
+    }
+
+    #[test]
+    fn transport_listening_line_trims_whitespace() {
+        let line = transport_listening_line(Some("  ws  "), ":9").unwrap();
+        assert!(line.contains("websocket"));
+    }
 }
