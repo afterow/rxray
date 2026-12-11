@@ -534,3 +534,133 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(uuid: [u8; 16]) -> crate::stats::InboundUser {
+        crate::stats::InboundUser {
+            uuid,
+            email: "t@example.com".to_string(),
+            level: 0,
+            security: None,
+            experiments: None,
+            reverse: None,
+        }
+    }
+
+    /// 用 duplex 造一个「先收到 `bytes` 再 EOF」的流；返回服务端这一端。
+    async fn stream_of(bytes: Vec<u8>) -> tokio::io::DuplexStream {
+        let (mut client, server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut client, &bytes).await;
+        });
+        server
+    }
+
+    async fn run<S>(stream: S, users: Vec<crate::stats::InboundUser>) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        serve(stream, &users, None, None, None, None).await
+    }
+
+    #[test]
+    fn now_secs_is_plausible() {
+        let t = now_secs();
+        assert!(t > 1_700_000_000, "t={t}");
+        let real = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!((real - t).abs() <= 2, "t={t} real={real}");
+    }
+
+    #[tokio::test]
+    async fn serve_short_auth_reports_request_header_failure() {
+        // 4 字节就断流：读不满 16 字节 auth 头 → "unexpected EOF"。
+        let err = run(stream_of(vec![1, 2, 3, 4]).await, vec![])
+            .await
+            .expect_err("短 auth 头必须失败");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            err.to_string(),
+            "proxy/vmess/encoding: failed to read request header > unexpected EOF"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_empty_stream_reports_plain_eof() {
+        // 一个字节都没有：首读即 0 → 文案是纯 EOF。
+        let err = run(stream_of(vec![]).await, vec![])
+            .await
+            .expect_err("空流必须失败");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            err.to_string(),
+            "proxy/vmess/encoding: failed to read request header > EOF"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_unknown_user_without_drain() {
+        // 随机 auth 头、用户表为空：非 TcpStream 不 drain，文案即内层错误。
+        let err = run(stream_of(vec![7u8; 16]).await, vec![])
+            .await
+            .expect_err("未知用户必须被拒");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            err.to_string(),
+            "proxy/vmess/encoding: invalid user > user do not exist"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_stale_and_future_timestamps() {
+        let uuid = [3u8; 16];
+        let key = vmess::cmd_key(&uuid);
+        for skew in [-3600i64, 600] {
+            let auth = vmess::create_auth_id(&key, now_secs() + skew);
+            let err = run(stream_of(auth.to_vec()).await, vec![user(uuid)])
+                .await
+                .expect_err("超出 ±120s 必须被拒");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                err.to_string(),
+                "proxy/vmess/encoding: invalid user > user do not exist",
+                "skew={skew}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_accepts_fresh_auth_then_fails_request_header() {
+        // 时间在窗口内，认证通过，但后面没有请求头密文 → AEAD 分支。
+        let uuid = [5u8; 16];
+        let key = vmess::cmd_key(&uuid);
+        let auth = vmess::create_auth_id(&key, now_secs());
+        let err = run(stream_of(auth.to_vec()).await, vec![user(uuid)])
+            .await
+            .expect_err("缺请求头必须失败");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let msg = err.to_string();
+        assert!(msg.contains("AEAD read failed"), "msg={msg}");
+        assert!(msg.contains("drain skipped"), "msg={msg}");
+    }
+
+    #[tokio::test]
+    async fn serve_tolerates_small_clock_skew() {
+        // -100s 在 ±120s 容差内：不报 invalid user，而是继续到请求头阶段。
+        let uuid = [9u8; 16];
+        let key = vmess::cmd_key(&uuid);
+        let auth = vmess::create_auth_id(&key, now_secs() - 100);
+        let err = run(stream_of(auth.to_vec()).await, vec![user(uuid)])
+            .await
+            .expect_err("缺请求头必须失败");
+        assert_ne!(
+            err.to_string(),
+            "proxy/vmess/encoding: invalid user > user do not exist"
+        );
+    }
+}
