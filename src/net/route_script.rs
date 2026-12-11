@@ -382,3 +382,238 @@ fn register_modules(lua: &Lua, router: Arc<Mutex<Weak<Router>>>) -> Result<(), m
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+    use std::sync::{Arc, Mutex, Weak};
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().expect("合法 IP")
+    }
+
+    fn minimal_ctx() -> RouteCtx {
+        RouteCtx {
+            inbound_tag: "in".to_string(),
+            source_port: 12345,
+            target_port: 443,
+            local_port: 8080,
+            target_domain: "example.com".to_string(),
+            network: 2,
+            protocol: "tcp".to_string(),
+            user: "u".to_string(),
+            vless_route: 0,
+            skip_dns_resolve: false,
+            source_ips: vec![ip("1.1.1.1")],
+            target_ips: vec![ip("8.8.8.8")],
+            local_ips: vec![ip("127.0.0.1")],
+            attributes: vec![("k".to_string(), "v".to_string())],
+        }
+    }
+
+    #[test]
+    fn network_from_str_mapping() {
+        assert_eq!(RouteCtx::network_from_str("tcp"), 2);
+        assert_eq!(RouteCtx::network_from_str("udp"), 3);
+        assert_eq!(RouteCtx::network_from_str("unix"), 4);
+        assert_eq!(RouteCtx::network_from_str(""), 0);
+        assert_eq!(RouteCtx::network_from_str("icmp"), 0);
+    }
+
+    #[test]
+    fn lua_attributes_case_insensitive_index_and_missing() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let ud = lua.create_userdata(LuaAttributes(vec![("Key".to_string(), "v".to_string())]))?;
+        lua.globals().set("attrs", ud)?;
+        assert_eq!(lua.load("return attrs['key']").eval::<String>()?, "v");
+        assert_eq!(lua.load("return attrs['KEY']").eval::<String>()?, "v");
+        let missing: Option<String> = lua.load("return attrs['nope']").eval()?;
+        assert!(missing.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lua_attributes_len() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let ud = lua.create_userdata(LuaAttributes(vec![
+            ("a".to_string(), "1".to_string()),
+            ("b".to_string(), "2".to_string()),
+        ]))?;
+        lua.globals().set("attrs", ud)?;
+        assert_eq!(lua.load("return attrs:Len()").eval::<i64>()?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn lua_route_ctx_ip_lists_and_attributes() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let ud = lua.create_userdata(LuaRouteCtx(minimal_ctx()))?;
+        lua.globals().set("ctx", ud)?;
+        assert_eq!(
+            lua.load("return ctx:GetSourceIPs():String()")
+                .eval::<String>()?,
+            "1.1.1.1"
+        );
+        assert_eq!(
+            lua.load("return ctx:GetTargetIPs():String()")
+                .eval::<String>()?,
+            "8.8.8.8"
+        );
+        assert_eq!(
+            lua.load("return ctx:GetLocalIPs():String()")
+                .eval::<String>()?,
+            "127.0.0.1"
+        );
+        assert_eq!(
+            lua.load("return ctx:GetAttributes()['k']")
+                .eval::<String>()?,
+            "v"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn route_script_new_valid_name_and_matches() {
+        let s =
+            RouteScript::new("function HandleRoute() end".to_string(), "r".to_string()).unwrap();
+        assert_eq!(s.name(), "r");
+        assert!(s.matches("function HandleRoute() end"));
+        assert!(!s.matches("other"));
+    }
+
+    #[test]
+    fn route_script_new_syntax_error() {
+        assert!(RouteScript::new("function broken(".to_string(), "bad".to_string()).is_err());
+    }
+
+    #[test]
+    fn route_script_init_requires_handle_route() {
+        let s = RouteScript::new("return 1".to_string(), "no-handler".to_string()).unwrap();
+        let err = s.init().unwrap_err();
+        assert!(err.contains("HandleRoute"), "实际错误: {err}");
+    }
+
+    #[test]
+    fn route_script_init_ok_and_idempotent() {
+        let s = RouteScript::new(
+            "function HandleRoute() return nil, nil, nil end".to_string(),
+            "ok".to_string(),
+        )
+        .unwrap();
+        s.init().unwrap();
+        s.init().unwrap(); // 已初始化，直接返回 Ok
+    }
+
+    #[test]
+    fn route_returns_outbound_and_rule() {
+        let s = RouteScript::new(
+            "function HandleRoute() return 'out-tag', 'rule-tag', nil end".to_string(),
+            "r".to_string(),
+        )
+        .unwrap();
+        let (out, rule) = s.route(&minimal_ctx()).unwrap();
+        assert_eq!(out.as_deref(), Some("out-tag"));
+        assert_eq!(rule.as_deref(), Some("rule-tag"));
+    }
+
+    #[test]
+    fn route_empty_outbound_becomes_none() {
+        let s = RouteScript::new(
+            "function HandleRoute() return '', 'rule', nil end".to_string(),
+            "r".to_string(),
+        )
+        .unwrap();
+        let (out, rule) = s.route(&minimal_ctx()).unwrap();
+        assert_eq!(out, None);
+        assert_eq!(rule.as_deref(), Some("rule"));
+    }
+
+    #[test]
+    fn route_nil_rule_becomes_none() {
+        let s = RouteScript::new(
+            "function HandleRoute() return 'out', nil, nil end".to_string(),
+            "r".to_string(),
+        )
+        .unwrap();
+        let (out, rule) = s.route(&minimal_ctx()).unwrap();
+        assert_eq!(out.as_deref(), Some("out"));
+        assert_eq!(rule, None);
+    }
+
+    #[test]
+    fn route_script_error_returns_err() {
+        let s = RouteScript::new(
+            "function HandleRoute() return nil, nil, 'boom' end".to_string(),
+            "r".to_string(),
+        )
+        .unwrap();
+        let err = s.route(&minimal_ctx()).unwrap_err();
+        assert!(err.contains("boom"), "实际错误: {err}");
+    }
+
+    #[test]
+    fn route_non_string_outbound_errors() {
+        let s = RouteScript::new(
+            "function HandleRoute() return 123, 'r', nil end".to_string(),
+            "r".to_string(),
+        )
+        .unwrap();
+        let err = s.route(&minimal_ctx()).unwrap_err();
+        assert!(
+            err.contains("outboundTag must be a string"),
+            "实际错误: {err}"
+        );
+    }
+
+    #[test]
+    fn route_non_string_rule_errors() {
+        let s = RouteScript::new(
+            "function HandleRoute() return 'o', 456, nil end".to_string(),
+            "r".to_string(),
+        )
+        .unwrap();
+        let err = s.route(&minimal_ctx()).unwrap_err();
+        assert!(err.contains("ruleTag must be a string"), "实际错误: {err}");
+    }
+
+    #[test]
+    fn register_modules_constants_and_uninitialized_pickoutbound() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let router: Arc<Mutex<Weak<Router>>> = Arc::new(Mutex::new(Weak::new()));
+        register_modules(&lua, router)?;
+        lua.load(
+            r#"
+            local m = require("xray.router")
+            assert(m.NetworkUnknown == 0)
+            assert(m.NetworkTCP == 2)
+            assert(m.NetworkUDP == 3)
+            assert(m.NetworkUNIX == 4)
+            assert(m.LocalOS == "linux")
+            local o, e = m.PickOutbound("x")
+            assert(o == nil)
+            assert(e == "router is not initialized")
+            "#,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn register_modules_findprocess_requires_ctx() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let router: Arc<Mutex<Weak<Router>>> = Arc::new(Mutex::new(Weak::new()));
+        register_modules(&lua, router)?;
+        let ok: bool = lua
+            .load(
+                r#"
+                local m = require("xray.router")
+                local ok, err = pcall(function() return m.FindProcess() end)
+                return (not ok) and tostring(err):find("routing context expected") ~= nil
+                "#,
+            )
+            .eval()?;
+        assert!(ok, "缺 ctx 时应报错且信息含 routing context expected");
+        Ok(())
+    }
+}
