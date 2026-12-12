@@ -464,4 +464,193 @@ mod tests {
         assert_eq!(v["outboundTag"], "d");
         assert!(v["ts"].as_u64().unwrap() > 0);
     }
+
+    #[test]
+    fn split_http_unix_url_edge_cases() {
+        // 空串与普通 http(s) URL 原样返回、无 socket。
+        assert_eq!(split_http_unix_url(""), ("".to_string(), None));
+        assert_eq!(
+            split_http_unix_url("http://api.example.com/x"),
+            ("http://api.example.com/x".to_string(), None)
+        );
+        // 裸抽象名（无 :/）走兜底：localhost 根路径 + 原 socket 名。
+        assert_eq!(
+            split_http_unix_url("@abstract"),
+            (
+                "http://localhost/".to_string(),
+                Some("@abstract".to_string())
+            )
+        );
+        // 多个冒号时只在第一个 ":/ " 处切分，请求路径保留后续冒号。
+        assert_eq!(
+            split_http_unix_url("/tmp/s.sock:/a:b"),
+            (
+                "http://localhost/a:b".to_string(),
+                Some("/tmp/s.sock".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_socket_path_truncates_and_pads() {
+        // @@ 前缀去掉一个 @ 后按抽象名处理：超长截断到 107 字节。
+        let long = format!("@@{}", "a".repeat(120));
+        let p = resolve_socket_path(&long);
+        assert_eq!(p.len(), RAW_SOCKADDR_UNIX_PATH);
+        assert_eq!(p[0], b'@');
+        assert!(p[1..].iter().all(|b| *b == b'a'));
+        // 源恰好 107 字节时全部填满、不补零。
+        let exact = format!("@@{}", "b".repeat(106));
+        let pe = resolve_socket_path(&exact);
+        assert_eq!(pe.len(), RAW_SOCKADDR_UNIX_PATH);
+        assert_eq!(pe[0], b'@');
+        assert!(pe[1..].iter().all(|b| *b == b'b'));
+        // 文件系统路径不补零。
+        assert_eq!(resolve_socket_path("/x.sock").as_slice(), b"/x.sock");
+    }
+
+    #[test]
+    fn parse_url_error_matrix_and_defaults() {
+        // 不支持的 scheme 与空 URL。
+        assert!(parse_url("ftp://h/x").is_err());
+        assert!(parse_url("not-a-url").is_err());
+        assert!(parse_url("").is_err());
+        // 有 scheme 但无 host。
+        assert!(parse_url("http:///path").is_err());
+        // 坏 IPv6 括号与坏端口。
+        assert!(parse_url("http://[::1/p").is_err());
+        assert!(parse_url("http://[::1]:abc/").is_err());
+        assert!(parse_url("http://h:99999/").is_err());
+        // http 默认 80、https 默认 443；IPv6 无端口同样回落。
+        let t = parse_url("http://h/p").unwrap();
+        assert_eq!((t.host.as_str(), t.port, t.tls), ("h", 80, false));
+        let t = parse_url("https://[::1]/").unwrap();
+        assert_eq!((t.host.as_str(), t.port, t.tls), ("::1", 443, true));
+        // 显式 0 与 65535 端口合法；query/fragment 随 path 保留。
+        let t = parse_url("http://h:0/").unwrap();
+        assert_eq!(t.port, 0);
+        let t = parse_url("http://h:65535/p?a=1#f").unwrap();
+        assert_eq!((t.port, t.path.as_str()), (65535, "/p?a=1#f"));
+    }
+
+    #[test]
+    fn request_bytes_default_ports_and_multi_headers() {
+        // 80/443 默认端口在 Host 头省略；空 body 时 Content-Length 为 0。
+        let t = parse_url("http://h/").unwrap();
+        let raw = request_bytes(&t, &[], b"");
+        let req = String::from_utf8_lossy(&raw);
+        assert!(req.starts_with("POST / HTTP/1.1\r\nHost: h\r\n"));
+        assert!(req.contains("Content-Length: 0\r\n"));
+        assert!(req.ends_with("\r\n\r\n"));
+        let t = parse_url("https://h/").unwrap();
+        let raw = request_bytes(&t, &[], b"x");
+        let req = String::from_utf8_lossy(&raw);
+        assert!(req.contains("Host: h\r\n"));
+        assert!(!req.contains("Host: h:443\r\n"));
+        // 多个自定义头按传入顺序追加。
+        let t = parse_url("http://h:81/p").unwrap();
+        let hs = vec![
+            ("X-A".to_string(), "1".to_string()),
+            ("X-B".to_string(), "2".to_string()),
+        ];
+        let raw = request_bytes(&t, &hs, b"{}");
+        let req = String::from_utf8_lossy(&raw);
+        let ia = req.find("X-A: 1\r\n").unwrap();
+        let ib = req.find("X-B: 2\r\n").unwrap();
+        assert!(ia < ib);
+    }
+
+    #[test]
+    fn event_json_maps_all_camel_case_fields() {
+        let ev = WebhookEvent {
+            email: Some("a@b.c".into()),
+            level: Some(3),
+            protocol: Some("tcp".into()),
+            network: "udp".into(),
+            source: Some("1.2.3.4:1".into()),
+            destination: Some("5.6.7.8:2".into()),
+            original_target: Some("orig".into()),
+            route_target: Some("route".into()),
+            inbound_tag: Some("in".into()),
+            inbound_name: Some("in-name".into()),
+            inbound_local: Some("127.0.0.1:1080".into()),
+            outbound_tag: Some("out".into()),
+        };
+        let v = ev.to_json();
+        assert_eq!(v["email"], "a@b.c");
+        assert_eq!(v["level"].as_u64(), Some(3));
+        assert_eq!(v["protocol"], "tcp");
+        assert_eq!(v["network"], "udp");
+        assert_eq!(v["source"], "1.2.3.4:1");
+        assert_eq!(v["destination"], "5.6.7.8:2");
+        assert_eq!(v["originalTarget"], "orig");
+        assert_eq!(v["routeTarget"], "route");
+        assert_eq!(v["inboundTag"], "in");
+        assert_eq!(v["inboundName"], "in-name");
+        assert_eq!(v["inboundLocal"], "127.0.0.1:1080");
+        assert_eq!(v["outboundTag"], "out");
+        assert!(v["ts"].as_u64().is_some());
+    }
+
+    fn test_notifier(dedup_secs: u64) -> WebhookNotifier {
+        WebhookNotifier {
+            url: "http://localhost/".to_string(),
+            socket: None,
+            headers: Vec::new(),
+            dedup: std::time::Duration::from_secs(dedup_secs),
+            seen: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn notifier_dedup_by_email() {
+        // dedup=0：任何 email 都不去重。
+        let n = test_notifier(0);
+        assert!(!n.is_duplicate("a@b.c"));
+        assert!(!n.is_duplicate("a@b.c"));
+        // email 为空：即使 dedup>0 也不去重。
+        let n = test_notifier(60);
+        assert!(!n.is_duplicate(""));
+        assert!(!n.is_duplicate(""));
+        // 同 email 首次放行、窗口内第二次拦截；不同 email 互不影响。
+        assert!(!n.is_duplicate("x@y.z"));
+        assert!(n.is_duplicate("x@y.z"));
+        assert!(!n.is_duplicate("other@y.z"));
+        assert!(n.is_duplicate("other@y.z"));
+        // 再次同 email 仍在窗口内。
+        assert!(n.is_duplicate("x@y.z"));
+    }
+
+    #[test]
+    fn from_rule_normalizes_url_and_headers() {
+        // 空 URL（含纯空白）返回 None。
+        let empty = WebhookRule {
+            url: "   ".into(),
+            deduplication: None,
+            headers: Default::default(),
+        };
+        assert!(WebhookNotifier::from_rule(&empty).is_none());
+        // 普通 HTTP URL：trim、socket=None、dedup 映射、头拷贝。
+        let r = WebhookRule {
+            url: "  http://h:8080/x  ".into(),
+            deduplication: Some(30),
+            headers: std::collections::HashMap::from([("X-T".to_string(), "v".to_string())]),
+        };
+        let n = WebhookNotifier::from_rule(&r).unwrap();
+        assert_eq!(n.url, "http://h:8080/x");
+        assert!(n.socket.is_none());
+        assert_eq!(n.dedup, std::time::Duration::from_secs(30));
+        assert_eq!(n.headers.len(), 1);
+        assert!(n.headers.contains(&("X-T".to_string(), "v".to_string())));
+        // Unix socket URL 拆成 localhost HTTP + socket 路径；dedup 缺省为 0。
+        let u = WebhookRule {
+            url: "/tmp/w.sock:/hook".into(),
+            deduplication: None,
+            headers: Default::default(),
+        };
+        let n = WebhookNotifier::from_rule(&u).unwrap();
+        assert_eq!(n.url, "http://localhost/hook");
+        assert_eq!(n.socket.as_deref(), Some(b"/tmp/w.sock".as_slice()));
+        assert_eq!(n.dedup, std::time::Duration::from_secs(0));
+    }
 }
