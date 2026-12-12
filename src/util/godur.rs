@@ -142,10 +142,14 @@ pub fn parse_duration(orig: &str) -> Result<i64, String> {
         let b2 = s2.as_bytes();
         while i < b2.len() {
             let ch = b2[i];
-            if ch == b'.' || ch.is_ascii_digit() {
+            // 单位只含 ASCII 字母与 µ/μ 等多字节字符（高位字节）；遇到数字、
+            // 小数点、空白或其它标点即视为单位结束，剩余部分回到主循环判定，
+            // 避免把尾部空白吞进单位而误报 unknown unit（对齐 Go leadingUnit）。
+            if ch.is_ascii_alphabetic() || ch >= 0x80 {
+                i += 1;
+            } else {
                 break;
             }
-            i += 1;
         }
         if i == 0 {
             return Err(format!("time: missing unit in duration {}", quote(orig)));
@@ -299,5 +303,108 @@ mod tests {
         assert_eq!(format_value(&Value::Null), "<nil>");
         assert_eq!(format_value(&serde_json::json!([1, 2])), "[1 2]");
         assert_eq!(format_value(&serde_json::json!({"a": 1})), "map[a:1]");
+    }
+
+    #[test]
+    fn parses_all_units() {
+        assert_eq!(parse_duration("1ns").unwrap(), 1);
+        assert_eq!(parse_duration("1us").unwrap(), 1_000);
+        assert_eq!(parse_duration("1µs").unwrap(), 1_000); // U+00B5
+        assert_eq!(parse_duration("1μs").unwrap(), 1_000); // U+03BC
+        assert_eq!(parse_duration("1ms").unwrap(), 1_000_000);
+        assert_eq!(parse_duration("1s").unwrap(), 1_000_000_000);
+        assert_eq!(parse_duration("1m").unwrap(), 60_000_000_000);
+        assert_eq!(parse_duration("1h").unwrap(), 3_600_000_000_000);
+    }
+
+    #[test]
+    fn parses_combined_segments() {
+        assert_eq!(parse_duration("1m30s").unwrap(), 90_000_000_000);
+        assert_eq!(parse_duration("2h3m4s").unwrap(), 7_384_000_000_000);
+        assert_eq!(parse_duration("100ms200us").unwrap(), 100_200_000);
+        assert_eq!(parse_duration("1h30m").unwrap(), 5_400_000_000_000);
+    }
+
+    #[test]
+    fn parses_fractional_and_signs() {
+        assert_eq!(parse_duration("0.5s").unwrap(), 500_000_000);
+        assert_eq!(parse_duration("1.25m").unwrap(), 75_000_000_000);
+        assert_eq!(parse_duration(".5s").unwrap(), 500_000_000);
+        assert_eq!(parse_duration("+30s").unwrap(), 30_000_000_000);
+        assert_eq!(parse_duration("-1.5s").unwrap(), -1_500_000_000);
+        // "-0" 去符号后命中 "0" 快路径，返回 0。
+        assert_eq!(parse_duration("-0").unwrap(), 0);
+    }
+
+    #[test]
+    fn errors_unknown_unit_and_missing_unit() {
+        assert_eq!(
+            parse_duration("30abc"),
+            Err("time: unknown unit \"abc\" in duration \"30abc\"".to_string())
+        );
+        assert_eq!(
+            parse_duration("30s10x"),
+            Err("time: unknown unit \"x\" in duration \"30s10x\"".to_string())
+        );
+        // 单位大小写敏感：S 不是合法单位。
+        assert_eq!(
+            parse_duration("30S"),
+            Err("time: unknown unit \"S\" in duration \"30S\"".to_string())
+        );
+        // 第二段缺单位。
+        assert_eq!(
+            parse_duration("1h30"),
+            Err("time: missing unit in duration \"1h30\"".to_string())
+        );
+        // 纯单位没有数字。
+        assert_eq!(
+            parse_duration("ns"),
+            Err("time: invalid duration \"ns\"".to_string())
+        );
+    }
+
+    #[test]
+    fn errors_overflow_and_whitespace() {
+        // 前导整数溢出 u64。
+        assert!(parse_duration("99999999999999999999999s").is_err());
+        // 单位换算后超过 i64 上限。
+        assert!(parse_duration("999999999999h").is_err());
+        // 尾部空白非法。
+        assert_eq!(
+            parse_duration("30s "),
+            Err("time: invalid duration \"30s \"".to_string())
+        );
+    }
+
+    #[test]
+    fn quote_escapes_special_chars_in_errors() {
+        // 单位扫描收紧后，引号/反斜杠/换行都在单位起始处终止，走 missing unit，
+        // 但原始串仍经 quote 转义后进入错误文案。
+        assert_eq!(
+            parse_duration("30\"").unwrap_err(),
+            r#"time: missing unit in duration "30\"""#
+        );
+        assert_eq!(
+            parse_duration("30\\").unwrap_err(),
+            r#"time: missing unit in duration "30\\""#
+        );
+        assert_eq!(
+            parse_duration("30\n").unwrap_err(),
+            "time: missing unit in duration \"30\\n\""
+        );
+    }
+
+    #[test]
+    fn format_value_collections_and_scalars() {
+        assert_eq!(format_value(&serde_json::json!("hello")), "hello");
+        assert_eq!(format_value(&serde_json::json!(false)), "false");
+        assert_eq!(format_value(&serde_json::json!(-5)), "-5");
+        assert_eq!(format_value(&serde_json::json!([[1, 2]])), "[[1 2]]");
+        // map 按键排序输出。
+        assert_eq!(
+            format_value(&serde_json::json!({"b": 1, "a": 2})),
+            "map[a:2 b:1]"
+        );
+        assert_eq!(format_value(&serde_json::json!({"a": "x"})), "map[a:x]");
     }
 }
