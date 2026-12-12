@@ -407,4 +407,122 @@ mod tests {
         assert_eq!("_https".get(1..), Some("https"));
         assert_eq!("https".get(1..), Some("ttps"));
     }
+
+    #[test]
+    fn port_strategy_by_srv_flags() {
+        assert!(PortStrategy::SrvPortOnly.by_srv());
+        assert!(PortStrategy::SrvAddressOnly.by_srv());
+        assert!(PortStrategy::SrvPortAndAddress.by_srv());
+        assert!(!PortStrategy::TxtPortOnly.by_srv());
+        assert!(!PortStrategy::TxtAddressOnly.by_srv());
+        assert!(!PortStrategy::TxtPortAndAddress.by_srv());
+    }
+
+    #[test]
+    fn build_query_encodes_header_and_qname() {
+        let q = build_query(0x1234, "www.example.com", 1).unwrap();
+        // 头：id、flags=RD(0x0100)、qdcount=1、an/ns/ar=0。
+        assert_eq!(&q[0..2], &[0x12, 0x34]);
+        assert_eq!(&q[2..4], &[0x01, 0x00]);
+        assert_eq!(&q[4..6], &[0x00, 0x01]);
+        assert_eq!(&q[6..12], &[0u8; 6]);
+        // QNAME：长度前缀标签 + 0 终止，随后 qtype=A、qclass=IN。
+        let mut expect = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        expect.extend_from_slice(&[
+            3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm',
+            0,
+        ]);
+        expect.extend_from_slice(&1u16.to_be_bytes());
+        expect.extend_from_slice(&1u16.to_be_bytes());
+        assert_eq!(q, expect);
+        // 末尾点被 trim，编码一致。
+        let q2 = build_query(0x1234, "www.example.com.", 1).unwrap();
+        assert_eq!(q2, q);
+        // 单个 label 超 63 字节返回 None。
+        assert!(build_query(1, &"a".repeat(64), 1).is_none());
+    }
+
+    #[test]
+    fn read_name_plain_compressed_and_truncated() {
+        // 普通未压缩名字。
+        let msg = [
+            3u8, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o',
+            b'm', 0,
+        ];
+        let (name, next) = read_name(&msg, 0).unwrap();
+        assert_eq!(name, "www.example.com");
+        assert_eq!(next, msg.len());
+        // 截断：label 声明 3 但只给 2 字节。
+        assert!(read_name(&[3, b'w', b'w'], 0).is_none());
+        // 压缩指针越界（指向报文外）。
+        assert!(read_name(&[3, b'w', b'w', b'w', 0xc0, 0x0c], 0).is_none());
+        // 合法压缩指针：offset 0 指向 offset 8 的 "com"，next 回到指针后。
+        let mut msg = vec![0xc0, 0x08];
+        msg.extend(std::iter::repeat_n(0u8, 6)); // offset 2..8 填充
+        msg.extend_from_slice(&[3, b'c', b'o', b'm', 0]); // offset 8..13
+        let (name, next) = read_name(&msg, 0).unwrap();
+        assert_eq!(name, "com");
+        assert_eq!(next, 2);
+    }
+
+    #[test]
+    fn parse_records_boundaries() {
+        // 报文过短。
+        assert!(parse_records(&[0u8; 11], 1).is_none());
+        // TXT 应答里查 SRV 类型：返回空 Vec（Some([])）而非 None。
+        let resp = txt_reply(&["1.2.3.4:8080"]);
+        assert!(parse_records(&resp, 33).unwrap().is_empty());
+        // 答案 rdlength 超出报文 → None。
+        let mut bad = build_query(1, "example.com", 1).unwrap();
+        bad[2] = 0x84;
+        bad[6..8].copy_from_slice(&1u16.to_be_bytes()); // ancount=1
+        bad.extend_from_slice(&[
+            0xc0, 0x0c, // 名字压缩指针
+            1, 0, // type=A
+            1, 0, // class=IN
+            0, 0, 0, 0, // TTL
+            0x01, 0x00, // rdlength=256（远超剩余）
+        ]);
+        assert!(parse_records(&bad, 1).is_none());
+    }
+
+    #[test]
+    fn parse_srv_rdata_short_and_fields() {
+        // 不足 7 字节 → None。
+        assert!(parse_srv_rdata(&[0u8; 6]).is_none());
+        // 完整 rdata：priority=10 weight=20 port=53 + 目标名。
+        let mut rd = Vec::new();
+        rd.extend_from_slice(&10u16.to_be_bytes());
+        rd.extend_from_slice(&20u16.to_be_bytes());
+        rd.extend_from_slice(&53u16.to_be_bytes());
+        rd.extend_from_slice(&[3, b'c', b'o', b'm', 0]);
+        let (p, w, port, target) = parse_srv_rdata(&rd).unwrap();
+        assert_eq!((p, w, port), (10, 20, 53));
+        assert_eq!(target, "com");
+    }
+
+    #[test]
+    fn parse_txt_rdata_multi_segment_and_malformed() {
+        // 多段 TXT 拼接。
+        let rd = [3u8, b'a', b'b', b'c', 3, b'd', b'e', b'f'];
+        assert_eq!(parse_txt_rdata(&rd).as_deref(), Some("abcdef"));
+        // 空 rdata → 空字符串。
+        assert_eq!(parse_txt_rdata(&[]).as_deref(), Some(""));
+        // 长度越界 → None。
+        assert!(parse_txt_rdata(&[10, b'a', b'b']).is_none());
+        // 非 UTF-8 → None。
+        assert!(parse_txt_rdata(&[1, 0xff]).is_none());
+    }
+
+    #[test]
+    fn split_host_port_extra_cases() {
+        assert_eq!(
+            split_host_port("  1.2.3.4:80  "),
+            Some(("1.2.3.4".into(), 80))
+        );
+        assert_eq!(split_host_port("[::1]"), None); // 有括号无端口
+        assert_eq!(split_host_port("[::1]:abc"), None); // 坏端口
+        assert_eq!(split_host_port("h:0"), Some(("h".into(), 0)));
+        assert_eq!(split_host_port("a:b:c"), None); // 非 IPv6 多冒号且端口非数字
+    }
 }
