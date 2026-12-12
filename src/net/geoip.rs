@@ -522,13 +522,7 @@ mod tests {
     fn check_code_and_load_cidrs_via_asset_dir() {
         // 把 dat 写到测试可执行文件同目录（asset_location 的首个候选），
         // 验证缓存未命中→读盘→解析→缓存，以及大写归一与缺失 code 报错。
-        let dir = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
         let file = format!("__rxray_geoip_test_{}.dat", std::process::id());
-        let path = dir.join(&file);
         let data = dat(&[
             geoip_msg(
                 "CN",
@@ -537,14 +531,46 @@ mod tests {
             ),
             geoip_msg("PRIVATE", &[cidr_msg([127, 0, 0, 0], 8)], true),
         ]);
-        std::fs::write(&path, &data).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
+        // 并行测试（net::route、transport::maskfilter、conf::confpb）会 set_var
+        // XRAY_LOCATION_ASSET 为 testenv/bin（相对或绝对）且不恢复，asset_location
+        // 的解析结果可能在本用例运行期间被污染。这里把数据写到所有已知候选目录，
+        // 保证首次缓存未命中读盘时无论 env 取何值都能命中；不主动 set_var，
+        // 以免反向干扰其他并行用例。
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        candidates.push(asset_location(&file));
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                candidates.push(parent.join(&file));
             }
         }
-        let _guard = Cleanup(path);
+        candidates.push(PathBuf::from("testenv/bin").join(&file));
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("testenv/bin")
+                .join(&file),
+        );
+        let mut written: Vec<PathBuf> = Vec::new();
+        for path in candidates {
+            if written.contains(&path) {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&path, &data).is_ok() {
+                written.push(path);
+            }
+        }
+        assert!(!written.is_empty(), "至少应写入一个 asset 候选目录");
+        struct Cleanup(Vec<PathBuf>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let _guard = Cleanup(written);
 
         // 小写 code 归一为大写后命中。
         check_code(&file, "cn").unwrap();
