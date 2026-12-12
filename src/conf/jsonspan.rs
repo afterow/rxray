@@ -10582,3 +10582,247 @@ mod outbound_shape_tests {
         assert!(outbound_settings_shape_error(masque, &settings(masque), "masque", "t").is_none());
     }
 }
+
+#[cfg(test)]
+mod inbound_fields_tests {
+    use super::*;
+
+    /// 解析完整 inbound 对象，取其顶层字段切片。
+    fn inbound_fields(raw: &str) -> Vec<Field> {
+        let root = parse(raw).expect("合法 JSON");
+        match root.kind {
+            Kind::Object(f) => f,
+            _ => panic!("inbound 根必须是对象"),
+        }
+    }
+
+    fn err(raw: &str, proto: &str, tag: &str) -> String {
+        let fields = inbound_fields(raw);
+        inbound_settings_fields_error(raw, &fields, tag, proto)
+            .unwrap_or_else(|| panic!("期望报错: {} / {}", proto, raw))
+    }
+
+    fn ok(raw: &str, proto: &str) -> bool {
+        let fields = inbound_fields(raw);
+        inbound_settings_fields_error(raw, &fields, "t", proto).is_none()
+    }
+
+    #[test]
+    fn inbound_missing_or_non_object_settings_and_other_proto() {
+        // 无 settings 字段。
+        assert!(ok(r#"{"protocol":"vmess"}"#, "vmess"));
+        // settings 非对象。
+        assert!(ok(r#"{"protocol":"vmess","settings":"x"}"#, "vmess"));
+        // 其他协议走 match 兜底，形状合法即放行。
+        assert!(ok(
+            r#"{"protocol":"socks","settings":{"users":[]}}"#,
+            "socks"
+        ));
+        assert!(ok(r#"{"protocol":"unknown","settings":{}}"#, "unknown"));
+    }
+
+    #[test]
+    fn inbound_vless_vmess_decryption() {
+        // decryption 为 null：Build 期提示必须显式 none。
+        let e = err(
+            r#"{"protocol":"vless","tag":"in1","settings":{"decryption":null}}"#,
+            "vless",
+            "in1",
+        );
+        assert!(
+            e.contains("failed to build inbound config with tag in1"),
+            "{}",
+            e
+        );
+        assert!(
+            e.contains("please add/set \"decryption\":\"none\""),
+            "{}",
+            e
+        );
+        assert!(
+            e.contains("failed to build inbound handler for protocol vless"),
+            "{}",
+            e
+        );
+
+        // vmess 分支同样复用该提示（实现不区分协议）。
+        let e = err(
+            r#"{"protocol":"vmess","settings":{"decryption":null}}"#,
+            "vmess",
+            "t",
+        );
+        assert!(
+            e.contains("please add/set \"decryption\":\"none\""),
+            "{}",
+            e
+        );
+
+        // decryption 非字符串：解码期类型错。
+        let e = err(
+            r#"{"protocol":"vless","settings":{"decryption":123}}"#,
+            "vless",
+            "t",
+        );
+        assert!(
+            e.contains("VLessInboundConfig.decryption of type string"),
+            "{}",
+            e
+        );
+
+        // 合法字符串与字段缺失均放行。
+        assert!(ok(
+            r#"{"protocol":"vless","settings":{"decryption":"none"}}"#,
+            "vless"
+        ));
+        assert!(ok(
+            r#"{"protocol":"vmess","settings":{"decryption":"none"}}"#,
+            "vmess"
+        ));
+        assert!(ok(
+            r#"{"protocol":"vmess","settings":{"clients":[]}}"#,
+            "vmess"
+        ));
+    }
+
+    #[test]
+    fn inbound_vless_vmess_clients_id() {
+        // id 为 null：UUID 错。
+        let e = err(
+            r#"{"protocol":"vless","settings":{"clients":[{"id":null}]}}"#,
+            "vless",
+            "t",
+        );
+        assert!(e.contains("common/uuid: invalid UUID: "), "{}", e);
+
+        // vless id 非字符串。
+        let e = err(
+            r#"{"protocol":"vless","settings":{"clients":[{"id":123}]}}"#,
+            "vless",
+            "t",
+        );
+        assert!(e.contains("VLESS users: invalid user"), "{}", e);
+        assert!(e.contains("Account.id of type string"), "{}", e);
+
+        // vmess id 非字符串（同时触发弃用提示，仅入队不影响结果）。
+        let e = err(
+            r#"{"protocol":"vmess","settings":{"clients":[{"id":false}]}}"#,
+            "vmess",
+            "t",
+        );
+        assert!(e.contains("invalid VMess user"), "{}", e);
+        assert!(e.contains("VMessAccount.id of type string"), "{}", e);
+
+        // vmess id 为 null。
+        let e = err(
+            r#"{"protocol":"vmess","settings":{"clients":[{"id":null}]}}"#,
+            "vmess",
+            "t",
+        );
+        assert!(e.contains("common/uuid: invalid UUID: "), "{}", e);
+
+        // 合法 id 字符串放行（不校验 UUID 格式）。
+        assert!(ok(
+            r#"{"protocol":"vless","settings":{"clients":[{"id":"u"}]}}"#,
+            "vless"
+        ));
+        assert!(ok(
+            r#"{"protocol":"vmess","settings":{"clients":[{"id":"u"}]}}"#,
+            "vmess"
+        ));
+
+        // 无 id 元素、非对象元素均跳过。
+        assert!(ok(
+            r#"{"protocol":"vless","settings":{"clients":[{"email":"x"}]}}"#,
+            "vless"
+        ));
+        assert!(ok(
+            r#"{"protocol":"vless","settings":{"clients":[123]}}"#,
+            "vless"
+        ));
+    }
+
+    #[test]
+    fn inbound_trojan_and_shadowsocks() {
+        // trojan clients[].password 非字符串（前置 settings_shape_error 覆盖，入口集成断言）。
+        let e = err(
+            r#"{"protocol":"trojan","settings":{"clients":[{"password":123}]}}"#,
+            "trojan",
+            "t",
+        );
+        assert!(
+            e.contains("TrojanServerConfig.clients.0.password of type string"),
+            "{}",
+            e
+        );
+
+        // shadowsocks 顶层 method/password（本函数独有，数组元素字段由前置校验）。
+        let e = err(
+            r#"{"protocol":"shadowsocks","settings":{"method":123}}"#,
+            "shadowsocks",
+            "t",
+        );
+        assert!(
+            e.contains("ShadowsocksServerConfig.method of type string"),
+            "{}",
+            e
+        );
+        let e = err(
+            r#"{"protocol":"shadowsocks","settings":{"password":false}}"#,
+            "shadowsocks",
+            "t",
+        );
+        assert!(
+            e.contains("ShadowsocksServerConfig.password of type string"),
+            "{}",
+            e
+        );
+
+        // ss network 非法列表（前置 strlist 校验，入口集成断言）。
+        let e = err(
+            r#"{"protocol":"shadowsocks","settings":{"network":123}}"#,
+            "shadowsocks",
+            "t",
+        );
+        assert!(e.contains("unknown format of a string list"), "{}", e);
+
+        // 合法 ss 顶层字段。
+        assert!(ok(
+            r#"{"protocol":"shadowsocks","settings":{"method":"aes-256-gcm","password":"p","network":["tcp","udp"]}}"#,
+            "shadowsocks"
+        ));
+        assert!(ok(
+            r#"{"protocol":"shadowsocks","settings":{"network":"tcp"}}"#,
+            "shadowsocks"
+        ));
+    }
+
+    #[test]
+    fn inbound_full_valid_configs() {
+        let vless = r#"{
+            "protocol":"vless","tag":"in1",
+            "settings":{"decryption":"none","clients":[{"id":"u"}],
+                        "fallbacks":[],"flow":"xtls-rprx-vision","testseed":[1]}
+        }"#;
+        assert!(ok(vless, "vless"));
+
+        let vmess = r#"{
+            "protocol":"vmess","tag":"in2",
+            "settings":{"clients":[{"id":"u"}],"users":[],"default":{}}
+        }"#;
+        assert!(ok(vmess, "vmess"));
+
+        let trojan = r#"{
+            "protocol":"trojan",
+            "settings":{"clients":[{"password":"p","email":"e","flow":"f","level":1}],
+                        "users":[],"fallbacks":[]}
+        }"#;
+        assert!(ok(trojan, "trojan"));
+
+        let ss = r#"{
+            "protocol":"shadowsocks",
+            "settings":{"method":"m","password":"p","network":["tcp"],
+                        "clients":[{"method":"m","password":"p","address":"a","email":"e","level":1,"port":8388}]}
+        }"#;
+        assert!(ok(ss, "shadowsocks"));
+    }
+}
