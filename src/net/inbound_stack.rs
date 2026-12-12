@@ -1301,4 +1301,169 @@ mod tests {
         assert!(build_udp_packet(from, to, &[0u8; 10], 1500).is_some());
         assert!(build_udp_packet(from, to, &[0u8; 2000], 1500).is_none());
     }
+
+    #[test]
+    fn inet_csum_known_vectors_and_odd_length() {
+        // 空数据校验和为全 1
+        assert_eq!(inet_csum(&[]), 0xFFFF);
+        // RFC 1071 经典向量
+        assert_eq!(
+            inet_csum(&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]),
+            0x220d
+        );
+        // 奇数长度末字节按高字节补零
+        assert_eq!(inet_csum(&[0x00, 0x01, 0x02]), 0xFDFE);
+    }
+
+    #[test]
+    fn ip_total_len_v4_v6_and_fallback() {
+        let client: SocketAddr = "10.0.0.1:1234".parse().unwrap();
+        let target: SocketAddr = "192.168.1.1:443".parse().unwrap();
+        let p = v4_tcp(client, target, 0x02, 1, 0, &[1, 2, 3]);
+        assert_eq!(ip_total_len(&p), 43);
+
+        // v4 总长度字段非法（<20）回退实际长度
+        let mut bad = p.clone();
+        bad[2..4].copy_from_slice(&10u16.to_be_bytes());
+        assert_eq!(ip_total_len(&bad), p.len());
+        // 总长度字段大于实际长度也回退
+        let mut over = p.clone();
+        over[2..4].copy_from_slice(&1000u16.to_be_bytes());
+        assert_eq!(ip_total_len(&over), p.len());
+
+        // v6：40 字节固定头 + payload 长度
+        let mut v6 = vec![0u8; 40 + 5];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&5u16.to_be_bytes());
+        assert_eq!(ip_total_len(&v6), 45);
+
+        // 非 IP / 过短包回退自身长度
+        assert_eq!(ip_total_len(&[0x00; 40]), 40);
+        assert_eq!(ip_total_len(&[0x45, 0x00, 0x00]), 3);
+    }
+
+    #[test]
+    fn tcp_parts_v4_syn_ack_and_reject() {
+        let client: SocketAddr = "10.0.0.1:1234".parse().unwrap();
+        let target: SocketAddr = "192.168.1.1:443".parse().unwrap();
+
+        let syn = v4_tcp(client, target, 0x02, 100, 0, &[]);
+        let (s, d, is_syn, l4) = tcp_parts(&syn).unwrap();
+        assert_eq!(s, client);
+        assert_eq!(d, target);
+        assert!(is_syn);
+        assert_eq!(l4, 20);
+
+        let ack = v4_tcp(client, target, 0x10, 100, 101, &[]);
+        let (_, _, is_syn, _) = tcp_parts(&ack).unwrap();
+        assert!(!is_syn);
+
+        // 非 TCP（UDP）与过短包返回 None
+        let udp = v4_udp(client, target, b"x");
+        assert!(tcp_parts(&udp).is_none());
+        assert!(tcp_parts(&[0x45; 30]).is_none());
+    }
+
+    #[test]
+    fn tcp_parts_v6_parses_addresses_and_ports() {
+        let mut p = vec![0u8; 60];
+        p[0] = 0x60;
+        p[6] = 6;
+        p[7] = 64;
+        p[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        p[24..40].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        p[40..42].copy_from_slice(&1234u16.to_be_bytes());
+        p[42..44].copy_from_slice(&443u16.to_be_bytes());
+        p[53] = 0x02; // SYN
+        let (s, d, is_syn, l4) = tcp_parts(&p).unwrap();
+        assert_eq!(s, "[2001:db8::1]:1234".parse::<SocketAddr>().unwrap());
+        assert_eq!(d, "[2001:db8::2]:443".parse::<SocketAddr>().unwrap());
+        assert!(is_syn);
+        assert_eq!(l4, 40);
+    }
+
+    #[test]
+    fn to_std_ip_maps_smoltcp_v4_v6() {
+        assert_eq!(
+            to_std_ip(IpAddress::Ipv4(Ipv4Address::new(192, 168, 1, 1))),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))
+        );
+        assert_eq!(
+            to_std_ip(IpAddress::Ipv6(smoltcp::wire::Ipv6Address::new(
+                0x2001, 0x0db8, 0, 0, 0, 0, 0, 1
+            ))),
+            IpAddr::V6(Ipv6Addr::from([
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+            ]))
+        );
+    }
+
+    #[test]
+    fn rewrite_dport_changes_port_and_ignores_non_tcp() {
+        let client: SocketAddr = "10.0.0.1:1234".parse().unwrap();
+        let target: SocketAddr = "192.168.1.1:443".parse().unwrap();
+        let mut p = v4_tcp(client, target, 0x02, 1, 0, &[]);
+        rewrite_dport(&mut p, 8080);
+        let (_, d, _, _) = tcp_parts(&p).unwrap();
+        assert_eq!(d.port(), 8080);
+
+        // 非 TCP 包直接返回，内容不变
+        let mut u = v4_udp(client, target, b"hi");
+        let before = u.clone();
+        rewrite_dport(&mut u, 9999);
+        assert_eq!(u, before);
+    }
+
+    #[test]
+    fn fix_tcp_checksum_makes_ip_and_tcp_checksums_self_consistent() {
+        let client: SocketAddr = "10.0.0.1:1234".parse().unwrap();
+        let target: SocketAddr = "192.168.1.1:443".parse().unwrap();
+        let mut p = v4_tcp(client, target, 0x02, 100, 0, &[1, 2, 3, 4]);
+        fix_tcp_checksum(&mut p);
+
+        // IP 头校验和自洽
+        assert_eq!(inet_csum(&p[..20]), 0);
+
+        // 伪头 + TCP 段（含已填校验和）整体校验和为 0
+        let total = ip_total_len(&p);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&p[12..20]);
+        pseudo.extend_from_slice(&[0, 6]);
+        pseudo.extend_from_slice(&((total - 20) as u16).to_be_bytes());
+        pseudo.extend_from_slice(&p[20..total]);
+        assert_eq!(inet_csum(&pseudo), 0);
+    }
+
+    #[test]
+    fn udp_parts_v4_v6_and_reject() {
+        let client: SocketAddr = "10.0.0.1:1234".parse().unwrap();
+        let target: SocketAddr = "192.168.1.1:53".parse().unwrap();
+
+        let p = v4_udp(client, target, b"hello");
+        let (s, d, payload) = udp_parts(&p).unwrap();
+        assert_eq!(s, client);
+        assert_eq!(d, target);
+        assert_eq!(payload, b"hello");
+
+        // 非 UDP 与过短包
+        assert!(udp_parts(&v4_tcp(client, target, 0x02, 1, 0, &[])).is_none());
+        assert!(udp_parts(&[0x45; 20]).is_none());
+
+        // v6 UDP
+        let mut p6 = vec![0u8; 48 + 5];
+        p6[0] = 0x60;
+        p6[4..6].copy_from_slice(&13u16.to_be_bytes());
+        p6[6] = 17;
+        p6[7] = 64;
+        p6[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        p6[24..40].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        p6[40..42].copy_from_slice(&1234u16.to_be_bytes());
+        p6[42..44].copy_from_slice(&53u16.to_be_bytes());
+        p6[44..46].copy_from_slice(&13u16.to_be_bytes());
+        p6[48..53].copy_from_slice(b"hello");
+        let (s6, d6, pl6) = udp_parts(&p6).unwrap();
+        assert_eq!(s6, "[2001:db8::1]:1234".parse::<SocketAddr>().unwrap());
+        assert_eq!(d6, "[2001:db8::2]:53".parse::<SocketAddr>().unwrap());
+        assert_eq!(pl6, b"hello");
+    }
 }
