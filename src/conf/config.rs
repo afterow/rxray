@@ -2862,4 +2862,132 @@ mod policy_tests {
         let log: super::LogSettings = serde_json::from_str(r#"{"logLevel":"error"}"#).unwrap();
         assert_eq!(log.log_level.as_deref(), Some("error"));
     }
+
+    #[test]
+    fn parse_ip_prefix_normalizes_and_rejects() {
+        assert_eq!(
+            parse_ip_prefix("192.168.1.1/24"),
+            Some("192.168.1.1/24".to_string())
+        );
+        assert_eq!(
+            parse_ip_prefix("10.0.0.1/32"),
+            Some("10.0.0.1/32".to_string())
+        );
+        assert_eq!(
+            parse_ip_prefix("2001:db8::1/64"),
+            Some("2001:db8::1/64".to_string())
+        );
+        // 超界 / 坏地址 / 缺前缀 / 坏前缀长度
+        assert_eq!(parse_ip_prefix("10.0.0.1/33"), None);
+        assert_eq!(parse_ip_prefix("2001:db8::1/129"), None);
+        assert_eq!(parse_ip_prefix("not-an-ip/24"), None);
+        assert_eq!(parse_ip_prefix("1.2.3.4"), None);
+        assert_eq!(parse_ip_prefix("1.2.3.4/xx"), None);
+    }
+
+    #[test]
+    fn parse_wfp_leak_keywords_ports_and_prefixes() {
+        // 纯关键字
+        assert_eq!(parse_wfp_leak("dns").unwrap().render(), "dns");
+        // 裸 dns 关键字本身不直接命中 53 端口判定，需经 expand_wfp_block_leak 展开
+        assert!(!parse_wfp_leak("dns").unwrap().blocks_dns());
+        assert_eq!(parse_wfp_leak("all").unwrap().render(), "all");
+        assert!(parse_wfp_leak("all").unwrap().covers("tcp", 12345));
+        let tcp = parse_wfp_leak("tcp").unwrap();
+        assert_eq!(tcp.render(), "tcp");
+        assert!(tcp.covers("tcp", 80));
+        assert!(!tcp.covers("udp", 80));
+        assert_eq!(parse_wfp_leak("udp").unwrap().render(), "udp");
+        assert_eq!(parse_wfp_leak("icmp").unwrap().render(), "icmp");
+
+        // 裸端口等价 TCP+UDP
+        let p53 = parse_wfp_leak("53").unwrap();
+        assert_eq!(p53.render(), "53");
+        assert!(p53.covers("udp", 53));
+        assert!(p53.blocks_dns());
+        assert_eq!(parse_wfp_leak("10-20").unwrap().render(), "10-20");
+
+        // 协议带端口
+        assert_eq!(parse_wfp_leak("tcp/80").unwrap().render(), "tcp/80");
+        let tcp80 = parse_wfp_leak("tcp/80").unwrap();
+        assert!(tcp80.covers("tcp", 80));
+        assert!(!tcp80.covers("tcp", 81));
+        assert_eq!(parse_wfp_leak("udp/53").unwrap().render(), "udp/53");
+
+        // CIDR 前缀（v4 裸写、v6 必须括号）
+        assert_eq!(
+            parse_wfp_leak("192.168.1.0/24:tcp/80").unwrap().render(),
+            "192.168.1.0/24:tcp/80"
+        );
+        assert_eq!(
+            parse_wfp_leak("[2001:db8::/64]:udp/53").unwrap().render(),
+            "[2001:db8::/64]:udp/53"
+        );
+
+        // tcp/1-65535 全端口归一为无端口协议名
+        assert_eq!(parse_wfp_leak("tcp/1-65535").unwrap().render(), "tcp");
+
+        // 非法输入
+        assert!(parse_wfp_leak("dns/53").is_none()); // 关键字不允许带端口
+        assert!(parse_wfp_leak("all/1-10").is_none());
+        assert!(parse_wfp_leak("tcp/70000").is_none()); // 端口超 u16
+        assert!(parse_wfp_leak("tcp/100-50").is_none()); // 区间倒置
+        assert!(parse_wfp_leak("tcp/0").is_none()); // 零端口
+        assert!(parse_wfp_leak("foo/80").is_none()); // 未知协议名带端口
+        assert!(parse_wfp_leak("[192.168.1.0/24]:tcp/80").is_none()); // 括号却给 v4
+        assert!(parse_wfp_leak("2001:db8::/64:tcp/80").is_none()); // v6 未加括号
+    }
+
+    #[test]
+    fn expand_wfp_block_leak_expands_and_dedups() {
+        // dns 展开为 53/853/windnsclient，且不保留原始 dns 项
+        let out = expand_wfp_block_leak(&["dns".to_string()]).unwrap();
+        assert_eq!(out, vec!["53", "853", "windnsclient"]);
+
+        // allexceptlan 先保留自身再展开
+        let out = expand_wfp_block_leak(&["allexceptlan".to_string()]).unwrap();
+        assert_eq!(out, vec!["allexceptlan", "53", "853", "windnsclient"]);
+
+        // 普通协议项原样保留
+        let out = expand_wfp_block_leak(&["tcp/80".to_string()]).unwrap();
+        assert_eq!(out, vec!["tcp/80"]);
+
+        // 去重
+        let out = expand_wfp_block_leak(&["53".to_string(), "53".to_string()]).unwrap();
+        assert_eq!(out, vec!["53"]);
+
+        // 非法值传播错误
+        assert!(expand_wfp_block_leak(&["bogus/1-2".to_string()]).is_err());
+    }
+
+    #[test]
+    fn blocks_system_dns_detects_dns_leaks() {
+        // 未展开的裸 dns 不被直接识别；展开成 53/853/windnsclient 后才命中
+        assert!(!blocks_system_dns(&["dns".to_string()]));
+        let expanded_dns = expand_wfp_block_leak(&["dns".to_string()]).unwrap();
+        assert!(blocks_system_dns(&expanded_dns));
+        assert!(blocks_system_dns(&["windnsclient".to_string()]));
+        assert!(blocks_system_dns(&["tcp/53".to_string()]));
+        assert!(blocks_system_dns(&["udp/53".to_string()]));
+        assert!(!blocks_system_dns(&["tcp/80".to_string()]));
+        assert!(!blocks_system_dns(&["bogus".to_string()]));
+    }
+
+    #[test]
+    fn parse_range_string_handles_negative_and_malformed() {
+        assert_eq!(parse_range_string("42"), Some((42, 42)));
+        assert_eq!(parse_range_string(""), Some((0, 0)));
+        assert_eq!(parse_range_string("10-20"), Some((10, 20)));
+        // 负数起始：从第二个 '-' 切分
+        assert_eq!(parse_range_string("-114-514"), Some((-114, 514)));
+        assert_eq!(parse_range_string("-1919--810"), Some((-1919, -810)));
+        // 单个负整数走整数解析
+        assert_eq!(parse_range_string("-5"), Some((-5, -5)));
+        // 非法
+        assert_eq!(parse_range_string("abc"), None);
+        assert_eq!(parse_range_string("1-a"), None);
+        assert_eq!(parse_range_string("a-b"), None);
+        assert_eq!(parse_range_string("-abc"), None);
+        assert_eq!(parse_range_string("1-2-3"), None);
+    }
 }
