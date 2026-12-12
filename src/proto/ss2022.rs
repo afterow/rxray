@@ -965,4 +965,190 @@ mod tests {
         assert_eq!((h.as_str(), p), ("example.com", 443));
         assert_eq!(off, b.len());
     }
+
+    #[test]
+    fn method_parse_and_key_len() {
+        assert_eq!(
+            Method::parse("2022-blake3-aes-128-gcm"),
+            Some(Method::Aes128Gcm)
+        );
+        assert_eq!(
+            Method::parse("2022-blake3-aes-256-gcm"),
+            Some(Method::Aes256Gcm)
+        );
+        assert_eq!(
+            Method::parse("2022-blake3-chacha20-poly1305"),
+            Some(Method::ChaCha20Poly1305)
+        );
+        // ietf 别名同样接受。
+        assert_eq!(
+            Method::parse("2022-blake3-chacha20-ietf-poly1305"),
+            Some(Method::ChaCha20Poly1305)
+        );
+        // 精确匹配，不做 trim / 大小写归一。
+        assert_eq!(Method::parse("2022-blake3-aes-128-gcm "), None);
+        assert_eq!(Method::parse("aes-128-gcm"), None);
+        assert_eq!(Method::parse(""), None);
+        assert_eq!(Method::Aes128Gcm.key_len(), 16);
+        assert_eq!(Method::Aes256Gcm.key_len(), 32);
+        assert_eq!(Method::ChaCha20Poly1305.key_len(), 32);
+    }
+
+    #[test]
+    fn decode_psk_accepts_standard_urlsafe_and_trims() {
+        assert_eq!(decode_psk("AAAA").unwrap(), vec![0u8, 0, 0]);
+        assert_eq!(decode_psk("AA==").unwrap(), vec![0u8]);
+        // URL-safe 字母表（_ 与 -）。
+        assert_eq!(decode_psk("____").unwrap(), vec![0xff, 0xff, 0xff]);
+        assert_eq!(decode_psk("-___").unwrap(), vec![0xfb, 0xff, 0xff]);
+        // 无 padding 也接受。
+        assert_eq!(decode_psk("AA").unwrap(), vec![0u8]);
+        // 首尾空白被 trim。
+        assert_eq!(decode_psk("  AAAA  ").unwrap(), vec![0u8, 0, 0]);
+        // 非法字符报错。
+        assert!(decode_psk("!!!").is_err());
+    }
+
+    #[test]
+    fn parse_psk_chain_single_and_length_mismatch() {
+        use base64::Engine as _;
+        let psk16 = base64::engine::general_purpose::STANDARD.encode(vec![0x11u8; 16]);
+        let psk32 = base64::engine::general_purpose::STANDARD.encode(vec![0x22u8; 32]);
+        // 单把（无冒号）。
+        let chain = parse_psk_chain(&psk16, Method::Aes128Gcm).unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0], vec![0x11u8; 16]);
+        // 多把链。
+        let chain = parse_psk_chain(&format!("{psk16}:{psk16}"), Method::Aes128Gcm).unwrap();
+        assert_eq!(chain.len(), 2);
+        // 长度与方法不匹配。
+        assert!(parse_psk_chain(&psk32, Method::Aes128Gcm).is_err());
+        // 坏 base64。
+        assert!(parse_psk_chain("!!!:!!!", Method::Aes128Gcm).is_err());
+    }
+
+    #[test]
+    fn nonce_bytes_is_little_endian_counter() {
+        assert_eq!(nonce_bytes(0), [0u8; 12]);
+        let mut one = [0u8; 12];
+        one[0] = 1;
+        assert_eq!(nonce_bytes(1), one);
+        let n = nonce_bytes(0x0102_0304_0506_0708);
+        assert_eq!(&n[..8], &[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
+        assert_eq!(&n[8..], &[0u8; 4]);
+    }
+
+    #[test]
+    fn put_read_addr_ipv4_ipv6_and_malformed() {
+        // IPv4：atyp=1 + 4 字节 + 大端端口，共 7 字节。
+        let mut b = Vec::new();
+        put_addr(&mut b, "1.2.3.4", 80);
+        assert_eq!(b, vec![1, 1, 2, 3, 4, 0, 80]);
+        let (h, p, off) = read_addr(&b).unwrap();
+        assert_eq!((h.as_str(), p, off), ("1.2.3.4", 80, 7));
+        // IPv6：atyp=4 + 16 字节 + 端口，共 19 字节。
+        let mut b = Vec::new();
+        put_addr(&mut b, "::1", 443);
+        assert_eq!(b[0], 4);
+        assert_eq!(b.len(), 19);
+        let (h, p, off) = read_addr(&b).unwrap();
+        assert_eq!((h.as_str(), p, off), ("::1", 443, 19));
+        // 域名：atyp=3 + 长度字节。
+        let mut b = Vec::new();
+        put_addr(&mut b, "a.test", 443);
+        assert_eq!(b[0], 3);
+        assert_eq!(b[1], 6);
+        // 畸形矩阵。
+        assert!(read_addr(&[]).is_none());
+        assert!(read_addr(&[1, 1, 2, 3]).is_none());
+        assert!(read_addr(&[4u8; 18]).is_none());
+        assert!(read_addr(&[3, 5]).is_none());
+        assert!(read_addr(&[3, 2, 0xff, 0xff, 0, 80]).is_none());
+        assert!(read_addr(&[9]).is_none());
+    }
+
+    #[test]
+    fn ecb_block_aes128_roundtrip_and_bad_key() {
+        let key16 = [0x55u8; 16];
+        let mut block = [0xABu8; 16];
+        let orig = block;
+        ecb_block(Method::Aes128Gcm, &key16, &mut block, true).unwrap();
+        assert_ne!(block, orig);
+        ecb_block(Method::Aes128Gcm, &key16, &mut block, false).unwrap();
+        assert_eq!(block, orig);
+        // 错误密钥长度：Aes128 需 16、Aes256 需 32。
+        let mut b = [0u8; 16];
+        assert!(ecb_block(Method::Aes128Gcm, &[0u8; 32], &mut b, true).is_err());
+        assert!(ecb_block(Method::Aes256Gcm, &[0u8; 16], &mut b, true).is_err());
+        // chacha 系不支持 ECB 身份块。
+        assert!(ecb_block(Method::ChaCha20Poly1305, &[0u8; 32], &mut b, true).is_err());
+    }
+
+    #[test]
+    fn session_identity_key_context_and_salt_sensitivity() {
+        let psk = vec![7u8; 32];
+        let salt1 = vec![9u8; 32];
+        let salt2 = vec![10u8; 32];
+        let k1 = session_key(&psk, &salt1, Method::Aes256Gcm);
+        let k2 = session_key(&psk, &salt2, Method::Aes256Gcm);
+        assert_ne!(k1, k2);
+        // 会话子密钥与身份子密钥 context 隔离。
+        let id1 = identity_key(&psk, &salt1, Method::Aes256Gcm);
+        assert_ne!(k1, id1);
+        // 长度按方法截断。
+        assert_eq!(session_key(&psk, &salt1, Method::Aes128Gcm).len(), 16);
+        assert_eq!(
+            session_key(&psk, &salt1, Method::ChaCha20Poly1305).len(),
+            32
+        );
+        assert_eq!(
+            identity_key(&psk, &salt1, Method::Aes256Gcm),
+            identity_key(&psk, &salt1, Method::Aes256Gcm)
+        );
+    }
+
+    #[test]
+    fn constructors_validate_psk_lengths() {
+        use base64::Engine as _;
+        let psk16 = base64::engine::general_purpose::STANDARD.encode(vec![0x11u8; 16]);
+        let psk32 = base64::engine::general_purpose::STANDARD.encode(vec![0x22u8; 32]);
+        // client/server 合法 PSK。
+        assert!(client((), Method::Aes128Gcm, &psk16).is_ok());
+        assert!(server((), Method::Aes128Gcm, &psk16).is_ok());
+        // 长度不符：Aes128 需 16 字节。
+        let err = match client((), Method::Aes128Gcm, &psk32) {
+            Err(e) => e,
+            Ok(_) => panic!("长度不符应报错"),
+        };
+        assert!(err.to_string().contains("needs a 16-byte PSK"), "{err}");
+        assert!(server((), Method::Aes128Gcm, &psk32).is_err());
+        // client_chain：无冒号退化为单 PSK；有冒号保留整条链。
+        assert!(client_chain((), Method::Aes128Gcm, &psk16).is_ok());
+        let io = client_chain((), Method::Aes128Gcm, &format!("{psk16}:{psk16}")).unwrap();
+        assert_eq!(io.chain.len(), 2);
+        // 链中某把长度错。
+        assert!(client_chain((), Method::Aes128Gcm, &format!("{psk32}:{psk16}")).is_err());
+        // server_multi：master 与 user 长度分别校验。
+        assert!(server_multi((), Method::Aes128Gcm, &psk16, std::slice::from_ref(&psk16)).is_ok());
+        assert!(server_multi((), Method::Aes128Gcm, &psk32, std::slice::from_ref(&psk16)).is_err());
+        assert!(server_multi((), Method::Aes128Gcm, &psk16, &[psk32]).is_err());
+    }
+
+    #[test]
+    fn salt_filter_zero_ttl_expires_immediately() {
+        let f = SaltFilter::new(0);
+        let salt = [1u8; 16];
+        assert!(f.check(&salt));
+        // ttl=0 时 retain 条件恒假，旧 salt 立即清理，第二次仍放行。
+        assert!(f.check(&salt));
+    }
+
+    #[test]
+    fn psk_hash_is_deterministic_and_16_bytes() {
+        let h1 = psk_hash(b"some-psk");
+        let h2 = psk_hash(b"some-psk");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 16);
+        assert_ne!(h1, psk_hash(b"other-psk"));
+    }
 }
