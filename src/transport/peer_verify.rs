@@ -803,4 +803,48 @@ mod tests {
             "系统根不算显式规则，allowSelfSigned 应能跳过它"
         );
     }
+
+    #[test]
+    fn go_rfc3339_utc_formats_known_timestamps() {
+        // local=false 走 UTC（unix gmtime / windows 统一 Z），结果确定。
+        assert_eq!(go_rfc3339(0, false), "1970-01-01T00:00:00Z");
+        assert_eq!(go_rfc3339(1_700_000_000, false), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn go_verify_text_invalid_der_falls_back_to_unknown_authority() {
+        assert_eq!(
+            go_verify_text(&[0xDE, 0xAD, 0xBE, 0xEF], "example.com"),
+            "x509: certificate signed by unknown authority"
+        );
+    }
+
+    #[test]
+    fn go_verify_text_dns_san_mismatch_lists_dns_names() {
+        use rcgen::{CertificateParams, KeyPair};
+        let key = KeyPair::generate().unwrap();
+        let p = CertificateParams::new(vec!["example.com".to_string()]).unwrap();
+        let cert = p.self_signed(&key).unwrap();
+        let text = go_verify_text(cert.der(), "other.com");
+        assert_eq!(
+            text,
+            "x509: certificate is valid for example.com, not other.com"
+        );
+    }
+
+    #[test]
+    fn go_verify_text_ip_san_mismatch_lists_ip_names() {
+        use rcgen::{CertificateParams, KeyPair, SanType};
+        use std::net::{IpAddr, Ipv4Addr};
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(vec![]).unwrap();
+        p.subject_alt_names
+            .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        let cert = p.self_signed(&key).unwrap();
+        let text = go_verify_text(cert.der(), "8.8.8.8");
+        assert_eq!(
+            text,
+            "x509: certificate is valid for 127.0.0.1, not 8.8.8.8"
+        );
+    }
 }
