@@ -1438,3 +1438,69 @@ mod configfmt_gap_tests {
         assert_eq!(remove_ci(&mut m, "tag"), Some(json!(3)));
     }
 }
+
+#[cfg(test)]
+mod configfmt_yaml_lines_gap_tests {
+    use super::*;
+
+    #[test]
+    fn strip_yaml_comment_respects_quotes_and_hash_rules() {
+        // 行尾注释（# 前为空白）被剥离并去尾空白。
+        assert_eq!(strip_yaml_comment("key: value # comment"), "key: value");
+        assert_eq!(strip_yaml_comment("  # 整行注释"), "");
+        // # 紧跟非空白字符不是注释（YAML 规则）。
+        assert_eq!(
+            strip_yaml_comment("key: value#notcomment"),
+            "key: value#notcomment"
+        );
+        // 双引号 / 单引号内的 # 保留。
+        assert_eq!(strip_yaml_comment(r#"key: "a#b" # c"#), r#"key: "a#b""#);
+        assert_eq!(strip_yaml_comment("key: 'a#b'"), "key: 'a#b'");
+        // 双引号内的转义引号不提前闭合，其后的 # 仍在引号状态内。
+        assert_eq!(
+            strip_yaml_comment(r##"key: "a\"#b" # tail"##),
+            r##"key: "a\"#b""##
+        );
+    }
+
+    #[test]
+    fn yaml_lines_skips_blank_comments_directives_and_keeps_indent_line() {
+        let text = "# 注释\n\n---\n%YAML 1.2\n...\n  a: 1\n    b: 2 # 行内注释\n";
+        let lines = yaml_lines(text).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "a: 1");
+        assert_eq!(lines[0].indent, 2);
+        assert_eq!(lines[0].line, 6); // 源文件 1-based 行号
+        assert_eq!(lines[1].text, "b: 2");
+        assert_eq!(lines[1].indent, 4);
+        assert_eq!(lines[1].line, 7);
+    }
+
+    #[test]
+    fn yaml_lines_rejects_tab_indentation_with_source_line() {
+        let yaml_err = |text: &str| match yaml_lines(text) {
+            Err(e) => e,
+            Ok(_) => panic!("expected yaml error for {text}"),
+        };
+        let err = yaml_err("\ta: 1");
+        assert!(err.contains("yaml: line 1"), "{}", err);
+        // 多行中第二行 tab：错误行号透传为 line 2。
+        let err = yaml_err("a: 1\n\tb: 2");
+        assert!(err.contains("yaml: line 2"), "{}", err);
+    }
+
+    #[test]
+    fn with_yaml_line_fills_missing_line_and_keeps_existing() {
+        let wy = |src: usize, e: &str| with_yaml_line(src, e.to_string());
+        assert_eq!(wy(3, "yaml: bad token"), "yaml: line 3: bad token");
+        // 已带 line N 的诊断不重复添加。
+        assert_eq!(
+            wy(3, "yaml: line 9: already located"),
+            "yaml: line 9: already located"
+        );
+        // 非 yaml: 前缀的错误原样返回。
+        assert_eq!(wy(3, "other error"), "other error");
+        // 空 body 也能补成带行号前缀。
+        assert_eq!(wy(5, "yaml: "), "yaml: line 5: ");
+    }
+}
