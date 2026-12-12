@@ -649,4 +649,142 @@ mod tests {
             r#""\x00\x01\x02\x03\x04\x05""#
         );
     }
+
+    #[test]
+    fn first_headers_skips_request_line_and_stops_at_blank() {
+        // 正常多头部：跳过请求行，逐行收集并补 CRLF。
+        let h = first_headers(b"GET / HTTP/1.1\r\nHost: a\r\nX: y\r\n\r\n").unwrap();
+        assert_eq!(h, "Host: a\r\nX: y\r\n");
+        // 只有请求行与空行：头部为空串。
+        assert_eq!(first_headers(b"GET / HTTP/1.1\r\n\r\n").unwrap(), "");
+        // 没有任何 CRLF 结尾：skip(1) 后无行。
+        assert_eq!(first_headers(b"GET / HTTP/1.1").unwrap(), "");
+    }
+
+    #[test]
+    fn first_request_line_bytes_strips_cr_and_newline() {
+        assert_eq!(
+            first_request_line_bytes(b"GET / HTTP/1.1\r\nHost: a"),
+            b"GET / HTTP/1.1"
+        );
+        // 无换行：原样返回。
+        assert_eq!(first_request_line_bytes(b"GET /"), b"GET /");
+        // 只有 LF 没有 CR：保留到 LF 前。
+        assert_eq!(first_request_line_bytes(b"GET /\n"), b"GET /");
+        assert_eq!(first_request_line_bytes(b""), b"");
+    }
+
+    #[test]
+    fn path_of_strips_query_and_host() {
+        assert_eq!(path_of("http://h.com/a?x=1"), "/a");
+        assert_eq!(path_of("http://h.com/a/b"), "/a/b");
+        // 绝对 URI 无路径：URL.Path 为空（parse 层另补 "/" 改写）。
+        assert_eq!(path_of("http://h.com"), "");
+        assert_eq!(path_of("http://h.com?x=1"), "");
+        // origin-form：去 query，保留路径。
+        assert_eq!(path_of("/a/b?x=1"), "/a/b");
+        assert_eq!(path_of("/"), "/");
+        assert_eq!(path_of("/a"), "/a");
+        assert_eq!(path_of(""), "");
+    }
+
+    #[test]
+    fn base64_decode_padding_whitespace_and_invalid() {
+        assert_eq!(base64_decode("").unwrap(), b"");
+        // 标准 padding：1 字节与 2 字节。
+        assert_eq!(base64_decode("YQ==").unwrap(), b"a");
+        assert_eq!(base64_decode("YWI=").unwrap(), b"ab");
+        // 内部空白跳过；遇到 '=' 即停止，尾部忽略。
+        assert_eq!(base64_decode("Y Q==").unwrap(), b"a");
+        assert_eq!(base64_decode("YQ==garbage").unwrap(), b"a");
+        // 无 padding 的 9 字节。
+        assert_eq!(base64_decode("dXNlcjpwYXNz").unwrap(), b"user:pass");
+        // 非法字符返回 None。
+        assert!(base64_decode("YQ!=").is_none());
+    }
+
+    #[test]
+    fn split_target_default_ports_and_errors() {
+        // 显式端口优先于协议默认。
+        assert_eq!(
+            split_target("https://h.test:8443/x").unwrap(),
+            ("h.test".into(), 8443)
+        );
+        // 无显式端口时按协议补默认：https=443、http=80。
+        assert_eq!(
+            split_target("https://h.test/path").unwrap(),
+            ("h.test".into(), 443)
+        );
+        assert_eq!(
+            split_target("http://h.test/path").unwrap(),
+            ("h.test".into(), 80)
+        );
+        assert_eq!(
+            split_target("http://h.test").unwrap(),
+            ("h.test".into(), 80)
+        );
+        // authority 含路径时只取 '/' 前的 host:port。
+        assert_eq!(
+            split_target("http://h.test:8080/a/b").unwrap(),
+            ("h.test".into(), 8080)
+        );
+        // 首尾空白被 trim。
+        assert_eq!(
+            split_target("  h.test:80  ").unwrap(),
+            ("h.test".into(), 80)
+        );
+        // 裸 authority 无端口（default=0）、非法端口、越界端口均报错。
+        assert!(split_target("h.test").is_err());
+        assert!(split_target("h.test:abc").is_err());
+        assert!(split_target("h.test:99999").is_err());
+    }
+
+    #[test]
+    fn basic_user_scheme_and_malformed() {
+        // 小写 basic 前缀也接受。
+        assert_eq!(
+            basic_user("Proxy-Authorization: basic dXNlcjpwYXNz\r\n").unwrap(),
+            ("user".into(), "pass".into())
+        );
+        // 头名大小写不敏感，且可出现在其他头之后。
+        assert_eq!(
+            basic_user("Host: a\r\nproxy-authorization: Basic dXNlcjpwYXNz\r\nX: y\r\n").unwrap(),
+            ("user".into(), "pass".into())
+        );
+        // 无认证头 / 错误 scheme / 坏 base64 / 解码后无冒号。
+        assert!(basic_user("Host: a\r\n").is_none());
+        assert!(basic_user("Proxy-Authorization: Bearer dXNlcjpwYXNz\r\n").is_none());
+        assert!(basic_user("Proxy-Authorization: Basic !!!\r\n").is_none());
+        assert!(basic_user("Proxy-Authorization: Basic YQ==\r\n").is_none());
+    }
+
+    #[test]
+    fn parse_forward_rewrite_and_duplicate_header() {
+        // 绝对 URI 无路径：改写为 origin-form "/"，:path 为空。
+        let p = parse(b"GET http://h.com HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(p.0, "http://h.com");
+        assert_eq!(p.2, Mode::Forward);
+        let rewritten = String::from_utf8(p.1).unwrap();
+        assert!(rewritten.starts_with("GET / HTTP/1.1\r\n"));
+        assert!(p.3.iter().any(|(k, v)| k == ":path" && v.is_empty()));
+        // 非 CONNECT 方法（POST）同样走 Forward。
+        let p = parse(b"POST http://h.com/a HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(p.2, Mode::Forward);
+        assert!(p.3.iter().any(|(k, v)| k == ":method" && v == "POST"));
+        // 同名列只保留第一条。
+        let p =
+            parse(b"GET http://h.com/ HTTP/1.1\r\nX-Foo: first\r\nX-Foo: second\r\n\r\n").unwrap();
+        let foos: Vec<&String> =
+            p.3.iter()
+                .filter(|(k, _)| k == "x-foo")
+                .map(|(_, v)| v)
+                .collect();
+        assert_eq!(foos, vec!["first"]);
+        // CONNECT 方法大小写不敏感，且不产出改写头与属性。
+        let p = parse(b"connect h.test:443 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(p.0, "h.test:443");
+        assert_eq!(p.2, Mode::Tunnel);
+        assert!(p.1.is_empty());
+        assert!(p.3.is_empty());
+    }
 }
