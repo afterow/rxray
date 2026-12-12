@@ -1477,3 +1477,41 @@ mod route_site_pattern_gap_tests {
         assert!(site_pattern(999, "example.com").is_none());
     }
 }
+
+#[cfg(test)]
+mod route_balancer_override_gap_tests {
+    use super::*;
+
+    #[test]
+    fn balancer_override_set_get_clear_and_isolated() {
+        let tag = "__gap_test_balancer_override__";
+        let other = "__gap_test_balancer_override_other__";
+        // 起始先清，避免同进程遗留。
+        set_balancer_override(tag, "");
+        set_balancer_override(other, "");
+        assert_eq!(balancer_override(tag), None);
+
+        set_balancer_override(tag, "outbound-a");
+        assert_eq!(balancer_override(tag), Some("outbound-a".to_string()));
+
+        // 不同 tag 互不影响。
+        set_balancer_override(other, "outbound-b");
+        assert_eq!(balancer_override(tag), Some("outbound-a".to_string()));
+        assert_eq!(balancer_override(other), Some("outbound-b".to_string()));
+
+        // 空串即清除该 tag，不影响其它 tag。
+        set_balancer_override(tag, "");
+        assert_eq!(balancer_override(tag), None);
+        assert_eq!(balancer_override(other), Some("outbound-b".to_string()));
+
+        // 收尾清理，避免全局状态残留影响全量测试。
+        set_balancer_override(other, "");
+        assert_eq!(balancer_override(other), None);
+    }
+
+    #[test]
+    fn picker_stub_reports_missing_balancer() {
+        let err = CtxPickerStub.pick("missing-tag").unwrap_err();
+        assert_eq!(err, "balancer missing-tag not found");
+    }
+}
