@@ -543,3 +543,166 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod mergeconf_gap_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn filter_top_keeps_empty_arrays_drops_null_and_unknown() {
+        // 非对象输入（数组/标量）返回空 Map。
+        assert!(filter_top(&json!([1, 2])).is_empty());
+        assert!(filter_top(&Value::String("x".to_string())).is_empty());
+
+        let v = json!({
+            "inbounds": [],
+            "outbounds": null,
+            "log": null,
+            "unknown": 1,
+            "dns": {"servers": ["1.1.1.1"]}
+        });
+        let m = filter_top(&v);
+        // 空数组是合法 slice，保留；null 是 Go nil，丢弃；未识别键丢弃。
+        assert_eq!(m.get("inbounds"), Some(&json!([])));
+        assert!(m.get("outbounds").is_none());
+        assert!(m.get("log").is_none());
+        assert!(m.get("unknown").is_none());
+        assert_eq!(m.get("dns"), Some(&json!({"servers": ["1.1.1.1"]})));
+    }
+
+    #[test]
+    fn merge_tagged_matches_missing_tag_as_empty_and_preserves_prepend_order() {
+        // 缺 tag 的项按空串匹配，原位替换（不会被当成新项追加）。
+        let mut acc = Map::new();
+        acc.insert(
+            "outbounds".to_string(),
+            json!([{"protocol": "freedom"}, {"tag": "x", "protocol": "blackhole"}]),
+        );
+        let o = Map::from_iter([(
+            "outbounds".to_string(),
+            json!([{"protocol": "vmess"}, {"tag": "x", "protocol": "ss"}]),
+        )]);
+        let mut logs = Vec::new();
+        merge_tagged(&mut acc, &o, "outbounds", true, "b.json", &mut logs);
+        let list = acc["outbounds"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["protocol"], "vmess");
+        assert_eq!(list[1]["protocol"], "ss");
+        assert!(logs.iter().all(|l| l.contains("updated outbound")));
+
+        // 多个未命中新项整体前插，且保持它们在后者文件中的相对顺序。
+        let mut acc2 = Map::new();
+        acc2.insert("outbounds".to_string(), json!([{"tag": "base"}]));
+        let o2 = Map::from_iter([(
+            "outbounds".to_string(),
+            json!([{"tag": "n1"}, {"tag": "n2"}]),
+        )]);
+        let mut logs2 = Vec::new();
+        merge_tagged(&mut acc2, &o2, "outbounds", true, "b.json", &mut logs2);
+        let tags: Vec<&str> = acc2["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(tag_of)
+            .collect();
+        assert_eq!(tags, ["n1", "n2", "base"]);
+        assert_eq!(logs2.len(), 2);
+        assert!(logs2[0].contains("prepend outbound with tag: n1"));
+        assert!(logs2[1].contains("prepend outbound with tag: n2"));
+    }
+
+    #[test]
+    fn override_into_creates_env_slot_and_ignores_non_object_env() {
+        // 基底无 env 时，后者的对象 env 新建槽位并合并；单值 section 整体替换。
+        let mut acc = Map::new();
+        let o = Map::from_iter([
+            ("env".to_string(), json!({"A": "1"})),
+            ("log".to_string(), json!({"loglevel": "debug"})),
+        ]);
+        let mut logs = Vec::new();
+        override_into(&mut acc, &o, "b.json", &mut logs);
+        assert_eq!(acc["env"]["A"], "1");
+        assert_eq!(acc["log"]["loglevel"], "debug");
+
+        // env 不是对象（标量/数组）时忽略，不创建槽位。
+        let mut acc2 = Map::new();
+        let o2 = Map::from_iter([("env".to_string(), json!("not-an-object"))]);
+        override_into(&mut acc2, &o2, "b.json", &mut logs);
+        assert!(acc2.get("env").is_none());
+    }
+
+    #[test]
+    fn sort_for_dump_keeps_transport_raw_and_raw_flag_untouched() {
+        let v = json!({"transport": {"z": 1, "a": 2}, "log": {"z": 1, "a": 2}});
+        let sorted = sort_for_dump(&v, false);
+        // 普通对象层键排序：log 内部 a,z；transport 是 RawMessage 子树，保序 z,a。
+        let log_keys: Vec<&str> = sorted["log"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(log_keys, ["a", "z"]);
+        let transport_keys: Vec<&str> = sorted["transport"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(transport_keys, ["z", "a"]);
+
+        // raw=true 时整棵子树原样返回，不做任何排序。
+        let raw = json!({"z": 1, "a": 2, "m": {"y": 1, "b": 2}});
+        let kept = sort_for_dump(&raw, true);
+        let keys: Vec<&str> = kept
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["z", "a", "m"]);
+    }
+
+    #[test]
+    fn normalize_log_prefers_camel_key_and_skips_empty_fields() {
+        // logLevel 优先于 loglevel；空 access/error/maskAddress 跳过；dnsLog=false 也输出。
+        let v = json!({
+            "loglevel": "warning",
+            "logLevel": "info",
+            "access": "",
+            "error": "",
+            "maskAddress": "",
+            "dnsLog": false
+        });
+        let out = normalize_log(&v);
+        let keys: Vec<&str> = out
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["dnsLog", "logLevel"]);
+        assert_eq!(out["dnsLog"], Value::Bool(false));
+        assert_eq!(out["logLevel"], "info");
+
+        // 非字符串 logLevel 被忽略；dnsLog 缺省补 false；非空 maskAddress 保留。
+        let v2 = json!({"logLevel": 123, "maskAddress": "1.2.3.4"});
+        let out2 = normalize_log(&v2);
+        assert!(out2.get("logLevel").is_none());
+        assert_eq!(out2["dnsLog"], Value::Bool(false));
+        assert_eq!(out2["maskAddress"], "1.2.3.4");
+    }
+
+    #[test]
+    fn decode_error_text_and_empty_merge_list() {
+        assert_eq!(
+            decode_error("a.json", "json", "bad"),
+            "infra/conf/serial: failed to decode config: &{Name:a.json Format:json} > bad"
+        );
+        let (v, logs) = merge_configs_logged(&[]);
+        assert_eq!(v, json!({}));
+        assert!(logs.is_empty());
+        assert_eq!(merge_configs(&[]), json!({}));
+    }
+}
