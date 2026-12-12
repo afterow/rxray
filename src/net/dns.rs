@@ -2598,3 +2598,126 @@ mod dns_server_name_gap_tests {
         assert_eq!(resolver.server_tags(), vec!["custom-tag", "8.8.8.8:53"]);
     }
 }
+
+#[cfg(test)]
+mod parse_reply_gap_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn dns_header(id: u16, flags: u16, qd: u16, an: u16) -> Vec<u8> {
+        let mut h = Vec::with_capacity(12);
+        h.extend_from_slice(&id.to_be_bytes());
+        h.extend_from_slice(&flags.to_be_bytes());
+        h.extend_from_slice(&qd.to_be_bytes());
+        h.extend_from_slice(&an.to_be_bytes());
+        h.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+        h.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+        h
+    }
+
+    fn q_www_example_com() -> Vec<u8> {
+        // www.example.com 标签编码 + QTYPE=A + QCLASS=IN
+        let mut q = vec![
+            3u8, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o',
+            b'm', 0,
+        ];
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q
+    }
+
+    /// 一条 answer RR：NAME 用压缩指针 0xC00C 指向 offset 12 的 question。
+    fn a_rr(rtype: u16, ttl: u32, rdata: &[u8]) -> Vec<u8> {
+        let mut a = vec![0xC0u8, 0x0C];
+        a.extend_from_slice(&rtype.to_be_bytes());
+        a.extend_from_slice(&1u16.to_be_bytes()); // CLASS=IN
+        a.extend_from_slice(&ttl.to_be_bytes());
+        a.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        a.extend_from_slice(rdata);
+        a
+    }
+
+    #[test]
+    fn parse_reply_extracts_a_record_and_ttl() {
+        let mut pkt = dns_header(0x1234, 0x8180, 1, 1);
+        pkt.extend_from_slice(&q_www_example_com());
+        pkt.extend_from_slice(&a_rr(1, 300, &[1, 2, 3, 4]));
+        let res = parse_reply(&pkt, 0x1234).expect("合法 A 响应");
+        assert_eq!(res.0, vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
+        assert_eq!(res.1, Some(300u64));
+        assert_eq!(res.2, 0u16);
+    }
+
+    #[test]
+    fn parse_reply_extracts_aaaa_record() {
+        let v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut pkt = dns_header(0xABCD, 0x8180, 1, 1);
+        pkt.extend_from_slice(&q_www_example_com());
+        pkt.extend_from_slice(&a_rr(28, 60, &v6));
+        let res = parse_reply(&pkt, 0xABCD).expect("合法 AAAA 响应");
+        assert_eq!(res.0, vec![IpAddr::V6(Ipv6Addr::from(v6))]);
+        assert_eq!(res.1, Some(60u64));
+        assert_eq!(res.2, 0u16);
+    }
+
+    #[test]
+    fn parse_reply_takes_min_ttl_across_answers() {
+        let v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let mut pkt = dns_header(0x1111, 0x8180, 1, 2);
+        pkt.extend_from_slice(&q_www_example_com());
+        pkt.extend_from_slice(&a_rr(1, 300, &[1, 1, 1, 1]));
+        pkt.extend_from_slice(&a_rr(28, 100, &v6));
+        let res = parse_reply(&pkt, 0x1111).expect("多 answer 响应");
+        assert_eq!(res.0.len(), 2);
+        assert_eq!(res.0[0], IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert_eq!(res.0[1], IpAddr::V6(Ipv6Addr::from(v6)));
+        assert_eq!(res.1, Some(100u64), "TTL 取所有 A/AAAA 的最小值");
+    }
+
+    #[test]
+    fn parse_reply_rejects_bad_id_and_short_packet() {
+        let mut pkt = dns_header(0x1234, 0x8180, 1, 1);
+        pkt.extend_from_slice(&q_www_example_com());
+        pkt.extend_from_slice(&a_rr(1, 300, &[1, 2, 3, 4]));
+        assert!(
+            parse_reply(&pkt, 0x9999).is_none(),
+            "事务 ID 不匹配必须丢弃"
+        );
+        assert!(
+            parse_reply(&[0u8; 10], 0).is_none(),
+            "短于 12 字节报文返回 None"
+        );
+    }
+
+    #[test]
+    fn parse_reply_passes_rcode_through_without_answers() {
+        // flags=0x8183 → rcode=3（NXDOMAIN），ANCOUNT=0。
+        let mut pkt = dns_header(0x2222, 0x8183, 1, 0);
+        pkt.extend_from_slice(&q_www_example_com());
+        let res = parse_reply(&pkt, 0x2222).expect("rcode 响应仍返回 Some");
+        assert!(res.0.is_empty());
+        assert_eq!(res.1, None);
+        assert_eq!(res.2, 3u16);
+    }
+
+    #[test]
+    fn parse_reply_skips_non_address_records() {
+        // CNAME(type=5) 不进地址列表，也不更新 TTL 最小值。
+        let mut pkt = dns_header(0x3333, 0x8180, 1, 1);
+        pkt.extend_from_slice(&q_www_example_com());
+        pkt.extend_from_slice(&a_rr(5, 60, &[0xC0, 0x0C]));
+        let res = parse_reply(&pkt, 0x3333).expect("CNAME 响应可解析");
+        assert!(res.0.is_empty());
+        assert_eq!(res.1, None);
+        assert_eq!(res.2, 0u16);
+    }
+
+    #[test]
+    fn parse_reply_rejects_truncated_answer_header() {
+        // ANCOUNT=1 但 answer 只有 5 字节（不足 10 字节 RR 头）。
+        let pkt = dns_header(0x4444, 0x8180, 0, 1);
+        let mut pkt = pkt;
+        pkt.extend_from_slice(&[0xC0, 0x0C, 0x01, 0x00, 0x01]);
+        assert!(parse_reply(&pkt, 0x4444).is_none());
+    }
+}
