@@ -2371,4 +2371,85 @@ mod tests {
         assert_eq!(read_varint_field(&[0x08], 1), None);
         assert_eq!(read_string_field(&[0x12, 0x02, b'h'], 2), None);
     }
+
+    #[test]
+    fn stat_message_encodes_name_and_value_fields() {
+        // field1 string "user"（tag 0x0a, len 4），field2 varint 42（tag 0x10, 0x2a）。
+        assert_eq!(
+            stat_message("user", 42),
+            vec![0x0a, 0x04, b'u', b's', b'e', b'r', 0x10, 0x2a]
+        );
+        // 空名与零值。
+        assert_eq!(stat_message("", 0), vec![0x0a, 0x00, 0x10, 0x00]);
+    }
+
+    #[test]
+    fn grpc_frame_prefixes_compressed_flag_and_big_endian_len() {
+        assert_eq!(
+            grpc_frame(&[1, 2, 3]),
+            vec![0x00, 0x00, 0x00, 0x00, 0x03, 1, 2, 3]
+        );
+        assert_eq!(grpc_frame(&[]), vec![0x00, 0x00, 0x00, 0x00, 0x00]);
+        // 长度 256 按大端编码为 0x00 0x00 0x01 0x00。
+        let frame = grpc_frame(&vec![0u8; 256]);
+        assert_eq!(&frame[..5], &[0x00, 0x00, 0x00, 0x01, 0x00]);
+        assert_eq!(frame.len(), 5 + 256);
+    }
+
+    #[test]
+    fn decode_stat_round_trips_and_rejects_truncation() {
+        let msg = stat_message("user", 42);
+        assert_eq!(decode_stat(&msg), Some(("user".to_string(), 42)));
+        // 空报文解析为默认 Stat（空名、0 值）。
+        assert_eq!(decode_stat(&[]), Some((String::new(), 0)));
+        // field1 string 声明长度但报文截断 → None。
+        assert_eq!(decode_stat(&[0x0a]), None);
+        // 不支持的 wire 类型（wire=3 start group）→ None。
+        assert_eq!(decode_stat(&[0x0b]), None);
+        // 前置未知 varint 字段（field3=5）被跳过，仍能解析 field1。
+        let mut mixed = vec![0x18, 0x05];
+        mixed.extend_from_slice(&[0x0a, 0x01, b'a']);
+        assert_eq!(decode_stat(&mixed), Some(("a".to_string(), 0)));
+    }
+
+    #[test]
+    fn field_one_len_detects_embedded_stat_length() {
+        assert_eq!(field_one_len(&[0x0a, 0x03, b'a', b'b', b'c']), Some(3));
+        assert_eq!(field_one_len(&[0x0a, 0x00]), Some(0));
+        // 非 field1 string。
+        assert_eq!(field_one_len(&[0x10, 0x01]), None);
+        // 声明长度超出报文。
+        assert_eq!(field_one_len(&[0x0a, 0x05, b'a']), None);
+        // 空报文。
+        assert_eq!(field_one_len(&[]), None);
+    }
+
+    #[test]
+    fn decode_response_extracts_wrapped_stats_from_grpc_frames() {
+        // 单个 gRPC 帧：外层 field1 内嵌 Stat。
+        let stat = stat_message("user", 42);
+        let mut outer = vec![0x0a, stat.len() as u8];
+        outer.extend_from_slice(&stat);
+        let body = grpc_frame(&outer);
+        assert_eq!(decode_response(&body), vec![("user".to_string(), 42)]);
+
+        // 两个帧串联。
+        let s1 = stat_message("a", 1);
+        let s2 = stat_message("b", 2);
+        let mut o1 = vec![0x0a, s1.len() as u8];
+        o1.extend_from_slice(&s1);
+        let mut o2 = vec![0x0a, s2.len() as u8];
+        o2.extend_from_slice(&s2);
+        let mut two = grpc_frame(&o1);
+        two.extend_from_slice(&grpc_frame(&o2));
+        assert_eq!(
+            decode_response(&two),
+            vec![("a".to_string(), 1), ("b".to_string(), 2)]
+        );
+
+        // 空 body 与声明长度不足的截断帧返回空。
+        assert!(decode_response(&[]).is_empty());
+        let truncated = [0x00, 0x00, 0x00, 0x00, 0x0a, 1, 2];
+        assert!(decode_response(&truncated).is_empty());
+    }
 }
