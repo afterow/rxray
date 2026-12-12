@@ -3025,6 +3025,7 @@ infra/conf: failed to parse to strategy config. > bad"
 #[cfg(test)]
 mod validate_mask_chain_gap_tests {
     use super::*;
+    use crate::conf::config::IntRange;
 
     fn entry(kind: &str) -> config::MaskEntry {
         config::MaskEntry {
@@ -3081,5 +3082,120 @@ mod validate_mask_chain_gap_tests {
         let err = validate_finalmask("fm", &fm).unwrap_err();
         assert!(err.contains("unknown config id: bogus"), "{err}");
         assert!(err.contains("fm > infra/conf"), "{err}");
+    }
+
+    #[test]
+    fn fragment_cfg_tlshello_and_full_ranges() {
+        let f = config::FreedomFragment {
+            packets: Some("TLSHello".to_string()),
+            length: Some(IntRange::Str("100-200".into())),
+            interval: Some(IntRange::Str("10-20".into())),
+            max_split: Some(IntRange::Pair { from: 2, to: 4 }),
+        };
+        let cfg = fragment_cfg_from(&f).expect("合法分片配置");
+        assert_eq!(cfg.packets_from, 0);
+        assert_eq!(cfg.packets_to, 1);
+        assert_eq!(cfg.length_min, 100);
+        assert_eq!(cfg.length_max, 200);
+        assert_eq!(cfg.interval_min, 10);
+        assert_eq!(cfg.interval_max, 20);
+        assert_eq!(cfg.max_split_min, 2);
+        assert_eq!(cfg.max_split_max, 4);
+    }
+
+    #[test]
+    fn fragment_cfg_empty_packets_integer_ranges_default_maxsplit() {
+        let f = config::FreedomFragment {
+            packets: Some(String::new()),
+            length: Some(IntRange::Int(50)),
+            interval: Some(IntRange::Int(5)),
+            max_split: None,
+        };
+        let cfg = fragment_cfg_from(&f).unwrap();
+        assert_eq!((cfg.packets_from, cfg.packets_to), (0, 0));
+        assert_eq!((cfg.length_min, cfg.length_max), (50, 50));
+        assert_eq!((cfg.interval_min, cfg.interval_max), (5, 5));
+        assert_eq!((cfg.max_split_min, cfg.max_split_max), (0, 0));
+    }
+
+    #[test]
+    fn fragment_cfg_custom_packet_range() {
+        let f = config::FreedomFragment {
+            packets: Some("3-7".into()),
+            length: Some(IntRange::Int(1)),
+            interval: Some(IntRange::Int(1)),
+            max_split: None,
+        };
+        let cfg = fragment_cfg_from(&f).unwrap();
+        assert_eq!((cfg.packets_from, cfg.packets_to), (3, 7));
+    }
+
+    #[test]
+    fn fragment_cfg_missing_length_returns_none() {
+        let f = config::FreedomFragment {
+            packets: Some(String::new()),
+            length: None,
+            interval: Some(IntRange::Int(1)),
+            max_split: None,
+        };
+        assert!(fragment_cfg_from(&f).is_none());
+    }
+
+    #[test]
+    fn fragment_cfg_missing_interval_returns_none() {
+        let f = config::FreedomFragment {
+            packets: Some(String::new()),
+            length: Some(IntRange::Int(1)),
+            interval: None,
+            max_split: None,
+        };
+        assert!(fragment_cfg_from(&f).is_none());
+    }
+
+    #[test]
+    fn fragment_cfg_invalid_length_returns_none() {
+        let f = config::FreedomFragment {
+            packets: Some(String::new()),
+            length: Some(IntRange::Str("bad".into())),
+            interval: Some(IntRange::Int(1)),
+            max_split: None,
+        };
+        assert!(fragment_cfg_from(&f).is_none());
+    }
+
+    #[test]
+    fn fragment_cfg_invalid_packet_range_returns_none() {
+        let f = config::FreedomFragment {
+            packets: Some("abc".into()),
+            length: Some(IntRange::Int(1)),
+            interval: Some(IntRange::Int(1)),
+            max_split: None,
+        };
+        assert!(fragment_cfg_from(&f).is_none());
+    }
+
+    #[test]
+    fn fragment_cfg_bad_maxsplit_falls_back_to_zero() {
+        let f = config::FreedomFragment {
+            packets: Some(String::new()),
+            length: Some(IntRange::Int(10)),
+            interval: Some(IntRange::Int(1)),
+            max_split: Some(IntRange::Str("bad".into())),
+        };
+        let cfg = fragment_cfg_from(&f).expect("非法 maxSplit 应回退而非整体失败");
+        assert_eq!((cfg.max_split_min, cfg.max_split_max), (0, 0));
+    }
+
+    #[test]
+    fn fragment_cfg_negative_interval_and_maxsplit_clamped() {
+        let f = config::FreedomFragment {
+            packets: Some(String::new()),
+            length: Some(IntRange::Int(10)),
+            interval: Some(IntRange::Str("-3-9".into())),
+            max_split: Some(IntRange::Str("-5-10".into())),
+        };
+        let cfg = fragment_cfg_from(&f).unwrap();
+        assert_eq!((cfg.interval_min, cfg.interval_max), (0, 9));
+        assert_eq!((cfg.max_split_min, cfg.max_split_max), (0, 10));
     }
 }
