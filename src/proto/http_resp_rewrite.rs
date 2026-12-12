@@ -271,6 +271,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RespRewriter<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn batch404_status_line_errors_follow_official() {
@@ -326,5 +327,161 @@ mod tests {
         let b = RespRewriter::new_with_sid(std::io::empty(), "127.0.0.1:8080", 4_000_000_001);
         assert_eq!(b.sid, 4_000_000_001);
         assert_eq!(b.host, "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn validate_status_line_more_malformed_branches() {
+        // proto 非法但带了 code：按 code 畸形报。
+        assert_eq!(
+            validate_status_line(b"HTTP/1X 200 OK\r\n\r\n").unwrap_err(),
+            "malformed HTTP status code \"200\""
+        );
+        // code 长度不对。
+        assert_eq!(
+            validate_status_line(b"HTTP/1.1 20 OK\r\n\r\n").unwrap_err(),
+            "malformed HTTP status code \"20\""
+        );
+        assert_eq!(
+            validate_status_line(b"HTTP/1.1 2000 OK\r\n\r\n").unwrap_err(),
+            "malformed HTTP status code \"2000\""
+        );
+        // 有合法三位 code、无 reason 短语也接受。
+        assert!(validate_status_line(b"HTTP/1.1 200\r\n\r\n").is_ok());
+        // 不校验状态码取值范围。
+        assert!(validate_status_line(b"HTTP/1.1 999 OK\r\n\r\n").is_ok());
+        // 非 UTF-8 与空行。
+        assert_eq!(
+            validate_status_line(b"HTTP/1.1 200 OK\r\n\xff\r\n\r\n").unwrap_err(),
+            "malformed HTTP response"
+        );
+        assert_eq!(
+            validate_status_line(b"\r\n\r\n").unwrap_err(),
+            "unexpected EOF"
+        );
+    }
+
+    #[test]
+    fn rewrite_removes_all_hop_by_hop_headers_case_insensitive() {
+        let raw = b"HTTP/1.1 200 OK\r\n\
+                    Connection: keep-alive\r\n\
+                    cOnNeCtIoN: close\r\n\
+                    Keep-Alive: x\r\n\
+                    Proxy-Connection: y\r\n\
+                    Transfer-Encoding: chunked\r\n\
+                    Te: trailers\r\n\
+                    Trailer: X\r\n\
+                    Upgrade: h2c\r\n\
+                    X-Keep: 1\r\n\r\n";
+        let s = String::from_utf8(rewrite_head(raw)).unwrap();
+        for removed in [
+            "Connection:",
+            "Keep-Alive:",
+            "Proxy-Connection:",
+            "Transfer-Encoding:",
+            "Te:",
+            "Trailer:",
+            "Upgrade:",
+        ] {
+            assert!(!s.contains(removed), "应删除 {removed}，实际：{s}");
+        }
+        assert!(s.contains("X-Keep: 1"));
+    }
+
+    #[test]
+    fn rewrite_sorts_headers_and_skips_colonless_lines() {
+        let raw = b"HTTP/1.1 200 OK\r\nZed: 1\r\nAlpha: 2\r\nmid: 3\r\nNoColonHeader\r\n\r\n";
+        let s = String::from_utf8(rewrite_head(raw)).unwrap();
+        let a = s.find("Alpha: 2").unwrap();
+        let m = s.find("mid: 3").unwrap();
+        let z = s.find("Zed: 1").unwrap();
+        assert!(a < m && m < z, "头应按小写名排序：{s}");
+        assert!(!s.contains("NoColonHeader"));
+    }
+
+    #[test]
+    fn rewrite_preserves_cl_value_and_matches_lowercase_name() {
+        let raw = b"HTTP/1.1 200 OK\r\ncontent-length: 123\r\nX: y\r\n\r\n";
+        let s = String::from_utf8(rewrite_head(raw)).unwrap();
+        assert!(s.contains("Content-Length: 123\r\n"));
+        assert!(!s.contains("content-length"));
+        // 无 Content-Length 时不补三件套。
+        let no_cl = rewrite_head(b"HTTP/1.1 204 No Content\r\nX: 1\r\n\r\n");
+        let s2 = String::from_utf8(no_cl).unwrap();
+        assert!(!s2.contains("Connection:"));
+        assert!(!s2.contains("Keep-Alive:"));
+        assert!(!s2.contains("Proxy-Connection:"));
+    }
+
+    #[test]
+    fn rewrite_passthrough_on_empty_or_invalid_input() {
+        assert_eq!(rewrite_head(b""), b"");
+        assert_eq!(rewrite_head(b"\r\n\r\n"), b"\r\n\r\n");
+        let bad = b"HTTP/1.1 200 OK\r\n\xff\r\n\r\n";
+        assert_eq!(rewrite_head(bad), bad.to_vec());
+    }
+
+    #[tokio::test]
+    async fn rewriter_streams_rewritten_head_then_body() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: 1\r\n\r\nhi";
+        let mut r = RespRewriter::new(std::io::Cursor::new(raw.to_vec()));
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=60\r\nProxy-Connection: keep-alive\r\n"
+        ));
+        assert!(s.contains("X-A: 1"));
+        assert!(s.ends_with("\r\n\r\nhi"));
+    }
+
+    #[tokio::test]
+    async fn rewriter_bad_status_returns_503_and_drops_upstream_body() {
+        let raw = b"HTTP/1.1 abc nope\r\n\r\nSECRET-BODY";
+        let mut r =
+            RespRewriter::new_with_sid(std::io::Cursor::new(raw.to_vec()), "host.example", 7);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, OFFICIAL_503.as_bytes());
+    }
+
+    /// 每次 poll 最多吐 `max` 字节，强制头部跨多次内部读取拼装。
+    struct ChunkedReader {
+        data: Vec<u8>,
+        pos: usize,
+        max: usize,
+    }
+
+    impl AsyncRead for ChunkedReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let me = self.get_mut();
+            let remaining = &me.data[me.pos..];
+            let n = remaining.len().min(me.max).min(buf.remaining());
+            if n == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            buf.put_slice(&remaining[..n]);
+            me.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn rewriter_assembles_split_header_across_chunks() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA";
+        let reader = ChunkedReader {
+            data: raw.to_vec(),
+            pos: 0,
+            max: 7,
+        };
+        let mut r = RespRewriter::new(reader);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n"));
+        assert!(s.ends_with("\r\n\r\nA"));
     }
 }
