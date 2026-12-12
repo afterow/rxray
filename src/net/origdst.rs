@@ -244,7 +244,7 @@ pub async fn recv_with_orig_dst(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
+    use std::net::{Ipv6Addr, SocketAddr};
 
     fn v4(ip: [u8; 4], port: u16) -> Vec<u8> {
         // sockaddr_in：family(2) port(2, 网络序) addr(4) 其余 8 字节补零。
@@ -328,5 +328,105 @@ mod tests {
         let mut none: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         none.ss_family = 0;
         assert_eq!(sockaddr_to_socketaddr(&none), None);
+    }
+
+    #[test]
+    fn cmsg_orig_dst_length_and_type_boundaries() {
+        // 空数据与过短数据都不认。
+        assert_eq!(cmsg_orig_dst(libc::SOL_IP, IP_RECVORIGDSTADDR, &[]), None);
+        // IPv4 数据超过 16 字节仍按前 16 字节解析。
+        let mut d4 = v4([10, 0, 0, 9], 9999);
+        d4.extend_from_slice(&[0u8; 4]);
+        assert_eq!(
+            cmsg_orig_dst(libc::SOL_IP, IP_RECVORIGDSTADDR, &d4),
+            Some("10.0.0.9:9999".parse::<SocketAddr>().unwrap())
+        );
+        // IPv6 差 1 字节（27）不认；类型不对不认。
+        let d6 = v6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 53, 0, 0);
+        assert_eq!(
+            cmsg_orig_dst(libc::SOL_IPV6, IPV6_RECVORIGDSTADDR, &d6[..27]),
+            None
+        );
+        assert_eq!(cmsg_orig_dst(libc::SOL_IPV6, 99, &d6), None);
+        // IPv6 flowinfo 必须保留。
+        let d6f = v6(
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            443,
+            0x1234_5678,
+            0,
+        );
+        let got = cmsg_orig_dst(libc::SOL_IPV6, IPV6_RECVORIGDSTADDR, &d6f).unwrap();
+        match got {
+            SocketAddr::V6(a) => assert_eq!(a.flowinfo(), 0x1234_5678),
+            other => panic!("应为 V6，实际 {other}"),
+        }
+    }
+
+    #[test]
+    fn sockaddr_v6_flow_scope_and_unknown_family() {
+        let mut ss6: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        ss6.ss_family = libc::AF_INET6 as u16;
+        let a6 = unsafe { &mut *(&mut ss6 as *mut _ as *mut libc::sockaddr_in6) };
+        a6.sin6_addr.s6_addr[15] = 1;
+        a6.sin6_port = 80u16.to_be();
+        a6.sin6_flowinfo = 0xdead_beefu32.to_be();
+        a6.sin6_scope_id = 3;
+        let got = sockaddr_to_socketaddr(&ss6).unwrap();
+        match got {
+            SocketAddr::V6(a) => {
+                assert_eq!(*a.ip(), Ipv6Addr::LOCALHOST);
+                assert_eq!(a.port(), 80);
+                assert_eq!(a.flowinfo(), 0xdead_beef);
+                assert_eq!(a.scope_id(), 3);
+            }
+            other => panic!("应为 V6，实际 {other}"),
+        }
+        // 非 IP 族（AF_UNIX）返回 None。
+        let mut unix: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        unix.ss_family = libc::AF_UNIX as u16;
+        assert_eq!(sockaddr_to_socketaddr(&unix), None);
+    }
+
+    #[test]
+    fn original_dst_invalid_fd_returns_error() {
+        // 非法 fd 走 getsockopt 错误映射，不 panic。
+        assert!(original_dst(-1).is_err());
+    }
+
+    #[tokio::test]
+    async fn enable_udp_orig_dst_v4_and_v6() {
+        let v4 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(enable_udp_orig_dst(&v4).is_ok());
+        // IPv6 回环在 CI Linux 上可用；若环境禁用则跳过该族断言。
+        if let Ok(v6) = tokio::net::UdpSocket::bind("[::1]:0").await {
+            assert!(enable_udp_orig_dst(&v6).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_with_orig_dst_loopback_packet() {
+        let rx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        enable_udp_orig_dst(&rx).unwrap();
+        let rx_addr = rx.local_addr().unwrap();
+        let tx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx_addr = tx.local_addr().unwrap();
+        let payload = b"ping-orig-dst";
+        tx.send_to(payload, rx_addr).await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, peer, orig) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            recv_with_orig_dst(&rx, &mut buf),
+        )
+        .await
+        .expect("recv_with_orig_dst 超时")
+        .unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(&buf[..n], payload);
+        assert_eq!(peer, tx_addr);
+        // 非 NAT 回环通常无 orig 辅助数据；若内核填了也必须是合法 IPv4 地址。
+        if let Some(o) = orig {
+            assert!(o.is_ipv4());
+        }
     }
 }
