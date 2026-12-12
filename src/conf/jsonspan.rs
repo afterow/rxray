@@ -11476,3 +11476,91 @@ mod outbound_build_tests {
         assert!(ok(r#"{"protocol":"freedom","tag":"f"}"#));
     }
 }
+
+#[cfg(test)]
+mod ip_rule_tests {
+    use super::*;
+
+    fn err(rule: &str) -> String {
+        ip_rule_error(rule).unwrap_or_else(|| panic!("期望报错: {}", rule))
+    }
+
+    #[test]
+    fn ip_rule_plain_ip_and_cidr() {
+        // 普通 IP 与合法 CIDR 放行。
+        for rule in [
+            "1.2.3.4",
+            "2001:db8::1",
+            "1.2.3.0/24",
+            "1.2.3.4/32",
+            "2001:db8::/128",
+            "1.2.3.4/",
+        ] {
+            assert!(ip_rule_error(rule).is_none(), "{}", rule);
+        }
+
+        // 前缀超界。
+        let e = err("1.2.3.0/33");
+        assert!(e.contains("CIDR prefix length 33 exceeds max 32"), "{}", e);
+        let e = err("2001:db8::/129");
+        assert!(
+            e.contains("CIDR prefix length 129 exceeds max 128"),
+            "{}",
+            e
+        );
+
+        // 非法前缀长度。
+        let e = err("1.2.3.0/ab");
+        assert!(e.contains("invalid CIDR prefix length: ab"), "{}", e);
+        assert!(e.contains("invalid syntax"), "{}", e);
+        let e = err("1.2.3.0/-1");
+        assert!(e.contains("invalid CIDR prefix length: -1"), "{}", e);
+
+        // 非法 IP 地址。
+        let e = err("notanip");
+        assert!(e.contains("unsupported address family"), "{}", e);
+        let e = err("notanip/24");
+        assert!(e.contains("unsupported address family"), "{}", e);
+    }
+
+    #[test]
+    fn ip_rule_reverse_prefix_stripped() {
+        // 前导 `!` 反复剥离后按普通 IP/CIDR 处理。
+        for rule in ["!1.2.3.4", "!!1.2.3.4", "!1.2.3.0/24", "!2001:db8::/64"] {
+            assert!(ip_rule_error(rule).is_none(), "{}", rule);
+        }
+        // 反向不影响 CIDR 超界判定。
+        let e = err("!1.2.3.0/33");
+        assert!(e.contains("exceeds max 32"), "{}", e);
+    }
+
+    #[test]
+    fn ip_rule_geoip_empty_code() {
+        // geoip: 后为空 code（含仅反向符号）在 check_code 前报错。
+        let e = err("geoip:");
+        assert_eq!(e, "empty code");
+        let e = err("geoip:!");
+        assert_eq!(e, "empty code");
+    }
+
+    #[test]
+    fn ip_rule_ext_syntax() {
+        // 缺少 file:code 分隔。
+        let e = err("ext:geoip.dat");
+        assert_eq!(e, "syntax error");
+        let e = err("ext:");
+        assert_eq!(e, "syntax error");
+
+        // 空 file。
+        let e = err("ext::code");
+        assert_eq!(e, "empty file");
+
+        // 空 code（含反向符号剥离后为空）。
+        let e = err("ext:geoip.dat:");
+        assert_eq!(e, "empty code");
+        let e = err("ext-ip:geoip.dat:");
+        assert_eq!(e, "empty code");
+        let e = err("ext:geoip.dat:!");
+        assert_eq!(e, "empty code");
+    }
+}
