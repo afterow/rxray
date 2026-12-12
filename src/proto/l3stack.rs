@@ -1354,4 +1354,171 @@ mod tests {
         p[22..24].copy_from_slice(&csum);
         p
     }
+
+    #[test]
+    fn inet_csum_known_vectors_and_odd_length() {
+        assert_eq!(inet_csum(&[]), 0xFFFF);
+        assert_eq!(
+            inet_csum(&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]),
+            0x220d
+        );
+        assert_eq!(inet_csum(&[0x00, 0x01, 0x02]), 0xFDFE);
+    }
+
+    #[test]
+    fn ip_total_len_v4_v6_and_fallback() {
+        let tcp = tcp_syn_v4(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            80,
+        );
+        assert_eq!(ip_total_len(&tcp), 40);
+
+        // v4 总长度字段非法时回退实际长度
+        let mut bad = tcp.clone();
+        bad[2..4].copy_from_slice(&10u16.to_be_bytes());
+        assert_eq!(ip_total_len(&bad), tcp.len());
+
+        // v6 UDP 包：40 + UDP 长度
+        let v6 = build_ipv6_udp(
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2),
+            50000,
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1),
+            53,
+            b"hello",
+        );
+        assert_eq!(ip_total_len(&v6), 40 + 8 + 5);
+
+        assert_eq!(ip_total_len(&[0x00; 40]), 40);
+        assert_eq!(ip_total_len(&[0x45, 0x00, 0x00]), 3);
+    }
+
+    #[test]
+    fn tcp_parts_v4_returns_tuple_and_rejects_udp() {
+        let pkt = tcp_syn_v4(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            80,
+        );
+        let (sport, dport, syn, dst, l4, src_ip) = tcp_parts(&pkt).unwrap();
+        assert_eq!(sport, 50000);
+        assert_eq!(dport, 80);
+        assert!(syn);
+        assert_eq!(dst, "1.1.1.1:80".parse::<SocketAddr>().unwrap());
+        assert_eq!(l4, 20);
+        assert_eq!(src_ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+
+        // UDP 包不是 TCP
+        let udp = build_ipv4_udp(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(10, 0, 0, 1),
+            53,
+            b"x",
+        );
+        assert!(tcp_parts(&udp).is_none());
+    }
+
+    #[test]
+    fn fix_tcp_checksum_makes_ip_and_tcp_checksums_self_consistent() {
+        let mut pkt = tcp_syn_v4(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            80,
+        );
+        fix_tcp_checksum(&mut pkt);
+
+        // IPv4 头校验和自洽
+        assert_eq!(inet_csum(&pkt[..20]), 0);
+
+        // 标准 IPv4 TCP 伪头 + TCP 段（含已填校验和）整体为 0
+        let total = ip_total_len(&pkt);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&pkt[12..20]);
+        pseudo.extend_from_slice(&[0, 6]);
+        pseudo.extend_from_slice(&((total - 20) as u16).to_be_bytes());
+        pseudo.extend_from_slice(&pkt[20..total]);
+        assert_eq!(inet_csum(&pseudo), 0);
+    }
+
+    #[test]
+    fn rewrite_dport_changes_port_and_ignores_non_tcp() {
+        let mut pkt = tcp_syn_v4(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            80,
+        );
+        rewrite_dport(&mut pkt, 8080);
+        let (_, dport, _, _, _, _) = tcp_parts(&pkt).unwrap();
+        assert_eq!(dport, 8080);
+
+        let mut udp = build_ipv4_udp(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(10, 0, 0, 1),
+            53,
+            b"x",
+        );
+        let before = udp.clone();
+        rewrite_dport(&mut udp, 9999);
+        assert_eq!(udp, before);
+    }
+
+    #[test]
+    fn to_std_ip_maps_smoltcp_v4_v6() {
+        assert_eq!(
+            to_std_ip(smoltcp::wire::IpAddress::Ipv4(
+                smoltcp::wire::Ipv4Address::new(192, 168, 1, 1)
+            )),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))
+        );
+        assert_eq!(
+            to_std_ip(smoltcp::wire::IpAddress::Ipv6(
+                smoltcp::wire::Ipv6Address::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)
+            )),
+            IpAddr::V6(Ipv6Addr::from([
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+            ]))
+        );
+    }
+
+    #[test]
+    fn build_ipv6_udp_fields_and_checksum_self_consistent() {
+        let src = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let dst = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let pkt = build_ipv6_udp(src, 50000, dst, 53, b"hello");
+
+        let (s, sport, d, dport, off, total) = udp_parts(&pkt).unwrap();
+        assert_eq!(s, IpAddr::V6(src));
+        assert_eq!(sport, 50000);
+        assert_eq!(d, IpAddr::V6(dst));
+        assert_eq!(dport, 53);
+        assert_eq!(&pkt[off..total], b"hello");
+
+        // IPv6 UDP 校验和必须正确（无 v4 的 0 豁免），伪头 + UDP 段整体为 0
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&pkt[8..24]);
+        pseudo.extend_from_slice(&pkt[24..40]);
+        pseudo.extend_from_slice(&((8 + 5) as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(&pkt[40..total]);
+        assert_eq!(inet_csum(&pseudo), 0);
+    }
+
+    #[test]
+    fn build_udp_reply_rejects_mixed_address_family() {
+        // 源 v6、目的 v4 无法用同一族构造，返回空包
+        let mixed = build_udp_reply(
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)),
+            1,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            2,
+            b"x",
+        );
+        assert!(mixed.is_empty());
+    }
 }
