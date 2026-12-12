@@ -500,4 +500,171 @@ mod tests {
         cli_r.read_exact(&mut got2).await.unwrap();
         assert_eq!(got2, down);
     }
+
+    #[test]
+    fn pick_padding_chance_bounds() {
+        // pmax <= pmin：短路返回 pmin（不做区间采样）。
+        assert_eq!(pick_padding_chance(0, 0), 0);
+        assert_eq!(pick_padding_chance(30, 10), 30);
+        // 正常区间：多次采样都落在闭区间内。
+        for _ in 0..300 {
+            let c = pick_padding_chance(10, 20);
+            assert!((10..=20).contains(&c));
+        }
+        for _ in 0..200 {
+            let c = pick_padding_chance(0, 100);
+            assert!((0..=100).contains(&c));
+        }
+    }
+
+    #[test]
+    fn should_pad_short_circuit() {
+        let mut rng = rand::thread_rng();
+        assert!(!should_pad(&mut rng, 0));
+        assert!(should_pad(&mut rng, 100));
+        assert!(should_pad(&mut rng, 255));
+    }
+
+    #[test]
+    fn padding_helpers_invariants() {
+        let tables = tables("sekret-sudoku");
+        let layout = tables[0].layout();
+        let pool = layout.padding_pool();
+        assert!(!pool.is_empty());
+        // 设计不变量：padding 字符与 marker 都不是提示位。
+        for &b in pool {
+            assert!(!layout.is_hint(b), "padding 字节 {b:#x} 不应是提示位");
+        }
+        assert!(!layout.is_hint(layout.pad_marker()));
+
+        let mut rng = rand::thread_rng();
+        // random_padding 始终取自 padding 池。
+        for _ in 0..200 {
+            let b = random_padding(&mut rng, layout);
+            assert!(pool.contains(&b));
+        }
+        // chance=0：maybe_pad 不写入。
+        let mut out = Vec::new();
+        maybe_pad(&mut rng, 0, layout, &mut out);
+        assert!(out.is_empty());
+        // chance=100：恒写入一个池内字节；池长 >1 时循环避开 marker。
+        for _ in 0..100 {
+            let mut out = Vec::new();
+            maybe_pad(&mut rng, 100, layout, &mut out);
+            assert_eq!(out.len(), 1);
+            assert!(pool.contains(&out[0]));
+            if pool.len() > 1 {
+                assert_ne!(out[0], layout.pad_marker());
+            }
+        }
+    }
+
+    #[test]
+    fn classic_encoder_empty_input_and_missing_tables() {
+        // 空输入在查表前早返回空串，即使表集为空也不报错。
+        let mut enc = ClassicEncoder {
+            tables: Arc::new(Vec::new()),
+            padding_chance: 0,
+            table_index: 0,
+        };
+        assert!(enc.encode(&[]).unwrap().is_empty());
+        // 非空输入但缺表 → 明确错误。
+        let err = enc.encode(b"x").unwrap_err();
+        assert!(err.contains("sudoku table set missing"));
+    }
+
+    #[test]
+    fn classic_decoder_missing_tables_and_skips_padding() {
+        // 缺表直接报错。
+        let mut dec = ClassicDecoder {
+            tables: Arc::new(Vec::new()),
+            table_index: 0,
+            hints: Vec::new(),
+        };
+        let mut out = Vec::new();
+        assert!(dec.decode_chunk(b"ab", &mut out).is_err());
+
+        // 真实表：整段 padding（非提示位）被跳过，不产生输出、不残留 hints。
+        let tables = tables("sekret-sudoku");
+        let pool = tables[0].layout().padding_pool().to_vec();
+        let mut dec = ClassicDecoder {
+            tables: tables.clone(),
+            table_index: 0,
+            hints: Vec::new(),
+        };
+        let mut out = Vec::new();
+        dec.decode_chunk(&pool, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert!(dec.hints.is_empty());
+    }
+
+    #[test]
+    fn packed_decoder_missing_layouts_and_marker_reset() {
+        // 缺 layout 报错。
+        let mut dec = PackedDecoder {
+            layouts: Vec::new(),
+            group_index: 0,
+            bit_buf: 0,
+            bit_count: 0,
+        };
+        let mut out = Vec::new();
+        assert!(dec.decode_chunk(b"x", &mut out).is_err());
+
+        // marker（非提示位）清零 bit 缓冲。
+        let tables = tables("sekret-sudoku");
+        let layout = tables[0].layout().clone();
+        let marker = layout.pad_marker();
+        assert!(!layout.is_hint(marker));
+        let mut dec = PackedDecoder {
+            layouts: vec![layout],
+            group_index: 0,
+            bit_buf: 0xffff,
+            bit_count: 12,
+        };
+        let mut out = Vec::new();
+        dec.decode_chunk(&[marker], &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(dec.bit_buf, 0);
+        assert_eq!(dec.bit_count, 0);
+    }
+
+    #[test]
+    fn packed_encoder_empty_input_no_padding() {
+        let tables = tables("sekret-sudoku");
+        let layouts: Vec<Layout> = tables.iter().map(|t| t.layout().clone()).collect();
+        let mut enc = PackedEncoder {
+            layouts,
+            padding_chance: 0,
+            group_index: 0,
+        };
+        // 空输入：无 bit 组、chance=0 不补尾 padding，输出为空。
+        assert!(enc.encode(&[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_new_wires_asymmetric_codecs() {
+        let tables = tables("sekret-sudoku");
+        let cfg_cli = SudokuStreamCfg {
+            tables: tables.clone(),
+            padding: (0, 0),
+            client: true,
+        };
+        let cfg_srv = SudokuStreamCfg {
+            tables,
+            padding: (0, 0),
+            client: false,
+        };
+
+        // 客户端：写 classic、读 packed。
+        let (a, _b) = tokio::io::duplex(1024);
+        let cli = SudokuStream::new(a, &cfg_cli);
+        assert!(matches!(cli.enc, Some(Enc::Classic(_))));
+        assert!(matches!(cli.dec, Some(Dec::Packed(_))));
+
+        // 服务端：写 packed、读 classic。
+        let (c, _d) = tokio::io::duplex(1024);
+        let srv = SudokuStream::new(c, &cfg_srv);
+        assert!(matches!(srv.enc, Some(Enc::Packed(_))));
+        assert!(matches!(srv.dec, Some(Dec::Classic(_))));
+    }
 }
