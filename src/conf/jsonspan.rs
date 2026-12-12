@@ -11713,3 +11713,196 @@ mod balancer_build_tests {
         assert!(balancer_build_error(raw).is_none());
     }
 }
+
+#[cfg(test)]
+mod rules_build_gap_tests {
+    use super::*;
+
+    fn wrap(rule: &str) -> String {
+        format!(r#"{{"routing":{{"rules":[{rule}]}}}}"#)
+    }
+
+    fn err(rule: &str) -> String {
+        rules_build_error(&wrap(rule)).unwrap_or_else(|| panic!("期望报错: {}", rule))
+    }
+
+    fn ok(rule: &str) -> bool {
+        rules_build_error(&wrap(rule)).is_none()
+    }
+
+    #[test]
+    fn rules_top_level_and_item_shape_silent() {
+        // 无 routing / routing 非对象 / 无 rules / rules 非数组均静默放行。
+        assert!(rules_build_error(r#"{}"#).is_none());
+        assert!(rules_build_error(r#"{"routing":5}"#).is_none());
+        assert!(rules_build_error(r#"{"routing":{}}"#).is_none());
+        assert!(rules_build_error(r#"{"routing":{"rules":5}}"#).is_none());
+        assert!(rules_build_error(r#"{"routing":{"rules":"x"}}"#).is_none());
+        // 空规则数组放行。
+        assert!(rules_build_error(r#"{"routing":{"rules":[]}}"#).is_none());
+        // 元素非对象时 continue 跳过。
+        assert!(rules_build_error(r#"{"routing":{"rules":["x",1,null,true]}}"#).is_none());
+        // 非对象元素与合法对象混合，合法对象通过。
+        assert!(rules_build_error(r#"{"routing":{"rules":["x",{"outboundTag":"d"}]}}"#).is_none());
+    }
+
+    #[test]
+    fn rules_rule_tag_type() {
+        // ruleTag 与 outboundTag/balancerTag 同循环，非字符串报错。
+        let e = err(r#"{"ruleTag":5}"#);
+        assert!(e.contains("RouterRule.ruleTag of type string"), "{}", e);
+        let e = err(r#"{"ruleTag":{"a":1}}"#);
+        assert!(e.contains("RouterRule.ruleTag of type string"), "{}", e);
+        // 合法字符串与 null 放行。
+        assert!(ok(r#"{"ruleTag":"r1"}"#));
+        assert!(ok(r#"{"ruleTag":null}"#));
+    }
+
+    #[test]
+    fn rules_attrs_inner_value_type() {
+        // attrs 内层对象值非字符串报错（null 与字符串放行）。
+        let e = err(r#"{"attrs":{"k":5}}"#);
+        assert!(e.contains("RawFieldRule.attrs.k of type string"), "{}", e);
+        let e = err(r#"{"attrs":{"k":true}}"#);
+        assert!(e.contains("RawFieldRule.attrs.k of type string"), "{}", e);
+        assert!(ok(r#"{"attrs":{"k":null}}"#));
+        assert!(ok(r#"{"attrs":{"k":"v"}}"#));
+        assert!(ok(r#"{"attrs":{}}"#));
+    }
+
+    #[test]
+    fn rules_port_fields_integration() {
+        // 非法字符串端口。
+        let e = err(r#"{"port":"abc"}"#);
+        assert!(e.contains("invalid port"), "{}", e);
+        assert!(e.contains("abc"), "{}", e);
+        // sourcePort 布尔 / 数组走 port_kind_issue。
+        let e = err(r#"{"sourcePort":true}"#);
+        assert!(
+            e.contains("cannot unmarshal bool into Go value of type uint32"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"port":[53]}"#);
+        assert!(
+            e.contains("cannot unmarshal array into Go value of type uint32"),
+            "{}",
+            e
+        );
+        // 合法字符串端口区间、数字、null 放行。
+        assert!(ok(r#"{"port":"53"}"#));
+        assert!(ok(r#"{"port":"1-100"}"#));
+        assert!(ok(r#"{"sourcePort":"1000-2000"}"#));
+        assert!(ok(r#"{"port":53}"#));
+        assert!(ok(r#"{"port":null}"#));
+    }
+
+    #[test]
+    fn rules_string_list_fields() {
+        // inboundTag/source/user/protocol/network 非字符串列表形态报错。
+        for rule in [
+            r#"{"inboundTag":5}"#,
+            r#"{"source":[1]}"#,
+            r#"{"user":true}"#,
+            r#"{"protocol":{"a":1}}"#,
+            r#"{"network":5}"#,
+        ] {
+            let e = err(rule);
+            assert!(
+                e.contains("unknown format of a string list"),
+                "{} => {}",
+                rule,
+                e
+            );
+        }
+        // 合法字符串与字符串数组放行。
+        assert!(ok(r#"{"inboundTag":"in1"}"#));
+        assert!(ok(r#"{"source":["10.0.0.1","10.0.0.2"]}"#));
+        assert!(ok(r#"{"user":["u1"]}"#));
+        assert!(ok(r#"{"protocol":["tcp","udp"]}"#));
+        assert!(ok(r#"{"network":"tcp"}"#));
+    }
+
+    #[test]
+    fn rules_empty_ip_source_blocked() {
+        // 空 ip/source（字符串或数组含空/null 元素）在 geodata 解析前拦截。
+        let e = err(r#"{"ip":""}"#);
+        assert!(
+            e.contains("illegal ip rule:  > common/geodata: unsupported address family"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"source":[""]}"#);
+        assert!(e.contains("unsupported address family"), "{}", e);
+        let e = err(r#"{"ip":[null]}"#);
+        assert!(e.contains("unsupported address family"), "{}", e);
+        // 空数组无元素，放行。
+        assert!(ok(r#"{"ip":[]}"#));
+    }
+
+    #[test]
+    fn rules_domain_integration() {
+        // dotless 含点、geosite 空 code 走 domain_rule_error。
+        let e = err(r#"{"domain":"dotless:a.b"}"#);
+        assert!(e.contains("illegal domain rule: dotless:a.b"), "{}", e);
+        assert!(
+            e.contains("substr in dotless rule should not contain a dot"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"domains":["geosite:"]}"#);
+        assert!(e.contains("illegal domain rule: geosite:"), "{}", e);
+        assert!(e.contains("empty code"), "{}", e);
+        // 普通域名与 full/regexp 规则不触发 geodata 校验，放行。
+        assert!(ok(r#"{"domain":"example.com"}"#));
+        assert!(ok(r#"{"domains":["example.com","full:test.local"]}"#));
+    }
+
+    #[test]
+    fn rules_ip_integration() {
+        // 非法 IP 与超界 CIDR 走 ip_rule_error。
+        let e = err(r#"{"ip":"999.1.1.1"}"#);
+        assert!(e.contains("illegal ip rule: 999.1.1.1"), "{}", e);
+        assert!(e.contains("unsupported address family"), "{}", e);
+        let e = err(r#"{"sourceIP":["1.2.3.0/99"]}"#);
+        assert!(e.contains("CIDR prefix length 99 exceeds max 32"), "{}", e);
+        let e = err(r#"{"localIP":"2001:db8::/129"}"#);
+        assert!(
+            e.contains("CIDR prefix length 129 exceeds max 128"),
+            "{}",
+            e
+        );
+        // 合法普通 IP/CIDR 不调 geodata，放行。
+        assert!(ok(r#"{"ip":"1.2.3.4"}"#));
+        assert!(ok(r#"{"sourceIP":["10.0.0.0/8"]}"#));
+        assert!(ok(r#"{"localIP":"2001:db8::1"}"#));
+    }
+
+    #[test]
+    fn rules_multiple_items_order_and_full_valid() {
+        // 第一条合法、第二条 domain 非法：遍历到第二条报错。
+        let raw = r#"{"routing":{"rules":[{"outboundTag":"d"},{"domain":"dotless:a.b"}]}}"#;
+        let e = rules_build_error(raw).unwrap();
+        assert!(e.contains("illegal domain rule: dotless:a.b"), "{}", e);
+
+        // 完整合法 field rule：各字段均为合法形态（避开 geodata 成功路径）。
+        let rule = r#"{
+            "type":"field",
+            "outboundTag":"d",
+            "balancerTag":"b",
+            "ruleTag":"r",
+            "network":["tcp","udp"],
+            "inboundTag":"in1",
+            "source":["10.0.0.1"],
+            "user":["u1"],
+            "protocol":["tcp"],
+            "port":"53",
+            "sourcePort":"1000-2000",
+            "domain":["example.com"],
+            "ip":["1.2.3.4"],
+            "attrs":{"k":"v"},
+            "webhook":{"url":"https://example.com/hook","deduplication":100,"headers":{"X-Token":"t"}}
+        }"#;
+        assert!(ok(rule));
+    }
+}
