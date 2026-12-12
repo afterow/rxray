@@ -11906,3 +11906,136 @@ mod rules_build_gap_tests {
         assert!(ok(rule));
     }
 }
+
+#[cfg(test)]
+mod dns_build_gap_tests {
+    use super::*;
+
+    fn dns(body: &str) -> String {
+        format!(r#"{{"dns":{body}}}"#)
+    }
+
+    fn err(body: &str) -> String {
+        dns_build_error(&dns(body)).unwrap_or_else(|| panic!("期望报错: {}", body))
+    }
+
+    fn ok(body: &str) -> bool {
+        dns_build_error(&dns(body)).is_none()
+    }
+
+    #[test]
+    fn dns_top_level_shape_silent() {
+        // 无 dns / 无 servers / servers 非数组均静默放行。
+        assert!(dns_build_error(r#"{}"#).is_none());
+        assert!(ok(r#"{}"#));
+        assert!(ok(r#"{"servers":5}"#));
+        assert!(ok(r#"{"servers":"x"}"#));
+        assert!(ok(r#"{"servers":[]}"#));
+        // 非对象 server 元素（字符串/数字/null）continue 跳过。
+        assert!(ok(r#"{"servers":["1.1.1.1",1,null,true]}"#));
+    }
+
+    #[test]
+    fn dns_top_level_client_ip_spelling() {
+        // 顶层 clientIP 非法 IP：错误链少一层 nameserver。
+        let e = err(r#"{"clientIP":"abc"}"#);
+        assert!(e.contains("not an IP address:abc"), "{}", e);
+        assert!(!e.contains("nameserver"), "顶层不应有 nameserver 层: {}", e);
+        // clientIp 拼写（批次 343）同样校验。
+        let e = err(r#"{"clientIp":"not-ip"}"#);
+        assert!(e.contains("not an IP address:not-ip"), "{}", e);
+        // 合法 IP 放行。
+        assert!(ok(r#"{"clientIP":"1.2.3.4"}"#));
+        assert!(ok(r#"{"clientIp":"2001:db8::1"}"#));
+        // 非字符串 clientIP 跳过（不做 IP 校验）。
+        assert!(ok(r#"{"clientIP":5}"#));
+        assert!(ok(r#"{"clientIP":null}"#));
+    }
+
+    #[test]
+    fn dns_server_client_ip() {
+        // server 级 clientIP 非法：多一层 nameserver。
+        let e = err(r#"{"servers":[{"address":"8.8.8.8","clientIP":"bad"}]}"#);
+        assert!(
+            e.contains("failed to build nameserver > infra/conf: not an IP address:bad"),
+            "{}",
+            e
+        );
+        // clientIp 拼写。
+        let e = err(r#"{"servers":[{"address":"8.8.8.8","clientIp":"999.1.1.1"}]}"#);
+        assert!(e.contains("not an IP address:999.1.1.1"), "{}", e);
+        // 合法与非字符串放行。
+        assert!(ok(
+            r#"{"servers":[{"address":"8.8.8.8","clientIP":"10.0.0.1"}]}"#
+        ));
+        assert!(ok(r#"{"servers":[{"address":"8.8.8.8","clientIP":5}]}"#));
+    }
+
+    #[test]
+    fn dns_expected_empty_elements() {
+        // expectedIPs/unexpectedIPs 元素为空串或 null：前置 geodata 拦截。
+        let e = err(r#"{"servers":[{"address":"8.8.8.8","expectedIPs":[""]}]}"#);
+        assert!(
+            e.contains("illegal ip rule:  > common/geodata: unsupported address family"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"servers":[{"address":"8.8.8.8","expectedIPs":[null]}]}"#);
+        assert!(e.contains("unsupported address family"), "{}", e);
+        let e = err(r#"{"servers":[{"address":"8.8.8.8","unexpectedIPs":[""]}]}"#);
+        assert!(e.contains("unsupported address family"), "{}", e);
+        // 空数组不触发前置空元素检测。
+        assert!(ok(
+            r#"{"servers":[{"address":"8.8.8.8","expectedIPs":[]}]}"#
+        ));
+    }
+
+    #[test]
+    fn dns_expected_lists_switch() {
+        // expectedIPs 非空时只校验 expectedIPs/unexpectedIPs，不校验 expectIPs。
+        assert!(ok(
+            r#"{"servers":[{"address":"8.8.8.8","expectedIPs":["1.2.3.4"],"expectIPs":["999.1.1.1"]}]}"#
+        ));
+        // expectedIPs 缺失时 lists 回退为 expectIPs/unexpectedIPs，非法 expectIPs 报错。
+        let e = err(r#"{"servers":[{"address":"8.8.8.8","expectIPs":["999.1.1.1"]}]}"#);
+        assert!(e.contains("illegal ip rule: 999.1.1.1"), "{}", e);
+        // expectedIPs 为空数组也算缺失，expectIPs 仍被校验。
+        let e = err(
+            r#"{"servers":[{"address":"8.8.8.8","expectedIPs":[],"expectIPs":["1.2.3.0/99"]}]}"#,
+        );
+        assert!(e.contains("CIDR prefix length 99 exceeds max 32"), "{}", e);
+        // "*" 通配元素跳过。
+        assert!(ok(
+            r#"{"servers":[{"address":"8.8.8.8","expectIPs":["*"]}]}"#
+        ));
+    }
+
+    #[test]
+    fn dns_server_ip_rules() {
+        // expectIPs/unexpectedIPs 走 ip_rule_error。
+        let e = err(r#"{"servers":[{"address":"8.8.8.8","expectIPs":["1.2.3.0/99"]}]}"#);
+        assert!(e.contains("CIDR prefix length 99 exceeds max 32"), "{}", e);
+        let e = err(r#"{"servers":[{"address":"8.8.8.8","unexpectedIPs":["2001:db8::/129"]}]}"#);
+        assert!(
+            e.contains("CIDR prefix length 129 exceeds max 128"),
+            "{}",
+            e
+        );
+        // 合法普通 IP/CIDR 不调 geodata，放行。
+        assert!(ok(
+            r#"{"servers":[{"address":"8.8.8.8","expectedIPs":["1.2.3.4"],"unexpectedIPs":["10.0.0.0/8"]}]}"#
+        ));
+    }
+
+    #[test]
+    fn dns_full_valid_config() {
+        let body = r#"{
+            "clientIP":"10.0.0.1",
+            "servers":[
+                {"address":"8.8.8.8","port":53,"clientIP":"10.0.0.2","expectedIPs":["1.2.3.4"],"unexpectedIPs":["10.0.0.0/8"]},
+                {"address":"1.1.1.1","expectIPs":["*"]}
+            ]
+        }"#;
+        assert!(ok(body));
+    }
+}
