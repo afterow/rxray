@@ -1255,6 +1255,37 @@ mod tests {
         let opts: crate::config::Sockopt = serde_json::from_str("{}").unwrap();
         assert_eq!(opts.v6only, None);
     }
+
+    #[test]
+    fn effective_interface_prefers_opt_then_global_and_filters_empty() {
+        // 全局出站网卡是进程级静态状态：本测试内串行 set/assert/复位，避免与其它测试并行竞争。
+        set_outbound_interface(None);
+        let mut opts = crate::config::Sockopt::default();
+
+        // 无 opts.interface、无全局 → None。
+        assert_eq!(effective_interface(&opts), None);
+
+        // 全局设置后，opts 未指定时回退到全局。
+        set_outbound_interface(Some("wlan0".to_string()));
+        assert_eq!(effective_interface(&opts), Some("wlan0".to_string()));
+        assert_eq!(global_outbound_interface().as_deref(), Some("wlan0"));
+
+        // opts.interface 优先于全局。
+        opts.interface = Some("eth0".to_string());
+        assert_eq!(effective_interface(&opts), Some("eth0".to_string()));
+
+        // opts.interface 为空串被过滤，回退到全局。
+        opts.interface = Some(String::new());
+        assert_eq!(effective_interface(&opts), Some("wlan0".to_string()));
+
+        // 全局空串同样归一为 None（set 侧过滤）。
+        set_outbound_interface(Some(String::new()));
+        assert_eq!(global_outbound_interface(), None);
+        assert_eq!(effective_interface(&opts), None);
+
+        // 复位，避免污染同进程后续测试。
+        set_outbound_interface(None);
+    }
 }
 
 /// `sockopt.dialerProxy` 解析出来的「中转出站」：官方把拨号整体交给这个 outbound 的
