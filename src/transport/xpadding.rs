@@ -122,4 +122,62 @@ mod tests {
         assert!(!is_valid(&"X".repeat(50), 100, 1000, "repeat-x"));
         assert!(!is_valid("", 100, 1000, "repeat-x"));
     }
+
+    #[test]
+    fn huffman_len_single_and_partial_bytes() {
+        // 'X' 8 位 → 1 字节；'0' 5 位 → 1 字节；两个 '0' 10 位向上取整 2 字节。
+        assert_eq!(huffman_len("X"), 1);
+        assert_eq!(huffman_len("0"), 1);
+        assert_eq!(huffman_len("XX"), 2);
+        assert_eq!(huffman_len("00"), 2);
+        // 纯 ASCII 空格（6 位）单字符仍占 1 字节。
+        assert_eq!(huffman_len(" "), 1);
+    }
+
+    #[test]
+    fn rand_string_uses_base62_charset() {
+        let s = rand_string(40);
+        assert_eq!(s.len(), 40);
+        assert!(s.chars().all(|c| CHARSET_BASE62.contains(&(c as u8))));
+    }
+
+    #[test]
+    fn generate_zero_and_method_dispatch() {
+        // len=0 一律空串。
+        assert_eq!(generate("tokenish", 0), "");
+        assert_eq!(generate("repeat-x", 0), "");
+        assert_eq!(generate("anything", 0), "");
+        // repeat-x 与未知方法都是精确 X 填充。
+        assert_eq!(generate("repeat-x", 5), "XXXXX");
+        assert_eq!(generate("unknown", 7), "XXXXXXX");
+        // tokenish 非空（内部随机命中或兜底）。
+        assert!(!generate("tokenish", 50).is_empty());
+    }
+
+    #[test]
+    fn is_valid_tokenish_tolerance_and_lower_clamp() {
+        // tokenish 在 [from-2, to+2] 内，下界夹到 0。
+        assert!(is_valid(&"X".repeat(12), 10, 20, "tokenish"));
+        assert!(!is_valid(&"X".repeat(5), 10, 20, "tokenish"));
+        assert!(!is_valid(&"X".repeat(25), 10, 20, "tokenish"));
+        // from=to=10 → 有效区间 [8,12]。
+        assert!(is_valid(&"X".repeat(8), 10, 10, "tokenish"));
+        assert!(is_valid(&"X".repeat(12), 10, 10, "tokenish"));
+        assert!(!is_valid(&"X".repeat(13), 10, 10, "tokenish"));
+        // from=0 时下界钳为 0，单字符合法。
+        assert!(is_valid("X", 0, 5, "tokenish"));
+        // 空值始终非法。
+        assert!(!is_valid("", 0, 5, "tokenish"));
+    }
+
+    #[test]
+    fn is_valid_repeat_x_exact_bounds_and_unknown_method() {
+        // repeat-x 不加容差，边界精确。
+        assert!(is_valid(&"X".repeat(100), 100, 100, "repeat-x"));
+        assert!(!is_valid(&"X".repeat(99), 100, 100, "repeat-x"));
+        assert!(!is_valid(&"X".repeat(101), 100, 100, "repeat-x"));
+        // 未知方法按原始长度（repeat-x 语义）校验。
+        assert!(is_valid("abc", 1, 3, "some-other"));
+        assert!(!is_valid("abcd", 1, 3, "some-other"));
+    }
 }
