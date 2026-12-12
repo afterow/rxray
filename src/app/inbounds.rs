@@ -1107,4 +1107,201 @@ mod tests {
         // 缺省配置也能构造（不 panic）。
         let _ = crate::app::transport::kcp_cfg_from(None);
     }
+
+    // ===== hysteria 入站 / 传输 settings 映射 =====
+
+    fn hysteria_test_stream() -> serde_json::Value {
+        serde_json::json!({
+            "network": "hysteria",
+            "tlsSettings": {
+                "certificates": [{
+                    "certificateFile": "/c.pem",
+                    "keyFile": "/k.key",
+                    "usage": "AUTHORITY_ISSUE",
+                    "buildChain": true
+                }]
+            },
+            "hysteriaSettings": {"auth": "srv-auth", "udpIdleTimeout": 30}
+        })
+    }
+
+    fn hysteria_test_inbound(
+        stream: serde_json::Value,
+        settings: Option<serde_json::Value>,
+    ) -> config::Inbound {
+        let mut obj = serde_json::json!({"protocol": "hysteria", "streamSettings": stream});
+        if let Some(s) = settings {
+            obj["settings"] = s;
+        }
+        serde_json::from_value(obj).expect("Inbound JSON 可解析")
+    }
+
+    #[test]
+    fn hysteria_inbound_maps_clients_and_cert() {
+        let settings = serde_json::json!({
+            "clients": [
+                {"auth": "c1", "email": "a@x", "level": 2},
+                {"password": "p1", "email": "b@x", "level": 1},
+                {"auth": "", "email": "dropped"}
+            ],
+            "users": [{"auth": "old", "email": "old@x"}]
+        });
+        let inb = hysteria_test_inbound(hysteria_test_stream(), Some(settings));
+        let s = hysteria_inbound_settings(&inb).expect("合法 hysteria 入站");
+        assert!(s.protocol_mode);
+        assert_eq!(s.auth, "srv-auth");
+        assert_eq!(s.udp_idle, 30);
+        assert_eq!(s.cert_file, "/c.pem");
+        assert_eq!(s.key_file, "/k.key");
+        assert_eq!(s.cert_usage.as_deref(), Some("AUTHORITY_ISSUE"));
+        assert!(s.cert_build_chain);
+        // clients 非空时优先于旧名 users；空 auth 账号被过滤。
+        assert_eq!(s.users.len(), 2);
+        assert_eq!(s.users[0].auth, "c1");
+        assert_eq!(s.users[0].email.as_deref(), Some("a@x"));
+        assert_eq!(s.users[0].level, 2);
+        assert_eq!(s.users[1].auth, "p1", "password 回退为 auth");
+        assert_eq!(s.users[1].level, 1);
+    }
+
+    #[test]
+    fn hysteria_inbound_defaults_idle_and_empty_users() {
+        let stream = serde_json::json!({
+            "network": "hysteria",
+            "tlsSettings": {"certificates": [{"certificateFile": "/c", "keyFile": "/k"}]}
+        });
+        let inb = hysteria_test_inbound(stream, None);
+        let s = hysteria_inbound_settings(&inb).unwrap();
+        assert_eq!(s.udp_idle, 60);
+        assert_eq!(s.auth, "");
+        assert!(s.users.is_empty());
+        assert_eq!(s.cert_usage, None);
+        assert!(!s.cert_build_chain);
+    }
+
+    #[test]
+    fn hysteria_inbound_nonpositive_idle_falls_back() {
+        for v in [0, -5] {
+            let stream = serde_json::json!({
+                "network": "hysteria",
+                "tlsSettings": {"certificates": [{"certificateFile": "/c", "keyFile": "/k"}]},
+                "hysteriaSettings": {"udpIdleTimeout": v}
+            });
+            let inb = hysteria_test_inbound(stream, None);
+            let s = hysteria_inbound_settings(&inb).unwrap();
+            assert_eq!(s.udp_idle, 60, "udpIdleTimeout={v} 应回退默认 60");
+        }
+    }
+
+    #[test]
+    fn hysteria_inbound_rejects_missing_parts() {
+        // 无 streamSettings
+        let inb: config::Inbound =
+            serde_json::from_value(serde_json::json!({"protocol": "hysteria"})).unwrap();
+        assert!(hysteria_inbound_settings(&inb)
+            .unwrap_err()
+            .contains("streamSettings is required"));
+
+        // network 非 hysteria
+        let inb = hysteria_test_inbound(serde_json::json!({"network": "tcp"}), None);
+        assert!(hysteria_inbound_settings(&inb)
+            .unwrap_err()
+            .contains("not hysteria transport"));
+
+        // 缺 tlsSettings
+        let inb = hysteria_test_inbound(serde_json::json!({"network": "hysteria"}), None);
+        assert!(hysteria_inbound_settings(&inb)
+            .unwrap_err()
+            .contains("tlsSettings is required"));
+
+        // 缺 certificateFile
+        let inb = hysteria_test_inbound(
+            serde_json::json!({
+                "network": "hysteria",
+                "tlsSettings": {"certificates": [{"keyFile": "/k"}]}
+            }),
+            None,
+        );
+        assert!(hysteria_inbound_settings(&inb)
+            .unwrap_err()
+            .contains("certificateFile required"));
+
+        // 缺 keyFile
+        let inb = hysteria_test_inbound(
+            serde_json::json!({
+                "network": "hysteria",
+                "tlsSettings": {"certificates": [{"certificateFile": "/c"}]}
+            }),
+            None,
+        );
+        assert!(hysteria_inbound_settings(&inb)
+            .unwrap_err()
+            .contains("keyFile required"));
+    }
+
+    #[test]
+    fn hysteria_transport_maps_without_protocol_mode() {
+        let stream = serde_json::json!({
+            "network": "hysteria",
+            "tlsSettings": {"certificates": [{"certificateFile": "/c", "keyFile": "/k", "usage": "ENCIPHERMENT"}]},
+            "hysteriaSettings": {"auth": "t-auth", "udpIdleTimeout": 12}
+        });
+        let inb = hysteria_test_inbound(stream, None);
+        let s = hysteria_transport_settings(&inb).expect("合法 hysteria 传输");
+        assert!(!s.protocol_mode);
+        assert!(s.users.is_empty());
+        assert_eq!(s.auth, "t-auth");
+        assert_eq!(s.udp_idle, 12);
+        assert_eq!(s.cert_file, "/c");
+        assert_eq!(s.cert_usage.as_deref(), Some("ENCIPHERMENT"));
+    }
+
+    #[test]
+    fn hysteria_transport_requires_auth_and_certs() {
+        // auth 为空 → validator is nil（cert 齐全，走到鉴权检查）
+        let stream = serde_json::json!({
+            "network": "hysteria",
+            "tlsSettings": {"certificates": [{"certificateFile": "/c", "keyFile": "/k"}]}
+        });
+        let inb = hysteria_test_inbound(stream, None);
+        assert!(hysteria_transport_settings(&inb)
+            .unwrap_err()
+            .contains("validator is nil"));
+
+        // 无 streamSettings
+        let inb: config::Inbound = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(hysteria_transport_settings(&inb)
+            .unwrap_err()
+            .contains("streamSettings is required"));
+
+        // 缺 tlsSettings
+        let inb = hysteria_test_inbound(serde_json::json!({"network": "hysteria"}), None);
+        assert!(hysteria_transport_settings(&inb)
+            .unwrap_err()
+            .contains("tlsSettings is required"));
+
+        // 缺 certificateFile
+        let inb = hysteria_test_inbound(
+            serde_json::json!({
+                "network": "hysteria",
+                "tlsSettings": {"certificates": [{"keyFile": "/k"}]}
+            }),
+            None,
+        );
+        assert!(hysteria_transport_settings(&inb)
+            .unwrap_err()
+            .contains("certificateFile required"));
+
+        // 缺 keyFile
+        let inb = hysteria_test_inbound(
+            serde_json::json!({
+                "network": "hysteria",
+                "tlsSettings": {"certificates": [{"certificateFile": "/c"}]}
+            }),
+            None,
+        );
+        assert!(hysteria_transport_settings(&inb)
+            .unwrap_err()
+            .contains("keyFile required"));
+    }
 }
