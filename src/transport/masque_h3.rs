@@ -1202,4 +1202,82 @@ mod tests {
         assert_eq!(payload, b"echo:hi-h3", "UDP 往返内容应一致");
         let _ = send.finish();
     }
+
+    #[test]
+    fn varint_roundtrips_across_all_prefix_lengths() {
+        // 覆盖 1/2/4/8 字节四档的边界值与典型值（QUIC varint 合法上限 2^62-1）。
+        for v in [
+            0u64,
+            63,
+            64,
+            16383,
+            16384,
+            1_073_741_823,
+            1_073_741_824,
+            (1u64 << 62) - 1,
+            0x0102_0304_0506_0708,
+        ] {
+            let mut buf = Vec::new();
+            put_varint(&mut buf, v);
+            let (decoded, used) = read_varint(&buf).expect("应能解码");
+            assert_eq!(decoded, v, "v={v} 往返不一致");
+            assert_eq!(used, buf.len(), "v={v} 应消费全部字节");
+        }
+        // 超出 2^62 的值在 8 字节档会被首字节低 6 位截断，属当前实现的已知边界。
+        let mut buf = Vec::new();
+        put_varint(&mut buf, u64::MAX);
+        let (decoded, _) = read_varint(&buf).unwrap();
+        assert_eq!(decoded, (1u64 << 62) - 1);
+    }
+
+    #[test]
+    fn varint_rejects_empty_and_truncated_buffers() {
+        assert!(read_varint(&[]).is_none(), "空缓冲返回 None");
+        // 首字节前缀声明 4 字节，但只给 2 字节。
+        assert!(read_varint(&[0x80, 0x01]).is_none());
+        // 首字节前缀声明 8 字节，但只给 3 字节。
+        assert!(read_varint(&[0xc0, 0x00, 0x00]).is_none());
+    }
+
+    #[test]
+    fn parse_headers_extracts_pseudo_and_capsule_fields() {
+        let fields = vec![
+            HeaderField::new(":method", "CONNECT"),
+            HeaderField::new(":protocol", "capsule"),
+            HeaderField::new(":path", "/.well-known/masque/ip/10.0.0.1/32/?x=1&y=2"),
+            HeaderField::new("Capsule-Protocol", "?1"),
+            HeaderField::new("Authorization", "Bearer tok"),
+            HeaderField::new("X-Ignored", "nope"),
+        ];
+        let h = parse_headers(&fields);
+        assert_eq!(h.method, "CONNECT");
+        assert_eq!(h.protocol, "capsule");
+        assert_eq!(h.path, "/.well-known/masque/ip/10.0.0.1/32/");
+        assert_eq!(h.query.as_deref(), Some("x=1&y=2"));
+        assert!(h.capsule_protocol);
+        assert_eq!(h.authorization.as_deref(), Some("Bearer tok"));
+    }
+
+    #[test]
+    fn parse_headers_handles_path_without_query_and_capsule_variants() {
+        // 无 query：query 为 None，path 原样。
+        let h = parse_headers(&[HeaderField::new(":path", "/masque")]);
+        assert_eq!(h.path, "/masque");
+        assert!(h.query.is_none());
+        assert!(!h.capsule_protocol);
+
+        // 带参数的 capsule 写法（?1; 开头）也算启用。
+        let h = parse_headers(&[HeaderField::new("capsule-protocol", "?1; version=1")]);
+        assert!(h.capsule_protocol);
+
+        // 非 ?1 值不启用；名字大小写不敏感（已在上面用混合大小写覆盖）。
+        let h = parse_headers(&[HeaderField::new("capsule-protocol", "?0")]);
+        assert!(!h.capsule_protocol);
+
+        // 空字段集：全部默认值。
+        let h = parse_headers(&[]);
+        assert!(h.method.is_empty() && h.protocol.is_empty());
+        assert!(h.path.is_empty() && h.query.is_none());
+        assert!(!h.capsule_protocol && h.authorization.is_none());
+    }
 }
