@@ -1152,4 +1152,38 @@ mod route_tests {
             "proxy/trojan: not a valid user"
         );
     }
+
+    #[test]
+    fn user_key_matches_sha224_known_vectors() {
+        // NIST FIPS 180-4 SHA-224 标准向量（小写 hex）。
+        assert_eq!(
+            user_key(""),
+            "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+        );
+        assert_eq!(
+            user_key("abc"),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            user_key("secret"),
+            "95c7fbca92ac5083afda62a564a3d014fc3b72c9140e3cb99ea6bf12"
+        );
+    }
+
+    #[test]
+    fn user_key_is_lowercase_hex_deterministic_and_sensitive() {
+        let k1 = user_key("password");
+        let k2 = user_key("password");
+        assert_eq!(k1, k2);
+        // SHA-224 = 28 字节 = 56 个小写 hex 字符。
+        assert_eq!(k1.len(), 56);
+        assert!(k1
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()));
+        // 不同口令、尾部空格、非 ASCII 字节均产生不同/稳定的键。
+        assert_ne!(user_key("password"), user_key("passw0rd"));
+        assert_ne!(user_key("a"), user_key("a "));
+        assert_eq!(user_key("口令"), user_key("口令"));
+        assert_eq!(user_key("口令").len(), 56);
+    }
 }
