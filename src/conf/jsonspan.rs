@@ -8965,3 +8965,143 @@ mod type_like_tests {
         assert_eq!(v, serde_json::json!({"k": 1}));
     }
 }
+
+#[cfg(test)]
+mod misc_helpers_tests {
+    use super::*;
+
+    /// 解析 `{"v":<value>}` 并取出字段 v 的节点。
+    fn value_node(raw: &str) -> Node {
+        let root = parse(raw).expect("合法 JSON");
+        match root.kind {
+            Kind::Object(fields) => fields
+                .into_iter()
+                .find(|f| f.key == "v")
+                .map(|f| f.value)
+                .expect("缺少字段 v"),
+            _ => panic!("根节点应为对象"),
+        }
+    }
+
+    #[test]
+    fn dns_qtype_string_ok_accepts_int_and_range() {
+        assert!(dns_qtype_string_ok("123"));
+        assert!(dns_qtype_string_ok("0"));
+        assert!(dns_qtype_string_ok("-5"));
+        assert!(dns_qtype_string_ok("1-100"));
+        assert!(dns_qtype_string_ok("0-65535"));
+        // 非法形态。
+        assert!(!dns_qtype_string_ok(""));
+        assert!(!dns_qtype_string_ok("abc"));
+        assert!(!dns_qtype_string_ok("1.5"));
+        assert!(!dns_qtype_string_ok("1e3"));
+        assert!(!dns_qtype_string_ok("1-"));
+        assert!(!dns_qtype_string_ok("-"));
+        assert!(!dns_qtype_string_ok("1-2-3"));
+        assert!(!dns_qtype_string_ok("99999999999999999999"));
+    }
+
+    #[test]
+    fn dns_qtype_bad_char_reports_position_and_stage() {
+        // 合法数字与前导负号无坏字符。
+        assert_eq!(
+            dns_qtype_bad_char("123"),
+            ('\0', "looking for beginning of value")
+        );
+        assert_eq!(
+            dns_qtype_bad_char("-1"),
+            ('\0', "looking for beginning of value")
+        );
+        assert_eq!(
+            dns_qtype_bad_char(""),
+            ('\0', "looking for beginning of value")
+        );
+        // 数字之前的坏字符归为 beginning。
+        assert_eq!(
+            dns_qtype_bad_char("abc"),
+            ('a', "looking for beginning of value")
+        );
+        assert_eq!(
+            dns_qtype_bad_char(" 1"),
+            (' ', "looking for beginning of value")
+        );
+        // 数字之后的坏字符归为 after top-level value。
+        assert_eq!(dns_qtype_bad_char("12x"), ('x', "after top-level value"));
+        assert_eq!(dns_qtype_bad_char("1.5"), ('.', "after top-level value"));
+        // 数字之后的 '-' 不再被当作合法前导负号。
+        assert_eq!(dns_qtype_bad_char("1-"), ('-', "after top-level value"));
+        // 前导 '-' 后仍无数字时，坏字符仍归为 beginning（seen_digit 未置位）。
+        assert_eq!(
+            dns_qtype_bad_char("-x"),
+            ('x', "looking for beginning of value")
+        );
+    }
+
+    #[test]
+    fn key_of_returns_actual_key_or_canonical() {
+        // 大小写不敏感命中时返回原文键名。
+        let raw = r#"{"v":{"Host":"x"}}"#;
+        let obj = value_node(raw);
+        assert_eq!(key_of(&obj, "host"), "Host");
+
+        let raw = r#"{"v":{"host":"x"}}"#;
+        assert_eq!(key_of(&value_node(raw), "host"), "host");
+
+        let raw = r#"{"v":{"HOST":"x"}}"#;
+        assert_eq!(key_of(&value_node(raw), "host"), "HOST");
+
+        // 未命中返回规范名。
+        let raw = r#"{"v":{"other":1}}"#;
+        assert_eq!(key_of(&value_node(raw), "host"), "host");
+
+        // 非对象节点同样回落到规范名。
+        let raw = r#"{"v":"x"}"#;
+        assert_eq!(key_of(&value_node(raw), "host"), "host");
+    }
+
+    #[test]
+    fn go_kind_text_distinguishes_integer_targets() {
+        // 整数目标 + 合法整数字面量：不带字面量。
+        let raw = r#"{"v":123}"#;
+        assert_eq!(go_kind_text(raw, &value_node(raw), "int32"), "number");
+        // 整数目标 + 浮点字面量：带上原文。
+        let raw = r#"{"v":1.5}"#;
+        assert_eq!(go_kind_text(raw, &value_node(raw), "int32"), "number 1.5");
+        // uint 目标即使是整数也带字面量。
+        let raw = r#"{"v":123}"#;
+        assert_eq!(go_kind_text(raw, &value_node(raw), "uint32"), "number 123");
+        // 非整数目标（string）不带字面量。
+        let raw = r#"{"v":123}"#;
+        assert_eq!(go_kind_text(raw, &value_node(raw), "string"), "number");
+        // 非 number 叶子走类型名。
+        let raw = r#"{"v":"x"}"#;
+        assert_eq!(go_kind_text(raw, &value_node(raw), "int32"), "string");
+        let raw = r#"{"v":true}"#;
+        assert_eq!(go_kind_text(raw, &value_node(raw), "int32"), "bool");
+        let raw = r#"{"v":[]}"#;
+        assert_eq!(go_kind_text(raw, &value_node(raw), "int32"), "array");
+    }
+
+    #[test]
+    fn type_err_int_builds_message_and_offset() {
+        let raw = r#"{"v":1.5}"#;
+        let (off, msg) = type_err_int(raw, &value_node(raw), "F.Port", "int32");
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal number 1.5 into Go struct field F.Port of type int32"
+        );
+        assert_eq!(off, raw.len() - 1);
+
+        let raw = r#"{"v":"x"}"#;
+        let (off, msg) = type_err_int(raw, &value_node(raw), "F.Port", "int32");
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal string into Go struct field F.Port of type int32"
+        );
+        assert_eq!(off, raw.len() - 1);
+
+        let raw = r#"{"v":true}"#;
+        let (_, msg) = type_err_int(raw, &value_node(raw), "F.Port", "int32");
+        assert!(msg.contains("cannot unmarshal bool into Go struct field F.Port of type int32"));
+    }
+}
