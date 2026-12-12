@@ -115,4 +115,61 @@ mod tests {
         r.delay_max = 10;
         assert_eq!(r.delay_ms(), 10);
     }
+
+    #[test]
+    fn apply_to_parse_table() {
+        assert_eq!(ApplyTo::parse("ipv4"), ApplyTo::V4);
+        assert_eq!(ApplyTo::parse("IPv4"), ApplyTo::V4, "大小写不敏感");
+        assert_eq!(ApplyTo::parse("IPV6"), ApplyTo::V6);
+        assert_eq!(ApplyTo::parse("ipv6"), ApplyTo::V6);
+        // 官方 "ip"、空串、"all" 与未知值都回退 All。
+        assert_eq!(ApplyTo::parse("ip"), ApplyTo::All);
+        assert_eq!(ApplyTo::parse("all"), ApplyTo::All);
+        assert_eq!(ApplyTo::parse(""), ApplyTo::All);
+        assert_eq!(ApplyTo::parse("weird"), ApplyTo::All);
+    }
+
+    #[test]
+    fn apply_to_filters_all_families() {
+        let v4 = cfg(ApplyTo::V4, Some(b"x".to_vec()), (0, 0));
+        assert!(v4.payload_for("1.2.3.4".parse().unwrap()).is_some());
+        assert!(v4.payload_for("::1".parse().unwrap()).is_none());
+
+        let v6 = cfg(ApplyTo::V6, Some(b"x".to_vec()), (0, 0));
+        assert!(v6.payload_for("::1".parse().unwrap()).is_some());
+        assert!(v6.payload_for("1.2.3.4".parse().unwrap()).is_none());
+
+        let all = cfg(ApplyTo::All, Some(b"x".to_vec()), (0, 0));
+        assert!(all.payload_for("1.2.3.4".parse().unwrap()).is_some());
+        assert!(all.payload_for("::1".parse().unwrap()).is_some());
+    }
+
+    #[test]
+    fn delay_ms_zero_when_both_bounds_zero() {
+        // 双零走快速路径，不调用随机数。
+        let c = cfg(ApplyTo::All, None, (0, 0));
+        assert_eq!(c.delay_ms(), 0);
+    }
+
+    #[test]
+    fn random_packet_empty_when_length_bounds_zero() {
+        let c = cfg(ApplyTo::All, None, (0, 0));
+        let p = c.payload_for("1.1.1.1".parse().unwrap()).unwrap();
+        assert!(p.is_empty(), "长度上下界均为 0 时生成空噪声包");
+    }
+
+    #[test]
+    fn default_cfg_matches_all_and_zero_bounds() {
+        let c = NoiseCfg::default();
+        assert_eq!(c.apply_to, ApplyTo::All);
+        assert!(c.packet.is_none());
+        assert_eq!(c.len_min, 0);
+        assert_eq!(c.len_max, 0);
+        assert_eq!(c.delay_min, 0);
+        assert_eq!(c.delay_max, 0);
+        assert_eq!(c.delay_ms(), 0);
+        // 默认配置对任意地址族都生效，生成空包。
+        let p = c.payload_for("::1".parse().unwrap()).unwrap();
+        assert!(p.is_empty());
+    }
 }
