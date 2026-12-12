@@ -745,4 +745,49 @@ mod tests {
         assert!(text.contains("remote error: tls: connection reset by peer"));
         assert!(text.ends_with(HTTPS_FAIL));
     }
+
+    // ===== proxy_dead_inner_pkg 错误包装（#236）=====
+
+    fn dead_failure(value: Option<String>) -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
+        std::sync::Arc::new(std::sync::Mutex::new(value))
+    }
+
+    #[test]
+    fn proxy_dead_inner_pkg_defaults_when_failure_absent() {
+        let failure = dead_failure(None);
+        let out = proxy_dead_inner_pkg("", &failure, "http");
+        // 固定外层前缀（当前实现把 "pipe" 与 "with" 连写，按现状固化）。
+        assert!(out.starts_with(
+            "io: read/write on closed pipewith outbound handler report underlying connection failed > app/observatory: underlying connection error > "
+        ));
+        // failure 缺失时 inner 回退默认文案，再包一层 outbound 失败前缀。
+        assert!(out.contains(
+            "app/proxyman/outbound: failed to process outbound traffic > http: io: read/write on closed pipe"
+        ));
+    }
+
+    #[test]
+    fn proxy_dead_inner_pkg_passthrough_existing_outbound_prefix() {
+        let inner = "app/proxyman/outbound: dial tcp 127.0.0.1:443: connection refused";
+        let failure = dead_failure(Some(inner.to_string()));
+        let out = proxy_dead_inner_pkg("http://x", &failure, "http");
+        // 已有 outbound 前缀时原样透传，不再重复包 `> http:` 层。
+        assert!(out.ends_with(inner));
+        assert!(!out.contains("failed to process outbound traffic > http:"));
+    }
+
+    #[test]
+    fn proxy_dead_inner_pkg_wraps_generic_and_empty_inner() {
+        // 普通错误：包上 pkg 层。
+        let failure = dead_failure(Some("connection reset".to_string()));
+        let out = proxy_dead_inner_pkg("", &failure, "tls");
+        assert!(out.contains(
+            "app/proxyman/outbound: failed to process outbound traffic > tls: connection reset"
+        ));
+
+        // 空串同样走包装分支（不以 outbound 前缀开头）。
+        let empty = dead_failure(Some(String::new()));
+        let out = proxy_dead_inner_pkg("", &empty, "http");
+        assert!(out.contains("app/proxyman/outbound: failed to process outbound traffic > http: "));
+    }
 }
