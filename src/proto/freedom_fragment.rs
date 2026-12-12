@@ -266,6 +266,7 @@ impl<W: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FragmentWriter<W>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     fn cfg(packets: &str, len: (u64, u64), interval: (u64, u64), split: (u64, u64)) -> FragmentCfg {
         let (pf, pt) = match packets {
@@ -350,5 +351,132 @@ mod tests {
         w.write_all(&data).await.unwrap();
         w.flush().await.unwrap();
         assert_eq!(w.inner, data);
+    }
+
+    #[test]
+    fn config_accessor_returns_cfg() {
+        let c = cfg("", (1, 2), (3, 4), (5, 6));
+        let w = writer(c.clone());
+        assert_eq!(w.config(), &c);
+    }
+
+    #[test]
+    fn rand_between_handles_degenerate_and_swap() {
+        assert_eq!(rand_between(5, 5), 5);
+        assert_eq!(rand_between(5, 6), 5);
+        // 反向区间先交换。
+        assert_eq!(rand_between(6, 5), 5);
+        assert_eq!(rand_between(5, 4), 4);
+        // 宽区间结果落在 [min,max]，多次调用应有变化。
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..500 {
+            let r = rand_between(10, 20);
+            assert!((10..=20).contains(&r));
+            seen.insert(r);
+        }
+        assert!(seen.len() > 1);
+    }
+
+    #[test]
+    fn tls_record_gate_table() {
+        let mut w = writer(cfg("tlshello", (10, 10), (0, 0), (0, 0)));
+        // count != 1 不切。
+        assert_eq!(w.tls_record(b"\x16\x03\x01\x00\x05abcde"), None);
+        w.count = 1;
+        // 长度不足 5 字节。
+        assert_eq!(w.tls_record(b"\x16\x03\x01\x00"), None);
+        // 首字节不是 TLS handshake(0x16)。
+        assert_eq!(w.tls_record(b"\x17\x03\x01\x00\x05abcde"), None);
+        // 声明的 record 长度超过实际缓冲（截断）。
+        assert_eq!(w.tls_record(b"\x16\x03\x01\x00\x10abcde"), None);
+        // 合法 record：5 字节头 + 5 字节载荷。
+        let mut rec = vec![0x16, 0x03, 0x01, 0x00, 0x05];
+        rec.extend_from_slice(b"abcde");
+        assert_eq!(w.tls_record(&rec), Some(10));
+    }
+
+    #[test]
+    fn split_plain_variable_length_and_max_split_one() {
+        let c = cfg("", (5, 10), (0, 0), (0, 0));
+        let w = writer(c);
+        let data: Vec<u8> = (0..200u8).collect();
+        let segs = w.split_plain(&data);
+        assert_eq!(segs.concat(), data);
+        // 除最后一段（余数）外，每段长度落在随机区间。
+        for s in &segs[..segs.len() - 1] {
+            assert!((5..=10).contains(&s.len()));
+        }
+        // maxSplit=1：第一段即达上限，整段一次写完。
+        let w1 = writer(cfg("", (5, 10), (0, 0), (1, 1)));
+        let segs1 = w1.split_plain(&data);
+        assert_eq!(segs1.len(), 1);
+        assert_eq!(segs1[0], data);
+    }
+
+    #[test]
+    fn split_tls_no_tail_and_short_final_header() {
+        let w = writer(cfg("tlshello", (20, 20), (0, 0), (0, 0)));
+        let body: Vec<u8> = (0..25u8).collect();
+        let mut record = vec![0x16, 0x03, 0x01, 0x00, body.len() as u8];
+        record.extend_from_slice(&body);
+        let segs = w.split_tls(&record, 5 + body.len());
+        // 25 字节载荷 → 20 + 5，无 record 尾巴，共 2 段。
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].len(), 25); // 5 字节头 + 20 载荷
+        assert_eq!(segs[1].len(), 10); // 5 字节头 + 5 载荷
+        let last_len = ((segs[1][3] as usize) << 8) | segs[1][4] as usize;
+        assert_eq!(last_len, 5);
+        let rebuilt: Vec<u8> = segs.iter().flat_map(|s| s[5..].to_vec()).collect();
+        assert_eq!(rebuilt, body);
+    }
+
+    #[tokio::test]
+    async fn async_tlshello_fragments_handshake_and_passes_non_tls() {
+        let c = cfg("tlshello", (20, 20), (0, 0), (0, 0));
+        // 非 TLS 首写：原样透传，不进分段队列。
+        let mut passthrough = FragmentWriter::new(Vec::new(), c.clone());
+        passthrough.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        assert_eq!(passthrough.inner, b"GET / HTTP/1.1\r\n");
+
+        // 新 writer：首写为 TLS handshake，异步分段输出与同步切分一致。
+        let body: Vec<u8> = (0..100u8).collect();
+        let mut record = vec![0x16, 0x03, 0x01, 0x00, body.len() as u8];
+        record.extend_from_slice(&body);
+        let expected = writer(c.clone()).split_tls(&record, record.len()).concat();
+        let mut w = FragmentWriter::new(Vec::new(), c);
+        w.write_all(&record).await.unwrap();
+        w.flush().await.unwrap();
+        assert_eq!(w.inner, expected);
+    }
+
+    /// 内层写永远返回 0，触发 pump 的 WriteZero 错误分支。
+    struct ZeroWriter;
+
+    impl AsyncWrite for ZeroWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn async_empty_write_and_write_zero_error() {
+        let mut w = writer(cfg("", (5, 5), (0, 0), (0, 0)));
+        let n = w.write(b"").await.unwrap();
+        assert_eq!(n, 0);
+        assert!(w.inner.is_empty());
+
+        let mut z = FragmentWriter::new(ZeroWriter, cfg("", (5, 5), (0, 0), (0, 0)));
+        let err = z.write_all(b"abc").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
     }
 }
