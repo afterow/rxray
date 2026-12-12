@@ -2163,3 +2163,188 @@ mod addr_math_tests {
         assert_eq!(format_addr(&[1, 2, 3]), "");
     }
 }
+
+#[cfg(test)]
+mod path_addr_tests {
+    use super::*;
+
+    #[test]
+    fn hex_val_maps_nibbles() {
+        assert_eq!(hex_val(b'0'), Some(0));
+        assert_eq!(hex_val(b'9'), Some(9));
+        assert_eq!(hex_val(b'a'), Some(10));
+        assert_eq!(hex_val(b'f'), Some(15));
+        assert_eq!(hex_val(b'A'), Some(10));
+        assert_eq!(hex_val(b'F'), Some(15));
+        assert_eq!(hex_val(b'g'), None);
+        assert_eq!(hex_val(b'G'), None);
+        assert_eq!(hex_val(b' '), None);
+        assert_eq!(hex_val(b'/'), None);
+    }
+
+    #[test]
+    fn percent_decode_decodes_and_keeps_invalid() {
+        assert_eq!(percent_decode("%41%42"), "AB");
+        assert_eq!(percent_decode("%61"), "a");
+        assert_eq!(percent_decode("/a%20b"), "/a b");
+        assert_eq!(percent_decode("%2F"), "/");
+        // 非法 hex 与截断序列原样保留。
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("plain"), "plain");
+        assert_eq!(percent_decode(""), "");
+    }
+
+    #[test]
+    fn split_path_and_query_parses_pairs_and_aggregates() {
+        let (p, q) = split_path_and_query("/health");
+        assert_eq!(p, "/health");
+        assert!(q.is_empty());
+
+        let (p, q) = split_path_and_query("/p?a=1");
+        assert_eq!(p, "/p");
+        assert_eq!(q, vec![("a".to_string(), vec!["1".to_string()])]);
+
+        let (p, q) = split_path_and_query("/p?a=1&b=2");
+        assert_eq!(p, "/p");
+        assert_eq!(
+            q,
+            vec![
+                ("a".to_string(), vec!["1".to_string()]),
+                ("b".to_string(), vec!["2".to_string()]),
+            ]
+        );
+
+        // 重复 key 聚合到同一键，保持首次出现顺序。
+        let (_, q) = split_path_and_query("/p?a=1&a=2");
+        assert_eq!(
+            q,
+            vec![("a".to_string(), vec!["1".to_string(), "2".to_string()])]
+        );
+
+        // 无 = 的键值为空串；空段被过滤。
+        let (_, q) = split_path_and_query("/p?flag&a=1&&b=2");
+        assert_eq!(
+            q,
+            vec![
+                ("flag".to_string(), vec![String::new()]),
+                ("a".to_string(), vec!["1".to_string()]),
+                ("b".to_string(), vec!["2".to_string()]),
+            ]
+        );
+
+        // key/value 与 path 都做百分号解码。
+        let (p, q) = split_path_and_query("/a%20b?k%20x=hello%20world");
+        assert_eq!(p, "/a b");
+        assert_eq!(
+            q,
+            vec![("k x".to_string(), vec!["hello world".to_string()])]
+        );
+    }
+
+    #[test]
+    fn parse_server_addr_v4_v6_and_errors() {
+        let (ip, bits) = parse_server_addr("1.2.3.4/24").unwrap();
+        assert_eq!(ip, vec![1, 2, 3, 4]);
+        assert_eq!(bits, 24);
+
+        let (ip, bits) = parse_server_addr("[2001:db8::1]/64").unwrap();
+        assert_eq!(ip.len(), 16);
+        assert_eq!(bits, 64);
+        assert_eq!(&ip[0..3], &[0x20, 0x01, 0x0d]);
+
+        // 不带方括号的 v6 也可解析；/0、/32、/128 为边界。
+        assert!(parse_server_addr("2001:db8::1/128").is_ok());
+        assert!(parse_server_addr("1.2.3.4/0").is_ok());
+        assert!(parse_server_addr("1.2.3.4/32").is_ok());
+
+        // 错误分支。
+        assert!(parse_server_addr("1.2.3.4").unwrap_err().contains("no '/'"));
+        assert!(parse_server_addr("1.2.3.4/abc")
+            .unwrap_err()
+            .contains("bad prefix length"));
+        assert!(parse_server_addr("1.2.3.4/33")
+            .unwrap_err()
+            .contains("exceeds"));
+        assert!(parse_server_addr("999.1.1.1/24")
+            .unwrap_err()
+            .contains("unable to parse IP"));
+        assert!(parse_server_addr("2001:db8::1/129")
+            .unwrap_err()
+            .contains("exceeds"));
+    }
+
+    #[test]
+    fn parse_prefix_masks_host_bits() {
+        let p = parse_prefix("1.2.3.4/24").unwrap();
+        assert_eq!(p.ip, vec![1, 2, 3, 0]);
+        assert_eq!(p.bits, 24);
+
+        // /25 末字节掩码为 128，100 的最高位为 0，主机位清零。
+        let p = parse_prefix("1.2.3.100/25").unwrap();
+        assert_eq!(p.ip, vec![1, 2, 3, 0]);
+        assert_eq!(p.bits, 25);
+
+        let p = parse_prefix("2001:db8::1/64").unwrap();
+        assert_eq!(
+            p.ip,
+            vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(p.bits, 64);
+
+        // 非法输入透传错误。
+        assert!(parse_prefix("not-an-ip/24").is_err());
+        assert!(parse_prefix("1.2.3.4/99").is_err());
+    }
+
+    #[test]
+    fn normalize_path_replaces_known_vars_and_rejects_unknown() {
+        assert_eq!(normalize_path("/api/{target}").unwrap(), "/api/*");
+        assert_eq!(normalize_path("/{ipproto}/{target}").unwrap(), "/*/*");
+        assert_eq!(
+            normalize_path("/x{?target,ipproto}").unwrap(),
+            "/x?target=*&ipproto=*"
+        );
+        assert_eq!(
+            normalize_path("/x{?ipproto,target}").unwrap(),
+            "/x?ipproto=*&target=*"
+        );
+        assert_eq!(
+            normalize_path("/x{&target,ipproto}").unwrap(),
+            "/x&target=*&ipproto=*"
+        );
+        assert_eq!(
+            normalize_path("/x{&ipproto,target}").unwrap(),
+            "/x&ipproto=*&target=*"
+        );
+        assert_eq!(normalize_path("/health").unwrap(), "/health");
+
+        // 不以 / 开头。
+        assert!(normalize_path("api/{target}").is_err());
+        // 未知花括号变量残留。
+        assert!(normalize_path("/api/{foo}").is_err());
+        // 残留孤立花括号。
+        assert!(normalize_path("/api/{target").is_err());
+    }
+
+    #[test]
+    fn sockopt_is_active_detects_mark_or_interface() {
+        let mark = crate::config::Sockopt {
+            mark: Some(1),
+            ..Default::default()
+        };
+        assert!(sockopt_is_active(&mark));
+        let iface = crate::config::Sockopt {
+            interface: Some("eth0".to_string()),
+            ..Default::default()
+        };
+        assert!(sockopt_is_active(&iface));
+        // 空 interface 不算激活。
+        let empty_iface = crate::config::Sockopt {
+            interface: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(!sockopt_is_active(&empty_iface));
+        assert!(!sockopt_is_active(&crate::config::Sockopt::default()));
+    }
+}
