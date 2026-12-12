@@ -2206,4 +2206,169 @@ mod tests {
         drop(guard);
         assert!(apply_vless_remove_user(&table, "a@x").is_err());
     }
+
+    #[test]
+    fn percent_encode_grpc_keeps_printable_and_encodes_special() {
+        assert_eq!(percent_encode_grpc("abc"), "abc");
+        // 百分号自身必须编码，避免二次转义歧义
+        assert_eq!(percent_encode_grpc("a%b"), "a%25b");
+        // 空格在 0x20..0x7f 范围内，按实现原样保留
+        assert_eq!(percent_encode_grpc("a b"), "a b");
+        // 控制字符与 DEL 编码
+        assert_eq!(percent_encode_grpc("a\x01b"), "a%01b");
+        assert_eq!(percent_encode_grpc("\x7f"), "%7F");
+        // 可打印波浪号保留
+        assert_eq!(percent_encode_grpc("~"), "~");
+    }
+
+    #[test]
+    fn ip_from_bytes_v4_v6_and_reject() {
+        assert_eq!(
+            ip_from_bytes(&[192, 168, 1, 1]),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                192, 168, 1, 1
+            )))
+        );
+        let v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert_eq!(
+            ip_from_bytes(&v6),
+            Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(v6)))
+        );
+        assert_eq!(ip_from_bytes(&[1, 2, 3]), None);
+        assert_eq!(ip_from_bytes(&[]), None);
+        assert_eq!(ip_from_bytes(&[0u8; 17]), None);
+    }
+
+    #[test]
+    fn json_field_extractors() {
+        let v = serde_json::json!({"tag": "in-1", "ruleTag": "r-9"});
+        assert_eq!(tag_of(&v), "in-1");
+        assert_eq!(rule_tag_of(&v), "r-9");
+        assert_eq!(tag_of(&serde_json::json!({})), "");
+        // 非字符串值回退空串
+        assert_eq!(rule_tag_of(&serde_json::json!({"ruleTag": 123})), "");
+
+        assert_eq!(
+            online_email_of("user>>>alice@x>>>online"),
+            Some("alice@x".to_string())
+        );
+        assert_eq!(online_email_of("user>>>alice@x"), None);
+        assert_eq!(online_email_of("other>>>a>>>online"), None);
+        assert_eq!(online_email_of("user>>>>>>online"), None);
+    }
+
+    #[test]
+    fn is_user_manager_shape_detection() {
+        assert!(is_user_manager(&serde_json::json!({
+            "proxySettings": {"users": [{"email": "a"}]}
+        })));
+        // vmess 单个重复字段 user（数组形态）也算
+        assert!(is_user_manager(&serde_json::json!({
+            "proxySettings": {"user": [{"account": {}}]}
+        })));
+        // users 非数组 → false
+        assert!(!is_user_manager(&serde_json::json!({
+            "proxySettings": {"users": {"a": 1}}
+        })));
+        // 无 proxySettings
+        assert!(!is_user_manager(&serde_json::json!({})));
+        // socks 形态（auth/udpEnabled，无 users/user）不支持用户管理
+        assert!(!is_user_manager(&serde_json::json!({
+            "proxySettings": {"auth": "x", "udpEnabled": true}
+        })));
+    }
+
+    #[test]
+    fn inbound_proto_name_typed_then_shape() {
+        // typed 名优先
+        assert_eq!(
+            inbound_proto_name(&serde_json::json!({
+                "proxySettings": {"_TypedMessage_": "xray.proxy.trojan.ServerConfig"}
+            })),
+            "trojan"
+        );
+        assert_eq!(
+            inbound_proto_name(&serde_json::json!({
+                "proxySettings": {"_TypedMessage_": "xray.proxy.vless.inbound.Config"}
+            })),
+            "vless"
+        );
+        assert_eq!(
+            inbound_proto_name(&serde_json::json!({
+                "proxySettings": {"_TypedMessage_": "xray.proxy.vmess.inbound.Config"}
+            })),
+            "vmess/inbound"
+        );
+        assert_eq!(
+            inbound_proto_name(&serde_json::json!({
+                "proxySettings": {"_TypedMessage_": "xray.proxy.shadowsocks_2022.MultiUserServerConfig"}
+            })),
+            "shadowsocks-2022"
+        );
+        // 形状兜底
+        assert_eq!(
+            inbound_proto_name(&serde_json::json!({"proxySettings": {"decryption": "none"}})),
+            "vless"
+        );
+        assert_eq!(
+            inbound_proto_name(&serde_json::json!({"proxySettings": {"flow": "xtls-rprx-vision"}})),
+            "vless"
+        );
+        assert_eq!(
+            inbound_proto_name(&serde_json::json!({
+                "proxySettings": {"users": [{"account": {"security": "aes-128-gcm"}}]}
+            })),
+            "vmess"
+        );
+        assert_eq!(
+            inbound_proto_name(&serde_json::json!({"proxySettings": {"fallbacks": []}})),
+            "trojan"
+        );
+        assert_eq!(
+            inbound_proto_name(&serde_json::json!({"proxySettings": {"method": "aes-256-gcm"}})),
+            "shadowsocks"
+        );
+        assert_eq!(
+            inbound_proto_name(&serde_json::json!({"proxySettings": {}})),
+            "inbound"
+        );
+    }
+
+    #[test]
+    fn vmess_security_type_normalization() {
+        assert_eq!(vmess_security_type(Some("aes-128-gcm")), "AES128_GCM");
+        // proto 枚举名（下划线）归一化后命中
+        assert_eq!(vmess_security_type(Some("AES128_GCM")), "AES128_GCM");
+        assert_eq!(
+            vmess_security_type(Some("chacha20-poly1305")),
+            "CHACHA20_POLY1305"
+        );
+        // 未知/None 走架构默认，仅断言落在两种合法值之一
+        let fallback = vmess_security_type(None);
+        assert!(fallback == "AES128_GCM" || fallback == "CHACHA20_POLY1305");
+        let unknown = vmess_security_type(Some("some-future-cipher"));
+        assert!(unknown == "AES128_GCM" || unknown == "CHACHA20_POLY1305");
+    }
+
+    #[test]
+    fn read_varint_and_string_fields_by_number() {
+        // field1 varint = 42（tag 0x08, value 0x2a）
+        assert_eq!(read_varint_field(&[0x08, 0x2a], 1), Some(42));
+        // field2 string "hi"（tag 0x12, len 2）
+        let buf = [0x12, 0x02, b'h', b'i'];
+        assert_eq!(read_string_field(&buf, 2), Some("hi".to_string()));
+
+        // 混合字段：field1=42、field2="hi"，按号读取
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&[0x08, 0x2a]);
+        mixed.extend_from_slice(&[0x12, 0x02, b'h', b'i']);
+        assert_eq!(read_varint_field(&mixed, 1), Some(42));
+        assert_eq!(read_string_field(&mixed, 2), Some("hi".to_string()));
+
+        // 缺失字段
+        assert_eq!(read_varint_field(&[0x08, 0x2a], 9), None);
+        // 截断报文
+        assert_eq!(read_varint_field(&[0x08], 1), None);
+        assert_eq!(read_string_field(&[0x12, 0x02, b'h'], 2), None);
+    }
 }
