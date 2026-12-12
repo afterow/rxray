@@ -2073,3 +2073,48 @@ mod handshake_tests {
         assert_eq!(y.out_skip, 0);
     }
 }
+
+#[cfg(test)]
+mod vless_nonce_gap_tests {
+    use super::*;
+
+    #[test]
+    fn increase_nonce_walks_big_endian_with_carry() {
+        // 全零：仅末字节 +1。
+        let mut n = [0u8; 12];
+        increase_nonce(&mut n);
+        assert_eq!(n, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+
+        // 末字节 0xFF 溢出，向倒数第二字节进位。
+        let mut n = [0u8; 12];
+        n[11] = 0xFF;
+        increase_nonce(&mut n);
+        assert_eq!(n[10], 1);
+        assert_eq!(n[11], 0);
+        assert_eq!(&n[..10], &[0u8; 10]);
+
+        // 末两字节均 0xFF，连续进位到倒数第三字节。
+        let mut n = [0u8; 12];
+        n[10] = 0xFF;
+        n[11] = 0xFF;
+        increase_nonce(&mut n);
+        assert_eq!(n[9], 1);
+        assert_eq!(n[10], 0);
+        assert_eq!(n[11], 0);
+        assert_eq!(&n[..9], &[0u8; 9]);
+
+        // 无进位时前缀保持不变，仅末字节 +1。
+        let mut n = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        increase_nonce(&mut n);
+        assert_eq!(n[11], 13);
+        assert_eq!(&n[..11], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn increase_nonce_all_ff_wraps_to_zero() {
+        // 底层 wrapping_add：12 字节全 0xFF 逐字节溢出后回到全零（饱和由上层 Aead 负责）。
+        let mut n = [0xFFu8; 12];
+        increase_nonce(&mut n);
+        assert_eq!(n, [0u8; 12]);
+    }
+}
