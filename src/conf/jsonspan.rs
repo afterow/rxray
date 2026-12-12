@@ -9388,3 +9388,100 @@ mod lowlevel_helpers_tests {
         assert!(field(&arr, "Host").is_none());
     }
 }
+
+#[cfg(test)]
+mod blackhole_settings_tests {
+    use super::*;
+
+    /// 以 settings 子对象文本直接解析为节点（偏移相对该文本）。
+    fn settings(raw: &str) -> Node {
+        parse(raw).expect("合法 JSON")
+    }
+
+    #[test]
+    fn blackhole_returns_none_for_absent_or_valid_response() {
+        // settings 非对象。
+        assert!(blackhole_settings_error(r#""x""#, &settings(r#""x""#), "t").is_none());
+        assert!(blackhole_settings_error(r#"[1]"#, &settings(r#"[1]"#), "t").is_none());
+        // 无 response 字段。
+        assert!(
+            blackhole_settings_error(r#"{"other":1}"#, &settings(r#"{"other":1}"#), "t").is_none()
+        );
+        // response 为 null。
+        assert!(blackhole_settings_error(
+            r#"{"response":null}"#,
+            &settings(r#"{"response":null}"#),
+            "t"
+        )
+        .is_none());
+        // response 对象合法：空对象、字符串字段、null 字段、未知字段均放行。
+        for raw in [
+            r#"{"response":{}}"#,
+            r#"{"response":{"type":"http"}}"#,
+            r#"{"response":{"type":"http","customResponseData":"abc"}}"#,
+            r#"{"response":{"type":null}}"#,
+            r#"{"response":{"unknown":1}}"#,
+        ] {
+            assert!(
+                blackhole_settings_error(raw, &settings(raw), "t").is_none(),
+                "{}",
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn blackhole_rejects_non_object_response() {
+        for (raw, kind) in [
+            (r#"{"response":"x"}"#, "string"),
+            (r#"{"response":[1]}"#, "array"),
+            (r#"{"response":123}"#, "number"),
+            (r#"{"response":true}"#, "bool"),
+        ] {
+            let err = blackhole_settings_error(raw, &settings(raw), "mytag")
+                .unwrap_or_else(|| panic!("{}", raw));
+            assert!(
+                err.contains("failed to build outbound config with tag mytag"),
+                "{}",
+                err
+            );
+            assert!(err.contains("protocol blackhole"), "{}", err);
+            assert!(
+                err.contains(&format!(
+                    "cannot unmarshal {kind} into Go struct field BlackholeConfig.response of type conf.ResponseConfig"
+                )),
+                "{}",
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn blackhole_rejects_non_string_response_fields() {
+        // type 非字符串。
+        let raw = r#"{"response":{"type":123}}"#;
+        let err = blackhole_settings_error(raw, &settings(raw), "t").unwrap();
+        assert!(
+            err.contains("cannot unmarshal number into Go struct field BlackholeConfig.response.type of type string"),
+            "{}",
+            err
+        );
+
+        let raw = r#"{"response":{"type":true}}"#;
+        let err = blackhole_settings_error(raw, &settings(raw), "t").unwrap();
+        assert!(
+            err.contains("cannot unmarshal bool into Go struct field BlackholeConfig.response.type of type string"),
+            "{}",
+            err
+        );
+
+        // customResponseData 非字符串。
+        let raw = r#"{"response":{"customResponseData":42}}"#;
+        let err = blackhole_settings_error(raw, &settings(raw), "t").unwrap();
+        assert!(
+            err.contains("cannot unmarshal number into Go struct field BlackholeConfig.response.customResponseData of type string"),
+            "{}",
+            err
+        );
+    }
+}
