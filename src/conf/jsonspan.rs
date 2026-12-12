@@ -10073,3 +10073,223 @@ mod proto_settings_tests {
         assert!(proto_settings_error(extra, &settings(extra), "trojan", "t").is_none());
     }
 }
+
+#[cfg(test)]
+mod dns_settings_tests {
+    use super::*;
+
+    fn settings(raw: &str) -> Node {
+        parse(raw).expect("合法 JSON")
+    }
+
+    fn err(raw: &str, tag: &str) -> String {
+        dns_settings_error(raw, &settings(raw), tag).unwrap_or_else(|| panic!("期望报错: {}", raw))
+    }
+
+    #[test]
+    fn dns_accepts_empty_null_and_valid_groups() {
+        // 非对象与空对象放行。
+        assert!(dns_settings_error(r#""x""#, &settings(r#""x""#), "t").is_none());
+        assert!(dns_settings_error(r#"{}"#, &settings(r#"{}"#), "t").is_none());
+        // 基础标量字段合法。
+        let base = r#"{
+            "network":"tcp","address":"1.1.1.1","port":53,"userLevel":1,
+            "rewriteNetwork":"udp","rewriteAddress":"2.2.2.2","rewritePort":5353
+        }"#;
+        assert!(dns_settings_error(base, &settings(base), "t").is_none());
+        // null 字段放行。
+        let nulls = r#"{"network":null,"address":null,"port":null,"userLevel":null,"nonIPQuery":null,"blockTypes":null,"rules":null}"#;
+        assert!(dns_settings_error(nulls, &settings(nulls), "t").is_none());
+        // legacy 组（nonIPQuery + blockTypes，无 rules）。
+        let legacy = r#"{"nonIPQuery":"drop","blockTypes":[1,2]}"#;
+        assert!(dns_settings_error(legacy, &settings(legacy), "t").is_none());
+        // rules 组（无 legacy），qType 数字/范围、domain 字符串数组、action 大写。
+        let rules = r#"{"rules":[{"action":"DIRECT","rCode":65535,"qType":"1-3","domain":["a.com","b.com"]}]}"#;
+        assert!(dns_settings_error(rules, &settings(rules), "t").is_none());
+        let rules2 = r#"{"rules":[{"action":"hijack","qType":28,"domain":"example.com"}]}"#;
+        assert!(dns_settings_error(rules2, &settings(rules2), "t").is_none());
+    }
+
+    #[test]
+    fn dns_rejects_scalar_field_types() {
+        let e = err(r#"{"network":123}"#, "mytag");
+        assert!(
+            e.contains("failed to build outbound config with tag mytag"),
+            "{}",
+            e
+        );
+        assert!(
+            e.contains("DNSOutboundConfig.network of type conf.Network"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"rewriteNetwork":true}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.rewriteNetwork of type conf.Network"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"address":123}"#, "t");
+        assert!(e.contains("invalid address: 123"), "{}", e);
+        let e = err(r#"{"rewriteAddress":[1]}"#, "t");
+        assert!(e.contains("invalid address"), "{}", e);
+
+        let e = err(r#"{"port":70000}"#, "t");
+        assert!(e.contains("DNSOutboundConfig.port of type uint16"), "{}", e);
+        let e = err(r#"{"rewritePort":"53"}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.rewritePort of type uint16"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"userLevel":-1}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.userLevel of type uint32"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"nonIPQuery":123}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.nonIPQuery of type string"),
+            "{}",
+            e
+        );
+    }
+
+    #[test]
+    fn dns_validates_block_types() {
+        let e = err(r#"{"blockTypes":"x"}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.blockTypes of type []int32"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"blockTypes":[1,"x"]}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.blockTypes.1 of type int32"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"blockTypes":[1.5]}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.blockTypes.0 of type int32"),
+            "{}",
+            e
+        );
+
+        // null 元素与整数合法。
+        let ok = r#"{"blockTypes":[null,1,2]}"#;
+        assert!(dns_settings_error(ok, &settings(ok), "t").is_none());
+    }
+
+    #[test]
+    fn dns_validates_rules_shape_and_fields() {
+        let e = err(r#"{"rules":"x"}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.rules of type []*conf.DNSOutboundRuleConfig"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"rules":[123]}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.rules.0 of type conf.DNSOutboundRuleConfig"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"rules":[{"action":1}]}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.rules.0.action of type string"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"rules":[{"rCode":"x"}]}"#, "t");
+        assert!(
+            e.contains("DNSOutboundConfig.rules.0.rCode of type uint32"),
+            "{}",
+            e
+        );
+
+        // qType 浮点 / 复合类型 / 非法字符串。
+        let e = err(r#"{"rules":[{"qType":1.5}]}"#, "t");
+        assert!(e.contains("invalid port: 1.5"), "{}", e);
+        let e = err(r#"{"rules":[{"qType":[1]}]}"#, "t");
+        assert!(e.contains("invalid port"), "{}", e);
+        assert!(
+            e.contains("cannot unmarshal array into Go value of type uint32"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"rules":[{"qType":"A"}]}"#, "t");
+        assert!(e.contains("invalid port: A"), "{}", e);
+
+        // domain 必须是字符串或字符串数组。
+        let e = err(r#"{"rules":[{"domain":123}]}"#, "t");
+        assert!(e.contains("unknown format of a string list"), "{}", e);
+        let e = err(r#"{"rules":[{"domain":[1]}]}"#, "t");
+        assert!(e.contains("unknown format of a string list"), "{}", e);
+        let e = err(r#"{"rules":[{"domain":{"a":1}}]}"#, "t");
+        assert!(e.contains("unknown format of a string list"), "{}", e);
+
+        // 规则元素为 null 跳过。
+        let ok = r#"{"rules":[null]}"#;
+        assert!(dns_settings_error(ok, &settings(ok), "t").is_none());
+    }
+
+    #[test]
+    fn dns_build_legacy_rules_mutex_and_nonipquery_value() {
+        // legacy 与 rules 互斥。
+        let e = err(
+            r#"{"nonIPQuery":"reject","rules":[{"action":"direct"}]}"#,
+            "t",
+        );
+        assert!(
+            e.contains("legacy nonIPQuery and blockTypes cannot be mixed with rules"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"blockTypes":[],"rules":[{"action":"direct"}]}"#, "t");
+        assert!(e.contains("cannot be mixed with rules"), "{}", e);
+
+        // nonIPQuery 非法枚举值。
+        let e = err(r#"{"nonIPQuery":"foo"}"#, "t");
+        assert!(e.contains("unknown nonIPQuery: foo"), "{}", e);
+
+        // 合法枚举值（含空串）放行。
+        for v in ["", "reject", "drop", "skip"] {
+            let raw = format!(r#"{{"nonIPQuery":"{v}"}}"#);
+            assert!(
+                dns_settings_error(&raw, &settings(&raw), "t").is_none(),
+                "{}",
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn dns_build_rules_action_and_rcode() {
+        // action 缺失 / 非法 / null 均报 unknown action。
+        let e = err(r#"{"rules":[{}]}"#, "t");
+        assert!(e.contains("unknown action: "), "{}", e);
+        let e = err(r#"{"rules":[{"action":"block"}]}"#, "t");
+        assert!(e.contains("unknown action: block"), "{}", e);
+        let e = err(r#"{"rules":[{"action":null}]}"#, "t");
+        assert!(e.contains("unknown action: "), "{}", e);
+
+        // rCode 超 65535 在 Build 期报错（解码期按 uint32 放行）。
+        let e = err(r#"{"rules":[{"action":"direct","rCode":70000}]}"#, "t");
+        assert!(e.contains("rCode out of range: 70000"), "{}", e);
+
+        // 合法 action 与 rCode 边界。
+        let ok = r#"{"rules":[{"action":"return","rCode":65535},{"action":"drop","rCode":0}]}"#;
+        assert!(dns_settings_error(ok, &settings(ok), "t").is_none());
+    }
+}
