@@ -596,4 +596,131 @@ mod tests {
         assert!(reqs.iter().any(|r| r.contains("DeletePortMapping")));
         h.abort();
     }
+
+    #[test]
+    fn ssdp_locations_multiple_case_and_blank() {
+        let resp = "HTTP/1.1 200 OK\r\nLOCATION: http://a/1\r\nlocation: http://b/2\r\n\
+                    X-Other: x\r\nLOCATION:   \r\n\r\n";
+        assert_eq!(
+            parse_ssdp_locations(resp),
+            vec!["http://a/1".to_string(), "http://b/2".to_string()]
+        );
+        // 空输入与无 LOCATION 头均为空。
+        assert!(parse_ssdp_locations("").is_empty());
+        assert!(parse_ssdp_locations("HTTP/1.1 200 OK\r\nST: x\r\n\r\n").is_empty());
+    }
+
+    #[test]
+    fn resolve_url_relative_and_absolute() {
+        // 绝对 URL 原样返回（含异 scheme）。
+        assert_eq!(
+            resolve_url("http://h:1/a/b.xml", "https://other/x"),
+            "https://other/x"
+        );
+        assert_eq!(
+            resolve_url("http://h:1/a/b.xml", "http://other/y"),
+            "http://other/y"
+        );
+        // 以 / 开头的相对路径落到 origin。
+        assert_eq!(resolve_url("http://h:1/a/b.xml", "/c"), "http://h:1/c");
+        // base 以 / 结尾：直接拼到目录。
+        assert_eq!(resolve_url("http://h/base/", "ctl"), "http://h/base/ctl");
+        assert_eq!(
+            resolve_url("http://h:8080/base/", "ctl"),
+            "http://h:8080/base/ctl"
+        );
+        // base 非目录（末段是文件）：替换最后一段。
+        assert_eq!(resolve_url("http://h/a/b.xml", "ctl"), "http://h/a/ctl");
+        // base 无路径：相对路径补一个 /。
+        assert_eq!(resolve_url("http://h", "ctl"), "http://h/ctl");
+        assert_eq!(resolve_url("http://h", "/c"), "http://h/c");
+        // https base 同样按 origin 拼接。
+        assert_eq!(resolve_url("https://h/a/", "ctl"), "https://h/a/ctl");
+    }
+
+    #[test]
+    fn split_http_url_parses_host_port_path() {
+        assert_eq!(
+            split_http_url("http://h:8080/path").unwrap(),
+            ("h".to_string(), 8080, "/path".to_string())
+        );
+        // 无显式端口默认 80。
+        assert_eq!(
+            split_http_url("http://h/path").unwrap(),
+            ("h".to_string(), 80, "/path".to_string())
+        );
+        // 无路径补 "/"；query 保留在 path 内（不拆分）。
+        assert_eq!(
+            split_http_url("http://h").unwrap(),
+            ("h".to_string(), 80, "/".to_string())
+        );
+        assert_eq!(
+            split_http_url("http://h/a/b?x=1").unwrap(),
+            ("h".to_string(), 80, "/a/b?x=1".to_string())
+        );
+        // 仅支持 http://：https 与无 scheme 均报错。
+        assert!(split_http_url("https://h/").is_err());
+        assert!(split_http_url("h:8080/").is_err());
+        // 非法/越界端口报错。
+        assert!(split_http_url("http://h:abc/").is_err());
+        assert!(split_http_url("http://h:99999/").is_err());
+    }
+
+    #[test]
+    fn xml_escape_escapes_special_chars() {
+        assert_eq!(xml_escape("a&b<c>\""), "a&amp;b&lt;c&gt;&quot;");
+        assert_eq!(xml_escape("plain"), "plain");
+    }
+
+    #[test]
+    fn gateway_new_infers_service_and_from_service() {
+        let gw = UpnpGateway::new(
+            "http://h/ctl/WANPPPConnection".to_string(),
+            "10.0.0.2".parse().unwrap(),
+        );
+        assert_eq!(gw.service, "WANPPPConnection");
+        let gw = UpnpGateway::new(
+            "http://h/ctl/IPConn".to_string(),
+            "10.0.0.2".parse().unwrap(),
+        );
+        assert_eq!(gw.service, "WANIPConnection");
+        assert_eq!(gw.gateway_type(), "UPnP");
+        // from_service 严格使用解析出的 service 与 controlURL。
+        let svc = UpnpService {
+            service: "WANPPPConnection",
+            control_url: "http://h/p".to_string(),
+        };
+        let gw = UpnpGateway::from_service(svc, "10.0.0.3".parse().unwrap());
+        assert_eq!(gw.service, "WANPPPConnection");
+        assert_eq!(gw.control_url, "http://h/p");
+    }
+
+    #[tokio::test]
+    async fn discover_from_empty_locations_reports_no_device() {
+        let err =
+            UpnpGateway::discover_from(vec![], "10.0.0.2".parse().unwrap(), Duration::from_secs(1))
+                .await
+                .unwrap_err();
+        assert!(err.contains("no UPnP device"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn discover_from_all_non_igd_reports_missing_service() {
+        const NON_IGD: &str = r#"<root><device><serviceList><service>
+            <serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType>
+            <controlURL>/l3f</controlURL></service></serviceList></device></root>"#;
+        let (bad, h, _) = mock_igd_desc(NON_IGD).await;
+        let err = UpnpGateway::discover_from(
+            vec![format!("{bad}/desc.xml")],
+            "10.0.0.2".parse().unwrap(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("no WANIPConnection/WANPPPConnection service"),
+            "{err}"
+        );
+        h.abort();
+    }
 }
