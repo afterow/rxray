@@ -475,4 +475,143 @@ mod tests {
         assert!(segs.len() <= 4);
         assert_eq!(segs.iter().map(|s| s.len()).sum::<usize>(), 40);
     }
+
+    #[test]
+    fn rand_between_normalizes_and_clamps() {
+        assert_eq!(rand_between((5, 5)), 5);
+        assert_eq!(rand_between((0, 0)), 0);
+        // lo>hi 时交换，结果落在规范化区间。
+        let v = rand_between((10, 3));
+        assert!((3..=10).contains(&v));
+        let v = rand_between((-5, -1));
+        assert!((-5..=-1).contains(&v));
+    }
+
+    #[test]
+    fn segment_index_falls_back_to_last() {
+        let c = cfg(json!({
+            "lengths": ["10-20", "30-40"],
+            "delays": ["1-2", "3-4"],
+            "delay": "0-0"
+        }))
+        .unwrap();
+        assert_eq!(c.length_for_segment(0), (10, 20));
+        assert_eq!(c.length_for_segment(1), (30, 40));
+        // 超末段索引回退最后一项。
+        assert_eq!(c.length_for_segment(9), (30, 40));
+        assert_eq!(c.delay_for_segment(0), (1, 2));
+        assert_eq!(c.delay_for_segment(1), (3, 4));
+        assert_eq!(c.delay_for_segment(9), (3, 4));
+    }
+
+    #[test]
+    fn merge_tls_hello_requires_single_zero_delay() {
+        let single_zero = cfg(json!({"length": "5-10", "delays": ["0-0"]})).unwrap();
+        assert!(single_zero.merge_tls_hello());
+        let single_nonzero = cfg(json!({"length": "5-10", "delays": ["1-1"]})).unwrap();
+        assert!(!single_nonzero.merge_tls_hello());
+        let multi = cfg(json!({"length": "5-10", "delays": ["0-0", "0-0"]})).unwrap();
+        assert!(!multi.merge_tls_hello());
+        // 缺省 delay 解析为单个 (0,0)，默认走 merge。
+        let default_delay = cfg(json!({"length": "5-10"})).unwrap();
+        assert!(default_delay.merge_tls_hello());
+    }
+
+    #[test]
+    fn from_settings_defaults_and_object_validation() {
+        // None 与空对象等价：length 默认 (0,0) 被拒。
+        assert!(FragConfig::from_settings(None).is_err());
+        assert_eq!(
+            FragConfig::from_settings(Some(&json!([]))).unwrap_err(),
+            "fragment settings must be an object"
+        );
+        assert_eq!(
+            FragConfig::from_settings(Some(&json!("x"))).unwrap_err(),
+            "fragment settings must be an object"
+        );
+        // packets 空串 → (0,0)；tlshello → (0,1)；自定义范围保留 to。
+        let c = cfg(json!({"packets": "", "length": "5-10"})).unwrap();
+        assert_eq!((c.packets_from, c.packets_to), (0, 0));
+        let c = cfg(json!({"packets": "tlshello", "length": "5-10"})).unwrap();
+        assert_eq!((c.packets_from, c.packets_to), (0, 1));
+        let c = cfg(json!({"packets": "2-4", "length": "5-10"})).unwrap();
+        assert_eq!((c.packets_from, c.packets_to), (2, 4));
+        // lengths 数组多项；空数组回退单 length。
+        let c = cfg(json!({"lengths": ["10-20", "30-40"], "delay": "0-0"})).unwrap();
+        assert_eq!(c.lengths.len(), 2);
+        assert_eq!(c.lengths[1], (30, 40));
+        let c = cfg(json!({"lengths": [], "length": "5-10"})).unwrap();
+        assert_eq!(c.lengths.len(), 1);
+        // maxSplit 解析；非法值报错。
+        let c = cfg(json!({"length": "5-10", "maxSplit": "3-5"})).unwrap();
+        assert_eq!(c.max_split, (3, 5));
+        assert!(cfg(json!({"length": "5-10", "maxSplit": "abc"})).is_err());
+        // 单 delay 非 0 不 merge。
+        let c = cfg(json!({"length": "5-10", "delay": "2-4"})).unwrap();
+        assert_eq!(c.delays, vec![(2, 4)]);
+        assert!(!c.merge_tls_hello());
+    }
+
+    #[test]
+    fn plan_tlshello_rejects_non_first_and_short_record() {
+        let c = cfg(json!({"packets": "tlshello", "length": "100-100", "delay": "1-1"})).unwrap();
+        let mut s = FragStream::new(tokio::io::empty(), Some(c));
+        // count != 1（非首次写）。
+        s.count = 2;
+        let rec = vec![22u8, 3, 1, 0, 200];
+        assert!(s.plan(&rec).is_none());
+        s.count = 1;
+        // 不足 5 字节。
+        assert!(s.plan(&[22, 3, 1, 0, 0]).is_none());
+        // 首字节不是 TLS handshake。
+        assert!(s.plan(&[23, 3, 1, 0, 200, 0]).is_none());
+        // 记录头声明长度超过实际载荷。
+        assert!(s.plan(&[22, 3, 1, 0, 200, 0]).is_none());
+    }
+
+    #[test]
+    fn plan_tlshello_merge_appends_trailing_bytes() {
+        let c = cfg(json!({"packets": "tlshello", "length": "40-40", "delays": ["0-0"]})).unwrap();
+        let mut s = FragStream::new(tokio::io::empty(), Some(c));
+        let mut rec = vec![22u8, 3, 1, 0, 80];
+        rec.extend((0..80).map(|i| i as u8));
+        rec.extend(vec![9u8; 10]);
+        s.count = 1;
+        let (segs, _) = s.plan(&rec).unwrap();
+        // merge 后 hello 一段 + 记录外尾部一段。
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[1], vec![9u8; 10]);
+        // hello 段是两个 40 字节分片拼回（含各自 5 字节头）。
+        assert_eq!(segs[0].len(), 2 * (5 + 40));
+    }
+
+    #[test]
+    fn plan_plain_all_packets_and_max_split() {
+        // packets 空串：所有写都分片，40 字节按 10 切 4 段。
+        let c = cfg(json!({"packets": "", "length": "10-10", "delay": "0-0"})).unwrap();
+        let s = FragStream::new(tokio::io::empty(), Some(c));
+        let (segs, _) = s.plan(&[0u8; 40]).unwrap();
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs.iter().map(|x| x.len()).sum::<usize>(), 40);
+        // maxSplit=1：第一段即补齐到末尾。
+        let c = cfg(json!({"packets": "", "length": "10-10", "maxSplit": "1-1", "delay": "0-0"}))
+            .unwrap();
+        let s = FragStream::new(tokio::io::empty(), Some(c));
+        let (segs, _) = s.plan(&[0u8; 40]).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].len(), 40);
+    }
+
+    #[test]
+    fn poll_write_reassembles_segments() {
+        use std::task::Waker;
+        let c = cfg(json!({"packets": "", "length": "10-10", "delay": "0-0"})).unwrap();
+        let mut s = FragStream::new(Vec::new(), Some(c));
+        let w = Waker::noop();
+        let mut cx = Context::from_waker(w);
+        let data = [0xABu8; 25];
+        let r = Pin::new(&mut s).poll_write(&mut cx, &data);
+        assert!(matches!(r, Poll::Ready(Ok(25))));
+        assert_eq!(s.inner, data);
+    }
 }
