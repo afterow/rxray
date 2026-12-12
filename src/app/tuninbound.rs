@@ -717,4 +717,26 @@ default via 10.8.0.1 dev wlan0 metric 200\n";
             .iter()
             .any(|(p, a)| p == "ip" && a[0] == "link" && a[4] == "down"));
     }
+
+    #[test]
+    fn mask_cidr_zeroes_host_bits_and_validates() {
+        // v4：host 位清零，保留前缀
+        assert_eq!(mask_cidr("192.168.1.100/24").unwrap(), "192.168.1.0/24");
+        assert_eq!(mask_cidr("10.0.0.5/8").unwrap(), "10.0.0.0/8");
+        assert_eq!(mask_cidr("172.16.5.5/16").unwrap(), "172.16.0.0/16");
+        // /32 与 /0 边界
+        assert_eq!(mask_cidr("192.168.1.1/32").unwrap(), "192.168.1.1/32");
+        assert_eq!(mask_cidr("8.8.8.8/0").unwrap(), "0.0.0.0/0");
+        // v6
+        assert_eq!(mask_cidr("2001:db8::1234/64").unwrap(), "2001:db8::/64");
+        assert_eq!(mask_cidr("::1/128").unwrap(), "::1/128");
+        assert_eq!(mask_cidr("2001:db8::1/0").unwrap(), "::/0");
+
+        // 非法输入
+        assert!(mask_cidr("192.168.1.1").is_err()); // 缺斜杠
+        assert!(mask_cidr("not-an-ip/24").is_err()); // 坏地址
+        assert!(mask_cidr("1.2.3.4/xx").is_err()); // 坏前缀
+        assert!(mask_cidr("1.2.3.4/33").is_err()); // v4 超 32
+        assert!(mask_cidr("2001:db8::/129").is_err()); // v6 超 128
+    }
 }
