@@ -985,4 +985,166 @@ mod tests {
         assert!(unescape_userinfo("to%zzk:pw").is_err());
         assert!(unescape_userinfo("user:pa%zz").is_err());
     }
+
+    #[test]
+    fn opt_string_reads_string_or_rejects_type() {
+        let obj = serde_json::json!({"name": "alice"})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            opt_string(&obj, "name", "F.Name").unwrap(),
+            Some("alice".to_string())
+        );
+        // 缺键与 null 都为 None。
+        let empty = serde_json::Map::new();
+        assert_eq!(opt_string(&empty, "missing", "F.Name").unwrap(), None);
+        let null_obj = serde_json::json!({"name": null})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(opt_string(&null_obj, "name", "F.Name").unwrap(), None);
+        // 非字符串类型报错并带 Go 字段名。
+        let num = serde_json::json!({"name": 123})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = opt_string(&num, "name", "F.Name").unwrap_err();
+        assert!(
+            err.contains("cannot unmarshal number into Go struct field F.Name of type string"),
+            "{}",
+            err
+        );
+        let arr = serde_json::json!({"name": []}).as_object().unwrap().clone();
+        assert!(opt_string(&arr, "name", "F.Name")
+            .unwrap_err()
+            .contains("array"));
+    }
+
+    #[test]
+    fn opt_string_list_reads_array_or_rejects() {
+        let obj = serde_json::json!({"tags": ["a", "b"]})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            opt_string_list(&obj, "tags", "F.Tags").unwrap(),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        // 空数组与缺键。
+        let empty_arr = serde_json::json!({"tags": []}).as_object().unwrap().clone();
+        assert_eq!(
+            opt_string_list(&empty_arr, "tags", "F.Tags").unwrap(),
+            Some(vec![])
+        );
+        let empty = serde_json::Map::new();
+        assert_eq!(opt_string_list(&empty, "tags", "F.Tags").unwrap(), None);
+        // 数组内非字符串带索引。
+        let bad_item = serde_json::json!({"tags": ["a", 1]})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = opt_string_list(&bad_item, "tags", "F.Tags").unwrap_err();
+        assert!(err.contains("F.Tags.1 of type string"), "{}", err);
+        // 非数组类型报 []string。
+        let scalar = serde_json::json!({"tags": "x"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = opt_string_list(&scalar, "tags", "F.Tags").unwrap_err();
+        assert!(err.contains("of type []string"), "{}", err);
+    }
+
+    #[test]
+    fn parse_int64_handles_null_number_and_bad_type() {
+        assert_eq!(parse_int64(None, "timeout").unwrap(), 0);
+        assert_eq!(parse_int64(Some(&Value::Null), "timeout").unwrap(), 0);
+        assert_eq!(
+            parse_int64(Some(&serde_json::json!(42)), "timeout").unwrap(),
+            42
+        );
+        assert_eq!(
+            parse_int64(Some(&serde_json::json!(-7)), "timeout").unwrap(),
+            -7
+        );
+        // 浮点无法转 i64。
+        let err = parse_int64(Some(&serde_json::json!(1.5)), "timeout").unwrap_err();
+        assert!(err.contains("number 1.5"), "{}", err);
+        // 非数字类型。
+        let err = parse_int64(Some(&serde_json::json!("x")), "timeout").unwrap_err();
+        assert!(
+            err.contains("string") && err.contains("PortMapping.timeout"),
+            "{}",
+            err
+        );
+        let err = parse_int64(Some(&serde_json::json!(true)), "timeout").unwrap_err();
+        assert!(err.contains("bool"), "{}", err);
+    }
+
+    #[test]
+    fn json_kind_names_all_value_variants() {
+        assert_eq!(json_kind(&Value::Null), "null");
+        assert_eq!(json_kind(&serde_json::json!(true)), "bool");
+        assert_eq!(json_kind(&serde_json::json!(1)), "number");
+        assert_eq!(json_kind(&serde_json::json!("x")), "string");
+        assert_eq!(json_kind(&serde_json::json!([])), "array");
+        assert_eq!(json_kind(&serde_json::json!({})), "object");
+    }
+
+    #[test]
+    fn valid_scheme_requires_letter_start_and_safe_chars() {
+        assert!(valid_scheme("http"));
+        assert!(valid_scheme("https"));
+        assert!(valid_scheme("a+b.c-d"));
+        assert!(valid_scheme("a1"));
+        assert!(!valid_scheme(""));
+        assert!(!valid_scheme("1http"));
+        assert!(!valid_scheme("-a"));
+        assert!(!valid_scheme("http!"));
+        assert!(!valid_scheme("http://x"));
+    }
+
+    #[test]
+    fn hex_val_maps_nibbles() {
+        assert_eq!(hex_val(b'0'), Some(0));
+        assert_eq!(hex_val(b'9'), Some(9));
+        assert_eq!(hex_val(b'a'), Some(10));
+        assert_eq!(hex_val(b'f'), Some(15));
+        assert_eq!(hex_val(b'A'), Some(10));
+        assert_eq!(hex_val(b'F'), Some(15));
+        assert_eq!(hex_val(b'g'), None);
+        assert_eq!(hex_val(b' '), None);
+    }
+
+    #[test]
+    fn parse_port_mapping_defaults_and_fields() {
+        // None / null → None。
+        assert!(parse_port_mapping(None).unwrap().is_none());
+        assert!(parse_port_mapping(Some(&Value::Null)).unwrap().is_none());
+        // 非对象报错。
+        let err = parse_port_mapping(Some(&serde_json::json!(5))).unwrap_err();
+        assert!(err.contains("Realm.portMapping"), "{}", err);
+        // 空对象取默认值（enabled=false，timeout/lifetime=0）。
+        let pm = parse_port_mapping(Some(&serde_json::json!({})))
+            .unwrap()
+            .unwrap();
+        assert!(!pm.enabled);
+        assert_eq!(pm.timeout, 0);
+        assert_eq!(pm.lifetime, 0);
+        // 完整字段。
+        let pm = parse_port_mapping(Some(
+            &serde_json::json!({"enabled": true, "timeout": 10, "lifetime": 20}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(pm.enabled);
+        assert_eq!(pm.timeout, 10);
+        assert_eq!(pm.lifetime, 20);
+        // enabled 非 bool。
+        let err = parse_port_mapping(Some(&serde_json::json!({"enabled": "yes"}))).unwrap_err();
+        assert!(err.contains("PortMapping.enabled of type bool"), "{}", err);
+        // timeout 非数字。
+        let err = parse_port_mapping(Some(&serde_json::json!({"timeout": "x"}))).unwrap_err();
+        assert!(err.contains("PortMapping.timeout of type int64"), "{}", err);
+    }
 }
