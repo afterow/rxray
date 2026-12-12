@@ -1406,4 +1406,80 @@ mod tests {
         rt.update_peer_rto(555, 6000);
         assert_eq!(rt.rto, 555);
     }
+
+    #[tokio::test]
+    async fn inner_send_window_push_clear_remove_and_first_unacked() {
+        let (out_tx, _out_rx) = unbounded_channel::<Vec<u8>>();
+        let (conn, _seg_tx) = KcpConn::new(1, KcpConfig::default(), out_tx);
+        let mut inner = conn.inner.lock_ok();
+
+        // push 后窗口长度增长。
+        inner.window_push(10, b"a".to_vec());
+        inner.window_push(11, b"b".to_vec());
+        assert_eq!(inner.window_len(), 2);
+
+        // clear(una=11) 保留 number >= 11 的段。
+        inner.window_clear(11);
+        assert_eq!(inner.window_len(), 1);
+        assert_eq!(inner.send_window[0].number, 11);
+
+        // remove 命中返回 true 并移除，重复删除返回 false。
+        assert!(inner.window_remove(11));
+        assert!(!inner.window_remove(11));
+        assert_eq!(inner.window_len(), 0);
+
+        // find_first_unacked 取窗口首段序号并置更新标志。
+        inner.window_push(20, vec![]);
+        inner.window_push(21, vec![]);
+        inner.first_unacked = 99;
+        inner.first_unacked_updated = false;
+        inner.find_first_unacked();
+        assert_eq!(inner.first_unacked, 20);
+        assert!(inner.first_unacked_updated);
+
+        // 空窗口回退到 next_number。
+        inner.window_clear(u32::MAX);
+        inner.first_unacked = 99;
+        inner.find_first_unacked();
+        assert_eq!(inner.first_unacked, inner.next_number);
+    }
+
+    #[tokio::test]
+    async fn inner_packet_loss_control_window_and_acks() {
+        let (out_tx, _out_rx) = unbounded_channel::<Vec<u8>>();
+        let (conn, _seg_tx) = KcpConn::new(2, KcpConfig::default(), out_tx);
+        let mut inner = conn.inner.lock_ok();
+
+        // 高丢包（>=15%）：控制窗口收缩到 3/4，且有 16 下限。
+        inner.control_window = 100;
+        inner.on_packet_loss(15);
+        assert_eq!(inner.control_window, 75);
+        inner.control_window = 16;
+        inner.on_packet_loss(100);
+        assert_eq!(inner.control_window, 16);
+
+        // 低丢包（<=5%）：控制窗口增长 1/4。
+        inner.control_window = 100;
+        inner.on_packet_loss(0);
+        assert_eq!(inner.control_window, 125);
+
+        // 增长受 2 * sending_in_flight 上限压住。
+        let limit = 2 * inner.cfg.sending_in_flight();
+        inner.control_window = limit + 1000;
+        inner.on_packet_loss(0);
+        assert_eq!(inner.control_window, limit);
+
+        // acks_clear 保留 n >= una 并置脏标记。
+        inner.acks = vec![(1, 0, 0), (2, 0, 0), (3, 0, 0)];
+        inner.acks_dirty = false;
+        inner.acks_clear(2);
+        assert_eq!(inner.acks.len(), 2);
+        assert_eq!(inner.acks[0].0, 2);
+        assert!(inner.acks_dirty);
+
+        // 无条目被清除时不重复置脏。
+        inner.acks_dirty = false;
+        inner.acks_clear(0);
+        assert!(!inner.acks_dirty);
+    }
 }
