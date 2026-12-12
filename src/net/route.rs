@@ -1437,3 +1437,43 @@ mod tests {
         assert!(rules.is_empty());
     }
 }
+
+#[cfg(test)]
+mod route_site_pattern_gap_tests {
+    use super::*;
+
+    #[test]
+    fn site_pattern_substr_domain_full_mapping_and_lowercase() {
+        // SUBSTR → Keyword 子串匹配，无边界要求，且值被小写归一。
+        let sub = site_pattern(crate::geosite::SUBSTR, "Example.COM").unwrap();
+        assert!(sub.matches("xexample.comy"));
+        assert!(sub.matches("sub.example.com"));
+
+        // DOMAIN → 后缀匹配：自身与子域命中，拼接域不命中。
+        let dom = site_pattern(crate::geosite::DOMAIN, "Example.COM").unwrap();
+        assert!(dom.matches("example.com"));
+        assert!(dom.matches("www.example.com"));
+        assert!(!dom.matches("xexample.comy"));
+        assert!(!dom.matches("example.org"));
+
+        // FULL → 精确匹配。
+        let full = site_pattern(crate::geosite::FULL, "Example.COM").unwrap();
+        assert!(full.matches("example.com"));
+        assert!(!full.matches("www.example.com"));
+    }
+
+    #[test]
+    fn site_pattern_regex_valid_and_invalid() {
+        let re = site_pattern(crate::geosite::REGEX, r"^api\.example\.com$").unwrap();
+        assert!(re.matches("api.example.com"));
+        assert!(!re.matches("www.example.com"));
+
+        // 非法正则编译失败 → None，不 panic。
+        assert!(site_pattern(crate::geosite::REGEX, "[").is_none());
+    }
+
+    #[test]
+    fn site_pattern_unknown_kind_returns_none() {
+        assert!(site_pattern(999, "example.com").is_none());
+    }
+}
