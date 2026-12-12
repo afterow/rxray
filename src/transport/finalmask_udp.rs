@@ -1711,4 +1711,64 @@ mod tests {
         assert!(GeckoState::new(700, 512).is_err());
         assert!(GeckoState::new(100, 2049).is_err());
     }
+
+    #[test]
+    fn parse_range_string_official_forms() {
+        // 整串整数
+        assert_eq!(parse_range_string("123"), Some((123, 123)));
+        assert_eq!(parse_range_string("-5"), Some((-5, -5)));
+        // 空串 → (0,0)
+        assert_eq!(parse_range_string(""), Some((0, 0)));
+        // 普通区间
+        assert_eq!(parse_range_string("1-2"), Some((1, 2)));
+        assert_eq!(parse_range_string("10-20"), Some((10, 20)));
+        // 负数区间：`-114-514` → (-114,514)；`-1919--810` → (-1919,-810)
+        assert_eq!(parse_range_string("-114-514"), Some((-114, 514)));
+        assert_eq!(parse_range_string("-1919--810"), Some((-1919, -810)));
+        // 非法形态
+        assert_eq!(parse_range_string("abc"), None);
+        assert_eq!(parse_range_string("1-a"), None);
+        assert_eq!(parse_range_string("a-b"), None);
+        assert_eq!(parse_range_string("-abc"), None);
+        assert_eq!(parse_range_string("1-2-3"), None);
+    }
+
+    #[test]
+    fn int32_range_string_and_integer_matrix() {
+        // 字符串区间
+        assert_eq!(int32_range(&serde_json::json!("1-2")).unwrap(), (1, 2));
+        // ensureOrder：左大于右时交换
+        assert_eq!(int32_range(&serde_json::json!("2-1")).unwrap(), (1, 2));
+        assert_eq!(int32_range(&serde_json::json!("5")).unwrap(), (5, 5));
+        assert_eq!(int32_range(&serde_json::json!("")).unwrap(), (0, 0));
+        assert_eq!(
+            int32_range(&serde_json::json!("-114-514")).unwrap(),
+            (-114, 514)
+        );
+
+        // 裸整数
+        assert_eq!(int32_range(&serde_json::json!(42)).unwrap(), (42, 42));
+        assert_eq!(int32_range(&serde_json::json!(-7)).unwrap(), (-7, -7));
+        // i32 边界合法
+        assert_eq!(
+            int32_range(&serde_json::json!(2_147_483_647)).unwrap(),
+            (2_147_483_647, 2_147_483_647)
+        );
+        assert_eq!(
+            int32_range(&serde_json::json!(-2_147_483_648)).unwrap(),
+            (-2_147_483_648, -2_147_483_648)
+        );
+        // 超出 i32 范围 → 错误（显式 i64，避免 json! 推断成 i32 编译期溢出）
+        assert!(int32_range(&serde_json::json!(2_147_483_648_i64)).is_err());
+        assert!(int32_range(&serde_json::json!(-2_147_483_649_i64)).is_err());
+        // 非字符串/整数类型 → 错误
+        assert!(int32_range(&serde_json::json!({"a": 1})).is_err());
+        assert!(int32_range(&serde_json::json!([1, 2])).is_err());
+        assert!(int32_range(&serde_json::json!(1.5)).is_err());
+        assert!(int32_range(&serde_json::json!(true)).is_err());
+        assert!(int32_range(&serde_json::json!(null)).is_err());
+        // 坏字符串 → 错误
+        assert!(int32_range(&serde_json::json!("abc")).is_err());
+        assert!(int32_range(&serde_json::json!("1-a")).is_err());
+    }
 }
