@@ -1265,4 +1265,175 @@ mod tests {
             "500x500 matches took {elapsed:?}; regexps are being recompiled per match"
         );
     }
+
+    #[test]
+    fn cut_bangs_toggles_reverse_prefix() {
+        assert_eq!(cut_bangs("10.0.0.0/8"), ("10.0.0.0/8", false));
+        assert_eq!(cut_bangs("!10.0.0.0/8"), ("10.0.0.0/8", true));
+        // 多个 ! 逐次异或：两个回到正向，三个回到反向。
+        assert_eq!(cut_bangs("!!10.0.0.0/8"), ("10.0.0.0/8", false));
+        assert_eq!(cut_bangs("!!!10.0.0.0/8"), ("10.0.0.0/8", true));
+        assert_eq!(cut_bangs(""), ("", false));
+        assert_eq!(cut_bangs("!"), ("", true));
+    }
+
+    #[test]
+    fn parse_cidr_v4_v6_and_reject_invalid() {
+        assert_eq!(
+            parse_cidr("10.1.2.3/16"),
+            Some(("10.1.2.3".parse::<std::net::IpAddr>().unwrap(), 16))
+        );
+        assert_eq!(
+            parse_cidr("0.0.0.0/0"),
+            Some(("0.0.0.0".parse::<std::net::IpAddr>().unwrap(), 0))
+        );
+        assert_eq!(
+            parse_cidr("192.168.1.1/32"),
+            Some(("192.168.1.1".parse::<std::net::IpAddr>().unwrap(), 32))
+        );
+        assert_eq!(
+            parse_cidr("2001:db8::1/64"),
+            Some(("2001:db8::1".parse::<std::net::IpAddr>().unwrap(), 64))
+        );
+        assert_eq!(
+            parse_cidr("::/0"),
+            Some(("::".parse::<std::net::IpAddr>().unwrap(), 0))
+        );
+        assert_eq!(
+            parse_cidr("::1/128"),
+            Some(("::1".parse::<std::net::IpAddr>().unwrap(), 128))
+        );
+        // 超长前缀拒绝。
+        assert_eq!(parse_cidr("10.0.0.0/33"), None);
+        assert_eq!(parse_cidr("2001:db8::/129"), None);
+        // 非法 IP / 非法长度 / 缺斜杠 / 空长度。
+        assert_eq!(parse_cidr("not-an-ip/24"), None);
+        assert_eq!(parse_cidr("10.0.0.0/xx"), None);
+        assert_eq!(parse_cidr("10.0.0.0"), None);
+        assert_eq!(parse_cidr("10.0.0.0/"), None);
+    }
+
+    #[test]
+    fn ip_in_net_v4_v6_prefix_and_family_mismatch() {
+        // v4 /0 全命中，/32 精确匹配。
+        assert!(ip_in_net(
+            "1.2.3.4".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+            0
+        ));
+        assert!(ip_in_net(
+            "10.0.0.1".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            32
+        ));
+        assert!(!ip_in_net(
+            "10.0.0.2".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            32
+        ));
+        // 主机位被掩码忽略：10.1.2.3 与网络 10.1.0.0/16 同网。
+        assert!(ip_in_net(
+            "10.1.2.3".parse().unwrap(),
+            "10.1.0.0".parse().unwrap(),
+            16
+        ));
+        assert!(!ip_in_net(
+            "10.2.2.3".parse().unwrap(),
+            "10.1.0.0".parse().unwrap(),
+            16
+        ));
+        // v6 /64、/128、/0。
+        assert!(ip_in_net(
+            "2001:db8::1".parse().unwrap(),
+            "2001:db8::".parse().unwrap(),
+            64
+        ));
+        assert!(!ip_in_net(
+            "2001:db9::1".parse().unwrap(),
+            "2001:db8::".parse().unwrap(),
+            64
+        ));
+        assert!(ip_in_net(
+            "::1".parse().unwrap(),
+            "::1".parse().unwrap(),
+            128
+        ));
+        assert!(!ip_in_net(
+            "::2".parse().unwrap(),
+            "::1".parse().unwrap(),
+            128
+        ));
+        assert!(ip_in_net(
+            "ffff::1".parse().unwrap(),
+            "::".parse().unwrap(),
+            0
+        ));
+        // v4/v6 族不匹配一律 false。
+        assert!(!ip_in_net(
+            "10.0.0.1".parse().unwrap(),
+            "::1".parse().unwrap(),
+            0
+        ));
+        assert!(!ip_in_net(
+            "::1".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            0
+        ));
+    }
+
+    #[test]
+    fn parse_ports_trims_filters_and_keeps_ranges() {
+        assert_eq!(
+            parse_ports(" 80 , 443 , 1000-2000 "),
+            vec![(80, 80), (443, 443), (1000, 2000)]
+        );
+        // 非法项被过滤：非数字、范围右端非法、超 u16。
+        assert_eq!(
+            parse_ports("abc,80,80-xx,99999,443"),
+            vec![(80, 80), (443, 443)]
+        );
+        // 空串 / 连续逗号 / 纯空白 → 空。
+        assert!(parse_ports("").is_empty());
+        assert!(parse_ports(",, ,").is_empty());
+        // 边界端口。
+        assert_eq!(parse_ports("0,65535"), vec![(0, 0), (65535, 65535)]);
+        // 范围两端各自 trim。
+        assert_eq!(parse_ports(" 100 - 200 "), vec![(100, 200)]);
+    }
+
+    #[test]
+    fn parse_ip_rules_plain_cidr_ip_bang_and_invalid_skipped() {
+        // 裸 CIDR 与裸 IP（v4/v6），裸 IP 按 /32、/128 处理。
+        let rules = parse_ip_rules(&[
+            "10.0.0.0/8".to_string(),
+            "192.168.1.1".to_string(),
+            "2001:db8::1".to_string(),
+        ]);
+        assert_eq!(rules.len(), 3);
+        let v4net: std::net::IpAddr = "10.0.0.0".parse().unwrap();
+        let v4host: std::net::IpAddr = "192.168.1.1".parse().unwrap();
+        let v6host: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(rules[0], (vec![(v4net, 8)], false));
+        assert_eq!(rules[1], (vec![(v4host, 32)], false));
+        assert_eq!(rules[2], (vec![(v6host, 128)], false));
+
+        // ! 翻转整条规则的 reverse 标志，反向匹配取反。
+        let rules = parse_ip_rules(&["!10.0.0.0/8".to_string()]);
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].1);
+        assert!(!ip_rules_match(&rules, "10.1.2.3".parse().unwrap()));
+        assert!(ip_rules_match(&rules, "8.8.8.8".parse().unwrap()));
+
+        // 非法 CIDR/IP 与空串被静默跳过，不产出规则。
+        let rules = parse_ip_rules(&[
+            "not-an-ip".to_string(),
+            "10.0.0.0/33".to_string(),
+            "".to_string(),
+        ]);
+        assert!(rules.is_empty());
+
+        // ext: 缺少 file:code 分隔时跳过，不 panic。
+        let rules = parse_ip_rules(&["ext:geoip.dat".to_string()]);
+        assert!(rules.is_empty());
+    }
 }
