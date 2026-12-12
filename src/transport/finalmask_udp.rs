@@ -1832,3 +1832,47 @@ mod tests {
         assert_eq!(udp_state_key(v6), "[::1]:53");
     }
 }
+
+#[cfg(test)]
+mod finalmask_gecko_random_gap_tests {
+    use super::*;
+
+    #[test]
+    fn rand_intn_small_bounds_are_safe_and_in_range() {
+        // n<=1 直接返回 0，避免取模 0。
+        assert_eq!(rand_intn(0), 0);
+        assert_eq!(rand_intn(1), 0);
+        for _ in 0..200 {
+            let v = rand_intn(2);
+            assert!((0..=1).contains(&v), "{}", v);
+        }
+        for _ in 0..300 {
+            let v = rand_intn(100);
+            assert!(v < 100, "{}", v);
+        }
+    }
+
+    #[test]
+    fn gecko_random_chunks_stays_within_min_max() {
+        let st = GeckoState::new(100, 200).expect("合法 gecko 配置");
+        for _ in 0..200 {
+            let n = st.random_chunks();
+            assert!((GECKO_MIN_CHUNKS..=GECKO_MAX_CHUNKS).contains(&n), "{}", n);
+        }
+    }
+
+    #[test]
+    fn gecko_random_pad_len_ranges_and_oversized_returns_zero() {
+        let st = GeckoState::new(100, 200).expect("合法 gecko 配置");
+        // chunk_len=10：base=8+5+10=23，lo=max(100,23)=100，
+        // 填充落在 [100-23, 200-23]=[77,177]。
+        for _ in 0..200 {
+            let p = st.random_pad_len(10);
+            assert!((77..=177).contains(&p), "{}", p);
+        }
+        // base 恰好等于 max_pkt：span=1，rand_intn(1)=0，填充为 0。
+        assert_eq!(st.random_pad_len(187), 0);
+        // chunk 过大使 base 超过 max_pkt：无法填充，返回 0。
+        assert_eq!(st.random_pad_len(100_000), 0);
+    }
+}
