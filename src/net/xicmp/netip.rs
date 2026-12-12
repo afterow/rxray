@@ -311,4 +311,116 @@ mod tests {
             "ParseAddr(\"::1::2\"): multiple :: in address (at \":2\")"
         );
     }
+
+    #[test]
+    fn go_quote_escapes_special_and_keeps_utf8() {
+        // 引号、反斜杠、具名控制转义。
+        assert_eq!(go_quote("a\"b\\c\n\r\t\x07"), r#""a\"b\\c\n\r\t\a""#);
+        // 无具名转义的控制字节走 \xNN。
+        assert_eq!(go_quote("x\x00\x1f\x7f"), r#""x\x00\x1f\x7f""#);
+        // 可打印 ASCII 与合法 UTF-8 原样输出。
+        assert_eq!(go_quote("abc 123"), r#""abc 123""#);
+        assert_eq!(go_quote("中文"), r#""中文""#);
+    }
+
+    #[test]
+    fn parse_addr_ipv4_success_and_dotted_errors() {
+        for ok in ["1.2.3.4", "0.0.0.0", "255.255.255.255", "127.0.0.1"] {
+            assert!(parse_addr(ok).is_ok(), "{ok} 应解析成功");
+        }
+        // 开头点 / 末尾点：字段缺数字。
+        assert_eq!(
+            parse_addr(".1.2.3").unwrap_err(),
+            "ParseAddr(\".1.2.3\"): IPv4 field must have at least one digit (at \".1.2.3\")"
+        );
+        assert_eq!(
+            parse_addr("1.2.3.").unwrap_err(),
+            "ParseAddr(\"1.2.3.\"): IPv4 field must have at least one digit (at \".\")"
+        );
+        // 非数字字符。
+        assert_eq!(
+            parse_addr("1.2.3.x").unwrap_err(),
+            "ParseAddr(\"1.2.3.x\"): unexpected character (at \"x\")"
+        );
+        // IPv4 串里带 zone 不被 IPv4 解析接受。
+        assert_eq!(
+            parse_addr("1.2.3.4%eth0").unwrap_err(),
+            "ParseAddr(\"1.2.3.4%eth0\"): unexpected character (at \"%eth0\")"
+        );
+    }
+
+    #[test]
+    fn parse_addr_ipv6_success_forms_and_zone() {
+        for ok in [
+            "::",
+            "::1",
+            "2001:db8::1",
+            "2001:db8:0:0:0:0:0:1",
+            "fe80::1",
+            "::ffff:1.2.3.4",
+            "::1.2.3.4",
+            "1:2:3:4:5:6:1.2.3.4",
+        ] {
+            assert!(parse_addr(ok).is_ok(), "{ok} 应解析成功");
+        }
+        // zone 被丢弃：返回的 V6 地址不含 %eth0。
+        let addr = parse_addr("fe80::1%eth0").unwrap();
+        assert_eq!(addr, "fe80::1".parse::<IpAddr>().unwrap());
+        assert!(addr.is_ipv6());
+        // IPv4-mapped 形态仍是 IPv6。
+        assert!(parse_addr("::ffff:1.2.3.4").unwrap().is_ipv6());
+    }
+
+    #[test]
+    fn parse_addr_ipv6_error_matrix() {
+        // 9 个 hex 组：填满 16 字节后仍有残留。
+        assert_eq!(
+            parse_addr("1:2:3:4:5:6:7:8:9").unwrap_err(),
+            "ParseAddr(\"1:2:3:4:5:6:7:8:9\"): trailing garbage after address (at \"9\")"
+        );
+        // 单组超过 4 个 hex 数字。
+        assert_eq!(
+            parse_addr("12345::").unwrap_err(),
+            "ParseAddr(\"12345::\"): each group must have 4 or less digits (at \"12345::\")"
+        );
+        // 嵌入式 IPv4 位置不对（未替换最后两个字段）。
+        assert_eq!(
+            parse_addr("1:2:3:4:5:1.2.3.4").unwrap_err(),
+            "ParseAddr(\"1:2:3:4:5:1.2.3.4\"): embedded IPv4 address must replace the final 2 fields of the address (at \"1.2.3.4\")"
+        );
+        // 冒号后缺字符。
+        assert_eq!(
+            parse_addr("1:").unwrap_err(),
+            "ParseAddr(\"1:\"): colon must be followed by more characters (at \":\")"
+        );
+        assert_eq!(
+            parse_addr("1:2:").unwrap_err(),
+            "ParseAddr(\"1:2:\"): colon must be followed by more characters (at \":\")"
+        );
+        // 多个 ::。
+        assert_eq!(
+            parse_addr("1::2::3").unwrap_err(),
+            "ParseAddr(\"1::2::3\"): multiple :: in address (at \":3\")"
+        );
+    }
+
+    #[test]
+    fn parse_addr_dispatch_misc() {
+        // 无点无冒号无百分号 → 无法识别。
+        assert_eq!(
+            parse_addr("abc").unwrap_err(),
+            "ParseAddr(\"abc\"): unable to parse IP"
+        );
+        // 单独的 % 走 IPv6 缺地址分支。
+        assert_eq!(
+            parse_addr("%").unwrap_err(),
+            "ParseAddr(\"%\"): missing IPv6 address"
+        );
+        // 空串与纯空白。
+        assert_eq!(
+            parse_addr("").unwrap_err(),
+            "ParseAddr(\"\"): unable to parse IP"
+        );
+        assert!(parse_addr(" ").is_err());
+    }
 }
