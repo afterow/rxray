@@ -2589,3 +2589,47 @@ mod masque_compose_gap_tests {
         assert!(parse_address_request(&payload).is_err());
     }
 }
+
+#[cfg(test)]
+mod masque_alpn_v4_tests {
+    use super::*;
+
+    fn client(alpn: &[&str]) -> MasqueClientSettings {
+        MasqueClientSettings {
+            alpn: alpn.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn uses_http2_requires_h2_without_h3() {
+        // 仅 h2（可夹带其它 ALPN）走 HTTP/2。
+        assert!(client(&["h2"]).uses_http2());
+        assert!(client(&["h2", "http/1.1"]).uses_http2());
+        // 含 h3 即走 h3，即使同时有 h2（顺序无关）。
+        assert!(!client(&["h2", "h3"]).uses_http2());
+        assert!(!client(&["h3", "h2"]).uses_http2());
+        // 仅 h3、空 ALPN（默认 h3-only）均不走 h2。
+        assert!(!client(&["h3"]).uses_http2());
+        assert!(!client(&[]).uses_http2());
+        // 精确匹配，大小写敏感（"H2" 不算）。
+        assert!(!client(&["H2"]).uses_http2());
+    }
+
+    #[test]
+    fn ip_prefix_is_v4_distinguishes_family() {
+        let v4 = IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap();
+        assert!(v4.is_v4());
+        let v4_host = IpPrefix::new(vec![192, 168, 1, 1], 32).unwrap();
+        assert!(v4_host.is_v4());
+
+        let v6 = IpPrefix::new(vec![0u8; 16], 64).unwrap();
+        assert!(!v6.is_v4());
+        let v6_host = IpPrefix::new(
+            vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            128,
+        )
+        .unwrap();
+        assert!(!v6_host.is_v4());
+    }
+}
