@@ -716,4 +716,38 @@ mod tests {
             assert!(m.open(short).is_none(), "{name}");
         }
     }
+
+    #[test]
+    fn fnv1a32_known_vectors() {
+        assert_eq!(fnv1a32(b""), 0x811c9dc5);
+        assert_eq!(fnv1a32(b"a"), 0xe40c292c);
+        assert_eq!(fnv1a32(b"foobar"), 0xbf9cf968);
+    }
+
+    #[test]
+    fn xor_fwd_spreads_and_bkd_inverts() {
+        // 链式扩散：i 从 4 起，x[i] ^= 已更新的 x[i-4]
+        let mut v = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        xor_fwd(&mut v);
+        assert_eq!(v, vec![1, 2, 3, 4, 4, 4, 4, 12, 13, 14, 15, 0]);
+
+        // fwd -> bkd 往返恢复（覆盖 0/1/3/4/5/8/13/16 长度）
+        for len in [0usize, 1, 3, 4, 5, 8, 13, 16] {
+            let original: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(7).wrapping_add(1))
+                .collect();
+            let mut fwd = original.clone();
+            xor_fwd(&mut fwd);
+            xor_bkd(&mut fwd);
+            assert_eq!(fwd, original, "len={len} 往返失败");
+        }
+
+        // 短于 4 字节：两个变换都不 panic、不改内容
+        for mut short in [vec![], vec![1u8], vec![1, 2, 3]] {
+            let before = short.clone();
+            xor_fwd(&mut short);
+            xor_bkd(&mut short);
+            assert_eq!(short, before);
+        }
+    }
 }
