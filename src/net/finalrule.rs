@@ -617,3 +617,86 @@ mod tests {
         assert!(!default_blocked(ip("1.1.1.1")));
     }
 }
+
+#[cfg(test)]
+mod finalrule_addr_gap_tests {
+    use super::*;
+
+    fn v4(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+    fn v6(s: &str) -> Ipv6Addr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn cgnat_covers_100_64_0_0_slash10_boundaries() {
+        // 100.64.0.0/10：第二字节 64..=127。
+        assert!(is_cgnat(v4("100.64.0.0")));
+        assert!(is_cgnat(v4("100.64.255.255")));
+        assert!(is_cgnat(v4("100.127.255.255")));
+        assert!(is_cgnat(v4("100.100.5.5")));
+        assert!(is_cgnat(v4("100.64.0.1")));
+        // 下界外（63）与上界外（128）均不属于 CGNAT。
+        assert!(!is_cgnat(v4("100.63.255.255")));
+        assert!(!is_cgnat(v4("100.128.0.0")));
+        assert!(!is_cgnat(v4("101.64.0.1")));
+    }
+
+    #[test]
+    fn unique_local_v6_covers_fc00_slash7() {
+        // fc00::/7：首段高 7 位为 1111110。
+        assert!(is_unique_local(v6("fc00::")));
+        assert!(is_unique_local(v6(
+            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+        )));
+        assert!(is_unique_local(v6("fd12:3456::1")));
+        // fe00::/8 与 fbff:: 都落在 /7 之外。
+        assert!(!is_unique_local(v6("fe00::1")));
+        assert!(!is_unique_local(v6("fbff:ffff::1")));
+        assert!(!is_unique_local(v6("2001:db8::1")));
+    }
+
+    #[test]
+    fn link_local_v6_covers_fe80_slash10() {
+        // fe80::/10：首段高 10 位为 1111111010。
+        assert!(is_link_local_v6(v6("fe80::")));
+        assert!(is_link_local_v6(v6(
+            "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+        )));
+        assert!(is_link_local_v6(v6("fe80::1")));
+        // fec0:: 起超出 /10，fe7f:: 在下界之前。
+        assert!(!is_link_local_v6(v6("fec0::1")));
+        assert!(!is_link_local_v6(v6("fe7f:ffff::1")));
+        assert!(!is_link_local_v6(v6("fc00::1")));
+    }
+
+    #[test]
+    fn v4_mapped_private_recurses_through_v4_judgement() {
+        // ::ffff:a.b.c.d 映射地址按内嵌 IPv4 判定。
+        assert!(is_v4_mapped_private(v6("::ffff:127.0.0.1")));
+        assert!(is_v4_mapped_private(v6("::ffff:10.0.0.1")));
+        assert!(is_v4_mapped_private(v6("::ffff:192.168.1.1")));
+        assert!(is_v4_mapped_private(v6("::ffff:169.254.1.1")));
+        // 映射到公网 IPv4 时为 false。
+        assert!(!is_v4_mapped_private(v6("::ffff:8.8.8.8")));
+        assert!(!is_v4_mapped_private(v6("::ffff:1.1.1.1")));
+        // 非 v4-mapped 的普通 v6 直接 false。
+        assert!(!is_v4_mapped_private(v6("2001:db8::1")));
+        assert!(!is_v4_mapped_private(v6("fe80::1")));
+    }
+
+    #[test]
+    fn ruleset_is_empty_reflects_rule_count() {
+        let empty = RuleSet::from_config(&[]);
+        assert!(empty.is_empty());
+        let one = RuleSet::from_config(&[FinalRule {
+            action: Some("block".to_string()),
+            network: None,
+            port: None,
+            ip: None,
+            block_delay: None,
+        }]);
+        assert!(!one.is_empty());
+    }
+}
