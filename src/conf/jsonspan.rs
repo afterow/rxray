@@ -10293,3 +10293,292 @@ mod dns_settings_tests {
         assert!(dns_settings_error(ok, &settings(ok), "t").is_none());
     }
 }
+
+#[cfg(test)]
+mod outbound_shape_tests {
+    use super::*;
+
+    fn settings(raw: &str) -> Node {
+        parse(raw).expect("合法 JSON")
+    }
+
+    fn err(raw: &str, proto: &str, tag: &str) -> String {
+        outbound_settings_shape_error(raw, &settings(raw), proto, tag)
+            .unwrap_or_else(|| panic!("期望报错: {} / {}", proto, raw))
+    }
+
+    #[test]
+    fn shape_unknown_proto_and_non_object() {
+        assert!(
+            outbound_settings_shape_error(r#"{}"#, &settings(r#"{}"#), "unknown", "t").is_none()
+        );
+        assert!(
+            outbound_settings_shape_error(r#""x""#, &settings(r#""x""#), "wireguard", "t")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shape_wireguard_top_level_forms() {
+        let e = err(r#"{"secretKey":123}"#, "wireguard", "mytag");
+        assert!(
+            e.contains("failed to build outbound config with tag mytag"),
+            "{}",
+            e
+        );
+        assert!(
+            e.contains("WireGuardConfig.secretKey of type string"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"noKernelTun":"yes"}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.noKernelTun of type bool"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"address":"x"}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.address of type []string"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"mtu":"1400"}"#, "wireguard", "t");
+        assert!(e.contains("WireGuardConfig.mtu of type int32"), "{}", e);
+
+        let e = err(r#"{"peers":{}}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.peers of type []*conf.WireGuardPeerConfig"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"reserved":123}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.reserved of type []uint8"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"remoteDNS":123}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.remoteDNS of type []string"),
+            "{}",
+            e
+        );
+
+        // 合法顶层字段（reserved 用空 base64，长度 0）。
+        let ok = r#"{"secretKey":"k","noKernelTun":true,"address":["1.2.3.4/32"],"mtu":1420,"peers":[],"reserved":"","remoteDNS":["8.8.8.8"]}"#;
+        assert!(outbound_settings_shape_error(ok, &settings(ok), "wireguard", "t").is_none());
+    }
+
+    #[test]
+    fn shape_hysteria_masque_socks_http_forms() {
+        // hysteria。
+        let e = err(r#"{"version":"x"}"#, "hysteria", "t");
+        assert!(
+            e.contains("HysteriaClientConfig.version of type int32"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"address":123}"#, "hysteria", "t");
+        assert!(e.contains("invalid address: 123"), "{}", e);
+        let e = err(r#"{"port":"443"}"#, "hysteria", "t");
+        assert!(
+            e.contains("HysteriaClientConfig.port of type uint16"),
+            "{}",
+            e
+        );
+
+        // masque。
+        let e = err(r#"{"address":123}"#, "masque", "t");
+        assert!(e.contains("invalid address"), "{}", e);
+        let e = err(r#"{"port":"x"}"#, "masque", "t");
+        assert!(
+            e.contains("MasqueClientConfig.port of type uint16"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"remoteDNS":123}"#, "masque", "t");
+        assert!(
+            e.contains("MasqueClientConfig.remoteDNS of type []string"),
+            "{}",
+            e
+        );
+
+        // socks / http 共用字段。
+        for (proto, ty) in [("socks", "SocksClientConfig"), ("http", "HTTPClientConfig")] {
+            let e = err(r#"{"address":123}"#, proto, "t");
+            assert!(e.contains("invalid address"), "{}", e);
+            let e = err(r#"{"port":"x"}"#, proto, "t");
+            assert!(e.contains(&format!("{ty}.port of type uint16")), "{}", e);
+            let e = err(r#"{"level":"x"}"#, proto, "t");
+            assert!(e.contains(&format!("{ty}.level of type uint32")), "{}", e);
+            let e = err(r#"{"email":1}"#, proto, "t");
+            assert!(e.contains(&format!("{ty}.email of type string")), "{}", e);
+            let e = err(r#"{"user":1}"#, proto, "t");
+            assert!(e.contains(&format!("{ty}.user of type string")), "{}", e);
+            let e = err(r#"{"pass":1}"#, proto, "t");
+            assert!(e.contains(&format!("{ty}.pass of type string")), "{}", e);
+            let e = err(r#"{"servers":{}}"#, proto, "t");
+            assert!(
+                e.contains(&format!("{ty}.servers of type []*conf.")),
+                "{}",
+                e
+            );
+        }
+    }
+
+    #[test]
+    fn shape_wireguard_reserved_length() {
+        // 纯数字数组长度非 0/3 在 Build 期报错。
+        let e = err(r#"{"reserved":[1,2]}"#, "wireguard", "t");
+        assert!(
+            e.contains("\"reserved\" should be empty or 3 bytes"),
+            "{}",
+            e
+        );
+        assert!(
+            e.contains("failed to build outbound handler for protocol wireguard"),
+            "{}",
+            e
+        );
+
+        // base64 字符串解码后长度非 0/3。
+        let e = err(r#"{"reserved":"AA=="}"#, "wireguard", "t");
+        assert!(e.contains("should be empty or 3 bytes"), "{}", e);
+
+        // 合法：空数组、3 元素数组、空串、3 字节 base64。
+        for raw in [
+            r#"{"reserved":[]}"#,
+            r#"{"reserved":[1,2,3]}"#,
+            r#"{"reserved":""}"#,
+            r#"{"reserved":"AAAA"}"#,
+        ] {
+            assert!(
+                outbound_settings_shape_error(raw, &settings(raw), "wireguard", "t").is_none(),
+                "{}",
+                raw
+            );
+        }
+        // null 跳过。
+        assert!(outbound_settings_shape_error(
+            r#"{"reserved":null}"#,
+            &settings(r#"{"reserved":null}"#),
+            "wireguard",
+            "t"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn shape_socks_http_servers_elements() {
+        for (proto, ty, elem) in [
+            ("socks", "SocksClientConfig", "SocksRemoteConfig"),
+            ("http", "HTTPClientConfig", "HTTPRemoteConfig"),
+        ] {
+            // 元素非对象。
+            let e = err(r#"{"servers":[123]}"#, proto, "t");
+            assert!(
+                e.contains(&format!("{ty}.servers.0 of type conf.{elem}")),
+                "{}",
+                e
+            );
+
+            // 元素字段类型。
+            let e = err(r#"{"servers":[{"address":123}]}"#, proto, "t");
+            assert!(e.contains("invalid address"), "{}", e);
+            let e = err(r#"{"servers":[{"port":"x"}]}"#, proto, "t");
+            assert!(
+                e.contains(&format!("{ty}.servers.0.port of type uint16")),
+                "{}",
+                e
+            );
+            let e = err(r#"{"servers":[{"users":"x"}]}"#, proto, "t");
+            assert!(
+                e.contains(&format!("{ty}.servers.0.users of type []jsontext.Value")),
+                "{}",
+                e
+            );
+
+            // null 元素跳过；合法元素（不带 users，避开深度解析）。
+            let ok = r#"{"servers":[null,{"address":"a","port":1080}]}"#.to_string();
+            assert!(outbound_settings_shape_error(&ok, &settings(&ok), proto, "t").is_none());
+        }
+    }
+
+    #[test]
+    fn shape_wireguard_peers_address_reserved_elements() {
+        let e = err(r#"{"peers":[{"publicKey":1}]}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.peers.0.publicKey of type string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"peers":[{"keepAlive":"x"}]}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.peers.0.keepAlive of type uint32"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"peers":[{"allowedIPs":"x"}]}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.peers.0.allowedIPs of type []string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"peers":[{"endpoint":1}]}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.peers.0.endpoint of type string"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"address":["ok",1]}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.address.1 of type string"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"reserved":[1,"x"]}"#, "wireguard", "t");
+        assert!(
+            e.contains("WireGuardConfig.reserved.1 of type uint8"),
+            "{}",
+            e
+        );
+
+        // 合法 peers 与 address。
+        let ok = r#"{
+            "peers":[{"publicKey":"k","preSharedKey":"p","endpoint":"e","keepAlive":1,
+                      "allowedIPs":["0.0.0.0/0"],"level":1,"email":"e"}],
+            "address":["1.2.3.4/32"]
+        }"#;
+        assert!(outbound_settings_shape_error(ok, &settings(ok), "wireguard", "t").is_none());
+    }
+
+    #[test]
+    fn shape_full_valid_configs() {
+        let wg = r#"{
+            "secretKey":"k","noKernelTun":true,"address":["1.2.3.4/32"],"mtu":1420,
+            "peers":[{"publicKey":"k","endpoint":"e","allowedIPs":["0.0.0.0/0"]}],
+            "reserved":[1,2,3],"remoteDNS":["8.8.8.8"]
+        }"#;
+        assert!(outbound_settings_shape_error(wg, &settings(wg), "wireguard", "t").is_none());
+
+        // 顶层 address 简化形式，跳过 servers users 深度解析。
+        let socks =
+            r#"{"address":"1.2.3.4","port":1080,"level":1,"email":"e","user":"u","pass":"p"}"#;
+        assert!(outbound_settings_shape_error(socks, &settings(socks), "socks", "t").is_none());
+        let http = r#"{"address":"1.2.3.4","port":8080,"level":1,"user":"u","pass":"p"}"#;
+        assert!(outbound_settings_shape_error(http, &settings(http), "http", "t").is_none());
+
+        let hy = r#"{"version":1,"address":"1.2.3.4","port":443}"#;
+        assert!(outbound_settings_shape_error(hy, &settings(hy), "hysteria", "t").is_none());
+        let masque = r#"{"address":"1.2.3.4","port":443,"remoteDNS":["8.8.8.8"]}"#;
+        assert!(outbound_settings_shape_error(masque, &settings(masque), "masque", "t").is_none());
+    }
+}
