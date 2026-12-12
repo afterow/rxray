@@ -1265,4 +1265,58 @@ mod tests {
         };
         assert!(err.contains("empty domains"));
     }
+
+    #[test]
+    fn parsed_valid_payload_checks_type_kind_and_length() {
+        // 不足 9 字节头部直接拒绝。
+        assert!(!parsed_valid_payload(&[], 1));
+        assert!(!parsed_valid_payload(&[0u8; 8], 1));
+
+        // decoded[0] 低 2 位经 type_map_rev 映射，与 qtype 不符拒绝。
+        let mut bad_type = vec![0u8; 17];
+        bad_type[0] = 0; // → A
+        bad_type[8] = 8;
+        assert!(!parsed_valid_payload(&bad_type, 28)); // 期望 AAAA
+
+        // kind 必须是 3（分片/查询）或 8（单条）。
+        let mut bad_kind = vec![0u8; 17];
+        bad_kind[0] = 0;
+        bad_kind[8] = 5;
+        assert!(!parsed_valid_payload(&bad_kind, 1));
+
+        // kind=3 至少 9+3+1=13 字节。
+        let mut kind3_short = vec![0u8; 10];
+        kind3_short[0] = 0;
+        kind3_short[8] = 3;
+        assert!(!parsed_valid_payload(&kind3_short, 1));
+        let mut kind3_ok = vec![0u8; 13];
+        kind3_ok[0] = 0;
+        kind3_ok[8] = 3;
+        assert!(parsed_valid_payload(&kind3_ok, 1));
+        // 高位 0xC0 与 0x3F 掩码后仍是 kind=3。
+        let mut kind3_masked = vec![0u8; 13];
+        kind3_masked[0] = 0;
+        kind3_masked[8] = 0xC3;
+        assert!(parsed_valid_payload(&kind3_masked, 1));
+
+        // kind=8 必须恰好 9+8=17 字节。
+        let mut kind8_short = vec![0u8; 16];
+        kind8_short[0] = 0;
+        kind8_short[8] = 8;
+        assert!(!parsed_valid_payload(&kind8_short, 1));
+        let mut kind8_long = vec![0u8; 18];
+        kind8_long[0] = 0;
+        kind8_long[8] = 8;
+        assert!(!parsed_valid_payload(&kind8_long, 1));
+        let mut kind8_ok = vec![0u8; 17];
+        kind8_ok[0] = 0;
+        kind8_ok[8] = 8;
+        assert!(parsed_valid_payload(&kind8_ok, 1));
+
+        // decoded[0] 高位不影响低 2 位映射：0xFF & 3 = 3 → AAAA。
+        let mut aaaa = vec![0u8; 17];
+        aaaa[0] = 0xFF;
+        aaaa[8] = 8;
+        assert!(parsed_valid_payload(&aaaa, 28));
+    }
 }
