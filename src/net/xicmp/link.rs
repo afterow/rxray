@@ -210,6 +210,10 @@ pub fn loop_pair(client_ip: IpAddr, server_ip: IpAddr) -> LoopPair {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{RawWaker, RawWakerVTable};
+
+    const UNSPECIFIED: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
 
     #[test]
     fn inbox_wakes_and_delivers() {
@@ -230,5 +234,173 @@ mod tests {
     fn futures_waker() -> &'static Waker {
         // `Waker::noop()` 稳定后就不必自己实现空 Wake 了。
         Waker::noop()
+    }
+
+    fn make_frame(ty: u8, id: u16, seq: u16, data: &[u8]) -> Frame {
+        Frame {
+            ty,
+            id,
+            seq,
+            data: data.to_vec(),
+            src: "127.0.0.1".parse().unwrap(),
+            dst: "127.0.0.1".parse().unwrap(),
+        }
+    }
+
+    fn poll_frame(inbox: &Inbox, cx: &mut Context<'_>) -> Frame {
+        match inbox.poll(cx) {
+            Poll::Ready(Some(f)) => f,
+            other => panic!("期望收到帧，实际 {other:?}"),
+        }
+    }
+
+    /// 计数 waker：验证 `push` 会唤醒登记的 waker。
+    fn counting_waker() -> (Arc<AtomicUsize>, Waker) {
+        let count = Arc::new(AtomicUsize::new(0));
+        unsafe fn bump(p: *const ()) {
+            (*(p as *const AtomicUsize)).fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn clone_raw(p: *const ()) -> RawWaker {
+            RawWaker::new(p, &COUNT_VTABLE)
+        }
+        unsafe fn wake_raw(p: *const ()) {
+            bump(p);
+        }
+        unsafe fn wake_by_ref_raw(p: *const ()) {
+            bump(p);
+        }
+        unsafe fn drop_raw(_p: *const ()) {}
+        static COUNT_VTABLE: RawWakerVTable =
+            RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
+        let waker = unsafe {
+            Waker::from_raw(RawWaker::new(
+                Arc::as_ptr(&count) as *const (),
+                &COUNT_VTABLE,
+            ))
+        };
+        (count, waker)
+    }
+
+    #[test]
+    fn inbox_poll_pending_when_empty() {
+        let (_out, inbox) = Inbox::pair();
+        let w = Waker::noop();
+        let mut cx = Context::from_waker(w);
+        assert!(matches!(inbox.poll(&mut cx), Poll::Pending));
+    }
+
+    #[test]
+    fn outbox_push_delivers_fifo() {
+        let (out, inbox) = Inbox::pair();
+        out.push(make_frame(8, 1, 1, b"a"));
+        out.push(make_frame(8, 1, 2, b"b"));
+        let w = Waker::noop();
+        let mut cx = Context::from_waker(w);
+        let f1 = poll_frame(&inbox, &mut cx);
+        assert_eq!(f1.seq, 1);
+        assert_eq!(f1.data, b"a");
+        let f2 = poll_frame(&inbox, &mut cx);
+        assert_eq!(f2.seq, 2);
+        assert_eq!(f2.data, b"b");
+        assert!(matches!(inbox.poll(&mut cx), Poll::Pending));
+    }
+
+    #[test]
+    fn inbox_push_delivers_to_own_receiver() {
+        let (_out, inbox) = Inbox::pair();
+        inbox.push(make_frame(0, 7, 9, b"self"));
+        let w = Waker::noop();
+        let mut cx = Context::from_waker(w);
+        let f = poll_frame(&inbox, &mut cx);
+        assert_eq!(f.id, 7);
+        assert_eq!(f.data, b"self");
+    }
+
+    #[test]
+    fn inbox_close_gates_new_pushes_but_keeps_queued() {
+        let (out, inbox) = Inbox::pair();
+        out.push(make_frame(8, 1, 1, b"queued"));
+        inbox.close();
+        out.push(make_frame(8, 1, 2, b"dropped"));
+        let w = Waker::noop();
+        let mut cx = Context::from_waker(w);
+        let f = poll_frame(&inbox, &mut cx);
+        assert_eq!(f.data, b"queued");
+        // close 只拦截新投递，已入队帧仍可取；之后为空。
+        assert!(matches!(inbox.poll(&mut cx), Poll::Pending));
+    }
+
+    #[test]
+    fn push_wakes_registered_waker() {
+        let (out, inbox) = Inbox::pair();
+        let (count, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(inbox.poll(&mut cx), Poll::Pending));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        out.push(make_frame(8, 1, 1, b"wake"));
+        assert!(count.load(Ordering::SeqCst) >= 1, "push 应唤醒登记的 waker");
+        let f = poll_frame(&inbox, &mut cx);
+        assert_eq!(f.data, b"wake");
+    }
+
+    #[test]
+    fn loop_io_send_fills_src_and_dst() {
+        let me: IpAddr = "10.0.0.1".parse().unwrap();
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let (out, inbox) = Inbox::pair();
+        let io = LoopIo { me, peer, out };
+        // 未指定目的地址时填对端地址。
+        io.send(UNSPECIFIED, 8, 11, 22, b"a").unwrap();
+        let w = Waker::noop();
+        let mut cx = Context::from_waker(w);
+        let f = poll_frame(&inbox, &mut cx);
+        assert_eq!(f.src, me);
+        assert_eq!(f.dst, peer);
+        assert_eq!(f.ty, 8);
+        assert_eq!(f.id, 11);
+        assert_eq!(f.seq, 22);
+        assert_eq!(f.data, b"a");
+        // 显式目的地址原样保留。
+        let explicit: IpAddr = "192.0.2.5".parse().unwrap();
+        io.send(explicit, 0, 1, 1, b"b").unwrap();
+        let f = poll_frame(&inbox, &mut cx);
+        assert_eq!(f.dst, explicit);
+    }
+
+    #[test]
+    fn loop_pair_bidirectional_delivery() {
+        let client_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let server_ip: IpAddr = "10.0.0.2".parse().unwrap();
+        let pair = loop_pair(client_ip, server_ip);
+        pair.client_io.send(UNSPECIFIED, 8, 1, 1, b"c2s").unwrap();
+        let w = Waker::noop();
+        let mut cx = Context::from_waker(w);
+        let srv = poll_frame(&pair.server_inbox, &mut cx);
+        assert_eq!(srv.src, client_ip);
+        assert_eq!(srv.dst, server_ip);
+        assert_eq!(srv.data, b"c2s");
+        pair.server_io.send(UNSPECIFIED, 8, 2, 2, b"s2c").unwrap();
+        let cli = poll_frame(&pair.client_inbox, &mut cx);
+        assert_eq!(cli.src, server_ip);
+        assert_eq!(cli.dst, client_ip);
+        assert_eq!(cli.data, b"s2c");
+    }
+
+    #[test]
+    fn loop_io_send_req_with_src_delegates_to_send() {
+        let me: IpAddr = "10.0.0.1".parse().unwrap();
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let (out, inbox) = Inbox::pair();
+        let io = LoopIo { me, peer, out };
+        let src: IpAddr = "10.0.0.9".parse().unwrap();
+        io.send_req_with_src(UNSPECIFIED, Some(src), 8, 3, 4, b"x")
+            .unwrap();
+        let w = Waker::noop();
+        let mut cx = Context::from_waker(w);
+        let f = poll_frame(&inbox, &mut cx);
+        // 进程内不做真实选路，src 被忽略，帧 src 仍填本端 me。
+        assert_eq!(f.src, me);
+        assert_eq!(f.dst, peer);
+        assert_eq!(f.data, b"x");
     }
 }
