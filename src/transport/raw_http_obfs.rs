@@ -454,4 +454,72 @@ mod tests {
         assert_eq!(find_head_end(buf), Some(27));
         assert_eq!(&buf[27..], b"PAYLOAD");
     }
+
+    #[test]
+    fn head_from_request_falls_back_on_empty_or_malformed() {
+        // 空 method/version、空 path 数组 → GET / HTTP/1.1；空 headers 走内置模板。
+        let req = serde_json::json!({
+            "method": "", "version": "", "path": [], "headers": {}
+        });
+        let h = String::from_utf8(head_from_request(Some(&req))).unwrap();
+        assert!(h.starts_with("GET / HTTP/1.1\r\n"), "{h}");
+        assert!(h.contains("User-Agent: Mozilla/5.0"));
+
+        // path 为字符串（非数组）→ 视为缺失 → /，method 保留。
+        let req = serde_json::json!({"method": "POST", "path": "/not-array"});
+        let h = String::from_utf8(head_from_request(Some(&req))).unwrap();
+        assert!(h.starts_with("POST / HTTP/1.1\r\n"), "{h}");
+
+        // path 数组首元素非字符串 → /。
+        let req = serde_json::json!({"path": [123]});
+        let h = String::from_utf8(head_from_request(Some(&req))).unwrap();
+        assert!(h.starts_with("GET / HTTP/1.1\r\n"), "{h}");
+
+        // headers 为数组（非 object）→ 回退内置模板。
+        let req = serde_json::json!({"headers": ["x"]});
+        let h = String::from_utf8(head_from_request(Some(&req))).unwrap();
+        assert!(h.starts_with("GET / HTTP/1.1\r\n"));
+        assert!(h.contains("User-Agent: Mozilla/5.0"));
+
+        // headers object 中值非数组、数组首元素非字符串的键跳过，合法键保留。
+        let req = serde_json::json!({
+            "headers": {"X-Str": "v", "X-Num": [1], "X-Ok": ["keep"]}
+        });
+        assert_eq!(
+            head_from_request(Some(&req)),
+            b"GET / HTTP/1.1\r\nX-Ok: keep\r\n\r\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn http_date_from_secs_epoch_and_month_end() {
+        // 1970-01-01 00:00:00 UTC 周四。
+        assert_eq!(http_date_from_secs(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(http_date_from_secs(1), "Thu, 01 Jan 1970 00:00:01 GMT");
+        // 2000-01-01 00:00:00 UTC 周六（距 epoch 10957 天）。
+        assert_eq!(
+            http_date_from_secs(10_957 * 86400),
+            "Sat, 01 Jan 2000 00:00:00 GMT"
+        );
+        // 2024-12-31 23:59:59 UTC（2025-01-01 00:00:00 = 1735689600，减 1 秒）。
+        assert_eq!(
+            http_date_from_secs(1_735_689_599),
+            "Tue, 31 Dec 2024 23:59:59 GMT"
+        );
+    }
+
+    #[test]
+    fn find_head_end_boundaries() {
+        // 无结束标记。
+        assert_eq!(find_head_end(b"GET / HTTP/1.1\r\nHost: a\r\n"), None);
+        // 标记恰在末尾（无 payload）。
+        let buf = b"GET / HTTP/1.1\r\n\r\n";
+        assert_eq!(find_head_end(buf), Some(buf.len()));
+        // 短于 4 字节或空。
+        assert_eq!(find_head_end(b"\r\n\r"), None);
+        assert_eq!(find_head_end(b""), None);
+        // 标记后紧跟 payload，返回标记结束位置。
+        let buf = b"X: y\r\n\r\n";
+        assert_eq!(find_head_end(buf), Some(8));
+    }
 }
