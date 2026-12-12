@@ -350,4 +350,220 @@ mod tests {
         assert!(list.iter().any(|(c, _)| c == "CN"));
         assert!(!list.iter().any(|(c, _)| c == "ZZ"));
     }
+
+    #[test]
+    fn read_varint_decodes_and_rejects_truncation() {
+        let mut i = 0;
+        assert_eq!(read_varint(&[0x00], &mut i), Some(0));
+        assert_eq!(i, 1);
+        i = 0;
+        assert_eq!(read_varint(&[0x7f], &mut i), Some(127));
+        i = 0;
+        assert_eq!(read_varint(&[0x80, 0x01], &mut i), Some(128));
+        i = 0;
+        assert_eq!(read_varint(&[0xff, 0x01], &mut i), Some(255));
+        i = 0;
+        assert_eq!(read_varint(&[0x80, 0x80, 0x01], &mut i), Some(16384));
+        // 连续两个值的下标推进。
+        let mut j = 0;
+        assert_eq!(read_varint(&[0x05, 0x09], &mut j), Some(5));
+        assert_eq!(j, 1);
+        assert_eq!(read_varint(&[0x05, 0x09], &mut j), Some(9));
+        assert_eq!(j, 2);
+        // 空输入、高位延续但无终止字节、移位溢出均返回 None。
+        let mut k = 0;
+        assert_eq!(read_varint(&[], &mut k), None);
+        assert_eq!(read_varint(&[0x80], &mut k), None);
+        assert_eq!(read_varint(&[0x80; 10], &mut k), None);
+    }
+
+    #[test]
+    fn walk_dispatches_wire_types_and_stops_on_bad() {
+        let mut events: Vec<(u64, u8, Option<(usize, usize)>)> = Vec::new();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0x08, 0x01]); // field1 varint
+        buf.extend_from_slice(&field_bytes(2, &[0xAA, 0xBB])); // field2 bytes
+        buf.extend_from_slice(&[0x1D, 0, 0, 0, 0]); // field3 fixed32（仅跳过，不回调）
+        buf.extend_from_slice(&[0x21, 0, 0, 0, 0, 0, 0, 0, 0]); // field4 fixed64（仅跳过）
+        buf.extend_from_slice(&[0x08, 0x07]); // 跳过定长字段后仍能继续解析
+        walk(&buf, |f, w, span| events.push((f, w, span)));
+        // wire 5/1 不触发回调，只有 varint 与 length-delimited 上报。
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], (1, 0, None));
+        assert_eq!(events[1].0, 2);
+        assert_eq!(events[1].1, 2);
+        assert_eq!(events[1].2, Some((4, 6)));
+        assert_eq!(events[2], (1, 0, None));
+
+        // 未知 wire 类型立即停止，不产生回调。
+        let mut n = 0;
+        walk(&[0x0B, 0x00], |_, _, _| n += 1);
+        assert_eq!(n, 0);
+        // 长度越界的 length-delimited 字段直接停止。
+        let mut n2 = 0;
+        walk(&[0x12, 0x05, 0x01], |_, _, _| n2 += 1);
+        assert_eq!(n2, 0);
+        // 键本身被截断（只剩延续位）。
+        let mut n3 = 0;
+        walk(&[0x80], |_, _, _| n3 += 1);
+        assert_eq!(n3, 0);
+    }
+
+    #[test]
+    fn parse_cidr_handles_v4_v6_clamp_and_bad_input() {
+        // v4 正常前缀。
+        assert_eq!(
+            parse_cidr(&cidr_msg([10, 0, 0, 1], 24)),
+            Some((IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 24))
+        );
+        // v4 前缀超 32 被截断。
+        assert_eq!(
+            parse_cidr(&cidr_msg([1, 2, 3, 4], 40)),
+            Some((IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 32))
+        );
+        // v6 与前缀钳制到 128。
+        let mut v6 = field_bytes(
+            1,
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        );
+        v6.extend(encode_varint(2 << 3));
+        v6.extend(encode_varint(200));
+        let (ip, p) = parse_cidr(&v6).unwrap();
+        assert!(ip.is_ipv6());
+        assert_eq!(p, 128);
+        // 缺前缀按整长（v4=32）。
+        let no_prefix = field_bytes(1, &[127, 0, 0, 1]);
+        assert_eq!(
+            parse_cidr(&no_prefix),
+            Some((IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 32))
+        );
+        // IP 字节长度非法、缺 IP、长度越界、未知 wire 均返回 None。
+        assert_eq!(parse_cidr(&field_bytes(1, &[1, 2, 3])), None);
+        let only_prefix = {
+            let mut m = encode_varint(2 << 3);
+            m.extend(encode_varint(24));
+            m
+        };
+        assert_eq!(parse_cidr(&only_prefix), None);
+        assert_eq!(parse_cidr(&[0x0A, 0x05, 0x01]), None);
+        assert_eq!(parse_cidr(&[0x0B]), None);
+    }
+
+    #[test]
+    fn parse_dat_empty_bad_cidr_and_empty_entry() {
+        assert!(parse_dat(&[]).is_empty());
+        // 顶层非 field1 条目被忽略。
+        assert!(parse_dat(&field_bytes(2, &[1, 2])).is_empty());
+        // 空 body 的 field1 仍产生一个空 code 条目。
+        let list = parse_dat(&field_bytes(1, &[]));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, "");
+        assert!(list[0].1.cidrs.is_empty());
+        assert!(!list[0].1.reverse);
+        // 坏 CIDR 被跳过但 code 保留。
+        let data = dat(&[geoip_msg("X", &[field_bytes(1, &[1, 2, 3])], false)]);
+        let list = parse_dat(&data);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, "X");
+        assert!(list[0].1.cidrs.is_empty());
+        // reverse 只认 field3 varint；wire2 形态不置位。
+        let mut body = field_bytes(1, b"R");
+        body.extend(field_bytes(3, &[1]));
+        let list = parse_dat(&dat(&[body]));
+        assert!(!list[0].1.reverse);
+    }
+
+    #[test]
+    fn is_local_matches_official_rules() {
+        assert!(!is_local(""));
+        assert!(!is_local("."));
+        assert!(!is_local("/etc/geoip.dat"));
+        assert!(!is_local("a/../b"));
+        assert!(!is_local("../x"));
+        assert!(!is_local(".."));
+        assert!(is_local("geoip.dat"));
+        assert!(is_local("a/b.dat"));
+        // 单独的 "." 段不构成越界。
+        assert!(is_local("a/./b"));
+    }
+
+    #[test]
+    fn io_msg_maps_common_kinds() {
+        assert_eq!(
+            io_msg(&std::io::Error::from(std::io::ErrorKind::NotFound)),
+            "no such file or directory"
+        );
+        assert_eq!(
+            io_msg(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            "permission denied"
+        );
+        let other = std::io::Error::new(std::io::ErrorKind::InvalidInput, "参数错误");
+        assert!(io_msg(&other).contains("参数错误"));
+    }
+
+    #[test]
+    fn read_dat_rejects_nonlocal_and_missing() {
+        let err = read_dat("../geoip.dat").unwrap_err();
+        assert!(
+            err.contains("asset path must stay in asset directory"),
+            "{err}"
+        );
+        let err = read_dat("/etc/geoip.dat").unwrap_err();
+        assert!(
+            err.contains("asset path must stay in asset directory"),
+            "{err}"
+        );
+        let err = read_dat("__rxray_nonexist_geoip_test.dat").unwrap_err();
+        assert!(err.contains("stat"), "{err}");
+        assert!(err.contains("no such file or directory"), "{err}");
+    }
+
+    #[test]
+    fn check_code_and_load_cidrs_via_asset_dir() {
+        // 把 dat 写到测试可执行文件同目录（asset_location 的首个候选），
+        // 验证缓存未命中→读盘→解析→缓存，以及大写归一与缺失 code 报错。
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let file = format!("__rxray_geoip_test_{}.dat", std::process::id());
+        let path = dir.join(&file);
+        let data = dat(&[
+            geoip_msg(
+                "CN",
+                &[cidr_msg([1, 2, 4, 0], 24), cidr_msg([223, 5, 5, 5], 32)],
+                false,
+            ),
+            geoip_msg("PRIVATE", &[cidr_msg([127, 0, 0, 0], 8)], true),
+        ]);
+        std::fs::write(&path, &data).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = Cleanup(path);
+
+        // 小写 code 归一为大写后命中。
+        check_code(&file, "cn").unwrap();
+        let err = check_code(&file, "ZZ").unwrap_err();
+        assert!(err.contains("EOF"), "{err}");
+
+        let (cidrs, reverse) = load_cidrs(&file, "cn").unwrap();
+        assert!(!reverse);
+        assert_eq!(cidrs.len(), 2);
+        assert_eq!(cidrs[0].0.to_string(), "1.2.4.0");
+        assert_eq!(cidrs[0].1, 24);
+        assert_eq!(cidrs[1].0.to_string(), "223.5.5.5");
+        assert_eq!(cidrs[1].1, 32);
+
+        let (private, prev) = load_cidrs(&file, "PRIVATE").unwrap();
+        assert!(prev);
+        assert_eq!(private[0].0.to_string(), "127.0.0.0");
+        assert_eq!(private[0].1, 8);
+
+        assert!(load_cidrs(&file, "missing").is_err());
+    }
 }
