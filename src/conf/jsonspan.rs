@@ -11638,3 +11638,78 @@ mod domain_rule_tests {
         assert_eq!(e, "empty attr");
     }
 }
+
+#[cfg(test)]
+mod balancer_build_tests {
+    use super::*;
+
+    const EMPTY_TAG: &str =
+        "infra/conf: failed to build routing configuration > infra/conf: empty balancer tag";
+
+    fn err(raw: &str) -> String {
+        balancer_build_error(raw).unwrap_or_else(|| panic!("期望报错: {}", raw))
+    }
+
+    #[test]
+    fn balancer_missing_or_wrong_shape_silent() {
+        // 无 routing / routing 无 balancers 均静默放行（? 提前返回 None）。
+        assert!(balancer_build_error(r#"{}"#).is_none());
+        assert!(balancer_build_error(r#"{"routing":{}}"#).is_none());
+        assert!(balancer_build_error(r#"{"routing":{"balancers":{}}}"#).is_none());
+        assert!(balancer_build_error(r#"{"routing":{"balancers":"x"}}"#).is_none());
+        assert!(balancer_build_error(r#"{"routing":{"balancers":123}}"#).is_none());
+        // 空数组放行。
+        assert!(balancer_build_error(r#"{"routing":{"balancers":[]}}"#).is_none());
+    }
+
+    #[test]
+    fn balancer_non_object_items_skipped() {
+        // 数组元素非对象时 continue 跳过，不报错。
+        assert!(balancer_build_error(r#"{"routing":{"balancers":["a",1,true,null]}}"#).is_none());
+        // 混合：非对象元素被跳过，合法对象通过。
+        assert!(balancer_build_error(r#"{"routing":{"balancers":["x",{"tag":"b1"}]}}"#).is_none());
+    }
+
+    #[test]
+    fn balancer_empty_tag_variants() {
+        // 对象缺 tag 字段。
+        assert_eq!(
+            err(r#"{"routing":{"balancers":[{"selector":["a"]}]}}"#),
+            EMPTY_TAG
+        );
+        // tag 为空字符串。
+        assert_eq!(err(r#"{"routing":{"balancers":[{"tag":""}]}}"#), EMPTY_TAG);
+        // tag 为 null / 数字 / 布尔：node_str 取不到字符串，按空 tag 处理。
+        for tag in ["null", "123", "true", "[]", "{}"] {
+            let raw = format!(r#"{{"routing":{{"balancers":[{{"tag":{tag}}}]}}}}"#);
+            assert_eq!(err(&raw), EMPTY_TAG, "tag={}", tag);
+        }
+    }
+
+    #[test]
+    fn balancer_multiple_items_order() {
+        // 第一个合法、第二个空 tag：遍历到第二个报错（顺序敏感）。
+        let raw = r#"{"routing":{"balancers":[{"tag":"ok"},{"tag":""}]}}"#;
+        assert_eq!(err(raw), EMPTY_TAG);
+        // 第一个空 tag 立即报错，即使后面有合法项。
+        let raw = r#"{"routing":{"balancers":[{"tag":""},{"tag":"ok"}]}}"#;
+        assert_eq!(err(raw), EMPTY_TAG);
+        // 全部合法放行。
+        assert!(
+            balancer_build_error(r#"{"routing":{"balancers":[{"tag":"b1"},{"tag":"b2"}]}}"#)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn balancer_tag_case_insensitive_and_valid() {
+        // tag 键大小写不敏感。
+        for key in ["tag", "TAG", "Tag", "tAg"] {
+            let raw = format!(r#"{{"routing":{{"balancers":[{{"{key}":"b1"}}]}}}}"#);
+            assert!(balancer_build_error(&raw).is_none(), "key={}", key);
+        }
+        // 完整合法 balancer（含 selector/strategy 等其它字段）。
+        let raw = r#"{"routing":{"balancers":[{"tag":"b1","selector":["a"],"strategy":{"type":"random"}}]}}"#;
+        assert!(balancer_build_error(raw).is_none());
+    }
+}
