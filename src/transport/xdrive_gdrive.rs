@@ -805,4 +805,70 @@ mod tests {
         x.secrets = vec!["id".into(), "sec".into(), "  ".into()];
         assert!(GDriveStorage::build(&x).is_err());
     }
+
+    #[test]
+    fn encode_component_keeps_unreserved_and_escapes_rest() {
+        assert_eq!(encode_component("abc-_.~123"), "abc-_.~123");
+        assert_eq!(encode_component("a b/c"), "a%20b%2Fc");
+        assert_eq!(encode_component("x=1&y=2"), "x%3D1%26y%3D2");
+        assert_eq!(encode_component(""), "");
+        // 非 ASCII 按 UTF-8 字节逐字节百分号编码（“中” = E4 B8 AD）
+        assert_eq!(encode_component("中"), "%E4%B8%AD");
+    }
+
+    #[test]
+    fn auth_error_message_roundtrips() {
+        let msg = auth_error("invalid_grant");
+        assert!(msg.contains("invalid_grant"));
+        assert!(is_auth_error(&msg));
+        assert!(!is_auth_error("network timeout"));
+    }
+
+    #[test]
+    fn retryable_status_classification() {
+        for status in [429u16, 500, 502, 503, 504] {
+            assert!(retryable(status), "status {status} 应可重试");
+        }
+        for status in [200u16, 201, 400, 401, 403, 404, 501] {
+            assert!(!retryable(status), "status {status} 不应重试");
+        }
+    }
+
+    #[test]
+    fn split_url_separates_base_and_path() {
+        let (base, path) = split_url("https://www.googleapis.com/drive/v3/files").unwrap();
+        assert_eq!(base, "https://www.googleapis.com");
+        assert_eq!(path, "/drive/v3/files");
+
+        let (base2, path2) = split_url("https://host").unwrap();
+        assert_eq!(base2, "https://host");
+        assert_eq!(path2, "");
+
+        let (base3, path3) = split_url("http://localhost:8080/a/b").unwrap();
+        assert_eq!(base3, "http://localhost:8080");
+        assert_eq!(path3, "/a/b");
+
+        assert!(split_url("not-a-url").is_err());
+    }
+
+    #[test]
+    fn base64_encode_decode_roundtrip() {
+        let data = b"hello gdrive";
+        let encoded = base64_encode(data);
+        assert_eq!(encoded, "aGVsbG8gZ2RyaXZl");
+        assert_eq!(base64_decode(&encoded), Some(data.to_vec()));
+        assert_eq!(base64_decode("not base64!!!"), None);
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_decode(""), Some(Vec::new()));
+    }
+
+    #[test]
+    fn rate_limited_other_reasons_and_missing_error() {
+        let sharing = br#"{"error":{"errors":[{"reason":"sharingRateLimitExceeded"}]}}"#;
+        assert!(rate_limited(sharing));
+        let quota = br#"{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}"#;
+        assert!(rate_limited(quota));
+        assert!(!rate_limited(br#"{"error":{"status":"NOT_FOUND"}}"#));
+        assert!(!rate_limited(br#"{"error":{}}"#));
+    }
 }
