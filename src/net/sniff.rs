@@ -1094,3 +1094,95 @@ mod tests {
         assert!(detect_udp(&bad, &bt_cfg()).is_none());
     }
 }
+
+#[cfg(test)]
+mod sniff_helpers_gap_tests {
+    use super::*;
+
+    fn cfg(enabled: bool, override_: &[&str]) -> SniffCfg {
+        SniffCfg {
+            enabled,
+            dest_override: override_.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sniffs_http_requires_enabled_and_exact_name() {
+        assert!(cfg(true, &["http"]).sniffs_http());
+        // enabled 关闭时即使写了 http 也不嗅探。
+        assert!(!cfg(false, &["http"]).sniffs_http());
+        // 只认精确的 "http"，https/tls 别名不算。
+        assert!(!cfg(true, &["https", "tls"]).sniffs_http());
+        // 字段预期在 from_cfg 已小写，直接构造时大写不匹配。
+        assert!(!cfg(true, &["HTTP"]).sniffs_http());
+        assert!(!cfg(true, &[]).sniffs_http());
+    }
+
+    #[test]
+    fn allows_maps_aliases_and_never_for_fakedns() {
+        // allows 只看 dest_override，不检查 enabled。
+        assert!(cfg(false, &["http"]).allows(Protocol::Http));
+
+        assert!(cfg(true, &["http"]).allows(Protocol::Http));
+        assert!(!cfg(true, &["https"]).allows(Protocol::Http));
+
+        // https/ssl 是 tls 的别名。
+        for alias in ["tls", "https", "ssl"] {
+            assert!(cfg(true, &[alias]).allows(Protocol::Tls), "{}", alias);
+        }
+        assert!(!cfg(true, &["http"]).allows(Protocol::Tls));
+
+        assert!(cfg(true, &["quic"]).allows(Protocol::Quic));
+        assert!(!cfg(true, &["tls"]).allows(Protocol::Quic));
+        assert!(cfg(true, &["bittorrent"]).allows(Protocol::BitTorrent));
+
+        // fakedns 不靠字节嗅探，allows 恒为 false。
+        let fd = cfg(true, &["fakedns", "fakedns+others"]);
+        assert!(!fd.allows(Protocol::FakeDns));
+        assert!(!fd.allows(Protocol::FakeDnsPlus));
+    }
+
+    #[test]
+    fn wants_fake_dns_matches_exact_token_only() {
+        assert!(cfg(true, &["fakedns"]).wants_fake_dns());
+        assert!(cfg(true, &["fakedns", "http"]).wants_fake_dns());
+        // fakedns+others 是另一个 token，不算纯 fakedns。
+        assert!(!cfg(true, &["fakedns+others"]).wants_fake_dns());
+        assert!(!cfg(true, &[]).wants_fake_dns());
+    }
+
+    #[test]
+    fn strip_port_handles_ipv4_ipv6_and_non_numeric() {
+        assert_eq!(strip_port("example.com:8443"), "example.com");
+        assert_eq!(strip_port("1.2.3.4:443"), "1.2.3.4");
+        assert_eq!(strip_port("example.com"), "example.com");
+        // 端口段非纯数字时原样返回。
+        assert_eq!(strip_port("example.com:abc"), "example.com:abc");
+        // 冒号后为空串（空端口）按数字空迭代处理，去掉尾冒号。
+        assert_eq!(strip_port("example.com:"), "example.com");
+        // IPv6 字面量：取方括号内地址，忽略括号后端口。
+        assert_eq!(strip_port("[::1]:443"), "::1");
+        assert_eq!(strip_port("[::1]"), "::1");
+        assert_eq!(strip_port("[2001:db8::1]:8443"), "2001:db8::1");
+        // 括号未闭合时原样返回。
+        assert_eq!(strip_port("[::1"), "[::1");
+    }
+
+    #[test]
+    fn is_valid_tls_version_accepts_1_0_to_1_3() {
+        for minor in 0x01u8..=0x04 {
+            assert!(is_valid_tls_version(&[0x03, minor]), "minor={}", minor);
+        }
+        // 次版本 0 与 5 越界。
+        assert!(!is_valid_tls_version(&[0x03, 0x00]));
+        assert!(!is_valid_tls_version(&[0x03, 0x05]));
+        // record 主版本字节必须是 3。
+        assert!(!is_valid_tls_version(&[0x02, 0x03]));
+        // 长度不足。
+        assert!(!is_valid_tls_version(&[0x03]));
+        assert!(!is_valid_tls_version(&[]));
+        // 只校验前两字节，后续字节不影响。
+        assert!(is_valid_tls_version(&[0x03, 0x03, 0x00, 0x00]));
+    }
+}
