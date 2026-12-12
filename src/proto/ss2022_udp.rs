@@ -1039,4 +1039,102 @@ mod tests {
         let b = client_body("1.1.1.1", DNS_PORT, &vec![7u8; MAX_PADDING_LEN as usize]);
         assert_eq!(u16::from_be_bytes([b[9], b[10]]), 0);
     }
+
+    #[test]
+    fn put_read_addr_v4_v6_domain() {
+        // IPv4：atyp=1 + 4 字节地址，端口大端在尾部
+        let mut out = Vec::new();
+        put_addr(&mut out, "192.168.1.1", 443);
+        assert_eq!(out[0], 1);
+        assert_eq!(&out[1..5], &[192, 168, 1, 1]);
+        assert_eq!(&out[5..7], &[0x01, 0xbb]);
+        assert_eq!(out.len(), 7);
+        let (host, port, off) = read_addr(&out).expect("v4");
+        assert_eq!((host.as_str(), port, off), ("192.168.1.1", 443, 7));
+
+        // IPv6：atyp=4 + 16 字节，端口在尾部
+        let mut out6 = Vec::new();
+        put_addr(&mut out6, "2001:db8::1", 80);
+        assert_eq!(out6[0], 4);
+        assert_eq!(out6.len(), 19);
+        let (host6, port6, off6) = read_addr(&out6).expect("v6");
+        assert_eq!((host6.as_str(), port6, off6), ("2001:db8::1", 80, 19));
+
+        // 域名：atyp=3 + 长度前缀 + 域名 + 端口
+        let mut outd = Vec::new();
+        put_addr(&mut outd, "example.com", 8080);
+        assert_eq!(outd[0], 3);
+        assert_eq!(outd[1], 11);
+        assert_eq!(&outd[2..13], b"example.com");
+        assert_eq!(&outd[13..15], &[0x1f, 0x90]);
+        let (hostd, portd, offd) = read_addr(&outd).expect("domain");
+        assert_eq!((hostd.as_str(), portd, offd), ("example.com", 8080, 15));
+    }
+
+    #[test]
+    fn read_addr_rejects_malformed() {
+        assert!(read_addr(&[]).is_none());
+        assert!(read_addr(&[0x09]).is_none()); // 未知 atyp
+                                               // v4 不足 7 字节
+        assert!(read_addr(&[1, 1, 2, 3, 4, 0]).is_none());
+        // v6 不足 19 字节
+        assert!(read_addr(&[4, 0, 0]).is_none());
+        // 域名长度前缀声明 10 但实际不足
+        assert!(read_addr(&[3, 10, b'a', b'b']).is_none());
+        // 域名非 UTF-8
+        assert!(read_addr(&[3, 2, 0xff, 0xfe, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn session_key_is_deterministic_and_distinct() {
+        let psk = b"0123456789abcdef";
+        let sid = [1u8; 8];
+        let k1 = session_key(psk, &sid);
+        let k2 = session_key(psk, &sid);
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 32);
+        // 不同 session_id → 不同派生密钥
+        assert_ne!(k1, session_key(psk, &[2u8; 8]));
+        // 不同 PSK → 不同派生密钥
+        assert_ne!(k1, session_key(b"other-psk-123456", &sid));
+    }
+
+    #[test]
+    fn aes_block_encrypt_decrypt_roundtrip() {
+        // AES-128 路径（PSK 16 字节）
+        let psk16 = [0x11u8; 16];
+        let mut block = [0x42u8; 16];
+        let original = block;
+        aes_block_encrypt(&psk16, &mut block);
+        assert_ne!(block, original);
+        aes_block_decrypt(&psk16, &mut block);
+        assert_eq!(block, original);
+
+        // AES-256 路径（PSK 32 字节）
+        let psk32 = [0x22u8; 32];
+        let mut block2 = [0x55u8; 16];
+        let original2 = block2;
+        aes_block_encrypt(&psk32, &mut block2);
+        assert_ne!(block2, original2);
+        aes_block_decrypt(&psk32, &mut block2);
+        assert_eq!(block2, original2);
+    }
+
+    #[test]
+    fn parse_server_body_roundtrip_and_rejects() {
+        let sid = [0xABu8; 8];
+        let body = server_body(sid, "1.2.3.4", 443, b"hello");
+        let (got_sid, host, port, payload) = parse_server_body(&body).expect("parse");
+        assert_eq!(got_sid, sid);
+        assert_eq!(host, "1.2.3.4");
+        assert_eq!(port, 443);
+        assert_eq!(payload, b"hello");
+
+        // 类型字节不是 SERVER → 拒绝
+        let mut bad = body.clone();
+        bad[0] = TYPE_CLIENT;
+        assert!(parse_server_body(&bad).is_err());
+        // 过短报文
+        assert!(parse_server_body(&[0u8; 5]).is_err());
+    }
 }
