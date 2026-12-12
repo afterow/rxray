@@ -222,4 +222,125 @@ mod tests {
         assert_eq!(plain[8], PunchPacketType::Ack as u8);
         assert_eq!(&plain[9..25], &m.nonce);
     }
+
+    #[test]
+    fn wire_constants_match_official_layout() {
+        assert_eq!(PUNCH_SALT_LEN, 8);
+        assert_eq!(PUNCH_NONCE_SIZE, 16);
+        assert_eq!(PUNCH_OBFS_KEY_SIZE, 32);
+        assert_eq!(PUNCH_HEADER_LEN, 25);
+        assert_eq!(PUNCH_MIN_WIRE_LEN, 33);
+        assert_eq!(PUNCH_MAX_WIRE_LEN, 1057);
+    }
+
+    #[test]
+    fn metadata_random_and_hex_accessors() {
+        let a = PunchMetadata::new_random();
+        let b = PunchMetadata::new_random();
+        assert_eq!(a.nonce.len(), PUNCH_NONCE_SIZE);
+        assert_eq!(a.obfs.len(), PUNCH_OBFS_KEY_SIZE);
+        assert_ne!(a.nonce, b.nonce);
+        assert_ne!(a.obfs, b.obfs);
+        let m = meta();
+        assert_eq!(m.nonce_hex(), "000102030405060708090a0b0c0d0e0f");
+        assert_eq!(
+            m.obfs_hex(),
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        );
+    }
+
+    #[test]
+    fn from_hex_roundtrip_uppercase_and_validation() {
+        let m = meta();
+        let back =
+            PunchMetadata::from_hex(&m.nonce_hex().to_uppercase(), &m.obfs_hex().to_uppercase())
+                .unwrap();
+        assert_eq!(back, m);
+        // obfs 长度不符。
+        assert_eq!(
+            PunchMetadata::from_hex("000102030405060708090a0b0c0d0e0f", "00").unwrap_err(),
+            "invalid punch packet: invalid obfs length"
+        );
+        // obfs 非法 hex。
+        assert_eq!(
+            PunchMetadata::from_hex("000102030405060708090a0b0c0d0e0f", "zz").unwrap_err(),
+            "invalid punch packet: invalid obfs"
+        );
+        // 空 nonce 长度不符。
+        assert_eq!(
+            PunchMetadata::from_hex("", &m.obfs_hex()).unwrap_err(),
+            "invalid punch packet: invalid nonce length"
+        );
+    }
+
+    /// 用固定 salt/nonce/obfs 手工封包，便于构造异常类型与边界 padding。
+    fn seal(ty: u8, nonce: &[u8; 16], obfs: &[u8; 32], salt: &[u8; 8], padding: &[u8]) -> Vec<u8> {
+        let mut plain = vec![0u8; PUNCH_HEADER_LEN + padding.len()];
+        plain[..8].copy_from_slice(&PUNCH_MAGIC);
+        plain[8] = ty;
+        plain[9..PUNCH_HEADER_LEN].copy_from_slice(nonce);
+        if !padding.is_empty() {
+            plain[PUNCH_HEADER_LEN..].copy_from_slice(padding);
+        }
+        xor_punch_packet(&mut plain, obfs, salt);
+        let mut out = salt.to_vec();
+        out.extend_from_slice(&plain);
+        out
+    }
+
+    #[test]
+    fn decode_unknown_type_and_nonce_mismatch() {
+        let m = meta();
+        // 合法 magic/nonce 但类型字节为 0x03。
+        let p = seal(0x03, &m.nonce, &m.obfs, &[0xABu8; 8], &[]);
+        assert_eq!(
+            decode_packet(&p, &m).unwrap_err(),
+            "invalid punch packet: unknown packet type"
+        );
+        // 翻转 nonce 区密文字节 → 解出 nonce 不符（magic/type 仍合法）。
+        let mut p = encode_packet(PunchPacketType::Hello, &m).unwrap();
+        p[PUNCH_SALT_LEN + 9] ^= 0x01;
+        assert_eq!(
+            decode_packet(&p, &m).unwrap_err(),
+            "invalid punch packet: nonce mismatch"
+        );
+    }
+
+    #[test]
+    fn decode_accepts_min_and_max_padding() {
+        let m = meta();
+        let salt = [0x11u8; 8];
+        let min_p = seal(0x01, &m.nonce, &m.obfs, &salt, &[]);
+        assert_eq!(min_p.len(), PUNCH_MIN_WIRE_LEN);
+        let d = decode_packet(&min_p, &m).unwrap();
+        assert_eq!(d.ty, PunchPacketType::Hello);
+        assert_eq!(d.padding_length, 0);
+
+        let pad = vec![0xCDu8; MAX_PUNCH_PADDING];
+        let max_p = seal(0x02, &m.nonce, &m.obfs, &salt, &pad);
+        assert_eq!(max_p.len(), PUNCH_MAX_WIRE_LEN);
+        let d = decode_packet(&max_p, &m).unwrap();
+        assert_eq!(d.ty, PunchPacketType::Ack);
+        assert_eq!(d.padding_length, MAX_PUNCH_PADDING);
+    }
+
+    #[test]
+    fn xor_punch_packet_is_self_inverse_and_mask_matches_sha256() {
+        let key = [7u8; 32];
+        let salt = [9u8; 8];
+        let mut buf = b"hello punch world!!".to_vec();
+        let orig = buf.clone();
+        xor_punch_packet(&mut buf, &key, &salt);
+        assert_ne!(buf, orig);
+        xor_punch_packet(&mut buf, &key, &salt);
+        assert_eq!(buf, orig);
+
+        let mut h = Sha256::new();
+        h.update(key);
+        h.update(salt);
+        let mask = h.finalize();
+        let mut one = [0u8; 1];
+        xor_punch_packet(&mut one, &key, &salt);
+        assert_eq!(one[0], mask[0]);
+    }
 }
