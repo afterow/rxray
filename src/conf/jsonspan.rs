@@ -8514,3 +8514,99 @@ mod tun_shape_tests {
         .is_none());
     }
 }
+
+#[cfg(test)]
+mod port_scan_tests {
+    use super::*;
+
+    #[test]
+    fn scan_number_accepts_empty_zero_and_u32_max() {
+        let ok = |s: &str| match scan_number(s) {
+            Ok(n) => n,
+            Err(_) => panic!("期望 Ok：{s}"),
+        };
+        assert_eq!(ok(""), 0);
+        assert_eq!(ok("0"), 0);
+        assert_eq!(ok("123"), 123);
+        assert_eq!(ok("4294967295"), u32::MAX as u64);
+    }
+
+    #[test]
+    fn scan_number_rejects_malformed_and_out_of_range() {
+        let json_msg = |s: &str| match scan_number(s) {
+            Err(TErr::Json(m, _)) => m,
+            _ => panic!("期望 Json 错误：{s}"),
+        };
+        assert!(json_msg("-").contains("invalid character '-'"));
+        assert!(json_msg("abc").contains("invalid character 'a'"));
+        assert!(json_msg("01").contains("invalid character '1' after top-level value"));
+        assert!(json_msg("12x").contains("invalid character 'x' after top-level value"));
+        assert!(json_msg("+1").contains("invalid character '+'"));
+        // 浮点、科学计数、负数都按 uint32 反序列化失败。
+        assert!(json_msg("1.5").contains("cannot unmarshal number 1.5"));
+        assert!(json_msg("1e3").contains("cannot unmarshal number 1e3"));
+        assert!(json_msg("-5").contains("cannot unmarshal number -5"));
+        // 超过 u32 上限（含 parse 失败回退 u64::MAX）。
+        assert!(json_msg("4294967296").contains("cannot unmarshal number 4294967296"));
+        assert!(json_msg("99999999999999999999999").contains("cannot unmarshal number"));
+    }
+
+    #[test]
+    fn parse_port_seg_accepts_single_and_range() {
+        assert!(parse_port_seg("").is_ok());
+        assert!(parse_port_seg("80").is_ok());
+        assert!(parse_port_seg("65535").is_ok());
+        assert!(parse_port_seg("1000-2000").is_ok());
+        // 不校验起止大小顺序，只校验每段数值上限。
+        assert!(parse_port_seg("2000-1000").is_ok());
+    }
+
+    #[test]
+    fn parse_port_seg_reports_outer_and_inner_messages() {
+        let err = |s: &str| match parse_port_seg(s) {
+            Err(e) => e,
+            Ok(()) => panic!("期望错误：{s}"),
+        };
+        // 单段超 65535。
+        let (outer, inner, ch) = err("65536");
+        assert_eq!(outer, "invalid port: 65536");
+        assert_eq!(inner, "common/net: invalid port range: 65536");
+        assert_eq!(ch, None);
+        // 非数字单段：内层透传 scan_number 文案与 char（首字符位置 1）。
+        let (outer, inner, ch) = err("abc");
+        assert_eq!(outer, "invalid port: abc");
+        assert!(inner.contains("invalid character 'a'"));
+        assert_eq!(ch, Some(1));
+        // 范围缺端点。
+        let (outer, inner, _) = err("1000-");
+        assert_eq!(outer, "invalid port range: 1000-");
+        assert_eq!(inner, "common/net: invalid port range: ");
+        let (outer, inner, _) = err("-2000");
+        assert_eq!(outer, "invalid port range: -2000");
+        assert_eq!(inner, "common/net: invalid port range: ");
+        // 范围端点超 65535。
+        let (outer, inner, _) = err("1000-70000");
+        assert_eq!(outer, "invalid port range: 1000-70000");
+        assert_eq!(inner, "common/net: invalid port range: 70000");
+        // 范围端点非数字。
+        let (outer, inner, _) = err("abc-2000");
+        assert_eq!(outer, "invalid port range: abc-2000");
+        assert_eq!(inner, "common/net: invalid port range: abc");
+        // 第二段含非法字符。
+        let (outer, inner, _) = err("1-2-3");
+        assert_eq!(outer, "invalid port range: 1-2-3");
+        assert_eq!(inner, "common/net: invalid port range: 2-3");
+    }
+
+    #[test]
+    fn parse_port_string_splits_comma_separated_segments() {
+        assert!(parse_port_string("").is_ok());
+        assert!(parse_port_string("80,443").is_ok());
+        // 空段被容忍（与单段空串一致）。
+        assert!(parse_port_string("80,,443").is_ok());
+        assert!(parse_port_string("1000-2000,3000").is_ok());
+        let err = parse_port_string("80,70000").unwrap_err();
+        assert_eq!(err.0, "invalid port: 70000");
+        assert_eq!(err.1, "common/net: invalid port range: 70000");
+    }
+}
