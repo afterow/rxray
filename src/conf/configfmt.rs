@@ -1653,3 +1653,51 @@ enabled = false
         assert_eq!(v["sub"]["enabled"], Value::Bool(false));
     }
 }
+
+#[cfg(test)]
+mod configfmt_yaml_node_gap_tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn yaml_err(text: &str) -> String {
+        match yaml_to_json(text) {
+            Err(e) => e,
+            Ok(_) => panic!("expected yaml error for {text}"),
+        }
+    }
+
+    #[test]
+    fn yaml_to_json_rejects_bad_dash_continuation_indent() {
+        // `- protocol: x` 首键在第 4 列，续行只缩进 1 列落在非法区间。
+        let e = yaml_err("items:\n- protocol: x\n bad: y\n");
+        assert!(e.contains("did not find expected '-' indicator"), "{}", e);
+    }
+
+    #[test]
+    fn yaml_to_json_rejects_unexpected_indent_and_missing_colon() {
+        // 标量键之后出现更深缩进的行：意外的 key 缩进。
+        let e = yaml_err("a: 1\n  b: 2\n");
+        assert!(e.contains("did not find expected key"), "{}", e);
+
+        // 映射块里出现无冒号的非序列行。
+        let e = yaml_err("a: 1\nbareline\n");
+        assert!(e.contains("could not find expected ':'"), "{}", e);
+    }
+
+    #[test]
+    fn yaml_to_json_parses_folded_and_stripped_block_scalars() {
+        // `>` 折叠：换行变空格，末尾补一个换行。
+        let v = yaml_to_json("a: >\n  line1\n  line2\n").unwrap();
+        assert_eq!(v["a"], Value::String("line1 line2\n".to_string()));
+
+        // `|-` 字面量：保留换行但去掉末尾换行。
+        let v = yaml_to_json("a: |-\n  line1\n  line2\n").unwrap();
+        assert_eq!(v["a"], Value::String("line1\nline2".to_string()));
+    }
+
+    #[test]
+    fn yaml_to_json_empty_dash_item_is_null() {
+        let v = yaml_to_json("items:\n-\n").unwrap();
+        assert_eq!(v["items"][0], Value::Null);
+    }
+}
