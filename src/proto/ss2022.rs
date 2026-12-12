@@ -1152,3 +1152,37 @@ mod tests {
         assert_ne!(h1, psk_hash(b"other-psk"));
     }
 }
+
+#[cfg(test)]
+mod ss2022_algorithm_gap_tests {
+    use super::*;
+
+    #[test]
+    fn method_algorithm_maps_to_correct_ring_aead() {
+        // 指针身份锁定 Method → ring 静态算法的映射，防止变体错配。
+        assert!(std::ptr::eq(
+            Method::Aes128Gcm.algorithm(),
+            &ring::aead::AES_128_GCM
+        ));
+        assert!(std::ptr::eq(
+            Method::Aes256Gcm.algorithm(),
+            &ring::aead::AES_256_GCM
+        ));
+        assert!(std::ptr::eq(
+            Method::ChaCha20Poly1305.algorithm(),
+            &ring::aead::CHACHA20_POLY1305
+        ));
+
+        // 三者均为 12 字节 nonce、16 字节 tag；密钥长度与 key_len 一致。
+        for m in [
+            Method::Aes128Gcm,
+            Method::Aes256Gcm,
+            Method::ChaCha20Poly1305,
+        ] {
+            let a = m.algorithm();
+            assert_eq!(a.nonce_len(), 12);
+            assert_eq!(a.tag_len(), 16);
+            assert_eq!(a.key_len(), m.key_len());
+        }
+    }
+}
