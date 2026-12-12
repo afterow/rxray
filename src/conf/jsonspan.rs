@@ -8869,3 +8869,99 @@ mod node_helper_tests {
         assert!(!int16_ok(raw, &value_node(raw)));
     }
 }
+
+#[cfg(test)]
+mod type_like_tests {
+    use super::*;
+
+    /// 解析 `{"v":<value>}` 并取出字段 v 的节点。
+    fn value_node(raw: &str) -> Node {
+        let root = parse(raw).expect("合法 JSON");
+        match root.kind {
+            Kind::Object(fields) => fields
+                .into_iter()
+                .find(|f| f.key == "v")
+                .map(|f| f.value)
+                .expect("缺少字段 v"),
+            _ => panic!("根节点应为对象"),
+        }
+    }
+
+    #[test]
+    fn string_like_accepts_string_and_null() {
+        assert!(string_like(&value_node(r#"{"v":"x"}"#)));
+        assert!(string_like(&value_node(r#"{"v":null}"#)));
+        assert!(!string_like(&value_node(r#"{"v":1}"#)));
+        assert!(!string_like(&value_node(r#"{"v":true}"#)));
+        assert!(!string_like(&value_node(r#"{"v":[]}"#)));
+        assert!(!string_like(&value_node(r#"{"v":{}}"#)));
+    }
+
+    #[test]
+    fn string_list_like_accepts_string_null_and_string_array() {
+        // 标量 string/null。
+        assert!(string_list_like(&value_node(r#"{"v":"x"}"#)));
+        assert!(string_list_like(&value_node(r#"{"v":null}"#)));
+        // 字符串数组，含 null 元素与空数组。
+        assert!(string_list_like(&value_node(r#"{"v":["a","b"]}"#)));
+        assert!(string_list_like(&value_node(r#"{"v":["a",null]}"#)));
+        assert!(string_list_like(&value_node(r#"{"v":[]}"#)));
+        // 数组含非字符串元素。
+        assert!(!string_list_like(&value_node(r#"{"v":["a",1]}"#)));
+        assert!(!string_list_like(&value_node(r#"{"v":[true]}"#)));
+        assert!(!string_list_like(&value_node(r#"{"v":[{}]}"#)));
+        // 非数组/字符串/null 标量。
+        assert!(!string_list_like(&value_node(r#"{"v":1}"#)));
+        assert!(!string_list_like(&value_node(r#"{"v":{}}"#)));
+    }
+
+    #[test]
+    fn port_number_like_enforces_u16_non_negative_integer() {
+        // null 放行（端口可缺省）。
+        let raw = r#"{"v":null}"#;
+        assert!(port_number_like(&value_node(raw), raw));
+        // 合法端口边界。
+        for raw in [r#"{"v":0}"#, r#"{"v":80}"#, r#"{"v":65535}"#] {
+            let n = value_node(raw);
+            assert!(port_number_like(&n, raw), "{}", raw);
+        }
+        // 超 65535。
+        let raw = r#"{"v":65536}"#;
+        assert!(!port_number_like(&value_node(raw), raw));
+        // 负数。
+        let raw = r#"{"v":-1}"#;
+        assert!(!port_number_like(&value_node(raw), raw));
+        // 浮点/科学计数。
+        let raw = r#"{"v":80.5}"#;
+        assert!(!port_number_like(&value_node(raw), raw));
+        let raw = r#"{"v":1e3}"#;
+        assert!(!port_number_like(&value_node(raw), raw));
+        // 字符串/布尔/数组拒绝。
+        let raw = r#"{"v":"80"}"#;
+        assert!(!port_number_like(&value_node(raw), raw));
+        let raw = r#"{"v":true}"#;
+        assert!(!port_number_like(&value_node(raw), raw));
+        let raw = r#"{"v":[80]}"#;
+        assert!(!port_number_like(&value_node(raw), raw));
+    }
+
+    #[test]
+    fn as_obj_returns_map_only_for_object() {
+        let mut obj = serde_json::json!({"a": 1});
+        assert!(as_obj(&mut obj).is_some());
+        let mut arr = serde_json::json!([1, 2]);
+        assert!(as_obj(&mut arr).is_none());
+        let mut num = serde_json::json!(1);
+        assert!(as_obj(&mut num).is_none());
+        let mut s = serde_json::json!("x");
+        assert!(as_obj(&mut s).is_none());
+        let mut null = serde_json::Value::Null;
+        assert!(as_obj(&mut null).is_none());
+        // 可变借用可写入。
+        let mut v = serde_json::json!({});
+        as_obj(&mut v)
+            .unwrap()
+            .insert("k".into(), serde_json::json!(1));
+        assert_eq!(v, serde_json::json!({"k": 1}));
+    }
+}
