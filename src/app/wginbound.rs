@@ -499,4 +499,221 @@ mod tests {
             Some(IpAddr::V6("2001:db8::1".parse().unwrap()))
         );
     }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    fn v6(s: &str) -> IpAddr {
+        IpAddr::V6(s.parse().unwrap())
+    }
+
+    #[test]
+    fn cidr_boundary_prefixes_and_family() {
+        // /32 精确：同址命中、异址不命中。
+        assert!(ip_in_cidr(v4(10, 0, 0, 1), v4(10, 0, 0, 1), 32));
+        assert!(!ip_in_cidr(v4(10, 0, 0, 2), v4(10, 0, 0, 1), 32));
+        // /1：128.0.0.0/1 覆盖 128-255，127.x 不覆盖。
+        assert!(ip_in_cidr(v4(128, 0, 0, 1), v4(128, 0, 0, 0), 1));
+        assert!(ip_in_cidr(v4(200, 1, 2, 3), v4(128, 0, 0, 0), 1));
+        assert!(!ip_in_cidr(v4(127, 255, 255, 255), v4(128, 0, 0, 0), 1));
+        // /24 网络地址与广播地址都按掩码命中（不做主机位清零）。
+        assert!(ip_in_cidr(v4(10, 0, 0, 0), v4(10, 0, 0, 0), 24));
+        assert!(ip_in_cidr(v4(10, 0, 0, 255), v4(10, 0, 0, 0), 24));
+        // v6 /128 精确与 /1 粗粒度。
+        assert!(ip_in_cidr(v6("2001:db8::1"), v6("2001:db8::1"), 128));
+        assert!(!ip_in_cidr(v6("2001:db8::2"), v6("2001:db8::1"), 128));
+        assert!(ip_in_cidr(v6("8000::1"), v6("8000::"), 1));
+        assert!(!ip_in_cidr(v6("7fff::1"), v6("8000::"), 1));
+        // prefix 超过地址族上限时被钳制，不 panic。
+        assert!(ip_in_cidr(v4(10, 0, 0, 1), v4(10, 0, 0, 1), 99));
+        assert!(!ip_in_cidr(v4(10, 0, 0, 2), v4(10, 0, 0, 1), 99));
+        assert!(ip_in_cidr(v6("::1"), v6("::1"), 200));
+    }
+
+    #[test]
+    fn parse_cidr_v6_default_trim_and_errors() {
+        // v6 无掩码 → /128；显式 v4/v6 前缀。
+        assert_eq!(parse_cidr("2001:db8::1").unwrap(), (v6("2001:db8::1"), 128));
+        assert_eq!(parse_cidr("10.0.0.0/24").unwrap().1, 24);
+        assert_eq!(parse_cidr("fd00::/64").unwrap().1, 64);
+        // 前后空白被 trim。
+        assert_eq!(
+            parse_cidr("  10.0.0.0/24  ").unwrap(),
+            (v4(10, 0, 0, 0), 24)
+        );
+        // 主机位非零不做网络地址清零（原样保留 IP）。
+        assert_eq!(parse_cidr("10.0.0.5/24").unwrap().0, v4(10, 0, 0, 5));
+        // 坏前缀：非数字、空、负数、v6 越界。
+        assert!(parse_cidr("10.0.0.0/ab").is_err());
+        assert!(parse_cidr("10.0.0.0/").is_err());
+        assert!(parse_cidr("10.0.0.0/-1").is_err());
+        assert!(parse_cidr("::/129").is_err());
+    }
+
+    #[test]
+    fn inner_packet_addrs_reject_malformed() {
+        // 空包与错误版本号。
+        assert_eq!(inner_src(&[]), None);
+        assert_eq!(inner_dst(&[]), None);
+        let bad_ver = [0x70u8; 30]; // 版本 7
+        assert_eq!(inner_src(&bad_ver), None);
+        assert_eq!(inner_dst(&bad_ver), None);
+        // v4 不足 20 字节、v6 不足 40 字节。
+        assert_eq!(inner_src(&[0x45u8; 19]), None);
+        assert_eq!(inner_dst(&[0x45u8; 19]), None);
+        assert_eq!(inner_src(&[0x60u8; 39]), None);
+        assert_eq!(inner_dst(&[0x60u8; 39]), None);
+        // 恰好最小长度：v4=20、v6=40 可解析。
+        let mut v4pkt = vec![0u8; 20];
+        v4pkt[0] = 0x45;
+        v4pkt[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        v4pkt[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        assert_eq!(inner_src(&v4pkt), Some(v4(10, 0, 0, 2)));
+        assert_eq!(inner_dst(&v4pkt), Some(v4(1, 1, 1, 1)));
+        let mut v6pkt = vec![0u8; 40];
+        v6pkt[0] = 0x60;
+        v6pkt[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        v6pkt[24..40]
+            .copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(inner_src(&v6pkt), Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert_eq!(inner_dst(&v6pkt), Some(v6("2001:db8::1")));
+    }
+
+    #[test]
+    fn peer_allows_and_longest_prefix_in_one_cfg() {
+        let p = PeerCfg {
+            public_key: [9u8; 32],
+            psk: None,
+            allowed: vec![
+                (v4(0, 0, 0, 0), 0),
+                (v4(10, 0, 0, 0), 24),
+                (v6("fd00::"), 64),
+            ],
+            keep_alive: 0,
+        };
+        assert!(p.allows(v4(10, 0, 0, 9)));
+        assert!(p.allows(v4(192, 168, 1, 1))); // 命中 /0
+        assert!(p.allows(v6("fd00::1")));
+        assert!(!p.allows(v6("2001:db8::1"))); // 不在 v6 /64，v4 /0 族不同
+                                               // 同一 peer 内重叠网段取最长前缀。
+        assert_eq!(p.match_len(v4(10, 0, 0, 9)), Some(24));
+        assert_eq!(p.match_len(v4(192, 168, 1, 1)), Some(0));
+        assert_eq!(p.match_len(v6("fd00::1")), Some(64));
+        assert_eq!(p.match_len(v6("2001:db8::1")), None);
+        // 空 allowed：什么都不命中。
+        let empty = PeerCfg {
+            public_key: [0u8; 32],
+            psk: None,
+            allowed: vec![],
+            keep_alive: 0,
+        };
+        assert!(!empty.allows(v4(8, 8, 8, 8)));
+        assert_eq!(empty.match_len(v4(8, 8, 8, 8)), None);
+    }
+
+    #[test]
+    fn index_of_skips_zero_and_default_allowed_dual_stack() {
+        assert_eq!(index_of(0), 1);
+        assert_eq!(index_of(1), 2);
+        assert_eq!(index_of(7), 8);
+        // 默认 allowedIPs 为双栈 /0，任意 v4/v6 都命中。
+        let d = default_allowed();
+        assert!(d.iter().any(|(n, p)| matches!(n, IpAddr::V4(_)) && *p == 0));
+        assert!(d.iter().any(|(n, p)| matches!(n, IpAddr::V6(_)) && *p == 0));
+        assert!(d.iter().any(|(n, p)| ip_in_cidr(v4(8, 8, 8, 8), *n, *p)));
+        assert!(d.iter().any(|(n, p)| ip_in_cidr(v6("2001:db8::1"), *n, *p)));
+    }
+
+    fn wg_peer(
+        allowed: Option<Vec<&str>>,
+        psk: Option<&str>,
+        keep_alive: u32,
+    ) -> crate::wireguard_out::WgPeer {
+        crate::wireguard_out::WgPeer {
+            public_key: "1".repeat(64),
+            pre_shared_key: psk.map(str::to_string),
+            endpoint: None,
+            keep_alive,
+            allowed_ips: allowed.map(|v| v.into_iter().map(str::to_string).collect()),
+        }
+    }
+
+    fn wg_settings(
+        secret: Option<&str>,
+        peers: Option<Vec<crate::wireguard_out::WgPeer>>,
+        mtu: Option<u32>,
+    ) -> crate::config::InSettings {
+        crate::config::InSettings {
+            secret_key: secret.map(str::to_string),
+            peers,
+            mtu,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn from_settings_validates_and_applies_defaults() {
+        let key = "0".repeat(64);
+        // 缺 secretKey。
+        let st = wg_settings(None, Some(vec![wg_peer(None, None, 0)]), None);
+        assert!(WgInboundCfg::from_settings(&st).is_err());
+        // 缺 peers（None 与空 vec）。
+        let st = wg_settings(Some(key.as_str()), None, None);
+        assert!(WgInboundCfg::from_settings(&st).is_err());
+        let st = wg_settings(Some(key.as_str()), Some(vec![]), None);
+        assert!(WgInboundCfg::from_settings(&st).is_err());
+        // 坏 secretKey。
+        let st = wg_settings(Some("not-a-key"), Some(vec![wg_peer(None, None, 0)]), None);
+        assert!(WgInboundCfg::from_settings(&st).is_err());
+        // 坏 peer publicKey。
+        let mut bad_peer = wg_peer(None, None, 0);
+        bad_peer.public_key = "zzz".to_string();
+        let st = wg_settings(Some(key.as_str()), Some(vec![bad_peer]), None);
+        assert!(WgInboundCfg::from_settings(&st).is_err());
+        // 合法最小配置：mtu 默认 1420、allowed 默认双栈 /0、psk None。
+        let st = wg_settings(Some(key.as_str()), Some(vec![wg_peer(None, None, 0)]), None);
+        let cfg = WgInboundCfg::from_settings(&st).unwrap();
+        assert_eq!(cfg.mtu, 1420);
+        assert_eq!(cfg.secret_key, [0u8; 32]);
+        assert_eq!(cfg.peers.len(), 1);
+        assert_eq!(cfg.peers[0].allowed.len(), 2);
+        assert_eq!(cfg.peers[0].psk, None);
+        // 显式 mtu / allowedIPs / psk / keepAlive。
+        let psk = "2".repeat(64);
+        let st = wg_settings(
+            Some(key.as_str()),
+            Some(vec![wg_peer(
+                Some(vec!["10.0.0.0/24", "fd00::/64"]),
+                Some(psk.as_str()),
+                25,
+            )]),
+            Some(1500),
+        );
+        let cfg = WgInboundCfg::from_settings(&st).unwrap();
+        assert_eq!(cfg.mtu, 1500);
+        let p = &cfg.peers[0];
+        assert_eq!(p.keep_alive, 25);
+        assert_eq!(p.psk, Some([0x22u8; 32]));
+        assert_eq!(p.allowed, vec![(v4(10, 0, 0, 0), 24), (v6("fd00::"), 64),]);
+        // 空白 psk 归一为 None。
+        let st = wg_settings(
+            Some(key.as_str()),
+            Some(vec![wg_peer(None, Some("   "), 0)]),
+            None,
+        );
+        let cfg = WgInboundCfg::from_settings(&st).unwrap();
+        assert_eq!(cfg.peers[0].psk, None);
+        // 非法 allowedIPs 报错并带 peer 索引。
+        let st = wg_settings(
+            Some(key.as_str()),
+            Some(vec![wg_peer(Some(vec!["bad"]), None, 0)]),
+            None,
+        );
+        let err = match WgInboundCfg::from_settings(&st) {
+            Ok(_) => panic!("非法 allowedIPs 应当报错"),
+            Err(e) => e,
+        };
+        assert!(err.contains("peers[0].allowedIPs"), "{err}");
+    }
 }
