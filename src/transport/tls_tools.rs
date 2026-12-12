@@ -1276,4 +1276,261 @@ mod tests {
             "open /tmp/rxray-nope-cert.pem: no such file or directory"
         );
     }
+
+    #[test]
+    fn der_len_encodes_short_and_long_form() {
+        assert_eq!(der_len(0), vec![0x00]);
+        assert_eq!(der_len(127), vec![0x7f]);
+        assert_eq!(der_len(128), vec![0x81, 0x80]);
+        assert_eq!(der_len(255), vec![0x81, 0xff]);
+        assert_eq!(der_len(256), vec![0x82, 0x01, 0x00]);
+        assert_eq!(der_len(65535), vec![0x82, 0xff, 0xff]);
+        assert_eq!(der_len(65536), vec![0x83, 0x01, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn der_tlv_combinators() {
+        assert_eq!(tlv(0x04, &[1, 2]), vec![0x04, 0x02, 0x01, 0x02]);
+        assert_eq!(cat(&[vec![1, 2], vec![3]]), vec![1, 2, 3]);
+        assert_eq!(cat(&[]), Vec::<u8>::new());
+        assert_eq!(oid(&[0x55, 0x04, 0x03]), vec![0x06, 0x03, 0x55, 0x04, 0x03]);
+        assert_eq!(octet(&[0xaa]), vec![0x04, 0x01, 0xaa]);
+        // seq 包裹：0x30 + 长度 + 内部 TLV。
+        let s = seq(&[oid(&[0x55, 0x04, 0x03])]);
+        assert_eq!(s[0], 0x30);
+        assert_eq!(s[1], 5);
+        assert_eq!(&s[2..], &[0x06, 0x03, 0x55, 0x04, 0x03]);
+    }
+
+    #[test]
+    fn der_boolean_and_bit_string() {
+        assert_eq!(boolean(true), vec![0x01, 0x01, 0xff]);
+        assert_eq!(boolean(false), vec![0x01, 0x01, 0x00]);
+        assert_eq!(bit_string(&[0x80], 0), vec![0x03, 0x02, 0x00, 0x80]);
+        assert_eq!(bit_string(&[0x80], 3), vec![0x03, 0x02, 0x03, 0x80]);
+    }
+
+    #[test]
+    fn der_integer_positive_strips_leading_zero_and_adds_sign() {
+        assert_eq!(integer_positive(&[0x01]), vec![0x02, 0x01, 0x01]);
+        assert_eq!(integer_positive(&[0x80]), vec![0x02, 0x02, 0x00, 0x80]);
+        assert_eq!(
+            integer_positive(&[0x00, 0x00, 0x01]),
+            vec![0x02, 0x01, 0x01]
+        );
+        assert_eq!(
+            integer_positive(&[0x00, 0x80]),
+            vec![0x02, 0x02, 0x00, 0x80]
+        );
+    }
+
+    #[test]
+    fn der_dir_string_picks_printable_or_utf8() {
+        // 纯 ASCII 可打印字符（含空格/逗号/冒号）→ PrintableString 0x13。
+        assert_eq!(dir_string("Xray Inc, :")[0], 0x13);
+        // 非 ASCII → UTF8String 0x0c。
+        assert_eq!(dir_string("中文")[0], 0x0c);
+        // 空串走 UTF8（printable 要求非空），body 为空。
+        assert_eq!(dir_string(""), vec![0x0c, 0x00]);
+        // 不允许的符号（!）也归 UTF8。
+        assert_eq!(dir_string("a!b")[0], 0x0c);
+    }
+
+    #[test]
+    fn der_name_org_before_cn_and_skips_empty() {
+        let n = name("Org", "CN");
+        assert_eq!(n[0], 0x30); // 外层 SEQUENCE
+        let o_pos = n.windows(3).position(|w| w == [0x55, 0x04, 0x0a]).unwrap();
+        let c_pos = n.windows(3).position(|w| w == [0x55, 0x04, 0x03]).unwrap();
+        assert!(o_pos < c_pos, "Organization 必须在 CommonName 之前");
+        // 仅 CN：不含 OID_O。
+        let only_cn = name("", "CN");
+        assert!(only_cn.windows(3).all(|w| w != [0x55, 0x04, 0x0a]));
+        assert!(only_cn.windows(3).any(|w| w == [0x55, 0x04, 0x03]));
+        // 都空 → 空 SEQUENCE。
+        assert_eq!(name("", ""), vec![0x30, 0x00]);
+    }
+
+    #[test]
+    fn utc_time_epoch_uses_utctime_tag() {
+        let encoded = utc_time(SystemTime::UNIX_EPOCH);
+        // 1970-01-01 00:00:00Z → "700101000000Z"（13 字节），UTCTime tag 0x17。
+        assert_eq!(encoded[0], 0x17);
+        assert_eq!(encoded[1], 13);
+        assert_eq!(&encoded[2..], b"700101000000Z");
+    }
+
+    #[test]
+    fn be16_encodes_big_endian() {
+        assert_eq!(be16(0x1234), vec![0x12, 0x34]);
+        assert_eq!(be16(0), vec![0x00, 0x00]);
+        assert_eq!(be16(0xffff), vec![0xff, 0xff]);
+    }
+
+    #[test]
+    fn parse_duration_units_and_errors() {
+        assert_eq!(parse_duration("30s").unwrap(), 30);
+        assert_eq!(parse_duration("1h30m").unwrap(), 5400);
+        assert_eq!(parse_duration("240h").unwrap(), 864000);
+        assert_eq!(parse_duration("1.5h").unwrap(), 5400);
+        assert_eq!(parse_duration("1000000000").unwrap(), 1); // 裸数字按 ns
+        assert_eq!(parse_duration("+5s").unwrap(), 5);
+        // 错误：空串、负号、无数字、未知单位、数字段后接无单位段。
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("-5s").is_err());
+        assert!(parse_duration("abc").is_err());
+        assert!(parse_duration("1x").is_err());
+        assert!(parse_duration("1s2").is_err());
+    }
+
+    #[test]
+    fn flag_value_inline_takes_precedence_and_argv_advances() {
+        let argv = vec!["--cert".to_string(), "a.pem".to_string()];
+        let mut i = 0usize;
+        assert_eq!(flag_value(&argv, &mut i, None, "--cert").unwrap(), "a.pem");
+        assert_eq!(i, 1);
+        // inline 优先且不推进索引。
+        let mut j = 5usize;
+        assert_eq!(
+            flag_value(&argv, &mut j, Some("x.pem".into()), "--cert").unwrap(),
+            "x.pem"
+        );
+        assert_eq!(j, 5);
+        // 缺参数（索引已在末尾）报错。
+        let mut k = 1usize;
+        assert!(flag_value(&argv, &mut k, None, "--cert").is_err());
+    }
+
+    #[test]
+    fn parse_bool_accepts_go_values() {
+        for t in ["1", "t", "T", "true", "TRUE", "True"] {
+            assert_eq!(parse_bool(t), Ok(true), "{t}");
+        }
+        for t in ["0", "f", "F", "false", "FALSE", "False"] {
+            assert_eq!(parse_bool(t), Ok(false), "{t}");
+        }
+        assert!(parse_bool("yes").is_err());
+        assert!(parse_bool("2").is_err());
+        assert!(parse_bool("").is_err());
+    }
+
+    #[test]
+    fn split_host_port_falls_back_to_443() {
+        assert_eq!(
+            split_host_port("example.com:443"),
+            ("example.com".to_string(), 443)
+        );
+        assert_eq!(
+            split_host_port("1.2.3.4:8443"),
+            ("1.2.3.4".to_string(), 8443)
+        );
+        assert_eq!(split_host_port("host:0"), ("host".to_string(), 0));
+        // 无端口 / 空 host / 坏端口 / 超范围：整串当域名，默认 443。
+        assert_eq!(
+            split_host_port("example.com"),
+            ("example.com".to_string(), 443)
+        );
+        assert_eq!(split_host_port(":443"), (":443".to_string(), 443));
+        assert_eq!(
+            split_host_port("example.com:bad"),
+            ("example.com:bad".to_string(), 443)
+        );
+        assert_eq!(
+            split_host_port("example.com:99999"),
+            ("example.com:99999".to_string(), 443)
+        );
+        // IPv6 保留方括号（本简化版不去括号）。
+        assert_eq!(split_host_port("[::1]:443"), ("[::1]".to_string(), 443));
+    }
+
+    #[test]
+    fn dns_matches_exact_and_single_label_wildcard() {
+        assert!(dns_matches("a.com", "a.com"));
+        assert!(!dns_matches("a.com", "b.com"));
+        // 非通配 pattern 不做后缀匹配。
+        assert!(!dns_matches("a.com", "x.a.com"));
+        // 通配只顶一层标签：xa.com 缺少标签分隔点，不匹配。
+        assert!(!dns_matches("*.a.com", "xa.com"));
+        assert!(dns_matches("*.a.com", "x.a.com"));
+        assert!(dns_matches("*.com", "a.com"));
+        // 裸域不匹配通配。
+        assert!(!dns_matches("*.a.com", "a.com"));
+        // 空 pattern 精确匹配空 host。
+        assert!(dns_matches("", ""));
+    }
+
+    #[test]
+    fn go_x509_reason_maps_code_and_allowed_list() {
+        assert_eq!(
+            go_x509_reason(62, "d.com", &["a.com".into(), "b.com".into()]),
+            "x509: certificate is valid for a.com, b.com, not d.com"
+        );
+        assert_eq!(
+            go_x509_reason(62, "d.com", &[]),
+            "x509: certificate is valid for no names, not d.com"
+        );
+        assert_eq!(
+            go_x509_reason(10, "d.com", &[]),
+            "x509: certificate has expired or is not yet valid"
+        );
+        assert_eq!(
+            go_x509_reason(18, "d.com", &[]),
+            "x509: certificate signed by unknown authority"
+        );
+        assert_eq!(
+            go_x509_reason(24, "d.com", &[]),
+            "x509: certificate signed by unknown authority"
+        );
+        assert_eq!(
+            go_x509_reason(99, "d.com", &[]),
+            "x509: certificate verification failed (openssl code 99)"
+        );
+    }
+
+    #[test]
+    fn algorithm_names_map_known_oids() {
+        assert_eq!(
+            signature_algorithm_name("1.2.840.10045.4.3.2"),
+            "ECDSA-SHA256"
+        );
+        assert_eq!(
+            signature_algorithm_name("1.2.840.10045.4.3.3"),
+            "ECDSA-SHA384"
+        );
+        assert_eq!(
+            signature_algorithm_name("1.2.840.10045.4.3.4"),
+            "ECDSA-SHA512"
+        );
+        assert_eq!(
+            signature_algorithm_name("1.2.840.113549.1.1.11"),
+            "SHA256-RSA"
+        );
+        assert_eq!(
+            signature_algorithm_name("1.2.840.113549.1.1.12"),
+            "SHA384-RSA"
+        );
+        assert_eq!(
+            signature_algorithm_name("1.2.840.113549.1.1.13"),
+            "SHA512-RSA"
+        );
+        assert_eq!(
+            signature_algorithm_name("1.2.840.113549.1.1.10"),
+            "SHA256-RSAPSS"
+        );
+        assert_eq!(signature_algorithm_name("1.2.840.113549.1.1.5"), "SHA1-RSA");
+        assert_eq!(signature_algorithm_name("1.2.840.113549.1.1.4"), "MD5-RSA");
+        assert_eq!(signature_algorithm_name("1.3.101.112"), "Ed25519");
+        assert_eq!(signature_algorithm_name("1.3.101.113"), "Ed25519");
+        assert_eq!(
+            signature_algorithm_name("1.2.3.4"),
+            "UnknownSignatureAlgorithm"
+        );
+        assert_eq!(public_key_algorithm_name("1.2.840.10045.2.1"), "ECDSA");
+        assert_eq!(public_key_algorithm_name("1.2.840.113549.1.1.1"), "RSA");
+        assert_eq!(public_key_algorithm_name("1.3.101.112"), "Ed25519");
+        assert_eq!(
+            public_key_algorithm_name("1.2.3.4"),
+            "UnknownPublicKeyAlgorithm"
+        );
+    }
 }
