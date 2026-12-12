@@ -1599,3 +1599,57 @@ mod configfmt_yaml_scalar_gap_tests {
         assert_eq!(yaml_key(r#""a\"b""#).unwrap(), "a\"b");
     }
 }
+
+#[cfg(test)]
+mod configfmt_toml_json_gap_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn toml_number_coerces_integral_and_keeps_float_or_null() {
+        // 整数浮点（含负数与 2^53 边界）转 i64。
+        assert_eq!(toml_number(42.0), json!(42));
+        assert_eq!(toml_number(-7.0), json!(-7));
+        assert_eq!(
+            toml_number(9.007199254740992e15),
+            json!(9007199254740992i64)
+        );
+        // 非整数保留 f64 Number。
+        assert_eq!(toml_number(3.5), json!(3.5));
+        // 超过 2^53 的整数值不转 i64，保留浮点表示。
+        let big = toml_number(1e16);
+        assert_eq!(big.as_f64(), Some(1e16));
+        assert!(big.as_i64().is_none());
+        // 非有限值无法序列化为 JSON Number，回落 Null。
+        assert_eq!(toml_number(f64::INFINITY), Value::Null);
+        assert_eq!(toml_number(f64::NEG_INFINITY), Value::Null);
+        assert_eq!(toml_number(f64::NAN), Value::Null);
+    }
+
+    #[test]
+    fn toml_to_json_covers_bool_datetime_inline_table_and_float_array() {
+        let text = "\
+flag = true
+ratio = 3.5
+when = 2024-01-02T03:04:05Z
+nums = [1.5, 2.5]
+inline = { x = 1, y = \"two\" }
+
+[sub]
+enabled = false
+";
+        let v = toml_to_json(text).unwrap();
+        assert_eq!(v["flag"], Value::Bool(true));
+        assert_eq!(v["ratio"], json!(3.5));
+        // datetime 按 RFC3339 字符串输出（具体小数秒格式随 time crate，只校验前缀）。
+        let when = v["when"].as_str().expect("datetime 应为字符串");
+        assert!(when.starts_with("2024-01-02T03:04:05"), "{when}");
+        assert_eq!(v["nums"][0], json!(1.5));
+        assert_eq!(v["nums"][1], json!(2.5));
+        // 行内表走 InlineTable 分支。
+        assert_eq!(v["inline"]["x"], json!(1));
+        assert_eq!(v["inline"]["y"], Value::String("two".to_string()));
+        // 独立 table 内的 bool。
+        assert_eq!(v["sub"]["enabled"], Value::Bool(false));
+    }
+}
