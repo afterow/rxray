@@ -617,4 +617,93 @@ mod tests {
         ]})))
         .is_ok());
     }
+
+    #[test]
+    fn go_quote_escapes_control_and_special() {
+        assert_eq!(go_quote("abc"), "\"abc\"");
+        assert_eq!(go_quote("a\"b"), "\"a\\\"b\"");
+        assert_eq!(go_quote("a\\b"), "\"a\\\\b\"");
+        assert_eq!(go_quote("a\tb"), "\"a\\tb\"");
+        assert_eq!(go_quote("a\nb"), "\"a\\nb\"");
+        assert_eq!(go_quote("a\rb"), "\"a\\rb\"");
+        assert_eq!(go_quote("a\x01b"), "\"a\\x01b\"");
+        assert_eq!(go_quote("a\x7fb"), "\"a\\x7fb\"");
+    }
+
+    #[test]
+    fn normalize_host_port_boundaries() {
+        // 缺省端口补 53。
+        assert_eq!(normalize_host_port("1.2.3.4"), Ok("1.2.3.4:53".to_string()));
+        // 显式端口保留。
+        assert_eq!(
+            normalize_host_port("1.2.3.4:5353"),
+            Ok("1.2.3.4:5353".to_string())
+        );
+        // IPv6 无端口补 53、有端口保留。
+        assert_eq!(normalize_host_port("[::1]"), Ok("[::1]:53".to_string()));
+        assert_eq!(
+            normalize_host_port("[2001:db8::1]:5353"),
+            Ok("[2001:db8::1]:5353".to_string())
+        );
+        // authority 截断路径/查询。
+        assert_eq!(
+            normalize_host_port("1.2.3.4:53/foo?x=1"),
+            Ok("1.2.3.4:53".to_string())
+        );
+        assert_eq!(
+            normalize_host_port("[::1]:5353/path"),
+            Ok("[::1]:5353".to_string())
+        );
+        // 空 host 在 type/addr 路径官方不放行。
+        assert_eq!(
+            normalize_host_port(""),
+            Err("infra/conf: invalid protocol".to_string())
+        );
+    }
+
+    #[test]
+    fn build_domains_defaults_and_passthrough_types() {
+        let mk = |name: &str, types: Vec<u16>| XdnsSettings {
+            domains: vec![],
+            domain_cfgs: vec![DomainCfg {
+                name: name.to_string(),
+                len_limit: 255,
+                label_limit: 63,
+                types,
+                edns0: 0,
+            }],
+            resolvers: vec![],
+            extra_poll: 0,
+        };
+
+        // 空 types → 用调用方默认类型。
+        let s = mk("a.example.com", vec![]);
+        let d = s.build_domains(&[TYPE_AAAA]).unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].types, vec![TYPE_AAAA]);
+
+        // 非空 types 原样透传（即使与默认不同）。
+        let s = mk("b.example.com", vec![TYPE_A, TYPE_TXT]);
+        let d = s.build_domains(&[TYPE_AAAA]).unwrap();
+        assert_eq!(d[0].types, vec![TYPE_A, TYPE_TXT]);
+
+        // 多个 domain_cfg 一一构建。
+        let mut s = mk("c.example.com", vec![TYPE_A]);
+        s.domain_cfgs.push(DomainCfg {
+            name: "d.example.com".to_string(),
+            len_limit: 255,
+            label_limit: 63,
+            types: vec![TYPE_AAAA],
+            edns0: 0,
+        });
+        assert_eq!(s.build_domains(&[TYPE_AAAA]).unwrap().len(), 2);
+
+        // 非法域名错误传播。
+        let s = mk("a..b", vec![TYPE_A]);
+        assert_eq!(s.build_domains(&[TYPE_A]).unwrap_err(), "invalid domain");
+
+        // 透传非法类型被 Domain::new 拒绝。
+        let s = mk("e.example.com", vec![999]);
+        assert_eq!(s.build_domains(&[TYPE_A]).unwrap_err(), "unknown types");
+    }
 }
