@@ -520,4 +520,132 @@ eth0\t0000FFFF\t0101160A\t0003\t0\t0\t1\t0000FFFF\t0\t0\t0\n";
         );
         h.abort();
     }
+
+    #[test]
+    fn pmp_error_code_messages() {
+        assert_eq!(pmp_error(1), "unsupported version");
+        assert_eq!(pmp_error(2), "not authorized");
+        assert_eq!(pmp_error(3), "network failure");
+        assert_eq!(pmp_error(4), "out of resources");
+        assert_eq!(pmp_error(5), "unsupported opcode");
+        // 未知结果码（含 0 与越界值）统一兜底。
+        assert_eq!(pmp_error(0), "unknown result code");
+        assert_eq!(pmp_error(99), "unknown result code");
+    }
+
+    #[test]
+    fn nat_pmp_constructors_use_fixed_port() {
+        let gw = NatPmp::new("192.168.1.1".parse().unwrap());
+        assert_eq!(
+            gw.gateway(),
+            SocketAddrV4::new("192.168.1.1".parse().unwrap(), PMP_PORT)
+        );
+        let custom = SocketAddrV4::new("10.0.0.2".parse().unwrap(), 53510);
+        let gw = NatPmp::at(custom);
+        assert_eq!(gw.gateway(), custom);
+    }
+
+    #[test]
+    fn parse_default_gateway_edge_cases() {
+        assert_eq!(parse_default_gateway(""), None);
+        assert_eq!(parse_default_gateway("Iface\tDestination\tGateway\n"), None);
+        // 字段不足 8 列。
+        assert_eq!(
+            parse_default_gateway("header\neth0\t00000000\t0101160A\t0003\n"),
+            None
+        );
+        // Destination 非全 0（非默认路由）。
+        assert_eq!(
+            parse_default_gateway("header\neth0\t0000FFFF\t0101160A\t0003\t0\t0\t0\t0000FFFF\n"),
+            None
+        );
+        // Mask 非全 0。
+        assert_eq!(
+            parse_default_gateway("header\neth0\t00000000\t0101160A\t0003\t0\t0\t0\t0000FFFF\n"),
+            None
+        );
+        // Gateway 十六进制长度不对。
+        assert_eq!(
+            parse_default_gateway("header\neth0\t00000000\t010116\t0003\t0\t0\t0\t00000000\n"),
+            None
+        );
+        // 网关解析为 0.0.0.0 被跳过。
+        assert_eq!(
+            parse_default_gateway("header\neth0\t00000000\t00000000\t0003\t0\t0\t0\t00000000\n"),
+            None
+        );
+        // 第一行不合格、第二行合格：回退到第二行。
+        let two = "header\n\
+eth0\t0000FFFF\t0101160A\t0003\t0\t0\t0\t0000FFFF\n\
+eth1\t00000000\t0101160A\t0003\t0\t0\t0\t00000000\n";
+        assert_eq!(
+            parse_default_gateway(two),
+            Some("10.22.1.1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn port_map_cfg_defaults_per_field() {
+        // 仅 timeout 非 0：lifetime 保持默认 600。
+        let c = PortMapCfg::from_secs(30, 0).unwrap();
+        assert_eq!(c.timeout, Duration::from_secs(30));
+        assert_eq!(c.lifetime, DEFAULT_LIFETIME);
+        // 仅 lifetime 非 0：timeout 保持默认 10。
+        let c = PortMapCfg::from_secs(0, 120).unwrap();
+        assert_eq!(c.timeout, DEFAULT_TIMEOUT);
+        assert_eq!(c.lifetime, Duration::from_secs(120));
+        // 两者都显式给出。
+        let c = PortMapCfg::from_secs(5, 60).unwrap();
+        assert_eq!(c.timeout, Duration::from_secs(5));
+        assert_eq!(c.lifetime, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn rejects_zero_internal_port_without_io() {
+        let cfg = PortMapCfg {
+            timeout: Duration::from_secs(1),
+            lifetime: Duration::from_secs(600),
+        };
+        // internal_port=0 在发起任何网络请求前拒绝（无需 mock 网关）。
+        let err =
+            PortMapper::with_gateway_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, PMP_PORT), cfg, 0)
+                .await
+                .unwrap_err();
+        assert!(err.contains("invalid internal port 0"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn renew_first_call_reports_changed_then_stable() {
+        let (gw, h) = mock_gateway("203.0.113.7".parse().unwrap(), 600).await;
+        let cfg = PortMapCfg {
+            timeout: Duration::from_secs(1),
+            lifetime: Duration::from_secs(600),
+        };
+        // 绕过构造时的自动 renew，从 external=None 状态手动续期。
+        let mut m = PortMapper::from_gateway(Gateway::Pmp(NatPmp::at(gw)), cfg, 12345).unwrap();
+        assert_eq!(m.external_addr(), None);
+        let (changed, addr) = m.renew().await.unwrap();
+        assert!(changed);
+        assert_eq!(addr, "203.0.113.7:12345".parse().unwrap());
+        let (changed2, _) = m.renew().await.unwrap();
+        assert!(!changed2);
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn renew_rejects_unspecified_external_address() {
+        let (gw, h) = mock_gateway(Ipv4Addr::UNSPECIFIED, 600).await;
+        let cfg = PortMapCfg {
+            timeout: Duration::from_secs(1),
+            lifetime: Duration::from_secs(600),
+        };
+        let err = PortMapper::with_gateway_addr(gw, cfg, 12345)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("gateway returned unusable external address: 0.0.0.0"),
+            "{err}"
+        );
+        h.abort();
+    }
 }
