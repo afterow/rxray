@@ -313,4 +313,125 @@ mod tests {
         // 非本域名
         assert!(!d.is_domain(&Name::new("other.com.").unwrap()));
     }
+
+    #[test]
+    fn length_formula_boundaries() {
+        assert_eq!(decoded_len(0), 0);
+        assert_eq!(encoded_len(0), 0);
+        assert_eq!(decoded_len(1), 0);
+        assert_eq!(decoded_len(2), 1);
+        assert_eq!(decoded_len(5), 3);
+        assert_eq!(decoded_len(8), 5);
+        assert_eq!(encoded_len(1), 2);
+        assert_eq!(encoded_len(2), 4);
+        assert_eq!(encoded_len(3), 5);
+        assert_eq!(encoded_len(4), 7);
+        assert_eq!(encoded_len(5), 8);
+        assert_eq!(encoded_len(10), 16);
+        // 任意长度编码后再解码，字节数不小于原始长度。
+        for n in 0..=40 {
+            assert!(decoded_len(encoded_len(n)) >= n, "n={n}");
+        }
+    }
+
+    #[test]
+    fn base32_known_vectors_and_invalid_chars() {
+        assert_eq!(base32_encode(b"abc"), b"MFRGG");
+        assert_eq!(base32_encode(b"hello"), b"NBSWY3DP");
+        assert_eq!(base32_decode(b"MY").unwrap(), b"f");
+        assert_eq!(base32_decode(b"MZXQ").unwrap(), b"fo");
+        // 解码要求大写：小写、0/1/8、标点均非法。
+        for bad in [b"my".as_slice(), b"0", b"1", b"8", b"!", b"MY!"] {
+            assert!(base32_decode(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn case_conversion_is_ascii_only_and_idempotent() {
+        let mut b = b"AbC12.-".to_vec();
+        to_lower(&mut b);
+        assert_eq!(b, b"abc12.-");
+        let mut b = b"aBc12.-".to_vec();
+        to_upper(&mut b);
+        assert_eq!(b, b"ABC12.-");
+        let mut b = b"abc".to_vec();
+        to_lower(&mut b);
+        to_lower(&mut b);
+        assert_eq!(b, b"abc");
+    }
+
+    #[test]
+    fn type_map_roundtrip_and_low_bit_mask() {
+        assert_eq!(type_map(TYPE_A), Some(0));
+        assert_eq!(type_map(TYPE_CNAME), Some(1));
+        assert_eq!(type_map(TYPE_TXT), Some(2));
+        assert_eq!(type_map(TYPE_AAAA), Some(3));
+        assert_eq!(type_map(999), None);
+        assert_eq!(type_map_rev(0), TYPE_A);
+        assert_eq!(type_map_rev(1), TYPE_CNAME);
+        assert_eq!(type_map_rev(2), TYPE_TXT);
+        assert_eq!(type_map_rev(3), TYPE_AAAA);
+        // 反向映射只看低 2 位。
+        assert_eq!(type_map_rev(4), TYPE_A);
+        assert_eq!(type_map_rev(7), TYPE_AAAA);
+        assert_eq!(type_map_rev(255), TYPE_AAAA);
+    }
+
+    #[test]
+    fn new_domain_validation_boundaries() {
+        // len_limit 刚过域名长度但可用空间为 0，cap 不足 17。
+        assert_eq!(
+            Domain::new("a.b", 5, 63, vec![1], 0).unwrap_err(),
+            "cap < 17"
+        );
+        // edns0 合法边界 512/4096，越界 4097 拒绝。
+        assert!(Domain::new("a.example.com", 255, 63, vec![1], 512).is_ok());
+        assert!(Domain::new("a.example.com", 255, 63, vec![1], 4096).is_ok());
+        assert!(Domain::new("a.example.com", 255, 63, vec![1], 4097).is_err());
+        // label_limit 上界 63 合法、64 拒绝。
+        assert!(Domain::new("a.example.com", 255, 63, vec![1], 0).is_ok());
+        assert!(Domain::new("a.example.com", 255, 64, vec![1], 0).is_err());
+    }
+
+    #[test]
+    fn is_domain_and_has_type_semantics() {
+        let d = Domain::new("a.example.com", 255, 63, vec![1, 28], 0).unwrap();
+        assert!(d.is_domain(&Name::new("sub.a.example.com.").unwrap()));
+        assert!(d.is_domain(&Name::new("sub.A.EXAMPLE.COM.").unwrap()));
+        // 等长（完全同名）不算子域。
+        assert!(!d.is_domain(&Name::new("a.example.com.").unwrap()));
+        assert!(!d.is_domain(&Name::new("sub.other.com.").unwrap()));
+        assert!(d.has_type(TYPE_A));
+        assert!(d.has_type(TYPE_AAAA));
+        assert!(!d.has_type(TYPE_CNAME));
+    }
+
+    #[test]
+    fn decode_non_domain_and_bad_payload_is_empty() {
+        let d = Domain::new("a.example.com", 255, 63, vec![1], 0).unwrap();
+        assert!(d.decode(&Name::new("other.com.").unwrap()).is_empty());
+        // 后缀匹配但载荷含非法 base32 字符，解码失败回退空向量。
+        let bad = Name::from_text(b"!!!.a.example.com.".to_vec());
+        assert!(d.is_domain(&bad));
+        assert!(d.decode(&bad).is_empty());
+    }
+
+    #[test]
+    fn encode_chunks_labels_with_small_label_limit() {
+        let d = Domain::new("b.test.org", 200, 50, vec![1], 0).unwrap();
+        let data: Vec<u8> = (0..115).map(|i| (i as u8).wrapping_mul(7)).collect();
+        let name = d.encode(&data);
+        // 每个标签都不超过 labelLimit。
+        for label in name.data().split(|&c| c == b'.') {
+            if !label.is_empty() {
+                assert!(
+                    label.len() <= 50,
+                    "label too long: {}",
+                    String::from_utf8_lossy(label)
+                );
+            }
+        }
+        assert!(name.len() <= d.len_max);
+        assert_eq!(d.decode(&name), data);
+    }
 }
