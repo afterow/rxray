@@ -2444,4 +2444,80 @@ mod tests {
         );
         assert_eq!(&msg[10..12], &[0, 1]);
     }
+
+    #[test]
+    fn cidr_match_covers_v4_v6_zero_full_and_cross_family() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        // v4 /24 网段内/外。
+        assert!(cidr_match(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)),
+            24,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99))
+        ));
+        assert!(!cidr_match(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)),
+            24,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 2, 1))
+        ));
+        // v4 /0 匹配任意地址（掩码为 0）。
+        assert!(cidr_match(
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            0,
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))
+        ));
+        // v4 /32 精确匹配。
+        assert!(cidr_match(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            32,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+        ));
+        assert!(!cidr_match(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            32,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))
+        ));
+        // v6 /64 网段内/外。
+        assert!(cidr_match(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0)),
+            64,
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1))
+        ));
+        assert!(!cidr_match(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0)),
+            64,
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db9, 0, 0, 0, 0, 0, 1))
+        ));
+        // v6 /0 与 /128。
+        assert!(cidr_match(
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            0,
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 1))
+        ));
+        assert!(cidr_match(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+            128,
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1))
+        ));
+        assert!(!cidr_match(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+            128,
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2))
+        ));
+        // 跨族（v4 网络 vs v6 地址）一律不匹配。
+        assert!(!cidr_match(
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            0,
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1))
+        ));
+    }
+
+    #[test]
+    fn dns_server_addr_text_prefers_host_otherwise_socket_addr() {
+        let mut srv = DnsServer::new("1.2.3.4:53".parse().unwrap());
+        // 未设 host：直接显示 SocketAddr。
+        assert_eq!(srv.addr_text(), "1.2.3.4:53");
+        // 设了 host（DoH/DoT 域名）：显示 host:port。
+        srv.host = Some("dns.example.com".to_string());
+        assert_eq!(srv.addr_text(), "dns.example.com:53");
+    }
 }
