@@ -635,3 +635,59 @@ mod tests {
         assert_eq!(ct.len(), 12);
     }
 }
+
+#[cfg(test)]
+mod xmc_rsa_pkcs1_gap_tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    fn test_key() -> &'static RsaKey {
+        static KEY: OnceLock<RsaKey> = OnceLock::new();
+        KEY.get_or_init(|| RsaKey::derive("gap-test-password").expect("派生 RSA 密钥"))
+    }
+
+    #[test]
+    fn pkcs1_encrypt_decrypt_roundtrip_and_public_der() {
+        let key = test_key();
+        assert_eq!(key.modulus_len(), 128); // 1024-bit 模数
+
+        let msg = b"hello xmc pkcs1-v1.5";
+        let ct1 = key.encrypt_pkcs1(msg).unwrap();
+        assert_eq!(ct1.len(), 128);
+        let ct2 = key.encrypt_pkcs1(msg).unwrap();
+        assert_ne!(ct1, ct2, "PKCS#1 随机填充使两次密文不同");
+
+        let pt = key.decrypt_pkcs1(&ct1).unwrap();
+        assert_eq!(pt, msg.to_vec());
+
+        // 公钥 DER 可被本仓库解析器回读，n/e 一致。
+        let der = key.pkix_public_der();
+        let (n, e) = RsaKey::parse_pkix_public(&der).unwrap();
+        assert_eq!(n, key.n);
+        assert_eq!(e, key.e);
+    }
+
+    #[test]
+    fn pkcs1_rejects_oversized_and_malformed_ciphertext() {
+        let key = test_key();
+        // 明文过长：128 字节模数上限为 117 字节。
+        assert_eq!(
+            key.encrypt_pkcs1(&[0u8; 118]).unwrap_err(),
+            "message too long for rsa"
+        );
+        // 密文长度不符。
+        assert_eq!(
+            key.decrypt_pkcs1(&[0u8; 127]).unwrap_err(),
+            "invalid ciphertext length"
+        );
+        assert_eq!(
+            key.decrypt_pkcs1(&[0u8; 129]).unwrap_err(),
+            "invalid ciphertext length"
+        );
+        // 全零密文解密后 PKCS#1 头（0x00 0x02）校验失败。
+        assert_eq!(
+            key.decrypt_pkcs1(&[0u8; 128]).unwrap_err(),
+            "decryption error"
+        );
+    }
+}
