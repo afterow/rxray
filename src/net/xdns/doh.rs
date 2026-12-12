@@ -1661,3 +1661,81 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod date_secs_tests {
+    use super::*;
+
+    #[test]
+    fn parse_http_date_secs_matches_three_official_formats() {
+        // RFC1123（HTTP 经典示例）。
+        assert_eq!(
+            parse_http_date_secs("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1445412480)
+        );
+        // Go time 参考时间。
+        assert_eq!(
+            parse_http_date_secs("Mon, 02 Jan 2006 15:04:05 GMT"),
+            Some(1136214245)
+        );
+        // RFC850（两位年 15 → 2015）。
+        assert_eq!(
+            parse_http_date_secs("Wednesday, 21-Oct-15 07:28:00 GMT"),
+            Some(1445412480)
+        );
+        // ANSIC。
+        assert_eq!(
+            parse_http_date_secs("Wed Oct 21 07:28:00 2015"),
+            Some(1445412480)
+        );
+        // 缺 GMT 后缀也能解析。
+        assert_eq!(
+            parse_http_date_secs("Wed, 21 Oct 2015 07:28:00"),
+            Some(1445412480)
+        );
+        // epoch 起点。
+        assert_eq!(
+            parse_http_date_secs("Thu, 01 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
+        // 闰年 2 月 29 日。
+        assert_eq!(
+            parse_http_date_secs("Thu, 29 Feb 2024 12:00:00 GMT"),
+            Some(1709208000)
+        );
+    }
+
+    #[test]
+    fn parse_http_date_secs_two_digit_year_maps_like_go() {
+        // RFC850 两位年：>=69 映射 19xx，<69 映射 20xx，与完整四位年同秒。
+        assert_eq!(
+            parse_http_date_secs("Wednesday, 21-Oct-69 07:28:00 GMT"),
+            parse_http_date_secs("Tue, 21 Oct 1969 07:28:00 GMT")
+        );
+        assert_eq!(
+            parse_http_date_secs("Wednesday, 21-Oct-68 07:28:00 GMT"),
+            parse_http_date_secs("Mon, 21 Oct 2068 07:28:00 GMT")
+        );
+    }
+
+    #[test]
+    fn parse_http_date_secs_rejects_malformed() {
+        assert_eq!(parse_http_date_secs(""), None);
+        assert_eq!(parse_http_date_secs("not a date"), None);
+        // RFC1123 缺时间字段（仅 3 个 token）。
+        assert_eq!(parse_http_date_secs("Mon, 02 Jan 2006"), None);
+        // 非法月份。
+        assert_eq!(build_secs("21", "Xyz", "2015", "07:28:00"), None);
+    }
+
+    #[test]
+    fn days_from_civil_known_anchors() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(1969, 12, 31), -1);
+        assert_eq!(days_from_civil(2000, 1, 1), 10957);
+        assert_eq!(days_from_civil(2015, 10, 21), 16729);
+        // 2024 闰年：2/29 与 3/1 连续。
+        assert_eq!(days_from_civil(2024, 2, 29), 19782);
+        assert_eq!(days_from_civil(2024, 3, 1), 19783);
+    }
+}
