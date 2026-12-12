@@ -814,4 +814,122 @@ mod tests {
             "同一时间戳必须拒绝"
         );
     }
+
+    #[test]
+    fn blake2s_and_keyed_mac_primitives() {
+        // blake2s：32 字节、确定性、输入敏感。
+        let empty = blake2s(b"");
+        assert_eq!(empty.len(), 32);
+        assert_eq!(blake2s(b""), empty);
+        assert_ne!(blake2s(b"a"), empty);
+        assert_ne!(blake2s(b"a"), blake2s(b"b"));
+
+        // keyed_blake2s_128：16 字节、key/data 敏感。
+        let key = [7u8; 32];
+        let m1 = keyed_blake2s_128(&key, b"abc");
+        assert_eq!(m1.len(), 16);
+        assert_eq!(keyed_blake2s_128(&key, b"abc"), m1);
+        assert_ne!(keyed_blake2s_128(&key, b"abd"), m1);
+        assert_ne!(keyed_blake2s_128(&[8u8; 32], b"abc"), m1);
+    }
+
+    #[test]
+    fn hmac_and_kdf_chain_properties() {
+        let key = [1u8; 32];
+        let h1 = hmac(&key, b"input");
+        assert_eq!(h1.len(), 32);
+        assert_eq!(hmac(&key, b"input"), h1);
+        assert_ne!(hmac(&key, b"other"), h1);
+
+        // 长 key（>64 字节）走 blake2s 压缩分支，仍确定且 32 字节。
+        let long_key = [9u8; 100];
+        assert_eq!(hmac(&long_key, b"x"), hmac(&long_key, b"x"));
+        assert_eq!(hmac(&long_key, b"x").len(), 32);
+
+        // kdf1 单输出、确定性、输入敏感。
+        assert_eq!(kdf1(&key, b"in").len(), 32);
+        assert_eq!(kdf1(&key, b"in"), kdf1(&key, b"in"));
+        assert_ne!(kdf1(&key, b"in"), kdf1(&key, b"out"));
+
+        // kdf2 两分量、kdf3 三分量，HKDF 链分量互不相同。
+        let (t0, t1) = kdf2(&key, b"in");
+        assert_ne!(t0, t1);
+        let (u0, u1, u2) = kdf3(&key, b"in");
+        assert_ne!(u0, u1);
+        assert_ne!(u1, u2);
+        assert_ne!(u0, u2);
+        assert_eq!(kdf3(&key, b"in"), (u0, u1, u2));
+
+        // mix_hash 等价于 blake2s(h || data)。
+        let h = [3u8; 32];
+        assert_eq!(mix_hash(&h, b"d"), blake2s(&[h.as_slice(), b"d"].concat()));
+    }
+
+    #[test]
+    fn aead_seal_open_roundtrip_and_auth() {
+        let key = [0xABu8; 32];
+        let ad = b"associated-data";
+        for pt in [b"" as &[u8], b"hello", &[0u8; 100]] {
+            let ct = aead_seal(&key, pt, ad);
+            assert!(ct.len() >= pt.len() + 16); // 密文 = 明文 + 16 字节 tag
+            let opened = aead_open(&key, &ct, ad).expect("正确密钥与 AD 应解开");
+            assert_eq!(opened, pt);
+        }
+
+        let ct = aead_seal(&key, b"secret", ad);
+        assert!(aead_open(&[0xCDu8; 32], &ct, ad).is_none()); // 错误密钥
+        assert!(aead_open(&key, &ct, b"wrong-ad").is_none()); // 错误 AD
+        let mut bad = ct.clone();
+        bad[0] ^= 0x01;
+        assert!(aead_open(&key, &bad, ad).is_none()); // 篡改密文
+        assert!(aead_open(&key, &ct[..ct.len() - 1], ad).is_none()); // 截断 tag
+    }
+
+    #[test]
+    fn clamp_generate_and_x25519_dh() {
+        // clamp 位约束：首字节低 3 位清零、末字节最高位清零且 0x40 置位。
+        let mut sk = [0u8; 32];
+        sk[0] = 0xFF;
+        sk[31] = 0x80;
+        clamp(&mut sk);
+        assert_eq!(sk[0], 0xF8);
+        assert_eq!(sk[31], 0x40);
+        // 幂等。
+        let mut again = sk;
+        clamp(&mut again);
+        assert_eq!(again, sk);
+
+        // generate_private 长度 32、满足 clamp 约束、两次不同。
+        let a = generate_private();
+        let b = generate_private();
+        assert_eq!(a.len(), 32);
+        assert_eq!(a[0] & 0x07, 0);
+        assert_eq!(a[31] & 0x80, 0);
+        assert_eq!(a[31] & 0x40, 0x40);
+        assert_ne!(a, b);
+
+        // X25519 ECDH 双方共享密钥一致。
+        let a_sk = generate_private();
+        let b_sk = generate_private();
+        let a_pk = public_of(&a_sk);
+        let b_pk = public_of(&b_sk);
+        let dh_ab = dh(&a_sk, &b_pk).expect("正常公钥产生非零共享密钥");
+        let dh_ba = dh(&b_sk, &a_pk).expect("正常公钥产生非零共享密钥");
+        assert_eq!(dh_ab, dh_ba);
+        assert_eq!(public_of(&a_sk), a_pk); // public_of 确定性
+
+        // 全零公钥视为非法，dh 返回 None。
+        assert!(dh(&a_sk, &[0u8; 32]).is_none());
+    }
+
+    #[test]
+    fn tai64n_timestamp_shape() {
+        let t = tai64n_now();
+        assert_eq!(t.len(), 12);
+        // 秒段基准 0x4000_0000_0000_000a，当前 unix 秒不影响最高字节 0x40。
+        assert_eq!(t[0], 0x40);
+        // 纳秒低 24 位被清零。
+        let nano = u32::from_be_bytes(t[8..12].try_into().unwrap());
+        assert_eq!(nano & 0x00ff_ffff, 0);
+    }
 }
