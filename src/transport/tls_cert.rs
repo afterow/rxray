@@ -460,6 +460,7 @@ pub fn rustls_server_config(
 #[cfg(test)]
 mod tests {
     use super::assemble_kx_provider;
+    use super::*;
 
     fn ring_names(provider: &rustls::crypto::CryptoProvider) -> Vec<u16> {
         provider
@@ -643,5 +644,66 @@ mod tests {
         );
 
         server_handle.join().unwrap();
+    }
+
+    /// 测试内构造一个仅用于 `issued_for` 的 ServerCert：key 字段不会被该方法使用，
+    /// 但仍需合法的 Key 变体，故用 P-256 私钥填充。
+    fn dummy_server_cert(issuer: Option<Issuer>) -> ServerCert {
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        ServerCert {
+            chain: Vec::new(),
+            key: Key::from_pkcs8(leaf_key.serialize_der().as_slice()).unwrap(),
+            key_pkcs8: None,
+            issuer,
+        }
+    }
+
+    fn test_ca_issuer(build_chain: bool) -> Issuer {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec!["test-ca".to_string()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        Issuer {
+            ca_der: ca_cert.der().to_vec(),
+            ca: ca_cert,
+            ca_key,
+            build_chain,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn issued_for_returns_none_without_issuer_or_empty_sni() {
+        let server = dummy_server_cert(None);
+        assert!(server.issued_for(Some("example.com")).is_none());
+        assert!(server.issued_for(None).is_none());
+
+        let server = dummy_server_cert(Some(test_ca_issuer(false)));
+        assert!(server.issued_for(Some("")).is_none());
+        assert!(server.issued_for(None).is_none());
+    }
+
+    #[test]
+    fn issued_for_signs_leaf_caches_by_sni_and_optionally_appends_ca() {
+        let server = dummy_server_cert(Some(test_ca_issuer(false)));
+
+        // 首次按 SNI 签发，build_chain=false 时链中只有叶证书。
+        let leaf = server
+            .issued_for(Some("example.com"))
+            .expect("应签发叶证书");
+        assert_eq!(leaf.chain.len(), 1);
+
+        // 同一 SNI 命中缓存，返回同一 Arc。
+        let again = server.issued_for(Some("example.com")).unwrap();
+        assert!(Arc::ptr_eq(&leaf, &again), "同 SNI 应命中缓存");
+
+        // 不同 SNI 签发不同证书。
+        let other = server.issued_for(Some("other.example")).unwrap();
+        assert!(!Arc::ptr_eq(&leaf, &other));
+
+        // build_chain=true 时叶证书后追加 CA 证书。
+        let chained = dummy_server_cert(Some(test_ca_issuer(true)));
+        let leaf_with_ca = chained.issued_for(Some("chain.example")).unwrap();
+        assert_eq!(leaf_with_ca.chain.len(), 2, "build_chain=true 应追加 CA");
     }
 }
