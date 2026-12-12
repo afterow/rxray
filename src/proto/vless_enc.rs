@@ -558,6 +558,27 @@ mod tests {
         let head = handle.await.unwrap();
         assert_eq!(head, [0xAB; 16], "skip 段必须保持原样");
     }
+
+    #[test]
+    fn tls_record_header_len_and_two_byte_length_codec() {
+        // 合法 TLS record 头 23 03 03 + 大端长度。
+        assert_eq!(header_len(&[0x17, 0x03, 0x03, 0x00, 0x15]), 21);
+        assert_eq!(header_len(&[0x17, 0x03, 0x03, 0xff, 0xff]), 65535);
+
+        // 前 3 字节不符或不足 5 字节：返回 0（XOR 流不跳过）。
+        assert_eq!(header_len(&[0x17, 0x03, 0x02, 0x00, 0x15]), 0);
+        assert_eq!(header_len(&[0x16, 0x03, 0x03, 0x00, 0x15]), 0);
+        assert_eq!(header_len(&[0x17, 0x03, 0x03, 0x00]), 0);
+        assert_eq!(header_len(&[]), 0);
+
+        // 两字节大端长度编解码往返与边界。
+        for l in [0usize, 1, 21, 255, 256, 16640, 65535] {
+            let enc = encode_length(l);
+            assert_eq!(enc, [(l >> 8) as u8, l as u8]);
+            assert_eq!(decode_length(&enc), l);
+        }
+        assert_eq!(decode_length(&[0x12, 0x34]), 0x1234);
+    }
 }
 
 // ---------------------------------------------------------------------------
