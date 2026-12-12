@@ -676,4 +676,167 @@ mod tests {
         // 官方即使 block 为空也会装 self + TUN + loopback/DHCP 这些底条。
         assert_eq!(plan_block(&[], 7, true, true).len(), 18);
     }
+
+    #[test]
+    fn prefix_parse_normalizes_and_validates() {
+        let p = Prefix::parse("192.168.1.100/24").unwrap();
+        assert_eq!(p.addr, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)));
+        assert_eq!(p.bits, 24);
+        let (addr, mask) = p.v4_addr_mask().unwrap();
+        assert_eq!(addr, 0xC0A8_0100);
+        assert_eq!(mask, 0xFFFF_FF00);
+
+        let p6 = Prefix::parse("2001:db8::1234/64").unwrap();
+        assert_eq!(
+            p6.addr,
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0))
+        );
+        let (bytes, bits) = p6.v6_addr_mask().unwrap();
+        assert_eq!(bits, 64);
+        assert_eq!(&bytes[0..4], &[0x20, 0x01, 0x0d, 0xb8]);
+
+        assert!(Prefix::parse("10.0.0.0/33").is_none());
+        assert!(Prefix::parse("2001:db8::/129").is_none());
+        assert!(Prefix::parse("not-ip/24").is_none());
+        assert!(Prefix::parse("1.2.3.4").is_none());
+        assert!(Prefix::parse("1.2.3.4/xx").is_none());
+    }
+
+    #[test]
+    fn mask_functions_boundaries() {
+        assert_eq!(v4_mask(0), 0);
+        assert_eq!(v4_mask(1), 0x8000_0000);
+        assert_eq!(v4_mask(24), 0xFFFF_FF00);
+        assert_eq!(v4_mask(32), 0xFFFF_FFFF);
+        assert_eq!(v6_mask(0), 0);
+        assert_eq!(v6_mask(64), 0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000);
+        assert_eq!(v6_mask(128), u128::MAX);
+
+        assert_eq!(
+            mask_addr(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)), 24),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0))
+        );
+        assert_eq!(
+            mask_addr(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+                64
+            ),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0))
+        );
+    }
+
+    #[test]
+    fn prefix_contains_and_overlaps() {
+        let net = Prefix::parse("10.0.0.0/8").unwrap();
+        assert!(net.contains("10.1.2.3".parse().unwrap()));
+        assert!(net.contains("10.255.255.255".parse().unwrap()));
+        assert!(!net.contains("11.0.0.1".parse().unwrap()));
+        // 跨族不匹配
+        assert!(!net.contains("2001:db8::1".parse().unwrap()));
+
+        let v6 = Prefix::parse("fc00::/7").unwrap();
+        assert!(v6.contains("fd00::1".parse().unwrap()));
+        assert!(!v6.contains("2001:db8::1".parse().unwrap()));
+
+        // overlaps：同族前缀相交
+        let a = Prefix::parse("10.0.0.0/8").unwrap();
+        let b = Prefix::parse("10.1.0.0/16").unwrap();
+        assert!(a.overlaps(b));
+        let c = Prefix::parse("192.168.0.0/16").unwrap();
+        assert!(!a.overlaps(c));
+        // 跨族不相交
+        assert!(!a.overlaps(Prefix::parse("fc00::/7").unwrap()));
+    }
+
+    #[test]
+    fn leak_parse_extended_branches() {
+        // 裸端口：name 为空、端口落到 low/high
+        let l = Leak::parse("53").unwrap();
+        assert_eq!(l.name, "");
+        assert_eq!((l.low, l.high), (53, 53));
+        let l = Leak::parse("10-20").unwrap();
+        assert_eq!((l.low, l.high), (10, 20));
+
+        // 协议带端口
+        let l = Leak::parse("udp/53").unwrap();
+        assert_eq!(l.name, "udp");
+        assert_eq!((l.low, l.high), (53, 53));
+
+        // 全端口范围在本实现中保留
+        let l = Leak::parse("tcp/1-65535").unwrap();
+        assert_eq!(l.name, "tcp");
+        assert_eq!((l.low, l.high), (1, 65535));
+
+        // CIDR 前缀 + IPv6 括号
+        let l = Leak::parse("192.168.1.0/24:tcp/80").unwrap();
+        assert!(l.prefix.is_some());
+        assert_eq!(l.name, "tcp");
+        let l = Leak::parse("[2001:db8::/64]:udp/53").unwrap();
+        assert!(l.prefix.unwrap().is_ipv6());
+
+        // 非法输入
+        assert!(Leak::parse("tcp/100-50").is_none()); // 区间倒置
+        assert!(Leak::parse("tcp/70000").is_none()); // 超 u16
+                                                     // /96 以上才会在掩码后保留 ::ffff: 前缀并触发 v4-mapped 拒绝
+        assert!(Leak::parse("[::ffff:1.2.3.4/96]:tcp/80").is_none());
+        assert!(Leak::parse("not-a-cidr:tcp/80").is_none());
+    }
+
+    #[test]
+    fn leak_covers_protocol_and_port() {
+        let all = Leak::parse("all").unwrap();
+        assert!(all.covers("tcp", 1));
+        assert!(all.covers("udp", 65535));
+
+        let tcp80 = Leak::parse("tcp/80").unwrap();
+        assert!(tcp80.covers("tcp", 80));
+        assert!(!tcp80.covers("tcp", 81));
+        assert!(!tcp80.covers("udp", 80));
+
+        let p53 = Leak::parse("53").unwrap();
+        assert!(p53.covers("udp", 53));
+        assert!(p53.covers("tcp", 53)); // name 为空时不区分协议
+        assert!(!p53.covers("udp", 54));
+
+        let tcp_range = Leak::parse("tcp/100-200").unwrap();
+        assert!(tcp_range.covers("tcp", 100));
+        assert!(tcp_range.covers("tcp", 200));
+        assert!(!tcp_range.covers("tcp", 99));
+        assert!(!tcp_range.covers("tcp", 201));
+    }
+
+    #[test]
+    fn lan_prefixes_and_within() {
+        let lans = lan_prefixes();
+        assert_eq!(lans.len(), 9);
+        assert!(lans.iter().any(|p| p.contains("10.1.2.3".parse().unwrap())));
+        assert!(lans
+            .iter()
+            .any(|p| p.contains("192.168.1.1".parse().unwrap())));
+        assert!(lans.iter().any(|p| p.contains("fd00::1".parse().unwrap())));
+
+        // 与 LAN 重叠的细前缀被保留（取更细的 p）
+        let fine = vec![Prefix::parse("10.1.2.0/24").unwrap()];
+        let within = lan_within(&fine);
+        assert_eq!(within.len(), 1);
+        assert_eq!(within[0].bits, 24);
+
+        // 与 LAN 同宽时取 LAN 前缀
+        let same = vec![Prefix::parse("10.0.0.0/8").unwrap()];
+        let within = lan_within(&same);
+        assert_eq!(within.len(), 1);
+        assert_eq!(within[0].bits, 8);
+        assert_eq!(within[0].addr, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)));
+
+        // 不重叠返回空
+        let outside = vec![Prefix::parse("8.8.8.0/24").unwrap()];
+        assert!(lan_within(&outside).is_empty());
+
+        // 去重
+        let dup = vec![
+            Prefix::parse("10.1.2.0/24").unwrap(),
+            Prefix::parse("10.1.2.0/24").unwrap(),
+        ];
+        assert_eq!(lan_within(&dup).len(), 1);
+    }
 }
