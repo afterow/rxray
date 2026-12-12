@@ -865,3 +865,108 @@ async fn batch410_read_header_address_error_texts() {
     assert_eq!(got, ("127.0.0.1".to_string(), 8080));
     drop(a);
 }
+
+#[test]
+fn method_parse_and_key_len() {
+    assert!(matches!(
+        Method::parse("aes-128-gcm"),
+        Some(Method::Aes128Gcm)
+    ));
+    assert!(matches!(
+        Method::parse("aes-256-gcm"),
+        Some(Method::Aes256Gcm)
+    ));
+    assert!(matches!(
+        Method::parse("chacha20-ietf-poly1305"),
+        Some(Method::ChaCha20IetfPoly1305)
+    ));
+    assert!(matches!(
+        Method::parse("chacha20-poly1305"),
+        Some(Method::ChaCha20IetfPoly1305)
+    ));
+    assert_eq!(Method::parse("aes-128-cfb"), None);
+    assert_eq!(Method::parse(""), None);
+    assert_eq!(Method::Aes128Gcm.key_len(), 16);
+    assert_eq!(Method::Aes256Gcm.key_len(), 32);
+    assert_eq!(Method::ChaCha20IetfPoly1305.key_len(), 32);
+}
+
+#[test]
+fn nonce_bytes_little_endian() {
+    assert_eq!(nonce_bytes(0), [0u8; 12]);
+    assert_eq!(nonce_bytes(1), [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        nonce_bytes(0x0102_0304_0506_0708),
+        [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0, 0, 0, 0]
+    );
+    let n = nonce_bytes(u64::MAX);
+    assert_eq!(&n[..8], &[0xff; 8]);
+    assert_eq!(&n[8..], &[0u8; 4]);
+}
+
+#[test]
+fn seal_open_udp_roundtrip_and_reject() {
+    for method in [
+        Method::Aes128Gcm,
+        Method::Aes256Gcm,
+        Method::ChaCha20IetfPoly1305,
+    ] {
+        let packet = seal_udp(method, "secret-password", b"hello udp");
+        // 包长 = salt(key_len) + 明文 + 16 字节 AEAD tag
+        assert_eq!(packet.len(), method.key_len() + b"hello udp".len() + 16);
+        let plain = open_udp(method, "secret-password", &packet).expect("open");
+        assert_eq!(plain, b"hello udp");
+        // 错误口令 → 认证失败
+        assert!(open_udp(method, "wrong-password", &packet).is_none());
+        // 截断末字节 → 无法解开
+        assert!(open_udp(method, "secret-password", &packet[..packet.len() - 1]).is_none());
+        // 过短包 → None
+        assert!(open_udp(method, "secret-password", &[0u8; 4]).is_none());
+    }
+}
+
+#[test]
+fn cipher_type_name_mapping() {
+    assert_eq!(cipher_type_name("aes-128-gcm"), "AES_128_GCM");
+    assert_eq!(cipher_type_name("AES-128-GCM"), "AES_128_GCM");
+    assert_eq!(cipher_type_name("aead_aes_256_gcm"), "AES_256_GCM");
+    assert_eq!(cipher_type_name("chacha20-poly1305"), "CHACHA20_POLY1305");
+    assert_eq!(
+        cipher_type_name("chacha20-ietf-poly1305"),
+        "CHACHA20_POLY1305"
+    );
+    assert_eq!(cipher_type_name("aes-128-cfb"), "UNKNOWN");
+    assert_eq!(cipher_type_name(""), "UNKNOWN");
+}
+
+#[test]
+fn user_table_snapshot_is_independent() {
+    let entries = vec![
+        UserEntry {
+            password: "p1".into(),
+            email: "a@x".into(),
+            level: 1,
+        },
+        UserEntry {
+            password: "p2".into(),
+            email: String::new(),
+            level: 0,
+        },
+    ];
+    let table = new_user_table("aes-256-gcm".into(), true, entries.clone());
+    let snap = snapshot(&table);
+    assert_eq!(snap.cipher, "aes-256-gcm");
+    assert!(snap.multi);
+    assert_eq!(snap.entries.len(), 2);
+    assert_eq!(snap.entries[0].password, "p1");
+
+    // 快照是克隆：写锁新增条目不影响已取出的快照
+    table.write().unwrap().entries.push(UserEntry {
+        password: "p3".into(),
+        email: String::new(),
+        level: 0,
+    });
+    assert_eq!(snap.entries.len(), 2);
+    let snap2 = snapshot(&table);
+    assert_eq!(snap2.entries.len(), 3);
+}
