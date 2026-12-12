@@ -528,4 +528,243 @@ mod tests {
         let out = resolve_servers(None, &["127.0.0.1:abc".to_string()], Family::Dual);
         assert!(out.is_empty());
     }
+
+    #[test]
+    fn family_from_ip_mode() {
+        assert_eq!(Family::from_ip_mode("v4"), Family::V4);
+        assert_eq!(Family::from_ip_mode("v6"), Family::V6);
+        assert_eq!(Family::from_ip_mode("dual"), Family::Dual);
+        assert_eq!(Family::from_ip_mode(""), Family::Dual);
+        // 大小写敏感："V4" 不匹配，落 Dual。
+        assert_eq!(Family::from_ip_mode("V4"), Family::Dual);
+        assert_eq!(Family::from_ip_mode("anything"), Family::Dual);
+    }
+
+    #[test]
+    fn response_header_errors_and_unknown_attr_ignored() {
+        let t = txid(2);
+        // 不足 20 字节。
+        assert_eq!(
+            parse_binding_response(&[0u8; 10]).unwrap_err(),
+            "not a STUN binding success response"
+        );
+        // magic cookie 错误。
+        let mut pkt = success_with(&[], &t);
+        pkt[4] ^= 0xFF;
+        assert_eq!(
+            parse_binding_response(&pkt).unwrap_err(),
+            "not a STUN binding success response"
+        );
+
+        // 未知属性被忽略，已知 mapped 仍能解析。
+        let mut mapped = vec![0u8, 0x01];
+        mapped.extend_from_slice(&7000u16.to_be_bytes());
+        mapped.extend_from_slice(&[10, 1, 2, 3]);
+        let pkt = success_with(
+            &[(0x9999, vec![1, 2, 3]), (ATTR_MAPPED_ADDRESS, mapped)],
+            &t,
+        );
+        let (got_t, addr) = parse_binding_response(&pkt).unwrap();
+        assert_eq!(got_t, t);
+        assert_eq!(addr, "10.1.2.3:7000".parse().unwrap());
+    }
+
+    #[test]
+    fn xor_mapped_v6_and_xor_takes_priority() {
+        let t = txid(9);
+        // XOR-MAPPED-ADDRESS v6：::1:5000，mask = cookie + txid。
+        let port = 5000u16 ^ ((MAGIC_COOKIE >> 16) as u16);
+        let mut mask = [0u8; 16];
+        mask[..4].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        mask[4..].copy_from_slice(&t);
+        let plain_v6 = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut xor_ip = [0u8; 16];
+        for i in 0..16 {
+            xor_ip[i] = plain_v6[i] ^ mask[i];
+        }
+        let mut attr = vec![0u8, 0x02];
+        attr.extend_from_slice(&port.to_be_bytes());
+        attr.extend_from_slice(&xor_ip);
+        let pkt = success_with(&[(ATTR_XOR_MAPPED_ADDRESS, attr)], &t);
+        let (_, addr) = parse_binding_response(&pkt).unwrap();
+        assert_eq!(addr, "[::1]:5000".parse().unwrap());
+
+        // 同时给 plain 与 XOR：XOR 优先返回。
+        let xport = 5000u16 ^ ((MAGIC_COOKIE >> 16) as u16);
+        let xip = [
+            127u8 ^ (MAGIC_COOKIE >> 24) as u8,
+            (MAGIC_COOKIE >> 16) as u8,
+            (MAGIC_COOKIE >> 8) as u8,
+            1u8 ^ MAGIC_COOKIE as u8,
+        ];
+        let mut xattr = vec![0u8, 0x01];
+        xattr.extend_from_slice(&xport.to_be_bytes());
+        xattr.extend_from_slice(&xip);
+        let mut pattr = vec![0u8, 0x01];
+        pattr.extend_from_slice(&7000u16.to_be_bytes());
+        pattr.extend_from_slice(&[10, 1, 2, 3]);
+        let pkt = success_with(
+            &[
+                (ATTR_MAPPED_ADDRESS, pattr),
+                (ATTR_XOR_MAPPED_ADDRESS, xattr),
+            ],
+            &t,
+        );
+        let (_, addr) = parse_binding_response(&pkt).unwrap();
+        assert_eq!(addr, "127.0.0.1:5000".parse().unwrap());
+    }
+
+    #[test]
+    fn mapped_address_parse_error_matrix() {
+        // parse_mapped 体过短。
+        assert_eq!(
+            parse_mapped(&[0u8; 6]).unwrap_err(),
+            "STUN mapped address not found"
+        );
+        // parse_ip_attr 各族长度不足 / 未知族。
+        assert_eq!(
+            parse_ip_attr(0x01, &[1, 2]).unwrap_err(),
+            "invalid STUN mapped IP"
+        );
+        assert_eq!(
+            parse_ip_attr(0x02, &[0u8; 10]).unwrap_err(),
+            "invalid STUN mapped IP"
+        );
+        assert_eq!(
+            parse_ip_attr(0x03, &[]).unwrap_err(),
+            "invalid STUN mapped IP"
+        );
+        assert_eq!(
+            parse_ip_attr(0x01, &[1, 2, 3, 4]).unwrap(),
+            "1.2.3.4".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_ip_attr(0x02, &[0u8; 16]).unwrap(),
+            "::".parse::<IpAddr>().unwrap()
+        );
+        // finish_mapped 端口边界。
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4));
+        assert_eq!(
+            finish_mapped(ip, 0).unwrap_err(),
+            "invalid STUN mapped port"
+        );
+        assert_eq!(
+            finish_mapped(ip, -1).unwrap_err(),
+            "invalid STUN mapped port"
+        );
+        assert_eq!(
+            finish_mapped(ip, 70000).unwrap_err(),
+            "invalid STUN mapped port"
+        );
+        assert_eq!(
+            finish_mapped(ip, 5000).unwrap(),
+            "1.2.3.4:5000".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn candidate_filter_empty_and_v6_force() {
+        let peers: Vec<SocketAddr> = vec![
+            "1.2.3.4:5000".parse().unwrap(),
+            "[::1]:6000".parse().unwrap(),
+        ];
+        // 无本机地址：两族都不允许，全部过滤。
+        let (cand, seen) = candidate_punch_addrs(&[], &peers, Family::Dual);
+        assert!(cand.is_empty() && seen.is_empty());
+
+        // 仅 v6 local + Dual：保留 v6 peer，过滤 v4。
+        let locals = vec!["[::1]:1000".parse::<SocketAddr>().unwrap()];
+        let (cand, _) = candidate_punch_addrs(&locals, &peers, Family::Dual);
+        assert_eq!(cand, vec!["[::1]:6000".parse::<SocketAddr>().unwrap()]);
+
+        // Family::V6 强制关闭 v4，即使有 v4 local。
+        let locals4 = vec!["10.0.0.2:1000".parse::<SocketAddr>().unwrap()];
+        let (cand, _) = candidate_punch_addrs(&locals4, &peers, Family::V6);
+        assert!(cand.is_empty());
+
+        // Family::V4 强制关闭 v6，即使有 v6 local。
+        let (cand, _) = candidate_punch_addrs(&locals, &peers, Family::V4);
+        assert!(cand.is_empty());
+    }
+
+    #[test]
+    fn expand_nat_skips_v6_single_and_wraps_port() {
+        // v6 候选不参与分组，但仍保留在输出中。
+        let cands: Vec<SocketAddr> = vec![
+            "[::1]:5000".parse().unwrap(),
+            "1.2.3.4:5000".parse().unwrap(),
+            "1.2.3.4:5002".parse().unwrap(),
+        ];
+        let out = expand_symmetric_nat_candidates(&cands, &[]);
+        assert!(out.contains(&"[::1]:5000".parse::<SocketAddr>().unwrap()));
+        assert!(out.contains(&"1.2.3.4:5006".parse::<SocketAddr>().unwrap()));
+
+        // 单端口组不可预测，不扩展。
+        let single = vec!["1.2.3.4:5000".parse::<SocketAddr>().unwrap()];
+        let out = expand_symmetric_nat_candidates(&single, &[]);
+        assert_eq!(out.len(), 1);
+
+        // 端口接近 65535：end 钳到 65535，不产生越界端口。
+        let wrap: Vec<SocketAddr> = vec![
+            "1.2.3.4:65530".parse().unwrap(),
+            "1.2.3.4:65532".parse().unwrap(),
+        ];
+        let out = expand_symmetric_nat_candidates(&wrap, &wrap);
+        assert!(out.contains(&"1.2.3.4:65535".parse::<SocketAddr>().unwrap()));
+    }
+
+    #[test]
+    fn expand_nat_cap_per_host_and_sorts() {
+        // 11 个步长 4 的可预测端口，区间内未 seen 端口足够多，新增被 MAX_PER_HOST=32 截断。
+        let cands: Vec<SocketAddr> = (0..11)
+            .map(|k| format!("1.2.3.4:{}", 1000 + k * 4).parse().unwrap())
+            .collect();
+        let out = expand_symmetric_nat_candidates(&cands, &cands);
+        assert_eq!(out.len(), cands.len() + 32);
+
+        // 不可预测组不扩展，但输出按字符串序排序。
+        let unsorted: Vec<SocketAddr> = vec![
+            "1.2.3.4:6000".parse().unwrap(),
+            "1.2.3.4:5000".parse().unwrap(),
+        ];
+        let out = expand_symmetric_nat_candidates(&unsorted, &[]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].port(), 5000);
+        assert_eq!(out[1].port(), 6000);
+    }
+
+    #[test]
+    fn unique_sorted_ports_and_insert_addr() {
+        assert_eq!(
+            unique_sorted_ports(&[5002, 5000, 5002, 5001]),
+            vec![5000, 5001, 5002]
+        );
+
+        let mut addrs = vec!["1.2.3.4:5000".parse::<SocketAddr>().unwrap()];
+        insert_addr(&mut addrs, None);
+        assert_eq!(addrs.len(), 1);
+        insert_addr(&mut addrs, Some("1.2.3.4:4000".parse().unwrap()));
+        assert_eq!(addrs.len(), 2);
+        assert_eq!(addrs[0], "1.2.3.4:4000".parse::<SocketAddr>().unwrap());
+        // 已存在地址不重复插入。
+        insert_addr(&mut addrs, Some("1.2.3.4:4000".parse().unwrap()));
+        assert_eq!(addrs.len(), 2);
+    }
+
+    #[test]
+    fn parse_addr_ports_rejects_bad_and_resolve_family() {
+        assert!(parse_addr_ports(&["not-an-addr".to_string()])
+            .unwrap_err()
+            .contains("unable to parse IP"));
+
+        // Family::V4 过滤 v6 字面地址；Family::V6 反之。
+        let servers = vec!["127.0.0.1:3478".to_string(), "[::1]:3478".to_string()];
+        let v4 = resolve_servers(None, &servers, Family::V4);
+        assert_eq!(v4, vec!["127.0.0.1:3478".parse::<SocketAddr>().unwrap()]);
+        let v6 = resolve_servers(None, &servers, Family::V6);
+        assert_eq!(v6, vec!["[::1]:3478".parse::<SocketAddr>().unwrap()]);
+        // Dual + 本机 v4：v4_only，过滤 v6。
+        let dual = resolve_servers(Some("127.0.0.1".parse().unwrap()), &servers, Family::Dual);
+        assert_eq!(dual, vec!["127.0.0.1:3478".parse::<SocketAddr>().unwrap()]);
+    }
 }
