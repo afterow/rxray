@@ -1553,4 +1553,66 @@ mod tests {
         let none = vec![fb("10.0.0.9:9", None, Some("h2"), None)];
         assert!(select_fallback(&none, None, Some("http/1.1"), None).is_none());
     }
+
+    #[test]
+    fn process_uuid_clears_version_and_variant_bytes() {
+        let raw = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10,
+        ];
+        let processed = process_uuid(raw);
+        // 第 6、7 字节（0-based）被清零，其余字节原样保留。
+        assert_eq!(
+            processed,
+            [1, 2, 3, 4, 5, 6, 0, 0, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        // 幂等：再次处理结果不变。
+        assert_eq!(process_uuid(processed), processed);
+    }
+
+    #[test]
+    fn user_key_is_lower_hex_of_processed_uuid() {
+        let raw = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10,
+        ];
+        assert_eq!(user_key(&raw), "0102030405060000090a0b0c0d0e0f10");
+        assert_eq!(user_key(&raw), hex::encode(process_uuid(raw)));
+    }
+
+    #[test]
+    fn dedup_keeps_first_occurrence_order() {
+        assert!(dedup(Vec::<String>::new().into_iter()).is_empty());
+        assert_eq!(
+            dedup(vec!["a".into(), "b".into(), "c".into()].into_iter()),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(
+            dedup(vec!["a".into(), "b".into(), "a".into(), "c".into(), "b".into()].into_iter()),
+            vec!["a", "b", "c"]
+        );
+    }
+
+    #[test]
+    fn ip16_maps_v4_to_ipv6_mapped_bytes() {
+        use std::net::IpAddr;
+        assert_eq!(
+            ip16(IpAddr::V4("127.0.0.1".parse().unwrap())),
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]
+        );
+        assert_eq!(
+            ip16(IpAddr::V6("::1".parse().unwrap())),
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        );
+    }
+
+    #[test]
+    fn ip6_str_renders_v4_mapped_and_native_v6() {
+        use std::net::IpAddr;
+        assert_eq!(
+            ip6_str(IpAddr::V4("127.0.0.1".parse().unwrap())),
+            "::ffff:127.0.0.1"
+        );
+        assert_eq!(ip6_str(IpAddr::V6("::1".parse().unwrap())), "::1");
+    }
 }
