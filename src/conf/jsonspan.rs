@@ -11340,3 +11340,139 @@ mod inbound_build_tests {
         assert!(ok(socks));
     }
 }
+
+#[cfg(test)]
+mod outbound_build_tests {
+    use super::*;
+
+    /// 把单个 outbound 对象包成完整配置 `{"outbounds":[...]}`。
+    fn wrap(outbound: &str) -> String {
+        format!(r#"{{"outbounds":[{outbound}]}}"#)
+    }
+
+    fn err(outbound: &str) -> String {
+        let raw = wrap(outbound);
+        outbound_settings_error(&raw).unwrap_or_else(|| panic!("期望报错: {}", raw))
+    }
+
+    fn ok(outbound: &str) -> bool {
+        let raw = wrap(outbound);
+        outbound_settings_error(&raw).is_none()
+    }
+
+    #[test]
+    fn outbound_empty_and_non_array() {
+        assert!(outbound_settings_error(r#"{}"#).is_none());
+        assert!(outbound_settings_error(r#"{"outbounds":"x"}"#).is_none());
+        assert!(outbound_settings_error(r#"{"outbounds":[123]}"#).is_none());
+    }
+
+    #[test]
+    fn outbound_stream_errors_propagate() {
+        let e = err(r#"{"protocol":"freedom","tag":"t","streamSettings":{"network":"http"}}"#);
+        assert!(e.contains("HTTP transport"), "{}", e);
+        assert!(
+            e.contains("failed to build stream settings for outbound detour"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"protocol":"freedom","streamSettings":{"network":"quic"}}"#);
+        assert!(e.contains("QUIC transport"), "{}", e);
+
+        let e = err(r#"{"protocol":"freedom","streamSettings":{"network":"foo"}}"#);
+        assert!(e.contains("unknown transport protocol: foo"), "{}", e);
+
+        let e =
+            err(r#"{"protocol":"vless","streamSettings":{"security":"reality","network":"ws"}}"#);
+        assert!(
+            e.contains("REALITY only supports RAW, XHTTP and gRPC"),
+            "{}",
+            e
+        );
+    }
+
+    #[test]
+    fn outbound_protocol_missing() {
+        let e = err(r#"{"protocol":null,"tag":"t"}"#);
+        assert!(e.contains("unknown config id: "), "{}", e);
+        assert!(
+            e.contains("failed to load outbound detour config for protocol"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"tag":"t"}"#);
+        assert!(e.contains("unknown config id: "), "{}", e);
+    }
+
+    #[test]
+    fn outbound_settings_dispatch() {
+        // vmess → proto_settings_error。
+        let e = err(r#"{"protocol":"vmess","tag":"t","settings":{"vnext":"x"}}"#);
+        assert!(
+            e.contains("VMessOutboundConfig.vnext of type []*conf.VMessOutboundTarget"),
+            "{}",
+            e
+        );
+
+        // freedom → freedom_settings_error。
+        let e = err(r#"{"protocol":"freedom","settings":{"domainStrategy":123}}"#);
+        assert!(
+            e.contains("FreedomConfig.domainStrategy of type string"),
+            "{}",
+            e
+        );
+
+        // blackhole → blackhole_settings_error。
+        let e = err(r#"{"protocol":"blackhole","settings":{"response":123}}"#);
+        assert!(
+            e.contains("BlackholeConfig.response of type conf.ResponseConfig"),
+            "{}",
+            e
+        );
+
+        // dns → dns_settings_error。
+        let e = err(r#"{"protocol":"dns","settings":{"port":70000}}"#);
+        assert!(e.contains("DNSOutboundConfig.port of type uint16"), "{}", e);
+
+        // wireguard → outbound_settings_shape_error。
+        let e = err(r#"{"protocol":"wireguard","settings":{"mtu":"x"}}"#);
+        assert!(e.contains("WireGuardConfig.mtu of type int32"), "{}", e);
+    }
+
+    #[test]
+    fn outbound_settings_wrong_type() {
+        // settings 非对象：按协议 Go 类型报错。
+        let e = err(r#"{"protocol":"freedom","tag":"t","settings":"x"}"#);
+        assert!(
+            e.contains("cannot unmarshal string into Go value of type conf."),
+            "{}",
+            e
+        );
+
+        // settings 为 null 放行。
+        assert!(ok(r#"{"protocol":"freedom","settings":null}"#));
+    }
+
+    #[test]
+    fn outbound_valid_configs() {
+        assert!(ok(
+            r#"{"protocol":"freedom","tag":"f","settings":{"domainStrategy":"UseIPv4","userLevel":1}}"#
+        ));
+        assert!(ok(
+            r#"{"protocol":"blackhole","settings":{"response":{"type":"http"}}}"#
+        ));
+        assert!(ok(
+            r#"{"protocol":"dns","settings":{"port":53,"network":"udp"}}"#
+        ));
+        assert!(ok(
+            r#"{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[{"id":"u"}]}]}}"#
+        ));
+        assert!(ok(
+            r#"{"protocol":"socks","settings":{"address":"1.2.3.4","port":1080,"user":"u","pass":"p"}}"#
+        ));
+        // 无 settings 字段的简单 outbound。
+        assert!(ok(r#"{"protocol":"freedom","tag":"f"}"#));
+    }
+}
