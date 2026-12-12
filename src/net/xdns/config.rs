@@ -707,3 +707,99 @@ mod tests {
         assert_eq!(s.build_domains(&[TYPE_A]).unwrap_err(), "unknown types");
     }
 }
+
+#[cfg(test)]
+mod xdns_config_parse_gap_tests {
+    use super::*;
+
+    #[test]
+    fn parse_resolver_addr_dispatches_scheme_and_defaults_port() {
+        // 显式 tcp/udp：端口缺省补 53，IPv6 补方括号。
+        let (k, a) = parse_resolver_addr("tcp://1.2.3.4:80").unwrap();
+        assert_eq!(k, ResolverKind::Tcp);
+        assert_eq!(a, "1.2.3.4:80");
+
+        let (k, a) = parse_resolver_addr("udp://8.8.8.8").unwrap();
+        assert_eq!(k, ResolverKind::Udp);
+        assert_eq!(a, "8.8.8.8:53");
+
+        let (k, a) = parse_resolver_addr("udp://[::1]").unwrap();
+        assert_eq!(k, ResolverKind::Udp);
+        assert_eq!(a, "[::1]:53");
+
+        let (k, a) = parse_resolver_addr("tcp://[2001:db8::1]:5353").unwrap();
+        assert_eq!(k, ResolverKind::Tcp);
+        assert_eq!(a, "[2001:db8::1]:5353");
+
+        // 无 scheme 时补 udp://。
+        let (k, a) = parse_resolver_addr("8.8.8.8").unwrap();
+        assert_eq!(k, ResolverKind::Udp);
+        assert_eq!(a, "8.8.8.8:53");
+
+        // https 保留完整 URL（scheme 归一为小写，路径原样），不做 host:port 归一。
+        let (k, a) = parse_resolver_addr("HTTPS://dns.google/dns-query").unwrap();
+        assert_eq!(k, ResolverKind::Https);
+        assert_eq!(a, "https://dns.google/dns-query");
+
+        // 未知 scheme 报错。
+        assert_eq!(
+            parse_resolver_addr("ftp://1.2.3.4").unwrap_err(),
+            "invalid protocol"
+        );
+    }
+
+    #[test]
+    fn go_parse_url_splits_scheme_host_port_and_strips_userinfo() {
+        let u = go_parse_url("https://Example.COM:443/path?q=1#frag").unwrap();
+        assert_eq!(u.scheme, "https");
+        assert_eq!(u.host, "Example.COM"); // host 不做小写归一
+        assert_eq!(u.port, "443");
+
+        let u = go_parse_url("udp://8.8.8.8").unwrap();
+        assert_eq!(u.scheme, "udp");
+        assert_eq!(u.host, "8.8.8.8");
+        assert_eq!(u.port, "");
+
+        let u = go_parse_url("tcp://[2001:db8::1]:5353").unwrap();
+        assert_eq!(u.host, "2001:db8::1");
+        assert_eq!(u.port, "5353");
+
+        // userinfo（@ 前）被丢弃。
+        let u = go_parse_url("tcp://user:pass@1.2.3.4:53").unwrap();
+        assert_eq!(u.host, "1.2.3.4");
+        assert_eq!(u.port, "53");
+
+        // 端口段不做数字校验（与 net/url.Parse 一致）。
+        let u = go_parse_url("http://h:abc").unwrap();
+        assert_eq!(u.host, "h");
+        assert_eq!(u.port, "abc");
+    }
+
+    fn go_url_err(full: &str) -> String {
+        match go_parse_url(full) {
+            Err(e) => e,
+            Ok(_) => panic!("expected error for {full}"),
+        }
+    }
+
+    #[test]
+    fn go_parse_url_rejects_malformed_inputs_with_go_style_errors() {
+        let e = go_url_err("8.8.8.8");
+        assert!(e.contains("missing protocol scheme"), "{}", e);
+
+        let e = go_url_err("://x");
+        assert!(e.contains("missing protocol scheme"), "{}", e);
+
+        let e = go_url_err("http://[::1");
+        assert!(e.contains("missing ']' in host"), "{}", e);
+
+        let e = go_url_err("http://exa mple.com");
+        assert!(e.contains("invalid character"), "{}", e);
+
+        let e = go_url_err("http://example.com/%zz");
+        assert!(e.contains("invalid URL escape"), "{}", e);
+
+        let e = go_url_err("http://example.com/\t");
+        assert!(e.contains("invalid control character in URL"), "{}", e);
+    }
+}
