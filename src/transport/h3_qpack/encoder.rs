@@ -361,4 +361,74 @@ mod tests {
             .expect("应解码出一条表容量更新指令");
         assert_eq!(update.0, 4096);
     }
+
+    #[test]
+    fn action_parse_empty_buffer_returns_none() {
+        let mut empty: &[u8] = &[];
+        assert!(Action::parse(&mut empty).unwrap().is_none());
+    }
+
+    #[test]
+    fn action_parse_decodes_three_instruction_kinds() {
+        let mut buf = BytesMut::new();
+        InsertCountIncrement(42).encode(&mut buf);
+        let mut cur = buf.as_ref();
+        match Action::parse(&mut cur).unwrap() {
+            Some(Action::ReceivedRefIncrement(n)) => assert_eq!(n, 42),
+            _ => panic!("期望 ReceivedRefIncrement"),
+        }
+        assert_eq!(cur.remaining(), 0);
+
+        let mut buf = BytesMut::new();
+        HeaderAck(12345).encode(&mut buf);
+        let mut cur = buf.as_ref();
+        match Action::parse(&mut cur).unwrap() {
+            Some(Action::Untrack(id)) => assert_eq!(id, 12345),
+            _ => panic!("期望 Untrack"),
+        }
+        assert_eq!(cur.remaining(), 0);
+
+        let mut buf = BytesMut::new();
+        StreamCancel(99).encode(&mut buf);
+        let mut cur = buf.as_ref();
+        match Action::parse(&mut cur).unwrap() {
+            Some(Action::StreamCancel(id)) => assert_eq!(id, 99),
+            _ => panic!("期望 StreamCancel"),
+        }
+        assert_eq!(cur.remaining(), 0);
+    }
+
+    #[test]
+    fn action_parse_consumes_one_instruction_per_call() {
+        let mut buf = BytesMut::new();
+        InsertCountIncrement(1).encode(&mut buf);
+        HeaderAck(7).encode(&mut buf);
+        let mut cur = buf.as_ref();
+        let first = Action::parse(&mut cur).unwrap().expect("第一条指令");
+        assert!(matches!(first, Action::ReceivedRefIncrement(1)));
+        let second = Action::parse(&mut cur).unwrap().expect("第二条指令");
+        assert!(matches!(second, Action::Untrack(7)));
+        assert!(Action::parse(&mut cur).unwrap().is_none());
+    }
+
+    #[test]
+    fn action_parse_truncated_instruction_returns_none_without_advance() {
+        let mut buf = BytesMut::new();
+        HeaderAck(12345).encode(&mut buf);
+        let full_len = buf.len();
+        buf.truncate(full_len - 1);
+        let mut cur = buf.as_ref();
+        assert!(Action::parse(&mut cur).unwrap().is_none());
+        assert_eq!(cur.remaining(), buf.len(), "不完整指令不应推进读指针");
+    }
+
+    #[test]
+    fn encoder_on_decoder_recv_accepts_count_increment() {
+        let mut enc = Encoder::new(4096, 16);
+        let mut buf = BytesMut::new();
+        InsertCountIncrement(3).encode(&mut buf);
+        let mut cur = buf.as_ref();
+        enc.on_decoder_recv(&mut cur).unwrap();
+        assert_eq!(cur.remaining(), 0);
+    }
 }
