@@ -910,4 +910,79 @@ mod tests {
         });
         assert!(from_settings(Some(&inner)).is_ok());
     }
+
+    #[test]
+    fn path_unescape_decodes_percent_sequences_and_rejects_bad_escapes() {
+        // 无百分号直通；大小写 hex 都接受。
+        assert_eq!(path_unescape("abc").unwrap(), "abc");
+        assert_eq!(path_unescape("%41%20%62").unwrap(), "A b");
+        // 实现按字节 char::from 拼接（非 UTF-8 解码），三字节序列落成三个 Latin-1 字符。
+        assert_eq!(path_unescape("%e4%b8%ad").unwrap(), "ä¸\u{ad}");
+        // 末尾截断：只有一个 hex 位，错误片段保留到串尾。
+        assert_eq!(
+            path_unescape("a%2").err().unwrap(),
+            "invalid URL escape \"%2\""
+        );
+        // 非法 hex 位：只截取当前三字节转义。
+        assert_eq!(
+            path_unescape("a%zzb").err().unwrap(),
+            "invalid URL escape \"%zz\""
+        );
+    }
+
+    #[test]
+    fn split_host_port_matches_go_error_text_and_ipv6() {
+        // 空串与无端口都报 missing port。
+        assert_eq!(
+            split_host_port("").err().unwrap(),
+            "missing port in address"
+        );
+        assert_eq!(
+            split_host_port("1.2.3.4").err().unwrap(),
+            "address 1.2.3.4: missing port in address"
+        );
+        // 普通 host:port 成功，端口非数字也放行（Go 只切分）。
+        assert_eq!(
+            split_host_port("127.0.0.1:3478").unwrap(),
+            ("127.0.0.1".to_string(), "3478".to_string())
+        );
+        assert_eq!(
+            split_host_port("127.0.0.1:abc").unwrap(),
+            ("127.0.0.1".to_string(), "abc".to_string())
+        );
+        // IPv6 方括号形式：缺右括号、缺端口、正常都覆盖。
+        assert_eq!(
+            split_host_port("[::1:3478").err().unwrap(),
+            "missing ']' in address [::1:3478"
+        );
+        assert_eq!(
+            split_host_port("[::1]").err().unwrap(),
+            "missing port in address [::1]"
+        );
+        assert_eq!(
+            split_host_port("[::1]:3478").unwrap(),
+            ("::1".to_string(), "3478".to_string())
+        );
+        // 裸 IPv6 含多个冒号报 too many colons。
+        assert_eq!(
+            split_host_port("::1:3478").err().unwrap(),
+            "address ::1:3478: too many colons in address"
+        );
+    }
+
+    #[test]
+    fn unescape_userinfo_decodes_user_and_password_separately() {
+        // 无冒号：整段按 path 解码。
+        assert_eq!(unescape_userinfo("tok%41").unwrap(), "tokA");
+        // 字面冒号分隔 user:pass，两段各自解码。
+        assert_eq!(
+            unescape_userinfo("alice%40x:pa%20ss").unwrap(),
+            "alice@x:pa ss"
+        );
+        // 编码后的冒号 %3A 不是分隔符，仍属于 user 段。
+        assert_eq!(unescape_userinfo("alice%3Abob:pw").unwrap(), "alice:bob:pw");
+        // 任一段非法转义都报错。
+        assert!(unescape_userinfo("to%zzk:pw").is_err());
+        assert!(unescape_userinfo("user:pa%zz").is_err());
+    }
 }
