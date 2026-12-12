@@ -4537,3 +4537,264 @@ mod e2e_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(test)]
+mod util_tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_hex_truncation_and_utf8() {
+        assert_eq!(percent_decode("%41%20%42"), "A B");
+        // 非法 hex 原样保留。
+        assert_eq!(percent_decode("%zz"), "%zz");
+        // 末尾截断的转义不解码。
+        assert_eq!(percent_decode("%4"), "%4");
+        // 输出按字节收集后 lossy 转字符串，正确还原 UTF-8。
+        assert_eq!(percent_decode("%e4%b8%ad"), "中");
+    }
+
+    #[test]
+    fn url_escape_path_keeps_unreserved_and_escapes_ascii() {
+        assert_eq!(url_escape_path("/a-b_c.d~e/f"), "/a-b_c.d~e/f");
+        assert_eq!(url_escape_path("/a b?x=1&y=2"), "/a%20b%3Fx%3D1%26y%3D2");
+    }
+
+    #[test]
+    fn html_escape_replaces_five_special_chars() {
+        assert_eq!(html_escape("a<b>&\"c'"), "a&lt;b&gt;&amp;&#34;c&#39;");
+    }
+
+    #[test]
+    fn parse_byte_range_covers_single_suffix_and_clamp() {
+        assert!(matches!(
+            parse_byte_range("bytes=0-9", 100),
+            RangeSpec::Satisfiable { start: 0, end: 9 }
+        ));
+        assert!(matches!(
+            parse_byte_range("bytes=5-", 10),
+            RangeSpec::Satisfiable { start: 5, end: 9 }
+        ));
+        assert!(matches!(
+            parse_byte_range("bytes=-3", 10),
+            RangeSpec::Satisfiable { start: 7, end: 9 }
+        ));
+        // 结束位置超过文件大小被截断到末尾。
+        assert!(matches!(
+            parse_byte_range("bytes=0-200", 10),
+            RangeSpec::Satisfiable { start: 0, end: 9 }
+        ));
+        // start 越界、start>end、非法数字、缺前缀、size=0 均拒绝/忽略。
+        assert!(matches!(
+            parse_byte_range("bytes=10-", 10),
+            RangeSpec::NotSatisfiable
+        ));
+        assert!(matches!(
+            parse_byte_range("bytes=5-3", 10),
+            RangeSpec::Ignore
+        ));
+        assert!(matches!(
+            parse_byte_range("bytes=abc", 10),
+            RangeSpec::Ignore
+        ));
+        assert!(matches!(parse_byte_range("0-9", 10), RangeSpec::Ignore));
+        assert!(matches!(
+            parse_byte_range("bytes=0-", 0),
+            RangeSpec::NotSatisfiable
+        ));
+        assert!(matches!(
+            parse_byte_range("bytes=-0", 10),
+            RangeSpec::NotSatisfiable
+        ));
+    }
+
+    #[test]
+    fn parse_byte_ranges_handles_multi_sum_limit_and_fallback() {
+        // 多段正常返回 Multipart。
+        assert!(matches!(
+            parse_byte_ranges("bytes=0-4,10-14", 100),
+            RangeSpec::Multipart(_)
+        ));
+        // 各段字节数之和超过文件大小（重叠段求和）：整体忽略。
+        assert!(matches!(
+            parse_byte_ranges("bytes=0-4,3-8", 9),
+            RangeSpec::Ignore
+        ));
+        // 全部不可满足。
+        assert!(matches!(
+            parse_byte_ranges("bytes=100-200", 10),
+            RangeSpec::NotSatisfiable
+        ));
+        // 一段有效、一段越界：跳过无效段后只剩一段，降级为单段 Satisfiable。
+        assert!(matches!(
+            parse_byte_ranges("bytes=0-4,100-200", 100),
+            RangeSpec::Satisfiable { start: 0, end: 4 }
+        ));
+        // 无逗号走单段解析。
+        assert!(matches!(
+            parse_byte_ranges("bytes=0-9", 100),
+            RangeSpec::Satisfiable { start: 0, end: 9 }
+        ));
+    }
+
+    #[test]
+    fn content_type_maps_common_extensions() {
+        let p = std::path::Path::new("/x/index.html");
+        assert_eq!(content_type(p), "text/html; charset=utf-8");
+        assert_eq!(
+            content_type(std::path::Path::new("/x/a.json")),
+            "application/json"
+        );
+        assert_eq!(
+            content_type(std::path::Path::new("/x/a.txt")),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            content_type(std::path::Path::new("/x/a.css")),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(
+            content_type(std::path::Path::new("/x/a.js")),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(content_type(std::path::Path::new("/x/a.png")), "image/png");
+        assert_eq!(
+            content_type(std::path::Path::new("/x/a.jpeg")),
+            "image/jpeg"
+        );
+        assert_eq!(
+            content_type(std::path::Path::new("/x/a.svg")),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            content_type(std::path::Path::new("/x/a.unknown")),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            content_type(std::path::Path::new("/x/noext")),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn mon_index_maps_twelve_months_and_rejects_unknown() {
+        for (name, idx) in [
+            ("Jan", 0u64),
+            ("Feb", 1),
+            ("Mar", 2),
+            ("Apr", 3),
+            ("May", 4),
+            ("Jun", 5),
+            ("Jul", 6),
+            ("Aug", 7),
+            ("Sep", 8),
+            ("Oct", 9),
+            ("Nov", 10),
+            ("Dec", 11),
+        ] {
+            assert_eq!(mon_index(name), Some(idx));
+        }
+        assert_eq!(mon_index("Xyz"), None);
+    }
+
+    #[test]
+    fn base64_std_uses_standard_alphabet_and_padding() {
+        assert_eq!(base64_std(b""), "");
+        assert_eq!(base64_std(b"f"), "Zg==");
+        assert_eq!(base64_std(b"fo"), "Zm8=");
+        assert_eq!(base64_std(b"foo"), "Zm9v");
+        assert_eq!(base64_std(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn split_url_parses_scheme_host_port_and_path() {
+        assert_eq!(
+            split_url("http://example.com:8080/path?q=1"),
+            Some((
+                "http".to_string(),
+                "example.com".to_string(),
+                8080,
+                "/path?q=1".to_string()
+            ))
+        );
+        // 缺省端口按 scheme 补 80/443。
+        assert_eq!(
+            split_url("https://example.com/"),
+            Some((
+                "https".to_string(),
+                "example.com".to_string(),
+                443,
+                "/".to_string()
+            ))
+        );
+        assert_eq!(
+            split_url("http://example.com"),
+            Some((
+                "http".to_string(),
+                "example.com".to_string(),
+                80,
+                "/".to_string()
+            ))
+        );
+        // 无 :// 前缀无法切分。
+        assert_eq!(split_url("example.com"), None);
+    }
+
+    #[test]
+    fn hop_by_hop_matches_builtin_and_connection_named() {
+        for name in [
+            "connection",
+            "content-length",
+            "transfer-encoding",
+            "te",
+            "upgrade",
+            "host",
+        ] {
+            assert!(hop_by_hop(name, &[]), "{name} 应被视为 hop-by-hop");
+        }
+        assert!(!hop_by_hop("x-custom", &[]));
+        // Connection 头点名的自定义头也删除。
+        assert!(hop_by_hop("x-custom", &["x-custom".to_string()]));
+        assert!(!hop_by_hop("x-other", &["x-custom".to_string()]));
+    }
+
+    #[test]
+    fn conn_named_headers_splits_trims_and_lowercases() {
+        let headers = vec![
+            ("Connection".to_string(), "X-Foo, X-Bar".to_string()),
+            ("connection".to_string(), " keep-alive ".to_string()),
+            ("X-Other".to_string(), "ignored".to_string()),
+        ];
+        assert_eq!(
+            conn_named_headers(&headers),
+            vec!["x-foo", "x-bar", "keep-alive"]
+        );
+        // 空值与空白项被过滤。
+        let headers = vec![("Connection".to_string(), "  ,  ".to_string())];
+        assert!(conn_named_headers(&headers).is_empty());
+    }
+
+    #[test]
+    fn split_http_response_separates_head_and_body() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab";
+        let (head, body) = split_http_response(raw).expect("应找到头体分隔");
+        assert!(head.starts_with(b"HTTP/1.1 200 OK"));
+        assert_eq!(body, b"ab");
+        assert!(split_http_response(b"no separator").is_none());
+    }
+
+    #[test]
+    fn dechunk_decodes_blocks_extensions_and_trailer() {
+        assert_eq!(
+            dechunk(b"5\r\nHello\r\n6\r\n world\r\n0\r\n\r\n"),
+            b"Hello world"
+        );
+        // 块大小行带扩展（;foo=bar）只取分号前的十六进制。
+        assert_eq!(dechunk(b"5;foo=bar\r\nHello\r\n0\r\n\r\n"), b"Hello");
+        // 截断的块按剩余字节输出，不越界。
+        assert_eq!(dechunk(b"10\r\nabc"), b"abc");
+        // 非法大小行直接停止，返回已累积内容。
+        assert_eq!(dechunk(b"5\r\nHello\r\nzz\r\n"), b"Hello");
+        // 空输入。
+        assert!(dechunk(b"").is_empty());
+    }
+}
