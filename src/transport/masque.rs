@@ -2348,3 +2348,144 @@ mod path_addr_tests {
         assert!(!sockopt_is_active(&crate::config::Sockopt::default()));
     }
 }
+
+#[cfg(test)]
+mod pin_b64_route_tests {
+    use super::*;
+
+    fn route(start: &[u8], end: &[u8], proto: u8) -> IpRoute {
+        IpRoute {
+            start: start.to_vec(),
+            end: end.to_vec(),
+            ip_protocol: proto,
+        }
+    }
+
+    #[test]
+    fn parse_pin_hex_accepts_colon_and_uppercase() {
+        let raw = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:\
+                   aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99";
+        let pin = parse_pin_hex(raw).unwrap();
+        assert_eq!(pin[0], 0xaa);
+        assert_eq!(pin[15], 0x99);
+        assert_eq!(pin[16], 0xaa);
+        assert_eq!(pin[31], 0x99);
+
+        // 无冒号、全小写。
+        let compact = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(parse_pin_hex(compact).unwrap()[0], 0x01);
+        // 大写 hex。
+        let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        assert_eq!(parse_pin_hex(upper).unwrap()[31], 0xef);
+    }
+
+    #[test]
+    fn parse_pin_hex_rejects_bad_length_and_chars() {
+        assert!(parse_pin_hex("").is_err());
+        // 仅 63 个 hex 字符。
+        assert!(
+            parse_pin_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde")
+                .is_err()
+        );
+        // 64 长度但含非法字符 g。
+        assert!(
+            parse_pin_hex("g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .is_err()
+        );
+        // 冒号分隔后总长度不足。
+        assert!(parse_pin_hex("aa:bb:cc").is_err());
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn check_route_order_accepts_ascending_and_family_order() {
+        // 同族同协议、区间不重叠且升序。
+        let prev = route(&[10, 0, 0, 0], &[10, 0, 0, 255], 6);
+        let next = route(&[10, 0, 1, 0], &[10, 0, 1, 255], 6);
+        assert!(check_route_order(&prev, &next).is_ok());
+
+        // v4 在前、v6 在后（族长度递增）允许。
+        let v4 = route(&[10, 0, 0, 0], &[10, 0, 0, 255], 6);
+        let v6 = route(
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            &[
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff,
+            ],
+            6,
+        );
+        assert!(check_route_order(&v4, &v6).is_ok());
+
+        // 同族同协议、协议号递增也允许（cmp 先族后协议，Equal 才比区间；
+        // 协议不同时走 Less/Greater 分支，不做区间重叠判断）。
+        let p6 = route(&[10, 0, 0, 0], &[10, 0, 0, 255], 6);
+        let p17 = route(&[10, 0, 1, 0], &[10, 0, 1, 255], 17);
+        assert!(check_route_order(&p6, &p17).is_ok());
+    }
+
+    #[test]
+    fn check_route_order_rejects_overlap_and_descending() {
+        // 同族同协议但区间重叠（prev.end >= next.start）。
+        let prev = route(&[10, 0, 0, 0], &[10, 0, 0, 200], 6);
+        let next = route(&[10, 0, 0, 100], &[10, 0, 0, 255], 6);
+        let err = check_route_order(&prev, &next).unwrap_err();
+        assert!(
+            err.contains("overlap or are not in ascending order"),
+            "{}",
+            err
+        );
+
+        // 完全相同的区间也判重叠。
+        let same = route(&[10, 0, 0, 0], &[10, 0, 0, 255], 6);
+        assert!(check_route_order(&same, &same).is_err());
+
+        // v6 在前、v4 在后（族长度递减）报错。
+        let v6 = route(
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            &[
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff,
+            ],
+            6,
+        );
+        let v4 = route(&[10, 0, 0, 0], &[10, 0, 0, 255], 6);
+        let err = check_route_order(&v6, &v4).unwrap_err();
+        assert!(
+            err.contains("not ordered by IP version and IP protocol"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn pick_in_range_returns_value_within_bounds() {
+        // 0/0 特殊分支直接返回 0。
+        assert_eq!(pick_in_range(0, 0, (10, 20)), 0);
+
+        // 正常正区间，多次取值都落在 [lo, hi]。
+        for _ in 0..50 {
+            let v = pick_in_range(5, 10, (0, 0));
+            assert!((5..=10).contains(&v), "v={v}");
+        }
+        // 倒序输入自动摆正。
+        for _ in 0..50 {
+            let v = pick_in_range(10, 5, (0, 0));
+            assert!((5..=10).contains(&v), "v={v}");
+        }
+        // 非正端点回落到默认区间。
+        for _ in 0..50 {
+            let v = pick_in_range(-1, -1, (100, 200));
+            assert!((100..=200).contains(&v), "v={v}");
+            let v = pick_in_range(0, 5, (100, 200));
+            assert!((100..=200).contains(&v), "v={v}");
+        }
+    }
+}
