@@ -207,6 +207,71 @@ mod tests {
         assert_eq!(r.stream_window, 16777216);
         assert_eq!(r.conn_window, 33554432);
     }
+
+    #[test]
+    fn check_json_types_accepts_valid_null_and_unknown() {
+        // 合法对象：已知键类型匹配；字段级 null 放过；未知键跳过。
+        let v = serde_json::json!({
+            "congestion": "bbr",
+            "brutalUp": "100mbps",
+            "debug": true,
+            "maxStreamReceiveWindow": 8388608,
+            "maxIdleTimeout": 30,
+            "maxIncomingStreams": 1024,
+            "unknownKey": 123,
+            "keepAlivePeriod": null
+        });
+        assert!(check_json_types(&v, 0).is_ok());
+
+        // 顶层非对象一律报错，index 透传到字段路径。
+        for bad in [
+            serde_json::json!([]),
+            serde_json::json!("x"),
+            serde_json::json!(1),
+            serde_json::json!(true),
+            serde_json::json!(null),
+        ] {
+            let err = check_json_types(&bad, 2).unwrap_err();
+            assert!(
+                err.contains("XDNS.resolvers.2.quicConfig of type conf.QuicParamsConfig"),
+                "实际报错：{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_json_types_reports_go_field_type() {
+        // string 字段收到 number
+        let v = serde_json::json!({"congestion": 1});
+        let err = check_json_types(&v, 1).unwrap_err();
+        assert!(err.contains("cannot unmarshal number into"));
+        assert!(err.contains("quicConfig.congestion of type string"));
+        assert!(err.contains("XDNS.resolvers.1."));
+
+        // conf.Bandwidth 字段收到 number
+        let v = serde_json::json!({"brutalUp": 123});
+        let err = check_json_types(&v, 0).unwrap_err();
+        assert!(err.contains("quicConfig.brutalUp of type conf.Bandwidth"));
+
+        // bool 字段收到 string
+        let v = serde_json::json!({"disablePathMTUDiscovery": "yes"});
+        let err = check_json_types(&v, 0).unwrap_err();
+        assert!(err.contains("quicConfig.disablePathMTUDiscovery of type bool"));
+
+        // uint64 字段收到 string
+        let v = serde_json::json!({"maxStreamReceiveWindow": "8m"});
+        let err = check_json_types(&v, 0).unwrap_err();
+        assert!(err.contains("quicConfig.maxStreamReceiveWindow of type uint64"));
+
+        // int64 字段收到 bool
+        let v = serde_json::json!({"maxIdleTimeout": true});
+        let err = check_json_types(&v, 0).unwrap_err();
+        assert!(err.contains("quicConfig.maxIdleTimeout of type int64"));
+
+        // number 对 number 合法（含整型/浮点）
+        let v = serde_json::json!({"maxIncomingStreams": 1024});
+        assert!(check_json_types(&v, 0).is_ok());
+    }
 }
 
 /// 官方 `quic.Transport.ConnectionIDGenerator = quic.ZeroLengthConnectionIDGenerator{}`
