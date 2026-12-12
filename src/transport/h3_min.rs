@@ -319,4 +319,83 @@ mod tests {
         let raw = vec![0x00, 0xFF];
         assert!(qpack_decode(&raw).is_empty());
     }
+
+    #[test]
+    fn varint_encoding_boundaries_and_roundtrip() {
+        fn enc(v: u64) -> Vec<u8> {
+            let mut b = Vec::new();
+            put_varint(&mut b, v);
+            b
+        }
+        // 各长度区间边界：编码长度与高 2 位前缀。
+        let cases: [(u64, usize, u8); 8] = [
+            (0, 1, 0x00),
+            (63, 1, 0x00),
+            (64, 2, 0x40),
+            (16383, 2, 0x40),
+            (16384, 4, 0x80),
+            ((1 << 30) - 1, 4, 0x80),
+            (1 << 30, 8, 0xC0),
+            (u64::MAX >> 2, 8, 0xC0),
+        ];
+        for (v, len, prefix) in cases {
+            let b = enc(v);
+            assert_eq!(b.len(), len, "v={v}");
+            assert_eq!(b[0] & 0xC0, prefix, "v={v}");
+        }
+        // 本地按 QUIC varint 规则回读，验证编码自洽。
+        fn dec(b: &[u8]) -> u64 {
+            let n = match b[0] >> 6 {
+                0 => 1usize,
+                1 => 2,
+                2 => 4,
+                _ => 8,
+            };
+            let mut v = (b[0] & 0x3f) as u64;
+            for &c in &b[1..n] {
+                v = (v << 8) | c as u64;
+            }
+            v
+        }
+        for v in [
+            0u64,
+            1,
+            63,
+            64,
+            127,
+            16383,
+            16384,
+            1 << 20,
+            (1 << 30) - 1,
+            1 << 30,
+            u64::MAX >> 2,
+        ] {
+            assert_eq!(dec(&enc(v)), v);
+        }
+    }
+
+    #[test]
+    fn qpack_empty_roundtrip_and_garbage_payload() {
+        // 空字段编码后解码仍为空（不依赖编码器是否写空前缀）。
+        let back = qpack_decode(&qpack_encode(&[]));
+        assert!(back.is_empty());
+        assert!(qpack_decode(&[]).is_empty());
+        // 明显非法/截断的 payload 被吞掉错误，返回空 vec 而不 panic。
+        assert!(qpack_decode(&[0xFF]).is_empty());
+        assert!(qpack_decode(&[0xDE, 0xAD, 0xBE, 0xEF]).is_empty());
+    }
+
+    #[test]
+    fn qpack_preserves_order_and_special_values() {
+        let fields = vec![
+            (":method".to_string(), "GET".to_string()),
+            ("x-a".to_string(), "v1".to_string()),
+            ("x-b".to_string(), "含 空格:冒号".to_string()),
+        ];
+        let back = qpack_decode(&qpack_encode(&fields));
+        assert_eq!(back.len(), 3);
+        assert_eq!(back[0], (":method".to_string(), "GET".to_string()));
+        assert_eq!(back[1], ("x-a".to_string(), "v1".to_string()));
+        assert_eq!(back[2], ("x-b".to_string(), "含 空格:冒号".to_string()));
+    }
 }
