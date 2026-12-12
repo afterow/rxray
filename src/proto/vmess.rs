@@ -420,7 +420,7 @@ fn read_addr(buf: &[u8]) -> Option<(String, u16, usize)> {
             let ip = std::net::Ipv4Addr::new(buf[3], buf[4], buf[5], buf[6]);
             Some((ip.to_string(), port, 7))
         }
-        3 if buf.len() >= 4 + 16 => {
+        3 if buf.len() >= 3 + 16 => {
             let mut o = [0u8; 16];
             o.copy_from_slice(&buf[3..19]);
             Some((std::net::Ipv6Addr::from(o).to_string(), port, 19))
@@ -1240,5 +1240,101 @@ mod tests {
         let sealed = seal_response_header(&bk, &biv, 0x11, 0);
         let plain = open_response_header(&bk, &biv, &sealed[..18], &sealed[18..]).unwrap();
         assert_eq!(plain[..2], [0x11, 0x00]);
+    }
+
+    #[test]
+    fn crc32_ieee_standard_vectors() {
+        // CRC-32/ISO-HDLC 标准校验向量 "123456789" → 0xCBF43926
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+        // 单字节已知值
+        assert_eq!(crc32_ieee(b"a"), 0xe8b7_be43);
+    }
+
+    #[test]
+    fn fnv1a32_standard_vectors() {
+        // FNV-1a 32 位已知向量
+        assert_eq!(fnv1a32(b""), 0x811c_9dc5);
+        assert_eq!(fnv1a32(b"a"), 0xe40c_292c);
+        assert_eq!(fnv1a32(b"foobar"), 0xbf9c_f968);
+    }
+
+    #[test]
+    fn write_read_addr_v4_v6_domain() {
+        // IPv4：端口大端 + atyp=1 + 4 字节
+        let mut out = Vec::new();
+        write_addr(&mut out, "192.168.1.1", 443);
+        assert_eq!(&out[..2], &[0x01, 0xbb]);
+        assert_eq!(out[2], 1);
+        assert_eq!(&out[3..7], &[192, 168, 1, 1]);
+        let (host, port, consumed) = read_addr(&out).expect("v4");
+        assert_eq!((host.as_str(), port, consumed), ("192.168.1.1", 443, 7));
+
+        // IPv6：atyp=3 + 16 字节
+        let mut out6 = Vec::new();
+        write_addr(&mut out6, "2001:db8::1", 80);
+        assert_eq!(out6[2], 3);
+        assert_eq!(out6.len(), 19);
+        let (host6, port6, consumed6) = read_addr(&out6).expect("v6");
+        assert_eq!((host6.as_str(), port6, consumed6), ("2001:db8::1", 80, 19));
+
+        // 域名：atyp=2 + 长度前缀 + 字节
+        let mut outd = Vec::new();
+        write_addr(&mut outd, "example.com", 8080);
+        assert_eq!(&outd[..2], &[0x1f, 0x90]);
+        assert_eq!(outd[2], 2);
+        assert_eq!(outd[3], 11);
+        assert_eq!(&outd[4..], b"example.com");
+        let (hostd, portd, consumedd) = read_addr(&outd).expect("domain");
+        assert_eq!(
+            (hostd.as_str(), portd, consumedd),
+            ("example.com", 8080, 15)
+        );
+    }
+
+    #[test]
+    fn read_addr_rejects_malformed() {
+        // 不足 3 字节
+        assert!(read_addr(&[0x00, 0x50]).is_none());
+        // 未知 atyp
+        assert!(read_addr(&[0x00, 0x50, 0x09]).is_none());
+        // v4 声明 atyp=1 但不足 4 字节
+        assert!(read_addr(&[0x00, 0x50, 0x01, 1, 2]).is_none());
+        // v6 声明 atyp=3 但不足 16 字节
+        assert!(read_addr(&[0x00, 0x50, 0x03, 0, 0]).is_none());
+        // 域名长度前缀声明 10 但实际不足
+        assert!(read_addr(&[0x00, 0x50, 0x02, 10, b'a', b'b']).is_none());
+        // 域名 atyp=2 后缺长度字节
+        assert!(read_addr(&[0x00, 0x50, 0x02]).is_none());
+    }
+
+    #[test]
+    fn chunk_nonce_counts_big_endian_and_wraps() {
+        let iv = [0xAAu8; 16];
+        let mut nonce = ChunkNonce::new(&iv);
+        let n0 = nonce.next();
+        assert_eq!(&n0[..2], &[0x00, 0x00]);
+        assert_eq!(&n0[2..12], &[0xAA; 10]);
+        let n1 = nonce.next();
+        assert_eq!(&n1[..2], &[0x00, 0x01]);
+        // 计数到 65535 后回绕到 0
+        let mut wrap = ChunkNonce::new(&iv);
+        wrap.count = u16::MAX;
+        let nw = wrap.next();
+        assert_eq!(&nw[..2], &[0xFF, 0xFF]);
+        let nback = wrap.next();
+        assert_eq!(&nback[..2], &[0x00, 0x00]);
+    }
+
+    #[test]
+    fn chacha_key_is_double_md5() {
+        let body_key = [0x11u8; 16];
+        let key = chacha_key(&body_key);
+        use md5::Digest as _;
+        let first = md5::Md5::digest(body_key);
+        let second = md5::Md5::digest(first);
+        assert_eq!(&key[..16], &first[..]);
+        assert_eq!(&key[16..], &second[..]);
+        assert_eq!(key.len(), 32);
     }
 }
