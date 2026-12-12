@@ -4731,4 +4731,94 @@ mod tests {
         let bad = json!({"TargetTag": {"Tag": "d"}, "webhook": 123});
         assert!(from_routing_rule(&bad).is_err());
     }
+
+    #[test]
+    fn b64_url_uses_url_safe_no_padding() {
+        assert_eq!(b64_url(b""), "");
+        assert_eq!(b64_url(b"f"), "Zg");
+        assert_eq!(b64_url(b"fo"), "Zm8");
+        assert_eq!(b64_url(b"foo"), "Zm9v");
+        // URL-safe 字母表：标准 +/ 替换为 -_，且无 = 填充。
+        assert_eq!(b64_url(&[0xfb, 0xff]), "-_8");
+    }
+
+    #[test]
+    fn hex_lower_formats_each_byte() {
+        assert_eq!(hex_lower(&[]), "");
+        assert_eq!(hex_lower(&[0x00, 0x0f, 0xab, 0xff]), "000fabff");
+        assert_eq!(hex_lower(&[0x1, 0x23]), "0123");
+    }
+
+    #[test]
+    fn duration_text_picks_coarse_unit() {
+        assert_eq!(duration_text(0), "0s");
+        assert_eq!(duration_text(1_000_000_000), "1s");
+        assert_eq!(duration_text(2_500_000_000), "2500ms");
+        // 1.5ms 不整除 1ms，落到 ns 分支（按现状固化）。
+        assert_eq!(duration_text(1_500_000), "1500000ns");
+        assert_eq!(duration_text(1_000_000), "1ms");
+        assert_eq!(duration_text(123_456_789), "123456789ns");
+    }
+
+    #[test]
+    fn query_strategy_text_maps_known_enums() {
+        assert_eq!(query_strategy_text("USE_IP4"), Some("UseIPv4"));
+        assert_eq!(query_strategy_text("USE_IP6"), Some("UseIPv6"));
+        assert_eq!(query_strategy_text("USE_SYS"), Some("UseSystem"));
+        // USE_IP 为缺省值，未知值也回退 None。
+        assert_eq!(query_strategy_text("USE_IP"), None);
+        assert_eq!(query_strategy_text(""), None);
+        assert_eq!(query_strategy_text("WHATEVER"), None);
+    }
+
+    #[test]
+    fn pct_encode_keeps_unreserved_and_escapes_others() {
+        assert_eq!(pct_encode(""), "");
+        assert_eq!(pct_encode("abcDEF123"), "abcDEF123");
+        assert_eq!(pct_encode("-_.~"), "-_.~");
+        assert_eq!(pct_encode("a b/c"), "a%20b%2Fc");
+        assert_eq!(pct_encode("x?y=1&z"), "x%3Fy%3D1%26z");
+    }
+
+    #[test]
+    fn collapse_ports_groups_consecutive_runs() {
+        assert_eq!(collapse_ports(&[]), "");
+        assert_eq!(collapse_ports(&[80]), "80");
+        assert_eq!(collapse_ports(&[80, 443]), "80,443");
+        assert_eq!(collapse_ports(&[80, 81, 82]), "80-82");
+        assert_eq!(collapse_ports(&[80, 81, 443, 444, 445]), "80-81,443-445");
+        // 缺号断开：1000-1001 连续，1003 单独。
+        assert_eq!(collapse_ports(&[1000, 1001, 1003]), "1000-1001,1003");
+    }
+
+    #[test]
+    fn range_str_and_mask_type_name() {
+        assert_eq!(range_str(80, 80), "80");
+        assert_eq!(range_str(1000, 2000), "1000-2000");
+        assert_eq!(
+            mask_type_name(&json!({"_TypedMessage_": "type.googleapis.com/x"})),
+            "type.googleapis.com/x"
+        );
+        assert_eq!(mask_type_name(&json!({})), "");
+        // 非字符串类型安全回退空串。
+        assert_eq!(mask_type_name(&json!({"_TypedMessage_": 123})), "");
+    }
+
+    #[test]
+    fn security_and_cipher_names_map_known_values() {
+        assert_eq!(vmess_security_name("AES128_GCM"), "aes-128-gcm");
+        assert_eq!(
+            vmess_security_name("CHACHA20_POLY1305"),
+            "chacha20-poly1305"
+        );
+        assert_eq!(vmess_security_name("AUTO"), "auto");
+        assert_eq!(vmess_security_name("unknown"), "auto");
+
+        assert_eq!(ss_cipher_name("AES_128_GCM"), "aes-128-gcm");
+        assert_eq!(ss_cipher_name("AES_256_GCM"), "aes-256-gcm");
+        assert_eq!(ss_cipher_name("CHACHA20_POLY1305"), "chacha20-poly1305");
+        assert_eq!(ss_cipher_name("XCHACHA20_POLY1305"), "xchacha20-poly1305");
+        // 未知 cipher 原样小写。
+        assert_eq!(ss_cipher_name("PLAIN"), "plain");
+    }
 }
