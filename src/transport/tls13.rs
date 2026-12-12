@@ -2236,3 +2236,69 @@ mod record_tests {
         assert!(err.to_string().contains("interleaved"));
     }
 }
+
+#[cfg(test)]
+mod server_hello_tests {
+    use super::*;
+
+    /// 构造最小合法 TLS1.3 ServerHello 握手体（含 4 字节握手头）。
+    fn server_hello_body(ext_total: u16, key_share: Option<(u16, &[u8])>) -> Vec<u8> {
+        let mut body = Vec::new();
+        // 握手头：msg_type=ServerHello(2) + uint24 长度（占位 0）。
+        body.extend_from_slice(&[0x02, 0x00, 0x00, 0x00]);
+        // legacy_version + random。
+        body.extend_from_slice(&[0x03, 0x04]);
+        body.extend_from_slice(&[0x11u8; 32]);
+        // session_id 长度 0。
+        body.push(0x00);
+        // cipher_suite + compression_method。
+        body.extend_from_slice(&[0x13, 0x01, 0x00]);
+        // extensions_total。
+        body.extend_from_slice(&ext_total.to_be_bytes());
+        if let Some((group, key)) = key_share {
+            // key_share 扩展：type=51、len=4+kl、group、kl、key_exchange。
+            let ext_len = 4 + key.len();
+            body.extend_from_slice(&[0x00, 0x33]);
+            body.extend_from_slice(&(ext_len as u16).to_be_bytes());
+            body.extend_from_slice(&group.to_be_bytes());
+            body.extend_from_slice(&(key.len() as u16).to_be_bytes());
+            body.extend_from_slice(key);
+        }
+        body
+    }
+
+    #[test]
+    fn parse_server_hello_extracts_cipher_group_and_key_share() {
+        let key = [0xAAu8; 4];
+        let body = server_hello_body(12, Some((0x0017, &key)));
+        let (cipher, group, share) = parse_server_hello(&body).expect("合法 ServerHello");
+        assert_eq!(cipher, 0x1301);
+        assert_eq!(group, 0x0017);
+        assert_eq!(share, key.to_vec());
+    }
+
+    #[test]
+    fn parse_server_hello_rejects_short_and_missing_extensions() {
+        // session_id 后 cipher 不足。
+        let short = vec![0u8; 4 + 2 + 32 + 1];
+        assert!(parse_server_hello(&short).is_err());
+        // cipher/compression 后缺 extensions_total。
+        let no_ext_total = vec![0u8; 4 + 2 + 32 + 1 + 2 + 1];
+        assert!(parse_server_hello(&no_ext_total).is_err());
+        // 扩展总长为 0：没有 key_share。
+        let no_share = server_hello_body(0, None);
+        assert!(parse_server_hello(&no_share).is_err());
+    }
+
+    #[test]
+    fn official_tls_error_text_strips_unexpected_prefix() {
+        assert_eq!(
+            official_tls_error_text("unexpected error: boom"),
+            "transport/internet/tls: boom"
+        );
+        assert_eq!(
+            official_tls_error_text("boom"),
+            "transport/internet/tls: boom"
+        );
+    }
+}
