@@ -1504,3 +1504,98 @@ mod configfmt_yaml_lines_gap_tests {
         assert_eq!(wy(5, "yaml: "), "yaml: line 5: ");
     }
 }
+
+#[cfg(test)]
+mod configfmt_yaml_scalar_gap_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn parse_scalar_token_arrays_and_objects() {
+        assert_eq!(parse_scalar_token("[1, 2, 3]").unwrap(), json!([1, 2, 3]));
+        assert_eq!(parse_scalar_token("[a, b]").unwrap(), json!(["a", "b"]));
+        assert_eq!(
+            parse_scalar_token("[[1, 2], [3]]").unwrap(),
+            json!([[1, 2], [3]])
+        );
+        assert_eq!(parse_scalar_token("[]").unwrap(), json!([]));
+        assert_eq!(parse_scalar_token("[ 1 , 2 ]").unwrap(), json!([1, 2]));
+
+        assert_eq!(
+            parse_scalar_token("{a: 1, b: 2}").unwrap(),
+            json!({"a": 1, "b": 2})
+        );
+        assert_eq!(
+            parse_scalar_token(r#"{"k": "v"}"#).unwrap(),
+            json!({"k": "v"})
+        );
+        assert_eq!(parse_scalar_token("{}").unwrap(), json!({}));
+    }
+
+    #[test]
+    fn parse_scalar_token_quoted_anchor_and_plain() {
+        assert_eq!(
+            parse_scalar_token(r#""hello""#).unwrap(),
+            Value::String("hello".to_string())
+        );
+        assert_eq!(
+            parse_scalar_token(r#""a\nb""#).unwrap(),
+            Value::String("a\nb".to_string())
+        );
+        assert_eq!(
+            parse_scalar_token("'it''s'").unwrap(),
+            Value::String("it's".to_string())
+        );
+        // &锚点：忽略名字，递归解析其后的标量；无内容时为 Null。
+        assert_eq!(
+            parse_scalar_token("&anchor value").unwrap(),
+            Value::String("value".to_string())
+        );
+        assert_eq!(parse_scalar_token("&anchor").unwrap(), Value::Null);
+        // 兜底走普通标量强转。
+        assert_eq!(parse_scalar_token("42").unwrap(), json!(42));
+        assert_eq!(parse_scalar_token("true").unwrap(), Value::Bool(true));
+    }
+
+    #[test]
+    fn parse_scalar_token_rejects_malformed_collections_and_quotes() {
+        let e = parse_scalar_token("[1, 2").unwrap_err();
+        assert!(e.contains("did not find expected ',' or ']'"), "{}", e);
+
+        let e = parse_scalar_token("{a:1").unwrap_err();
+        assert!(e.contains("did not find expected ',' or '}'"), "{}", e);
+
+        let e = parse_scalar_token("{a 1}").unwrap_err();
+        assert!(e.contains("did not find expected ':'"), "{}", e);
+
+        let e = parse_scalar_token(r#""abc"#).unwrap_err();
+        assert!(e.contains("unexpected end of stream"), "{}", e);
+
+        let e = parse_scalar_token("'abc").unwrap_err();
+        assert!(e.contains("unexpected end of stream"), "{}", e);
+    }
+
+    #[test]
+    fn split_flow_respects_quotes_and_nested_depth() {
+        assert_eq!(split_flow("a, b, c").unwrap(), vec!["a", "b", "c"]);
+        // 嵌套方括号内的逗号不切分。
+        assert_eq!(
+            split_flow("a, [1, 2], b").unwrap(),
+            vec!["a", "[1, 2]", "b"]
+        );
+        // 引号内逗号不切分。
+        assert_eq!(split_flow(r#""x, y", z"#).unwrap(), vec![r#""x, y""#, "z"]);
+        assert_eq!(split_flow("{}").unwrap(), vec!["{}"]);
+        // 尾逗号产生空项，由调用方跳过。
+        assert_eq!(split_flow("a,").unwrap(), vec!["a", ""]);
+    }
+
+    #[test]
+    fn yaml_key_unescapes_quoted_keys() {
+        assert_eq!(yaml_key("tag").unwrap(), "tag");
+        assert_eq!(yaml_key("  tag  ").unwrap(), "tag");
+        assert_eq!(yaml_key(r#""a b""#).unwrap(), "a b");
+        assert_eq!(yaml_key("'a''b'").unwrap(), "a'b");
+        assert_eq!(yaml_key(r#""a\"b""#).unwrap(), "a\"b");
+    }
+}
