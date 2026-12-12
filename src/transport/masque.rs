@@ -2107,3 +2107,59 @@ mod masque_finalmask_tests {
         assert_eq!(cli3.tcp_masks[0].kind, "fragment");
     }
 }
+
+#[cfg(test)]
+mod addr_math_tests {
+    use super::*;
+
+    #[test]
+    fn mask_prefix_masks_v4_v6_and_non_byte_aligned() {
+        assert_eq!(mask_prefix(&[192, 168, 1, 99], 24), vec![192, 168, 1, 0]);
+        // /25：第 4 字节只保留最高 1 位，99 最高位为 0 → 0。
+        assert_eq!(mask_prefix(&[192, 168, 1, 99], 25), vec![192, 168, 1, 0]);
+        assert_eq!(mask_prefix(&[192, 168, 1, 99], 0), vec![0, 0, 0, 0]);
+        assert_eq!(mask_prefix(&[192, 168, 1, 99], 32), vec![192, 168, 1, 99]);
+        let v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let masked64 = mask_prefix(&v6, 64);
+        assert_eq!(&masked64[..8], &v6[..8]);
+        assert!(masked64[8..].iter().all(|&b| b == 0));
+        assert_eq!(mask_prefix(&v6, 128), v6.to_vec());
+    }
+
+    #[test]
+    fn last_addr_sets_host_bits_to_all_ones() {
+        assert_eq!(last_addr(&[192, 168, 1, 0], 24), vec![192, 168, 1, 255]);
+        // /25：主机位 7 bit 全 1，网络位保留。
+        assert_eq!(last_addr(&[192, 168, 1, 0], 25), vec![192, 168, 1, 127]);
+        assert_eq!(last_addr(&[10, 0, 0, 1], 32), vec![10, 0, 0, 1]);
+        assert_eq!(last_addr(&[0, 0, 0, 0], 0), vec![255, 255, 255, 255]);
+        let p64 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let last = last_addr(&p64, 64);
+        assert_eq!(&last[..8], &p64[..8]);
+        assert!(last[8..].iter().all(|&b| b == 0xff));
+    }
+
+    #[test]
+    fn next_addr_increments_with_carry() {
+        assert_eq!(next_addr(&[192, 168, 1, 99]), vec![192, 168, 1, 100]);
+        assert_eq!(next_addr(&[192, 168, 1, 255]), vec![192, 168, 2, 0]);
+        assert_eq!(next_addr(&[255, 255, 255, 255]), vec![0, 0, 0, 0]);
+        let v6 = [
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff,
+        ];
+        let n = next_addr(&v6);
+        assert_eq!(&n[..14], &v6[..14]);
+        assert_eq!(n[14], 1);
+        assert_eq!(n[15], 0);
+    }
+
+    #[test]
+    fn format_addr_renders_v4_v6_and_rejects_bad_length() {
+        assert_eq!(format_addr(&[192, 168, 1, 1]), "192.168.1.1");
+        assert_eq!(format_addr(&[0, 0, 0, 0]), "0.0.0.0");
+        let v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert_eq!(format_addr(&v6), "2001:db8:0:0:0:0:0:1");
+        // 非 4/16 字节长度返回空串。
+        assert_eq!(format_addr(&[1, 2, 3]), "");
+    }
+}
