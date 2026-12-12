@@ -287,6 +287,8 @@ fn dechunk(mut body: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     #[test]
     fn detects_remote_sources() {
@@ -353,5 +355,179 @@ mod tests {
         let i = raw.find(".sock/").unwrap();
         let canonical = format!("{}:{}", &raw[..i + 5], &raw[i + 5..]);
         assert_eq!(canonical, "/tmp/x.sock:/api");
+    }
+
+    #[test]
+    fn is_remote_edge_cases() {
+        assert!(is_remote("http://"));
+        assert!(is_remote("https://x"));
+        // 前缀大小写敏感。
+        assert!(!is_remote("HTTP://x"));
+        assert!(!is_remote("ftp://x"));
+        assert!(!is_remote("httpsx://x"));
+        assert!(is_remote("http+unix:///x.sock/a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_socket_path_target_detects_unix_socket() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!(
+            "rxray-remote-sock-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        assert!(is_socket_path_target(&path.to_string_lossy()));
+        // 带 `:/` 的绝对路径即使文件不存在也按 socket target 处理。
+        assert!(is_socket_path_target("/nonexistent/x.sock:/api"));
+        // 相对路径不算。
+        assert!(!is_socket_path_target("relative/x.sock:/api"));
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_http_url_edge_cases() {
+        let (h, p, path, tls) = parse_http_url("https://example.com:8443/a?x=1").unwrap();
+        assert_eq!(
+            (h, p, path, tls),
+            ("example.com".into(), 8443, "/a?x=1".into(), true)
+        );
+        // 空 authority。
+        assert!(parse_http_url("http:///path").is_err());
+        // 非法端口回退默认端口，host 保留整个 authority。
+        let (h, p, _, tls) = parse_http_url("http://host:abc/").unwrap();
+        assert_eq!(h, "host:abc");
+        assert_eq!(p, 80);
+        assert!(!tls);
+        // https 无端口默认 443。
+        let (_, p, _, tls) = parse_http_url("https://host").unwrap();
+        assert_eq!(p, 443);
+        assert!(tls);
+    }
+
+    #[test]
+    fn split_socket_target_first_colon_slash() {
+        assert_eq!(
+            split_socket_target("/a:b.sock:/api"),
+            ("/a:b.sock".into(), "/api".into())
+        );
+        assert_eq!(
+            split_socket_target("@name:/a/b"),
+            ("@name".into(), "/a/b".into())
+        );
+    }
+
+    #[test]
+    fn parse_response_length_and_error_branches() {
+        // Content-Length 小于 body：截断到声明长度。
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{}";
+        assert_eq!(parse_response(raw, "t").unwrap(), b"{");
+        // Content-Length 大于 body：回退整段 body。
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}";
+        assert_eq!(parse_response(raw, "t").unwrap(), b"{}");
+        // 小写头名。
+        let raw = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
+        assert_eq!(parse_response(raw, "t").unwrap(), b"{}");
+        // 无 CL 无 chunked：读到 EOF 全返回。
+        let raw = b"HTTP/1.1 200 OK\r\nX: y\r\n\r\nabc";
+        assert_eq!(parse_response(raw, "t").unwrap(), b"abc");
+        // 缺头结束符。
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2", "t").is_err());
+        // 状态行无 code。
+        assert!(parse_response(b"HTTP/1.1 OK\r\n\r\n", "t").is_err());
+        // 非 200。
+        let raw = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(
+            parse_response(raw, "t").unwrap_err(),
+            "unexpected HTTP status code: 500"
+        );
+    }
+
+    #[test]
+    fn dechunk_extensions_and_errors() {
+        // chunk 扩展（;foo=bar）。
+        let body = b"2;foo=bar\r\n{}\r\n0\r\n\r\n";
+        assert_eq!(dechunk(body).unwrap(), b"{}");
+        // 多块拼接。
+        let body = b"2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n";
+        assert_eq!(dechunk(body).unwrap(), b"abcd");
+        // 空 body 缺 chunk 头。
+        assert!(dechunk(b"").is_err());
+        // 非法十六进制长度。
+        assert!(dechunk(b"zz\r\n").is_err());
+        // chunk 体截断。
+        assert!(dechunk(b"10\r\nab").is_err());
+    }
+
+    fn spawn_one_shot_http(response: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn fetch_over_local_tcp_server() {
+        // 200 + Content-Length。
+        let port = spawn_one_shot_http(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        let got = fetch(&format!("http://127.0.0.1:{port}/c.json")).unwrap();
+        assert_eq!(got, b"{}");
+
+        // 404 报错文案。
+        let port = spawn_one_shot_http(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let err = fetch(&format!("http://127.0.0.1:{port}/c.json")).unwrap_err();
+        assert!(err.contains("unexpected HTTP status code: 404"), "{err}");
+
+        // 连接被拒：绑定后立即关闭拿到空闲端口。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let err = fetch(&format!("http://127.0.0.1:{refused_port}/")).unwrap_err();
+        assert!(err.contains("failed to dial"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_over_unix_socket_deprecated_prefix() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!(
+            "rxray-remote-fetch-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+                let _ = stream.flush();
+            }
+        });
+        let url = format!("http+unix://{}/api", path.display());
+        let got = fetch(&url).unwrap();
+        assert_eq!(got, b"{}");
+        let _ = std::fs::remove_file(&path);
     }
 }
