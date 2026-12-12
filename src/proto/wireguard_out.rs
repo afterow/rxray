@@ -1193,4 +1193,55 @@ mod tests {
         pkt.resize(64, 0);
         assert_eq!(ip_len(&pkt), 20);
     }
+
+    #[test]
+    fn parse_cidr_v4_v6_and_default_prefix() {
+        // 显式 v4 前缀
+        let (ip, prefix) = parse_cidr("10.0.0.1/24").unwrap();
+        assert_eq!(prefix, 24);
+        assert!(matches!(ip, IpAddress::Ipv4(v) if v.as_bytes() == [10, 0, 0, 1]));
+
+        // 无斜杠默认 /32
+        let (ip, prefix) = parse_cidr("192.168.1.1").unwrap();
+        assert_eq!(prefix, 32);
+        assert!(matches!(ip, IpAddress::Ipv4(v) if v.as_bytes() == [192, 168, 1, 1]));
+
+        // v6 前缀
+        let (ip, prefix) = parse_cidr("2001:db8::1/64").unwrap();
+        assert_eq!(prefix, 64);
+        assert!(matches!(ip, IpAddress::Ipv6(v) if v.as_bytes() == [
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+        ]));
+
+        // v6 无斜杠默认 /32（注意：v6 裸地址也走默认 32，与官方配置口径一致）
+        let (ip, prefix) = parse_cidr("::1").unwrap();
+        assert_eq!(prefix, 32);
+        assert!(
+            matches!(ip, IpAddress::Ipv6(v) if v.as_bytes() == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        );
+    }
+
+    #[test]
+    fn parse_cidr_rejects_bad_prefix_and_address() {
+        // 前缀非数字
+        assert!(parse_cidr("10.0.0.1/ab").is_err());
+        // 前缀越界（u8 解析成功但语义上 >32 仍可解析为 u8，这里只验证解析层；
+        // 真正的掩码校验在调用方，故 33 也能得到 prefix=33）
+        let (_, p) = parse_cidr("10.0.0.1/33").unwrap();
+        assert_eq!(p, 33);
+        // 坏地址
+        assert!(parse_cidr("not-an-ip/24").is_err());
+        assert!(parse_cidr("999.1.1.1/24").is_err());
+        // 空串
+        assert!(parse_cidr("").is_err());
+    }
+
+    #[test]
+    fn ip_of_maps_v4_v6() {
+        let v4 = ip_of(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(matches!(v4, IpAddress::Ipv4(v) if v.as_bytes() == [127, 0, 0, 1]));
+
+        let v6 = ip_of(std::net::IpAddr::V6(std::net::Ipv6Addr::from([0u8; 16])));
+        assert!(matches!(v6, IpAddress::Ipv6(v) if v.as_bytes() == [0u8; 16]));
+    }
 }
