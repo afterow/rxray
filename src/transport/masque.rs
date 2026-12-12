@@ -2489,3 +2489,103 @@ mod pin_b64_route_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod masque_compose_gap_tests {
+    use super::*;
+
+    fn v4_pkt(len: usize, ihl: u8, total: u16, ttl: u8) -> Vec<u8> {
+        let mut p = vec![0u8; len];
+        p[0] = 0x40 | ihl;
+        p[2..4].copy_from_slice(&total.to_be_bytes());
+        p[8] = ttl;
+        p
+    }
+
+    fn v6_pkt(len: usize, hop: u8) -> Vec<u8> {
+        let mut p = vec![0u8; len];
+        p[0] = 0x60;
+        p[7] = hop;
+        p
+    }
+
+    #[test]
+    fn compose_empty_and_unknown_version() {
+        assert_eq!(compose_ip_packet(&[]).unwrap_err(), "empty IP packet");
+        // 版本号 7 既非 4 也非 6。
+        let err = compose_ip_packet(&[0x70, 0, 0, 0]).unwrap_err();
+        assert!(err.contains("unknown IP versions: 7"), "{}", err);
+    }
+
+    #[test]
+    fn compose_ipv4_too_short_and_malformed_header() {
+        // 短于 20 字节。
+        let err = compose_ip_packet(&[0x45u8; 10]).unwrap_err();
+        assert!(err.contains("IPv4 packet too short"), "{}", err);
+
+        // IHL=4（头长 16 < 20）。
+        let p = v4_pkt(28, 4, 28, 64);
+        let err = compose_ip_packet(&p).unwrap_err();
+        assert!(err.contains("malformed IPv4 header"), "{}", err);
+        assert!(err.contains("header length 16"), "{}", err);
+
+        // 头长 20 但 total length 小于头长。
+        let p = v4_pkt(28, 5, 10, 64);
+        let err = compose_ip_packet(&p).unwrap_err();
+        assert!(err.contains("header length 20"), "{}", err);
+        assert!(err.contains("total length 10"), "{}", err);
+
+        // total length 超过实际包长。
+        let p = v4_pkt(28, 5, 100, 64);
+        let err = compose_ip_packet(&p).unwrap_err();
+        assert!(err.contains("total length 100"), "{}", err);
+        assert!(err.contains("packet length 28"), "{}", err);
+    }
+
+    #[test]
+    fn compose_ipv4_ttl_and_checksum() {
+        // TTL=0/1 均拒绝。
+        for ttl in [0u8, 1] {
+            let p = v4_pkt(28, 5, 28, ttl);
+            let err = compose_ip_packet(&p).unwrap_err();
+            assert!(err.contains("TTL too small"), "ttl={} => {}", ttl, err);
+        }
+        // 合法包：TTL 减 1，头校验和重算且自校验为 0。
+        let p = v4_pkt(28, 5, 28, 64);
+        let out = compose_ip_packet(&p).unwrap();
+        assert_eq!(out[8], 63);
+        assert_eq!(ipv4_checksum(&out[..20]), 0);
+    }
+
+    #[test]
+    fn compose_ipv6_short_and_hop_limit() {
+        // 短于 40 字节。
+        let err = compose_ip_packet(&v6_pkt(30, 64)).unwrap_err();
+        assert!(err.contains("IPv6 packet too short"), "{}", err);
+        // Hop Limit=1 拒绝。
+        let err = compose_ip_packet(&v6_pkt(40, 1)).unwrap_err();
+        assert!(err.contains("Hop Limit too small: 1"), "{}", err);
+        // 合法包：Hop Limit 减 1。
+        let out = compose_ip_packet(&v6_pkt(40, 64)).unwrap();
+        assert_eq!(out[7], 63);
+    }
+
+    #[test]
+    fn parse_address_request_truncated_and_bad_version() {
+        // 只有 request id，缺 IP version 字节。
+        let err = parse_address_request(&[0x01]).unwrap_err();
+        assert!(err.contains("truncated ip version"), "{}", err);
+
+        // 非法 IP 版本号 5。
+        let err = parse_address_request(&[0x01, 0x05]).unwrap_err();
+        assert!(err.contains("invalid IP version: 5"), "{}", err);
+
+        // 声明 IPv4 但 IP 字节不足（ver=4，仅 2 字节）。
+        let err = parse_address_request(&[0x01, 0x04, 0x0a, 0x00]).unwrap_err();
+        assert!(err.contains("truncated ip"), "{}", err);
+
+        // 完整 entry 但前缀未掩码（10.0.0.1/24），IpPrefix 构造失败。
+        let payload = [0x01, 0x04, 10, 0, 0, 1, 24];
+        assert!(parse_address_request(&payload).is_err());
+    }
+}
