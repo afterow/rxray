@@ -1771,4 +1771,64 @@ mod tests {
         assert!(int32_range(&serde_json::json!("abc")).is_err());
         assert!(int32_range(&serde_json::json!("1-a")).is_err());
     }
+
+    #[test]
+    fn layers_from_chain_dispatches_skips_and_propagates() {
+        // 空链返回空层列表。
+        assert!(layers_from_chain(&[]).unwrap().is_empty());
+
+        // 未知 kind 静默跳过（`_ => {}`）。
+        let unknown = vec![crate::config::MaskEntry {
+            kind: "not-a-layer".to_string(),
+            settings: None,
+        }];
+        assert!(layers_from_chain(&unknown).unwrap().is_empty());
+
+        // salamander 合法配置建层。
+        let chain = vec![crate::config::MaskEntry {
+            kind: "salamander".to_string(),
+            settings: Some(serde_json::json!({"password": "secret-pw"})),
+        }];
+        let layers = layers_from_chain(&chain).unwrap();
+        assert_eq!(layers.len(), 1);
+        assert!(matches!(layers[0], UdpLayer::Salamander(_)));
+
+        // 已知层与未知层混合：未知跳过，已知层按原顺序保留。
+        let mixed = vec![
+            crate::config::MaskEntry {
+                kind: "salamander".to_string(),
+                settings: Some(serde_json::json!({"password": "a"})),
+            },
+            crate::config::MaskEntry {
+                kind: "zzz".to_string(),
+                settings: None,
+            },
+            crate::config::MaskEntry {
+                kind: "salamander".to_string(),
+                settings: Some(serde_json::json!({"password": "b"})),
+            },
+        ];
+        let layers = layers_from_chain(&mixed).unwrap();
+        assert_eq!(layers.len(), 2);
+        assert!(layers.iter().all(|l| matches!(l, UdpLayer::Salamander(_))));
+
+        // salamander gecko 非法范围错误向上传播。
+        let bad = vec![crate::config::MaskEntry {
+            kind: "salamander".to_string(),
+            settings: Some(serde_json::json!({"packetSize": "1-99999"})),
+        }];
+        let err = layers_from_chain(&bad).unwrap_err();
+        assert!(
+            err.contains("gecko: invalid min/max packet size"),
+            "实际报错：{err}"
+        );
+    }
+
+    #[test]
+    fn udp_state_key_is_socket_addr_display() {
+        let v4: std::net::SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        assert_eq!(udp_state_key(v4), "127.0.0.1:5353");
+        let v6: std::net::SocketAddr = "[::1]:53".parse().unwrap();
+        assert_eq!(udp_state_key(v6), "[::1]:53");
+    }
 }
