@@ -322,4 +322,83 @@ mod tests {
         pend.extend_from_slice(&f[4..]);
         assert_eq!(take_frame(&mut pend).unwrap(), b"abcdef");
     }
+
+    #[test]
+    fn frame_encodes_big_endian_length_and_empty() {
+        // 空 payload 编码为 [0,0]。
+        assert_eq!(frame(b""), vec![0u8, 0]);
+        // 256 = 0x0100 → 头 [0x01,0x00]，总长 258。
+        let f256 = frame(&[0u8; 256]);
+        assert_eq!(&f256[..2], &[0x01, 0x00]);
+        assert_eq!(f256.len(), 258);
+        // 8190 = 0x1FFE → 头 [0x1F,0xFE]，总长 8192。
+        let fmax = frame(&[0u8; MAX_DATAGRAM]);
+        assert_eq!(&fmax[..2], &[0x1F, 0xFE]);
+        assert_eq!(fmax.len(), MAX_DATAGRAM + 2);
+        assert_eq!(MAX_DATAGRAM, 8190);
+    }
+
+    #[test]
+    fn take_frame_empty_short_truncated_and_zero_len() {
+        // 空缓冲与不足 2 字节头。
+        assert!(take_frame(&mut Vec::new()).is_none());
+        assert!(take_frame(&mut vec![0x00]).is_none());
+        // 声明长度大于实际：返回 None 且不 drain（缓冲原样保留）。
+        let mut pend = vec![0x00, 0x05, b'a'];
+        assert!(take_frame(&mut pend).is_none());
+        assert_eq!(pend.len(), 3);
+        // 超大声明长度不 panic。
+        let mut huge = vec![0xFF, 0xFF, 0x00];
+        assert!(take_frame(&mut huge).is_none());
+        // 零长度帧：[0,0] 取出空 payload 并消费 2 字节头。
+        let mut zero = vec![0x00, 0x00];
+        let got = take_frame(&mut zero).unwrap();
+        assert!(got.is_empty());
+        assert!(zero.is_empty());
+    }
+
+    #[test]
+    fn take_frame_multiple_frames_and_remainder() {
+        // 两帧拼接：逐帧取出，缓冲清空。
+        let mut pend = frame(b"a");
+        pend.extend_from_slice(&frame(b"bc"));
+        assert_eq!(take_frame(&mut pend).unwrap(), b"a");
+        assert_eq!(take_frame(&mut pend).unwrap(), b"bc");
+        assert!(pend.is_empty());
+
+        // 第一帧完整、第二帧只有长度头：先取第一帧，第二帧等待更多字节。
+        let mut pend = frame(b"x");
+        pend.extend_from_slice(&[0x00, 0x05]);
+        assert_eq!(take_frame(&mut pend).unwrap(), b"x");
+        assert_eq!(pend.len(), 2);
+        assert!(take_frame(&mut pend).is_none());
+        assert_eq!(pend.len(), 2, "等待中的长度头不应被消费");
+    }
+
+    #[tokio::test]
+    async fn client_send_delivers_to_channel() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let client = Client::from_tx(tx, addr);
+        assert_eq!(client.local, addr);
+        client.send(b"ping".to_vec());
+        assert_eq!(rx.recv().await.unwrap(), b"ping");
+    }
+
+    #[tokio::test]
+    async fn raw_send_recv_channel() {
+        let (tx_up, mut rx_up) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_down, rx_down) = tokio::sync::mpsc::unbounded_channel();
+        let raw = Raw {
+            tx: tx_up,
+            rx: rx_down,
+        };
+        // 上行 send 进入内部 channel。
+        raw.send(b"up".to_vec());
+        assert_eq!(rx_up.recv().await.unwrap(), b"up");
+        // 下行 channel 投递后 raw.recv 取出。
+        tx_down.send(b"down".to_vec()).unwrap();
+        let mut raw = raw;
+        assert_eq!(raw.recv().await.unwrap(), b"down");
+    }
 }
