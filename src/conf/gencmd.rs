@@ -478,4 +478,92 @@ mod tests {
         let bare = gz.trim_start_matches(B64_GZIP_PREFIX);
         assert_eq!(cmd_base64_decode(bare, true).unwrap(), b"x".to_vec());
     }
+
+    #[test]
+    fn parse_uuid_text_parses_groups_case_insensitive() {
+        // 标准带连字符 UUID（大写）。
+        let u = parse_uuid_text("12345678-90AB-CDEF-1234-567890ABCDEF").unwrap();
+        assert_eq!(
+            u,
+            [
+                0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB,
+                0xCD, 0xEF
+            ]
+        );
+        // 小写与无连字符的 32 位 hex 也接受。
+        let lower = parse_uuid_text("12345678-90ab-cdef-1234-567890abcdef").unwrap();
+        assert_eq!(lower, u);
+        let compact = parse_uuid_text("1234567890abcdef1234567890abcdef").unwrap();
+        assert_eq!(compact, u);
+    }
+
+    #[test]
+    fn parse_uuid_text_rejects_malformed() {
+        // 长度不足。
+        assert!(parse_uuid_text("12345678-90AB-CDEF-1234").is_none());
+        // 非法 hex 字符。
+        assert!(parse_uuid_text("12345678-90AB-CDEF-1234-567890ABCDEG").is_none());
+        // 分组长度错误（末组少一位）。
+        assert!(parse_uuid_text("12345678-90AB-CDEF-1234-567890ABCDE").is_none());
+        // 空串。
+        assert!(parse_uuid_text("").is_none());
+        // 实现按固定 5 组读取，尾部多余字符被忽略（不报错），此处固化该行为。
+        let trailing = parse_uuid_text("12345678-90AB-CDEF-1234-567890ABCDEF0").unwrap();
+        assert_eq!(
+            trailing,
+            [
+                0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB,
+                0xCD, 0xEF
+            ]
+        );
+    }
+
+    #[test]
+    fn gzip_roundtrip_and_corrupt_input() {
+        let data = b"the quick brown fox jumps over the lazy dog".repeat(8);
+        let compressed = gzip_compress(&data).unwrap();
+        // gzip 魔数 1f 8b。
+        assert_eq!(&compressed[0..2], &[0x1f, 0x8b]);
+        let back = gzip_decompress(&compressed).unwrap();
+        assert_eq!(back, data);
+
+        // 空输入往返。
+        let empty = gzip_compress(b"").unwrap();
+        assert_eq!(gzip_decompress(&empty).unwrap(), b"");
+
+        // 非 gzip 数据解码报错。
+        assert!(gzip_decompress(b"not gzip data").is_err());
+    }
+
+    #[test]
+    fn base64_usage_lists_both_subcommands() {
+        let usage = base64_usage();
+        assert!(usage.contains("encode"));
+        assert!(usage.contains("decode"));
+        assert!(usage.contains("-gzip"));
+        assert!(usage.contains("stdin:"));
+    }
+
+    #[test]
+    fn run_base64_cli_rejects_bad_arguments_before_io() {
+        // 无子命令。
+        assert!(run_base64_cli(&[]).is_err());
+        // 未知子命令。
+        let err = run_base64_cli(&["frobnicate".to_string()]).unwrap_err();
+        assert!(err.contains("unknown base64 subcommand"));
+        // encode 缺输入 / 多输入。
+        assert!(run_base64_cli(&["encode".to_string()]).is_err());
+        assert!(run_base64_cli(&["encode".to_string(), "a".into(), "b".into()]).is_err());
+        // decode 缺值 / 多输出参数。
+        assert!(run_base64_cli(&["decode".to_string()]).is_err());
+        assert!(
+            run_base64_cli(&["decode".to_string(), "a".into(), "b".into(), "c".into()]).is_err()
+        );
+        // 未知 flag。
+        let err =
+            run_base64_cli(&["encode".to_string(), "--bogus".into(), "x".into()]).unwrap_err();
+        assert!(err.contains("unknown flag"));
+        // encode 仅给 -gzip 标志、无位置参数。
+        assert!(run_base64_cli(&["encode".to_string(), "-gzip".to_string()]).is_err());
+    }
 }
