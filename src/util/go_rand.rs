@@ -844,4 +844,22 @@ mod tests {
             assert_eq!(r.int31n(1), 0);
         }
     }
+
+    #[test]
+    fn seedrand_matches_known_park_miller_vectors() {
+        // 改进版 Park-Miller（A=48271, Q=44488, R=3399）的确定性向量。
+        assert_eq!(seedrand(1), 48271);
+        assert_eq!(seedrand(48271), 182_605_794);
+
+        // 从固定种子连续迭代：输出始终落在 [1, 2^31-2]，且两条序列完全一致。
+        let mut a = 1i32;
+        let mut b = 1i32;
+        let upper = INT32MAX as i32 - 1;
+        for _ in 0..1000 {
+            a = seedrand(a);
+            b = seedrand(b);
+            assert_eq!(a, b);
+            assert!((1..=upper).contains(&a), "seedrand 输出越界: {a}");
+        }
+    }
 }
