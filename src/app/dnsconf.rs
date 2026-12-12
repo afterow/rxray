@@ -1180,3 +1180,61 @@ mod dnsconf_strategy_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod dnsconf_server_domains_gap_tests {
+    use super::*;
+
+    #[test]
+    fn dns_server_domains_none_and_non_string_shapes_are_empty() {
+        assert!(dns_server_domains(None).is_empty());
+        // 数字/对象/布尔/null 等非字符串或数组类型都得到空列表，不 panic。
+        assert!(dns_server_domains(Some(&serde_json::json!(123))).is_empty());
+        assert!(dns_server_domains(Some(&serde_json::json!({"a": 1}))).is_empty());
+        assert!(dns_server_domains(Some(&serde_json::json!(true))).is_empty());
+        assert!(dns_server_domains(Some(&serde_json::json!(null))).is_empty());
+    }
+
+    #[test]
+    fn dns_server_domains_single_string_uses_parse_dns_semantics() {
+        // 无前缀按 DNS 子串（Keyword）匹配。
+        let kw = dns_server_domains(Some(&serde_json::json!("example.com")));
+        assert_eq!(kw.len(), 1);
+        assert!(kw[0].matches("sub.example.com"));
+        assert!(!kw[0].matches("example.org"));
+
+        // domain: 后缀匹配（自身与子域），但不匹配拼接域。
+        let dom = dns_server_domains(Some(&serde_json::json!("domain:example.com")));
+        assert_eq!(dom.len(), 1);
+        assert!(dom[0].matches("example.com"));
+        assert!(dom[0].matches("www.example.com"));
+        assert!(!dom[0].matches("notexample.com"));
+
+        // full: 精确匹配。
+        let full = dns_server_domains(Some(&serde_json::json!("full:example.com")));
+        assert!(full[0].matches("example.com"));
+        assert!(!full[0].matches("www.example.com"));
+
+        // keyword: 显式子串。
+        let key = dns_server_domains(Some(&serde_json::json!("keyword:foo")));
+        assert!(key[0].matches("barfoobar"));
+        assert!(!key[0].matches("barbaz"));
+
+        // regexp: 正则匹配。
+        let re = dns_server_domains(Some(&serde_json::json!(r"regexp:^api\.example\.com$")));
+        assert!(re[0].matches("api.example.com"));
+        assert!(!re[0].matches("www.example.com"));
+    }
+
+    #[test]
+    fn dns_server_domains_array_filters_non_strings_and_preserves_order() {
+        let v = serde_json::json!(["a.com", 1, true, "b.com", null]);
+        let domains = dns_server_domains(Some(&v));
+        assert_eq!(domains.len(), 2);
+        assert!(domains[0].matches("a.com"));
+        assert!(domains[1].matches("b.com"));
+
+        // 空数组得到空 Vec（与 None 一样为空，但来源是数组）。
+        assert!(dns_server_domains(Some(&serde_json::json!([]))).is_empty());
+    }
+}
