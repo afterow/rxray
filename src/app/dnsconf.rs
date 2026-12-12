@@ -1080,3 +1080,103 @@ mod tests {
         assert_eq!(rules[0].qtypes, vec![28u16]);
     }
 }
+
+#[cfg(test)]
+mod dnsconf_strategy_gap_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_query_strategy_aliases_and_default() {
+        // None / 空白 / 未知值都退回默认 UseIP (true,true,false)。
+        assert_eq!(resolve_query_strategy(None), (true, true, false));
+        assert_eq!(resolve_query_strategy(Some("   ")), (true, true, false));
+        assert_eq!(resolve_query_strategy(Some("bogus")), (true, true, false));
+
+        // IPv4 别名：大小写、下划线/连字符、空格分隔都归一。
+        assert_eq!(resolve_query_strategy(Some("useip4")), (true, false, false));
+        assert_eq!(
+            resolve_query_strategy(Some("UseIPv4")),
+            (true, false, false)
+        );
+        assert_eq!(
+            resolve_query_strategy(Some("USE_IPV4")),
+            (true, false, false)
+        );
+        assert_eq!(
+            resolve_query_strategy(Some("use-ip4")),
+            (true, false, false)
+        );
+        assert_eq!(
+            resolve_query_strategy(Some("use ip4")),
+            (true, false, false)
+        );
+
+        // IPv6 别名。
+        assert_eq!(resolve_query_strategy(Some("useip6")), (false, true, false));
+        assert_eq!(
+            resolve_query_strategy(Some("UseIPv6")),
+            (false, true, false)
+        );
+
+        // System 别名：v4/v6 与 system 三路全开。
+        assert_eq!(resolve_query_strategy(Some("usesys")), (true, true, true));
+        assert_eq!(
+            resolve_query_strategy(Some("UseSystem")),
+            (true, true, true)
+        );
+    }
+
+    #[test]
+    fn dns_server_ip_list_accepts_string_or_string_array() {
+        assert_eq!(dns_server_ip_list(None), None);
+        assert_eq!(
+            dns_server_ip_list(Some(&serde_json::json!("1.2.3.4"))),
+            Some(vec!["1.2.3.4".to_string()])
+        );
+        assert_eq!(
+            dns_server_ip_list(Some(&serde_json::json!(["1.1.1.1", "8.8.8.8"]))),
+            Some(vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()])
+        );
+        // 数组中的非字符串元素被过滤。
+        assert_eq!(
+            dns_server_ip_list(Some(&serde_json::json!(["a", 1, true, "b"]))),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        // 空数组得到 Some(空 Vec)，与 None 区分。
+        assert_eq!(
+            dns_server_ip_list(Some(&serde_json::json!([]))),
+            Some(vec![])
+        );
+        // 标量数字/对象/null 等非字符串或数组类型返回 None。
+        assert_eq!(dns_server_ip_list(Some(&serde_json::json!(123))), None);
+        assert_eq!(
+            dns_server_ip_list(Some(&serde_json::json!({"k": "v"}))),
+            None
+        );
+        assert_eq!(dns_server_ip_list(Some(&serde_json::json!(null))), None);
+    }
+
+    #[test]
+    fn split_prior_removes_star_and_reports_flag() {
+        assert_eq!(split_prior(vec![]), (vec![], false));
+        assert_eq!(
+            split_prior(vec!["a".to_string(), "b".to_string()]),
+            (vec!["a".to_string(), "b".to_string()], false)
+        );
+        assert_eq!(split_prior(vec!["*".to_string()]), (vec![], true));
+        assert_eq!(
+            split_prior(vec!["a".to_string(), "*".to_string(), "b".to_string()]),
+            (vec!["a".to_string(), "b".to_string()], true)
+        );
+        // 多个 "*" 全部摘除，其余元素相对顺序保持。
+        assert_eq!(
+            split_prior(vec![
+                "*".to_string(),
+                "x".to_string(),
+                "*".to_string(),
+                "y".to_string()
+            ]),
+            (vec!["x".to_string(), "y".to_string()], true)
+        );
+    }
+}
