@@ -2953,4 +2953,71 @@ mod tests {
         assert!(!is_private_domain("google.com"));
         assert!(!is_private_domain(""));
     }
+
+    #[test]
+    fn requires_transport_security_by_address_family() {
+        // 缺省/空地址视为需要安全传输。
+        assert!(requires_transport_security(None));
+        assert!(requires_transport_security(Some("")));
+        // 公网 IP 需要。
+        assert!(requires_transport_security(Some("8.8.8.8")));
+        assert!(requires_transport_security(Some("2001:db8::1")));
+        // 私网/环回/链路本地 IPv4 不需要。
+        assert!(!requires_transport_security(Some("10.0.0.1")));
+        assert!(!requires_transport_security(Some("192.168.1.1")));
+        assert!(!requires_transport_security(Some("172.16.5.4")));
+        assert!(!requires_transport_security(Some("127.0.0.1")));
+        assert!(!requires_transport_security(Some("169.254.1.1")));
+        // 唯一本地/环回/链路本地 IPv6 不需要。
+        assert!(!requires_transport_security(Some("fc00::1")));
+        assert!(!requires_transport_security(Some("fd00::1")));
+        assert!(!requires_transport_security(Some("::1")));
+        assert!(!requires_transport_security(Some("fe80::1")));
+        // 私有域名不需要，公网域名需要。
+        assert!(!requires_transport_security(Some("localhost")));
+        assert!(!requires_transport_security(Some("printer.local")));
+        assert!(requires_transport_security(Some("google.com")));
+    }
+
+    #[test]
+    fn hex_decode_accepts_even_hex_and_rejects_bad() {
+        assert_eq!(hex_decode("").unwrap(), Vec::<u8>::new());
+        assert_eq!(hex_decode("00").unwrap(), vec![0x00]);
+        assert_eq!(
+            hex_decode("deadbeef").unwrap(),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        // 大写同样支持。
+        assert_eq!(
+            hex_decode("DEADBEEF").unwrap(),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert_eq!(hex_decode("ff").unwrap(), vec![0xff]);
+        // 奇数长度、非法字符均报错。
+        assert!(hex_decode("abc").is_err());
+        assert!(hex_decode("zz").is_err());
+        assert!(hex_decode("0g").is_err());
+    }
+
+    #[test]
+    fn b64_url_decode_normalizes_standard_and_padding() {
+        assert_eq!(b64_url_decode("").unwrap(), Vec::<u8>::new());
+        assert_eq!(b64_url_decode("Zg").unwrap(), b"f");
+        assert_eq!(b64_url_decode("Zm9v").unwrap(), b"foo");
+        // 标准 base64 的 +/ 与 = 填充被归一化/剔除。
+        assert_eq!(b64_url_decode("-w").unwrap(), vec![0xfb]);
+        assert_eq!(b64_url_decode("+w==").unwrap(), vec![0xfb]);
+        assert_eq!(b64_url_decode("Zg==").unwrap(), b"f");
+        // 非法字符报错。
+        assert!(b64_url_decode("!!!").is_err());
+    }
+
+    #[test]
+    fn strategy_parse_err_keeps_go_prefix() {
+        assert_eq!(
+            strategy_parse_err("bad"),
+            "infra/conf: failed to build routing configuration > \
+infra/conf: failed to parse to strategy config. > bad"
+        );
+    }
 }
