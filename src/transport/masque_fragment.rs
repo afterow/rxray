@@ -591,4 +591,72 @@ mod tests {
         pkt.extend_from_slice(&[17, 17, 0, 8, 0, 0, 0, 0]);
         assert_eq!(ipv6_upper_protocol(&pkt), Some(17));
     }
+
+    #[test]
+    fn ext_header_len_matches_rfc_length_formulas() {
+        // HBH(0)/Routing(43)/DestOpts(60)：8 * (len_byte + 1)。
+        assert_eq!(ext_header_len(0, 0), Some(8));
+        assert_eq!(ext_header_len(0, 1), Some(16));
+        assert_eq!(ext_header_len(43, 0), Some(8));
+        assert_eq!(ext_header_len(60, 2), Some(24));
+        // AH(51)：4 * (len_byte + 2)。
+        assert_eq!(ext_header_len(51, 0), Some(8));
+        assert_eq!(ext_header_len(51, 1), Some(12));
+        // Fragment(44) 由 traverse_v6 单独处理，其余协议无扩展头长度公式。
+        assert_eq!(ext_header_len(44, 0), None);
+        assert_eq!(ext_header_len(17, 0), None);
+        assert_eq!(ext_header_len(58, 0), None);
+    }
+
+    #[test]
+    fn ttl_expired_rejects_short_and_unknown_version_packets() {
+        assert!(!ttl_expired(&[]));
+        // 版本号既非 4 也非 6。
+        let mut unknown = vec![0u8; 20];
+        unknown[0] = 0x30;
+        assert!(!ttl_expired(&unknown));
+        // v4 短于 20 字节、v6 短于 40 字节，无法读取 TTL/Hop Limit。
+        let mut v4_short = vec![0u8; 10];
+        v4_short[0] = 0x45;
+        assert!(!ttl_expired(&v4_short));
+        let mut v6_short = vec![0u8; 30];
+        v6_short[0] = 0x60;
+        assert!(!ttl_expired(&v6_short));
+    }
+
+    #[test]
+    fn packet_too_big_guards_version_length_and_mtu() {
+        // 未知 IP 版本直接 None。
+        let mut unknown = vec![0u8; 20];
+        unknown[0] = 0x30;
+        assert_eq!(packet_too_big(&unknown, 1280), None);
+        // v4：短包、MTU 低于 68、IHL 非法均拒绝；合法最小包在 mtu=68 边界放行。
+        let mut v4_short = vec![0u8; 19];
+        v4_short[0] = 0x45;
+        assert_eq!(packet_too_big(&v4_short, 1280), None);
+        let v4 = vec![0x45u8; 20];
+        assert_eq!(packet_too_big(&v4, 67), None);
+        assert!(packet_too_big(&v4, 68).is_some());
+        let mut v4_bad_ihl = vec![0u8; 20];
+        v4_bad_ihl[0] = 0x44; // IHL=4 -> 16 < 20
+        assert_eq!(packet_too_big(&v4_bad_ihl, 1280), None);
+        let mut v4_ihl_too_large = vec![0u8; 20];
+        v4_ihl_too_large[0] = 0x4f; // IHL=15 -> 60 > 包长 20
+        assert_eq!(packet_too_big(&v4_ihl_too_large, 1280), None);
+        // v6：短包、MTU 低于 1280 拒绝；合法最小包在 1280 边界放行。
+        let mut v6_short = vec![0u8; 39];
+        v6_short[0] = 0x60;
+        assert_eq!(packet_too_big(&v6_short, 1280), None);
+        let v6 = vec![0x60u8; 40];
+        assert_eq!(packet_too_big(&v6, 1279), None);
+        assert!(packet_too_big(&v6, 1280).is_some());
+    }
+
+    #[test]
+    fn ipv4_checksum_known_vectors() {
+        // 偶数长度：1+2+3+4+5=15，反码为 0xFFF0。
+        assert_eq!(ipv4_checksum(&[0, 1, 0, 2, 0, 3, 0, 4, 0, 5]), 0xFFF0);
+        // 奇数长度末字节按高字节补齐：0x0001+0x0002+0x0300=0x0303，反码 0xFCFC。
+        assert_eq!(ipv4_checksum(&[0, 1, 0, 2, 0x03]), 0xFCFC);
+    }
 }
