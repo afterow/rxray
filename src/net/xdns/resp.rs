@@ -364,4 +364,163 @@ mod tests {
         assert_eq!(parsed.additionals[0].rtype, TYPE_OPT);
         assert_eq!(parsed.additionals[0].class, 1232);
     }
+
+    #[test]
+    fn new_cap_response_unknown_and_edns_shrink() {
+        let d = dom();
+        // 响应报文 cap 恒为 0。
+        let mut q = query(d.encode(b"x"), TYPE_A, 0);
+        q.header.response = true;
+        assert_eq!(Resp::new(&q, d.clone(), 0).cap, 0);
+        // 未知查询类型 cap 为 0。
+        let q = query(d.encode(b"x"), 999, 0);
+        assert_eq!(Resp::new(&q, d.clone(), 0).cap, 0);
+        // A 正常 cap>0；带 EDNS0 时额外占用 11 字节，cap 更小。
+        // 选 35 字节载荷使 base32 标签落在除法边界附近，确保 n 跨档。
+        let payload = vec![b'x'; 35];
+        let q0 = query(d.encode(&payload), TYPE_A, 0);
+        let c0 = Resp::new(&q0, d.clone(), 0).cap;
+        let q1 = query(d.encode(&payload), TYPE_A, 1232);
+        let c1 = Resp::new(&q1, d.clone(), 1232).cap;
+        assert!(c0 > 0);
+        assert!(c1 < c0);
+    }
+
+    #[test]
+    fn encode_empty_data_and_unknown_qtype_produce_no_answers() {
+        let d = dom();
+        // A/CNAME/AAAA 空数据不产生 Answer。
+        for qtype in [TYPE_A, TYPE_CNAME, TYPE_AAAA] {
+            let q = query(d.encode(b"e"), qtype, 0);
+            let r = Resp::new(&q, d.clone(), 0);
+            let parsed = Message::unpack(&r.encode(b"")).unwrap();
+            assert!(parsed.answers.is_empty(), "qtype {qtype} 空数据不应有应答");
+        }
+        // TXT 空数据仍产生一条空字符串 TXT 记录（官方形态）。
+        let q = query(d.encode(b"e"), TYPE_TXT, 0);
+        let r = Resp::new(&q, d.clone(), 0);
+        let parsed = Message::unpack(&r.encode(b"")).unwrap();
+        assert_eq!(parsed.answers.len(), 1);
+        match &parsed.answers[0].rdata {
+            RData::Txt(strings) => assert!(strings.is_empty()),
+            other => panic!("应为 TXT，实际 {other:?}"),
+        }
+        // 未知 qtype：仍置响应头，但不产生 Answer。
+        let q = query(d.encode(b"u"), 999, 0);
+        let r = Resp::new(&q, d.clone(), 0);
+        let parsed = Message::unpack(&r.encode(b"abc")).unwrap();
+        assert!(parsed.header.response);
+        assert!(parsed.answers.is_empty());
+    }
+
+    #[test]
+    fn encode_without_edns_has_no_additional() {
+        let d = dom();
+        let q = query(d.encode(b"x"), TYPE_TXT, 0);
+        let r = Resp::new(&q, d.clone(), 0);
+        let parsed = Message::unpack(&r.encode(b"abc")).unwrap();
+        assert!(parsed.additionals.is_empty());
+    }
+
+    #[test]
+    fn txt_multiple_strings_are_concatenated_on_decode() {
+        let d = dom();
+        let q = query(d.encode(b"big"), TYPE_TXT, 0);
+        let r = Resp::new(&q, d.clone(), 0);
+        let body: Vec<u8> = (0..300u16).map(|i| i as u8).collect();
+        let parsed = Message::unpack(&r.encode(&body)).unwrap();
+        match &parsed.answers[0].rdata {
+            RData::Txt(strings) => assert_eq!(strings.len(), 2),
+            other => panic!("应为 TXT，实际 {other:?}"),
+        }
+        assert_eq!(r.decode(&parsed), body);
+    }
+
+    #[test]
+    fn decode_txt_rejects_wrong_count_type_and_name() {
+        let d = dom();
+        let q = query(d.encode(b"t"), TYPE_TXT, 0);
+        let r = Resp::new(&q, d.clone(), 0);
+        let mut parsed = Message::unpack(&r.encode(b"hello")).unwrap();
+
+        // 两条 Answer 不满足「恰好一条」。
+        let extra = parsed.answers[0].clone();
+        parsed.answers.push(extra);
+        assert!(r.decode(&parsed).is_empty());
+
+        // 重置后改 rtype。
+        let mut parsed = Message::unpack(&r.encode(b"hello")).unwrap();
+        parsed.answers[0].rtype = TYPE_A;
+        assert!(r.decode(&parsed).is_empty());
+
+        // 重置后改应答名（非本域名）。
+        let mut parsed = Message::unpack(&r.encode(b"hello")).unwrap();
+        parsed.answers[0].name = Name::new("other.com.").unwrap();
+        assert!(r.decode(&parsed).is_empty());
+    }
+
+    #[test]
+    fn decode_non_txt_fragment_validation_failures() {
+        let d = dom();
+        let q = query(d.encode(b"a"), TYPE_A, 0);
+        let r = Resp::new(&q, d.clone(), 0);
+        let qname = q.questions[0].name.clone();
+
+        // 没有任何 Answer。
+        let mut empty = Message::default();
+        empty.questions.push(q.questions[0].clone());
+        assert!(r.decode(&empty).is_empty());
+
+        // 首片不足 2 字节（无总数）：A/AAAA 固定 4/16 字节，这里用变长 CNAME 构造。
+        let qc = query(d.encode(b"c"), TYPE_CNAME, 0);
+        let rc = Resp::new(&qc, d.clone(), 0);
+        let mut mc = Message::default();
+        mc.questions.push(qc.questions[0].clone());
+        mc.answers.push(Resource {
+            name: qc.questions[0].name.clone(),
+            rtype: TYPE_CNAME,
+            class: CLASS_INET,
+            ttl: 60,
+            rdata: RData::Cname(d.encode(&[0x00])),
+        });
+        assert!(rc.decode(&mc).is_empty());
+
+        // 首片声明总数 5，但实际只有 1 片。
+        let mut m = Message::default();
+        m.questions.push(q.questions[0].clone());
+        m.answers.push(Resource {
+            name: qname.clone(),
+            rtype: TYPE_A,
+            class: CLASS_INET,
+            ttl: 60,
+            rdata: RData::A([0, 5, 1, 2]),
+        });
+        assert!(r.decode(&m).is_empty());
+
+        // 两片序号重复。
+        let mut m = Message::default();
+        m.questions.push(q.questions[0].clone());
+        for a in [[0u8, 1, 1, 0], [0u8, 2, 3, 0]] {
+            m.answers.push(Resource {
+                name: qname.clone(),
+                rtype: TYPE_A,
+                class: CLASS_INET,
+                ttl: 60,
+                rdata: RData::A(a),
+            });
+        }
+        assert!(r.decode(&m).is_empty());
+
+        // 类型不匹配的 Answer 被过滤。
+        let mut m = Message::default();
+        m.questions.push(q.questions[0].clone());
+        m.answers.push(Resource {
+            name: qname,
+            rtype: TYPE_AAAA,
+            class: CLASS_INET,
+            ttl: 60,
+            rdata: RData::Aaaa([0u8; 16]),
+        });
+        assert!(r.decode(&m).is_empty());
+    }
 }
