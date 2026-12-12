@@ -767,4 +767,21 @@ mod tests {
         let dual = resolve_servers(Some("127.0.0.1".parse().unwrap()), &servers, Family::Dual);
         assert_eq!(dual, vec!["127.0.0.1:3478".parse::<SocketAddr>().unwrap()]);
     }
+
+    #[test]
+    fn predictable_port_group_requires_close_ascending_ports() {
+        // 少于两个端口无法构成端口组。
+        assert!(!predictable_port_group(&[]));
+        assert!(!predictable_port_group(&[100]));
+        // 相等端口相邻差为 0，视为可预测。
+        assert!(predictable_port_group(&[100, 100]));
+        // 相邻差 ≤ 4 可预测（边界 4 放行）。
+        assert!(predictable_port_group(&[100, 104]));
+        assert!(predictable_port_group(&[100, 101, 102, 103, 104]));
+        assert!(predictable_port_group(&[65531, 65535]));
+        // 相邻差 > 4 不可预测（边界 5 拒绝）。
+        assert!(!predictable_port_group(&[100, 105]));
+        assert!(!predictable_port_group(&[100, 101, 110]));
+        assert!(!predictable_port_group(&[65530, 65535]));
+    }
 }
