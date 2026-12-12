@@ -1734,4 +1734,107 @@ mod icmp_tests {
         o6[40] = 1;
         assert!(build_icmp_echo_reply_v6(&o6).is_none());
     }
+
+    #[test]
+    fn mask_prefix_masks_v4_v6_and_non_byte_aligned() {
+        // v4 /24：末字节清零。
+        assert_eq!(mask_prefix(&[192, 168, 1, 99], 24), vec![192, 168, 1, 0]);
+        // v4 /25：第 4 字节只保留最高 1 位。
+        assert_eq!(mask_prefix(&[192, 168, 1, 99], 25), vec![192, 168, 1, 0]);
+        // v4 /0 全零、/32 原样。
+        assert_eq!(mask_prefix(&[192, 168, 1, 99], 0), vec![0, 0, 0, 0]);
+        assert_eq!(mask_prefix(&[192, 168, 1, 99], 32), vec![192, 168, 1, 99]);
+        // v6 /64：前 8 字节保留、后 8 字节清零；/128 原样。
+        let v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let masked64 = mask_prefix(&v6, 64);
+        assert_eq!(&masked64[..8], &v6[..8]);
+        assert!(masked64[8..].iter().all(|&b| b == 0));
+        assert_eq!(mask_prefix(&v6, 128), v6.to_vec());
+    }
+
+    #[test]
+    fn prefix_contains_matches_network_and_rejects_family_mismatch() {
+        let p24 = IpPrefix::new(vec![192, 168, 1, 0], 24).unwrap();
+        assert!(prefix_contains(&p24, &[192, 168, 1, 5]));
+        assert!(!prefix_contains(&p24, &[192, 168, 2, 5]));
+        // 长度不一致（v4 前缀 vs v6 地址）直接 false。
+        assert!(!prefix_contains(&p24, &[0u8; 16]));
+        // /0 匹配同族任意地址。
+        let p0 = IpPrefix::new(vec![0, 0, 0, 0], 0).unwrap();
+        assert!(prefix_contains(&p0, &[8, 8, 8, 8]));
+        // v6 /64 内外。
+        let p64 = IpPrefix::new(
+            vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            64,
+        )
+        .unwrap();
+        assert!(prefix_contains(
+            &p64,
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        ));
+        assert!(!prefix_contains(
+            &p64,
+            &[0x20, 0x01, 0x0d, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        ));
+    }
+
+    #[test]
+    fn prefix_last_sets_host_bits_to_all_ones() {
+        // /24 广播地址。
+        let p24 = IpPrefix::new(vec![192, 168, 1, 0], 24).unwrap();
+        assert_eq!(prefix_last(&p24), vec![192, 168, 1, 255]);
+        // /25：主机位 7 bit 全 1，网络位保留。
+        let p25 = IpPrefix::new(vec![192, 168, 1, 0], 25).unwrap();
+        assert_eq!(prefix_last(&p25), vec![192, 168, 1, 127]);
+        // /32 无主机位，原样。
+        let p32 = IpPrefix::new(vec![10, 0, 0, 1], 32).unwrap();
+        assert_eq!(prefix_last(&p32), vec![10, 0, 0, 1]);
+        // /0 全 255。
+        let p0 = IpPrefix::new(vec![0, 0, 0, 0], 0).unwrap();
+        assert_eq!(prefix_last(&p0), vec![255, 255, 255, 255]);
+        // v6 /64 后 8 字节全 ff。
+        let p64 = IpPrefix::new(
+            vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            64,
+        )
+        .unwrap();
+        let last = prefix_last(&p64);
+        assert_eq!(&last[..8], &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0]);
+        assert!(last[8..].iter().all(|&b| b == 0xff));
+    }
+
+    #[test]
+    fn fmt_ip_renders_dotted_decimal() {
+        assert_eq!(fmt_ip(&[192, 168, 1, 1]), "192.168.1.1");
+        assert_eq!(fmt_ip(&[0, 0, 0, 0]), "0.0.0.0");
+        assert_eq!(fmt_ip(&[255, 255, 255, 255]), "255.255.255.255");
+    }
+
+    #[test]
+    fn parse_basic_auth_user_extracts_username_and_rejects_bad_header() {
+        use base64::Engine;
+        let cred = base64::engine::general_purpose::STANDARD.encode(b"alice:secret");
+        let mut h = http::HeaderMap::new();
+        h.insert("authorization", format!("Basic {cred}").parse().unwrap());
+        assert_eq!(parse_basic_auth_user(&h), Some("alice".to_string()));
+        // 前缀大小写不敏感。
+        let mut h2 = http::HeaderMap::new();
+        h2.insert("authorization", format!("basic {cred}").parse().unwrap());
+        assert_eq!(parse_basic_auth_user(&h2), Some("alice".to_string()));
+        // 缺头、错误方案、前缀过短、非法 base64、无冒号均返回 None。
+        assert_eq!(parse_basic_auth_user(&http::HeaderMap::new()), None);
+        let mut bearer = http::HeaderMap::new();
+        bearer.insert("authorization", "Bearer abc".parse().unwrap());
+        assert_eq!(parse_basic_auth_user(&bearer), None);
+        let mut short = http::HeaderMap::new();
+        short.insert("authorization", "Basi x".parse().unwrap());
+        assert_eq!(parse_basic_auth_user(&short), None);
+        let mut badb64 = http::HeaderMap::new();
+        badb64.insert("authorization", "Basic !!!!".parse().unwrap());
+        assert_eq!(parse_basic_auth_user(&badb64), None);
+        let nocolon = base64::engine::general_purpose::STANDARD.encode(b"nocolon");
+        let mut nc = http::HeaderMap::new();
+        nc.insert("authorization", format!("Basic {nocolon}").parse().unwrap());
+        assert_eq!(parse_basic_auth_user(&nc), None);
+    }
 }
