@@ -279,4 +279,74 @@ mod tests {
         assert_eq!(strip_header(&pkt), None);
         assert_eq!(strip_header(&[0, 0, 0]), None);
     }
+
+    #[test]
+    fn udp_header_v4_byte_layout() {
+        let h = udp_header("1.2.3.4:9000".parse().unwrap());
+        assert_eq!(h.len(), 10);
+        // RSV(2)+FRAG(1)+ATYP(1)+IPv4(4)+端口(2)，端口大端 9000=0x2328。
+        assert_eq!(h, vec![0x00, 0x00, 0x00, 0x01, 1, 2, 3, 4, 0x23, 0x28]);
+    }
+
+    #[test]
+    fn udp_header_v6_byte_layout() {
+        let h = udp_header("[2001:db8::1]:443".parse().unwrap());
+        assert_eq!(h.len(), 22);
+        let mut expect = vec![0x00, 0x00, 0x00, 0x04];
+        expect.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        expect.extend_from_slice(&[0x01, 0xbb]); // 443 = 0x01BB
+        assert_eq!(h, expect);
+    }
+
+    #[test]
+    fn strip_header_domain_atyp() {
+        // ATYP=0x03：域名变长地址，头长 = 4 + 1 + 名字长度 + 2。
+        let name = b"example.com"; // 11 字节
+        let mut pkt = vec![0x00, 0x00, 0x00, 0x03, name.len() as u8];
+        pkt.extend_from_slice(name);
+        pkt.extend_from_slice(&53u16.to_be_bytes());
+        pkt.extend_from_slice(b"dns-payload");
+        let payload = strip_header(&pkt).expect("domain 头应可剥离");
+        assert_eq!(payload, b"dns-payload");
+        assert_eq!(pkt[18..], b"dns-payload"[..]);
+    }
+
+    #[test]
+    fn strip_header_rejects_unknown_atyp_and_truncation() {
+        // 未知 ATYP。
+        let mut unknown = vec![0x00, 0x00, 0x00, 0x02];
+        unknown.extend_from_slice(&[0u8; 6]);
+        assert_eq!(strip_header(&unknown), None);
+        // 包长不足 4。
+        assert_eq!(strip_header(&[0x00, 0x00]), None);
+        assert_eq!(strip_header(&[]), None);
+        // v4 声明 10 字节头但截断到 9（缺端口末字节）。
+        let v4short = vec![0x00, 0x00, 0x00, 0x01, 1, 2, 3, 4, 0x23];
+        assert_eq!(strip_header(&v4short), None);
+        // v6 声明 22 字节头但地址只给 15 字节。
+        let mut v6short = vec![0x00, 0x00, 0x00, 0x04];
+        v6short.extend_from_slice(&[0u8; 15]);
+        assert_eq!(strip_header(&v6short), None);
+        // domain 声明名字长度 10 但实际只给 5 字节。
+        let mut domshort = vec![0x00, 0x00, 0x00, 0x03, 10];
+        domshort.extend_from_slice(b"short");
+        assert_eq!(strip_header(&domshort), None);
+    }
+
+    #[test]
+    fn strip_header_ignores_rsv_bytes() {
+        // 实现只校验 FRAG（index 2），不校验 RSV（index 0/1）。
+        let mut pkt = udp_header("1.2.3.4:80".parse().unwrap());
+        pkt[0] = 0xAA;
+        pkt[1] = 0xBB;
+        pkt.extend_from_slice(b"x");
+        assert_eq!(strip_header(&pkt), Some(&b"x"[..]));
+    }
+
+    #[test]
+    fn io_err_carries_message() {
+        let e = io_err("boom");
+        assert_eq!(e.kind(), io::ErrorKind::Other);
+        assert!(e.to_string().contains("boom"));
+    }
 }
