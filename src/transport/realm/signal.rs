@@ -1073,4 +1073,84 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn uri_authority_extracts_host_port() {
+        assert_eq!(
+            uri_authority("https://api.example.com:8443/v1/x"),
+            Some("api.example.com:8443".to_string())
+        );
+        assert_eq!(
+            uri_authority("http://127.0.0.1:9000"),
+            Some("127.0.0.1:9000".to_string())
+        );
+        assert_eq!(
+            uri_authority("http://[::1]:9000/path"),
+            Some("[::1]:9000".to_string())
+        );
+        assert_eq!(uri_authority("not-a-url"), None);
+        // 空 authority（scheme 后直接是路径）→ None
+        assert_eq!(uri_authority("http:///onlypath"), None);
+    }
+
+    #[test]
+    fn address_body_is_object_array() {
+        let body = address_body(&["1.2.3.4:443".into(), "[::1]:80".into()]);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["addresses"][0], "1.2.3.4:443");
+        assert_eq!(v["addresses"][1], "[::1]:80");
+
+        let empty = address_body(&[]);
+        assert_eq!(String::from_utf8(empty).unwrap(), r#"{"addresses":[]}"#);
+
+        // 引号/反斜杠等特殊字符必须正确转义
+        let special = address_body(&[r#"a"b\c"#.to_string()]);
+        let v2: Value = serde_json::from_slice(&special).unwrap();
+        assert_eq!(v2["addresses"][0], r#"a"b\c"#);
+    }
+
+    #[test]
+    fn uri_joins_scheme_host_port_path() {
+        let c = SignalClient {
+            scheme: "https".into(),
+            host: "api.example.com".into(),
+            port: "8443".into(),
+            token: "t".into(),
+            tls: None,
+        };
+        assert_eq!(c.uri("/v1/x"), "https://api.example.com:8443/v1/x");
+        let v6 = SignalClient {
+            host: "::1".into(),
+            ..c.clone()
+        };
+        assert_eq!(v6.uri("/v1"), "https://[::1]:8443/v1");
+    }
+
+    #[test]
+    fn status_error_parses_json_body() {
+        let e = status_error(404, br#"{"error":"not_found","message":"no session"}"#);
+        let msg = e.to_string();
+        assert!(msg.contains("404"));
+        assert!(msg.contains("not_found"));
+        assert!(msg.contains("no session"));
+
+        // 非 JSON body 兜底为空字段，不 panic
+        let e2 = status_error(500, b"not json");
+        assert!(e2.to_string().contains("500"));
+
+        // 缺 error/message 字段
+        let e3 = status_error(401, b"{}");
+        assert!(e3.to_string().contains("401"));
+    }
+
+    #[test]
+    fn path_escape_official_semantics() {
+        assert_eq!(path_escape("abc-_.~123"), "abc-_.~123");
+        assert_eq!(path_escape("a/b c?%"), "a%2Fb%20c%3F%25");
+        assert_eq!(path_escape(""), "");
+        // 非 ASCII 逐 UTF-8 字节编码（“中” = E4 B8 AD）
+        assert_eq!(path_escape("中"), "%E4%B8%AD");
+        // 保留的子分隔符不转义
+        assert_eq!(path_escape("a$&+,:=@"), "a$&+,:=@");
+    }
 }
