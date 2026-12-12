@@ -443,4 +443,120 @@ mod tests {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(data)
     }
+
+    #[test]
+    fn pem_body_strips_headers_and_keeps_content() {
+        // 非 PEM 原样返回。
+        assert_eq!(pem_body("plain-base64"), "plain-base64");
+        // 标准 PEM：去掉 BEGIN/END 行并拼接正文。
+        let pem = "-----BEGIN PRIVATE KEY-----\nABC\nDEF\n-----END PRIVATE KEY-----\n";
+        assert_eq!(pem_body(pem), "ABCDEF");
+        // 带前后空白与 CRLF。
+        let pem2 = "  -----BEGIN X-----\r\n  Q1  \r\n Q2\r\n-----END X-----\r\n";
+        assert_eq!(pem_body(pem2), "Q1Q2");
+        // 只有 BEGIN 没有 END：正文行全部保留。
+        assert_eq!(pem_body("-----BEGIN X-----\nONLY"), "ONLY");
+    }
+
+    #[test]
+    fn b64_decode_handles_trim_and_errors() {
+        assert_eq!(b64_decode("AAEC").unwrap(), vec![0x00, 0x01, 0x02]);
+        // 前后空白被 trim。
+        assert_eq!(b64_decode("  AAEC\n").unwrap(), vec![0x00, 0x01, 0x02]);
+        // 非法 base64 返回 Err；空串解码为空 Vec。
+        assert!(b64_decode("!!!notb64").is_err());
+        assert!(b64_decode("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn der_len_at_short_long_and_invalid() {
+        // 短形式：首字节 <0x80，长度即该字节，内容起始 at+1。
+        assert_eq!(der_len_at(&[0x05, 0x00], 0), Some((5, 1)));
+        // 长形式：0x82 表示后续 2 字节长度。
+        assert_eq!(der_len_at(&[0x82, 0x01, 0x00], 0), Some((256, 3)));
+        // 0x80（n=0）与 n>4 非法。
+        assert_eq!(der_len_at(&[0x80], 0), None);
+        assert_eq!(der_len_at(&[0x85, 0, 0, 0, 0, 0], 0), None);
+        // 长形式长度字节不足、at 越界。
+        assert_eq!(der_len_at(&[0x82, 0x01], 0), None);
+        assert_eq!(der_len_at(&[0x05], 5), None);
+    }
+
+    #[test]
+    fn der_len_encodes_short_and_long() {
+        assert_eq!(der_len(0), vec![0x00]);
+        assert_eq!(der_len(127), vec![0x7F]);
+        assert_eq!(der_len(128), vec![0x81, 0x80]);
+        assert_eq!(der_len(256), vec![0x82, 0x01, 0x00]);
+        // 与 der_len_at 往返一致。
+        for n in [0usize, 1, 127, 128, 255, 256, 65535, 65536, 1 << 20] {
+            let enc = der_len(n);
+            let (decoded, start) = der_len_at(&enc, 0).unwrap();
+            assert_eq!(decoded, n);
+            assert_eq!(start, enc.len());
+        }
+    }
+
+    #[test]
+    fn der_body_and_tlv_parsing() {
+        // der_body：tag 匹配取内容；tag 不符、长度越界返回 None。
+        let der = [0x30, 0x03, 0x01, 0x02, 0x03];
+        assert_eq!(der_body(&der, 0x30), Some(&[0x01, 0x02, 0x03][..]));
+        assert_eq!(der_body(&der, 0x02), None);
+        assert_eq!(der_body(&[0x30, 0x05, 0x01], 0x30), None);
+        // take_tlv：返回完整 TLV 与剩余；tag 不符/截断返回 None。
+        let data = [0x02, 0x01, 0x07, 0xAA, 0xBB];
+        let (tlv, rest) = take_tlv(&data, 0x02).unwrap();
+        assert_eq!(tlv, &[0x02, 0x01, 0x07]);
+        assert_eq!(rest, &[0xAA, 0xBB]);
+        assert!(take_tlv(&data, 0x04).is_none());
+        assert!(take_tlv(&[0x02, 0x05, 0x01], 0x02).is_none());
+        // take_integer：正常整数与剩余；非 INTEGER、超长返回 None。
+        let (v, rest) = take_integer(&[0x02, 0x01, 0x05, 0x99]).unwrap();
+        assert_eq!(v, 5);
+        assert_eq!(rest, &[0x99]);
+        assert!(take_integer(&[0x04, 0x01, 0x05]).is_none());
+        assert!(take_integer(&[0x02, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn pkcs8_wrappers_roundtrip_through_parts() {
+        let alg = [0x30, 0x03, 0x01, 0x02, 0x03]; // 任意 AlgorithmIdentifier TLV 占位
+        let secret = [0xAA, 0xBB, 0xCC];
+        // wrap_pkcs8_v0：version=0，alg 原样、secret 包进 OCTET STRING。
+        let wrapped = wrap_pkcs8_v0(&alg, &secret);
+        let (version, got_alg, got_secret) = pkcs8_parts(&wrapped).unwrap();
+        assert_eq!(version, 0);
+        assert_eq!(got_alg, alg);
+        assert_eq!(der_body(&got_secret, 0x04).unwrap(), secret);
+        // sec1_to_pkcs8：固定 P-256 ALG，secret 为原始 SEC1 字节。
+        let sec1 = [0x04, 0x20, 0x01, 0x02];
+        let pk8 = sec1_to_pkcs8(&sec1);
+        let (version, got_alg, got_secret) = pkcs8_parts(&pk8).unwrap();
+        assert_eq!(version, 0);
+        assert_eq!(der_body(&got_secret, 0x04).unwrap(), sec1);
+        assert!(got_alg.starts_with(&[0x30, 0x13]));
+        // spki_der 可被 x509-parser 当 SPKI 解析，BIT STRING 内容为原始点字节。
+        let point = [0x04u8; 65];
+        let spki = spki_der(&point);
+        use x509_parser::prelude::*;
+        let (_, parsed) = SubjectPublicKeyInfo::from_der(&spki).unwrap();
+        assert_eq!(&parsed.subject_public_key.data[..], &point[..]);
+    }
+
+    #[test]
+    fn pkcs8_parts_rejects_malformed() {
+        // 顶层不是 SEQUENCE。
+        assert!(pkcs8_parts(&[0x04, 0x01, 0x00]).is_none());
+        // SEQUENCE 内缺 INTEGER version。
+        assert!(pkcs8_parts(&[0x30, 0x03, 0x30, 0x01, 0x00]).is_none());
+        // 空输入。
+        assert!(pkcs8_parts(&[]).is_none());
+    }
+
+    #[test]
+    fn time_ymdhms_maps_seconds() {
+        assert_eq!(time_ymdhms(0).unix_timestamp(), 0);
+        assert_eq!(time_ymdhms(1_700_000_000).unix_timestamp(), 1_700_000_000);
+    }
 }
