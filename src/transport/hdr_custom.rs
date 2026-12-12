@@ -1147,4 +1147,63 @@ mod tests {
         let err = measure_expr(&expr, &mut sizes).unwrap_err();
         assert_eq!(err, "metadata not implemented: remote_port");
     }
+
+    #[test]
+    fn rand_between_bounds_and_degenerate() {
+        // 退化区间：d=0 / d=1 直接返回下界
+        assert_eq!(rand_between(7, 7), 7);
+        assert_eq!(rand_between(10, 11), 10);
+        assert_eq!(rand_between(11, 10), 10); // 反向输入交换后 d=1
+        assert_eq!(rand_between(0, 1), 0);
+        // 正常半开区间 [a, b)：多次采样都落在 [10, 19]
+        for _ in 0..2000 {
+            let v = rand_between(10, 20);
+            assert!((10..20).contains(&v), "v={v} 越界");
+        }
+        // 反向输入自动交换，结果落在 [0, 99]
+        for _ in 0..500 {
+            let v = rand_between(100, 0);
+            assert!((0..100).contains(&v), "v={v} 越界");
+        }
+    }
+
+    #[test]
+    fn state_key_formats_local_remote() {
+        let l: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let r: std::net::SocketAddr = "10.0.0.1:443".parse().unwrap();
+        assert_eq!(state_key(Some(l), Some(r)), "127.0.0.1:5000|10.0.0.1:443");
+        assert_eq!(state_key(None, None), "|");
+        assert_eq!(state_key(Some(l), None), "127.0.0.1:5000|");
+        assert_eq!(state_key(None, Some(r)), "|10.0.0.1:443");
+    }
+
+    #[test]
+    fn state_set_get_roundtrip_and_isolation() {
+        let key = format!(
+            "test-hdr-custom-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        // 初始缺失
+        assert!(state_get(&key).is_none());
+
+        let mut vars = HashMap::new();
+        vars.insert("cap".to_string(), vec![1u8, 2, 3]);
+        state_set(&key, vars);
+        let got = state_get(&key).expect("刚写入应可读到");
+        assert_eq!(got.get("cap").map(|v| v.as_slice()), Some(&[1u8, 2, 3][..]));
+
+        // 不同 key 隔离
+        let other = format!("{key}-other");
+        assert!(state_get(&other).is_none());
+
+        // 覆盖写
+        let mut vars2 = HashMap::new();
+        vars2.insert("cap".to_string(), vec![9u8]);
+        state_set(&key, vars2);
+        let got2 = state_get(&key).unwrap();
+        assert_eq!(got2.get("cap").map(|v| v.as_slice()), Some(&[9u8][..]));
+    }
 }
