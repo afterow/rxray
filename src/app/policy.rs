@@ -426,3 +426,40 @@ mod tests {
         assert!(parse_levels(&cfg_of(r#"{"policy":{"levels":null}}"#)).is_empty());
     }
 }
+
+#[cfg(test)]
+mod policy_parse_buffers_gap_tests {
+    use super::*;
+
+    fn cfg_of(raw: &str) -> crate::Config {
+        serde_json::from_str(raw).expect("配置应能解析")
+    }
+
+    #[test]
+    fn parse_buffers_extracts_levels_trims_keys_and_keeps_zero() {
+        let cfg = cfg_of(
+            r#"{"policy":{"levels":{
+            "0":{"bufferSize":16},
+            "2":{"bufferSize":32},
+            " 3 ":{"bufferSize":64},
+            "1":{"connIdle":7},
+            "abc":{"bufferSize":99},
+            "4":{"bufferSize":0}
+        }}}"#,
+        );
+        let m = parse_buffers(&cfg);
+        assert_eq!(m.get(&0), Some(&16));
+        assert_eq!(m.get(&2), Some(&32));
+        assert_eq!(m.get(&3), Some(&64)); // key 带空白被 trim 后解析
+        assert_eq!(m.get(&4), Some(&0)); // 0 也是有效 bufferSize，不应被过滤
+        assert_eq!(m.get(&1), None); // 缺 bufferSize 字段的 level 跳过
+        assert_eq!(m.len(), 4); // 非法 key 与缺字段条目均不入库
+    }
+
+    #[test]
+    fn parse_buffers_empty_without_policy_or_levels() {
+        assert!(parse_buffers(&cfg_of(r#"{}"#)).is_empty());
+        assert!(parse_buffers(&cfg_of(r#"{"policy":{}}"#)).is_empty());
+        assert!(parse_buffers(&cfg_of(r#"{"policy":{"levels":null}}"#)).is_empty());
+    }
+}
