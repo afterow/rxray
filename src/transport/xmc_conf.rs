@@ -218,4 +218,130 @@ mod tests {
         assert_eq!(a.profiles[0].username, "Steve_01");
         assert_eq!(a.hostname, "example.com");
     }
+
+    #[test]
+    fn parse_uuid_forms_and_error_branches() {
+        // 花括号包裹（38）。
+        assert!(parse_uuid("{00000000-0000-4000-8000-000000000001}").is_ok());
+        // URN 前缀（45）。
+        assert!(parse_uuid("urn:uuid:00000000-0000-4000-8000-000000000001").is_ok());
+        // 大写十六进制。
+        let upper = parse_uuid("00000000-0000-4000-8000-00000000000A").unwrap();
+        assert_eq!(upper[15], 0x0A);
+        // 长度类错误。
+        assert_eq!(parse_uuid("").unwrap_err(), "invalid UUID length: 0");
+        assert_eq!(
+            parse_uuid("00000000-0000-4000-8000-000000000001x").unwrap_err(),
+            "invalid UUID length: 37"
+        );
+        // 38 长度但缺花括号。
+        assert_eq!(
+            parse_uuid("00000000-0000-4000-8000-000000000001!!").unwrap_err(),
+            "invalid UUID format"
+        );
+        // URN 前缀不符。
+        assert_eq!(
+            parse_uuid("xrn:uuid:00000000-0000-4000-8000-000000000001").unwrap_err(),
+            "invalid urn prefix: \"xrn:uuid:\""
+        );
+        // 第 4 个连字符位置错误。
+        let mut bad_dash = "00000000-0000-4000-8000-000000000001".to_string();
+        bad_dash.replace_range(23..24, "x");
+        assert_eq!(parse_uuid(&bad_dash).unwrap_err(), "invalid UUID format");
+    }
+
+    #[test]
+    fn parse_uuid_hex_and_hex_val() {
+        let raw = parse_uuid_hex("00000000000040008000000000000001").unwrap();
+        assert_eq!(raw[6], 0x40);
+        assert_eq!(raw[8], 0x80);
+        assert_eq!(raw[15], 0x01);
+        assert_eq!(parse_uuid_hex("abc").unwrap_err(), "invalid UUID length: 3");
+        assert_eq!(
+            parse_uuid_hex("g0000000000040008000000000000001").unwrap_err(),
+            "invalid UUID format"
+        );
+        assert_eq!(hex_val(b'0'), Some(0));
+        assert_eq!(hex_val(b'9'), Some(9));
+        assert_eq!(hex_val(b'a'), Some(10));
+        assert_eq!(hex_val(b'f'), Some(15));
+        assert_eq!(hex_val(b'A'), Some(10));
+        assert_eq!(hex_val(b'F'), Some(15));
+        assert_eq!(hex_val(b'g'), None);
+        assert_eq!(hex_val(b' '), None);
+    }
+
+    #[test]
+    fn valid_username_rules() {
+        assert!(valid_username("abc"));
+        assert!(valid_username("Steve_01"));
+        assert!(valid_username(&"a".repeat(16)));
+        assert!(!valid_username("ab")); // 短于 3
+        assert!(!valid_username(&"a".repeat(17))); // 长于 16
+        assert!(!valid_username("a-b"));
+        assert!(!valid_username("a.b"));
+        assert!(!valid_username("a b"));
+        assert!(!valid_username("用户abc"));
+        assert!(!valid_username(""));
+    }
+
+    #[test]
+    fn get_str_falls_back_to_empty() {
+        let v = settings(r#"{"a":"x","n":1,"b":true,"o":{"k":1},"arr":[1],"z":null}"#);
+        assert_eq!(get_str(&v, "a"), "x");
+        assert_eq!(get_str(&v, "missing"), "");
+        assert_eq!(get_str(&v, "n"), "");
+        assert_eq!(get_str(&v, "b"), "");
+        assert_eq!(get_str(&v, "o"), "");
+        assert_eq!(get_str(&v, "arr"), "");
+        assert_eq!(get_str(&v, "z"), "");
+    }
+
+    #[test]
+    fn from_settings_validation_matrix() {
+        let valid_profile = r#"{"username":"good_user","uuid":"00000000-0000-4000-8000-000000000001","texturesValue":"v","texturesSignature":"s"}"#;
+        // None 与非数组/空数组 profiles 都报缺 profiles。
+        assert_eq!(
+            from_settings(None).unwrap_err(),
+            "minecraft profiles are required"
+        );
+        assert_eq!(
+            from_settings(Some(&settings(r#"{"profiles":{}}"#))).unwrap_err(),
+            "minecraft profiles are required"
+        );
+        assert_eq!(
+            from_settings(Some(&settings(r#"{"profiles":[]}"#))).unwrap_err(),
+            "minecraft profiles are required"
+        );
+        // 显式空密码。
+        let empty_pw = r#"{"password":"","profiles":[__VP__]}"#.replace("__VP__", valid_profile);
+        assert_eq!(
+            from_settings(Some(&settings(&empty_pw))).unwrap_err(),
+            "empty password"
+        );
+        // 错误下标定位到第 2 个 profile。
+        let second_bad = r#"{"password":"p","profiles":[__VP__,{"username":"ab","uuid":"00000000-0000-4000-8000-000000000002","texturesValue":"v","texturesSignature":"s"}]}"#
+            .replace("__VP__", valid_profile);
+        assert_eq!(
+            from_settings(Some(&settings(&second_bad))).unwrap_err(),
+            "build minecraft profile 1: invalid minecraft profile username: \"ab\""
+        );
+        // 缺 texturesSignature。
+        let no_sig = r#"{"password":"p","profiles":[{"username":"good_user","uuid":"00000000-0000-4000-8000-000000000001","texturesValue":"v","texturesSignature":""}]}"#;
+        assert_eq!(
+            from_settings(Some(&settings(no_sig))).unwrap_err(),
+            "build minecraft profile 0: incomplete minecraft profile textures"
+        );
+        // 无 hostname 时默认空串；多 profile 保持顺序。
+        let two = r#"{"password":"p","profiles":[
+                {"username":"Steve_01","uuid":"00000000-0000-4000-8000-000000000001","texturesValue":"v","texturesSignature":"s"},
+                {"username":"Alex_02","uuid":"00000000-0000-4000-8000-000000000002","texturesValue":"w","texturesSignature":"t"}
+            ]}"#;
+        let cfg = from_settings(Some(&settings(two))).unwrap();
+        assert_eq!(cfg.hostname, "");
+        assert_eq!(cfg.profiles.len(), 2);
+        assert_eq!(cfg.profiles[0].username, "Steve_01");
+        assert_eq!(cfg.profiles[1].username, "Alex_02");
+        assert_eq!(cfg.profiles[1].textures_value, "w");
+    }
 }
