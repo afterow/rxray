@@ -2991,3 +2991,84 @@ mod policy_tests {
         assert_eq!(parse_range_string("1-2-3"), None);
     }
 }
+
+#[cfg(test)]
+mod util_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_uuid_accepts_dashed_and_plain_hex() {
+        // 标准带连字符 UUID。
+        let u = parse_uuid("12345678-1234-1234-1234-123456789abc").unwrap();
+        assert_eq!(
+            u,
+            [
+                0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x56, 0x78,
+                0x9a, 0xbc,
+            ]
+        );
+        // 无连字符 32 hex（含大写）。
+        let u2 = parse_uuid("12345678123412341234123456789ABC").unwrap();
+        assert_eq!(u2, u);
+        // 非法 hex 与长度不对。
+        assert!(parse_uuid("zzzzzzzz-1234-1234-1234-123456789abc").is_err());
+        assert!(parse_uuid("12345678-1234-1234-1234-123456789ab").is_err());
+    }
+
+    #[test]
+    fn parse_reality_keys_accept_hex_and_base64url() {
+        // 64 位 hex 走 hex 分支。
+        let hexkey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let k = parse_reality_pubkey(hexkey).unwrap();
+        assert_eq!(k[0], 0x01);
+        assert_eq!(k[31], 0xef);
+        // privkey 与 pubkey 同格式（均为 32 字节）。
+        assert_eq!(parse_reality_privkey(hexkey).unwrap(), k);
+        // URL_SAFE_NO_PAD base64（32 字节）。
+        use base64::Engine;
+        let raw = [0xABu8; 32];
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        assert_eq!(parse_reality_pubkey(&b64).unwrap(), raw);
+        // 标准 base64 带 padding 也能解码。
+        let std = base64::engine::general_purpose::STANDARD.encode(raw);
+        assert_eq!(parse_reality_pubkey(&std).unwrap(), raw);
+        // 首尾空白与尾部 '=' 被裁剪。
+        assert_eq!(parse_reality_pubkey(&format!("  {b64}  ")).unwrap(), raw);
+        // 解码后长度不是 32 字节。
+        assert!(parse_reality_pubkey("AAAA").is_err());
+        // 空串同样长度不足。
+        assert!(parse_reality_pubkey("").is_err());
+    }
+
+    #[test]
+    fn observatory_decode_error_only_flags_bad_durations() {
+        // 无观察器配置。
+        assert_eq!(observatory_decode_error(&json!({})), None);
+        assert_eq!(observatory_decode_error(&json!([1, 2])), None);
+        // 合法 duration 不报错。
+        assert_eq!(
+            observatory_decode_error(&json!({"observatory": {"probeInterval": "10s"}})),
+            None
+        );
+        assert_eq!(
+            observatory_decode_error(&json!({
+                "burstObservatory": {"pingConfig": {"interval": "1m"}}
+            })),
+            None
+        );
+        // observatory 非法 duration 文案。
+        assert!(
+            observatory_decode_error(&json!({"observatory": {"probeInterval": "nope"}})).is_some()
+        );
+        // duration 字段非字符串（数字）。
+        assert!(observatory_decode_error(&json!({"observatory": {"interval": 123}})).is_some());
+        // burstObservatory.pingConfig.interval 非法。
+        assert!(observatory_decode_error(&json!({
+            "burstObservatory": {"pingConfig": {"interval": "bad"}}
+        }))
+        .is_some());
+        // observatory 不是对象时跳过（不 panic）。
+        assert_eq!(observatory_decode_error(&json!({"observatory": "x"})), None);
+    }
+}
