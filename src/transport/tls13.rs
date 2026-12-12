@@ -2134,3 +2134,105 @@ mod chrome_fingerprint_tests {
         assert!(differs, "扩展顺序应当随机化（与 Chrome 一致）");
     }
 }
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// 构造一条 TLS record：5 字节头（type/version/大端长度）+ payload。
+    fn record(typ: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![typ, 3, 3, (payload.len() >> 8) as u8, payload.len() as u8];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn read_raw_record_parses_valid_record_and_returns_header() {
+        let payload = [0xAA; 10];
+        let data = record(23, &payload);
+        let mut cur = Cursor::new(data);
+        let (typ, hdr, body) = read_raw_record(&mut cur).await.unwrap();
+        assert_eq!(typ, 23);
+        assert_eq!(hdr, [23, 3, 3, 0, 10]);
+        assert_eq!(body, payload);
+    }
+
+    #[tokio::test]
+    async fn read_raw_record_rejects_non_tls_first_byte() {
+        // 明文 HTTP 首字节 'H'（0x48）不在 20..=23。
+        let mut cur = Cursor::new(b"HTTP/1.1 200 OK\r\n".to_vec());
+        let err = read_raw_record(&mut cur).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err
+            .to_string()
+            .contains("first record does not look like a TLS handshake"));
+    }
+
+    #[tokio::test]
+    async fn read_raw_record_rejects_oversized_length() {
+        // 声明长度超过 MAX_PLAIN + 512，在读 body 前拒绝。
+        let huge = MAX_PLAIN + 513;
+        let mut data = record(23, &[]);
+        data[3] = (huge >> 8) as u8;
+        data[4] = huge as u8;
+        let mut cur = Cursor::new(data);
+        let err = read_raw_record(&mut cur).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("record too large"));
+    }
+
+    #[tokio::test]
+    async fn read_raw_record_short_header_maps_eof() {
+        let mut cur = Cursor::new(vec![23u8, 3, 3]); // 不足 5 字节头
+        let err = read_raw_record(&mut cur).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "EOF");
+    }
+
+    #[tokio::test]
+    async fn read_handshake_assembled_returns_non_handshake_directly() {
+        // typ=23 application data：不参与拼装，直接返回。
+        let payload = [1u8, 2, 3];
+        let data = record(23, &payload);
+        let mut cur = Cursor::new(data);
+        let (typ, _hdr, body) = read_handshake_assembled(&mut cur).await.unwrap();
+        assert_eq!(typ, 23);
+        assert_eq!(body, payload);
+    }
+
+    #[tokio::test]
+    async fn read_handshake_assembled_single_record_truncates_to_message_len() {
+        // handshake 头 4 字节 [22,0,0,3] 声明 3 字节体，尾部多余字节应被截断。
+        let hs = vec![22u8, 0, 0, 3, 0x11, 0x22, 0x33, 0x99, 0x88];
+        let data = record(22, &hs);
+        let mut cur = Cursor::new(data);
+        let (typ, _hdr, body) = read_handshake_assembled(&mut cur).await.unwrap();
+        assert_eq!(typ, 22);
+        assert_eq!(body, hs[..7]);
+    }
+
+    #[tokio::test]
+    async fn read_handshake_assembled_joins_two_records() {
+        // 第一条只含头 + 1 字节（need=7），第二条补齐剩余 2 字节。
+        let part1 = vec![22u8, 0, 0, 3, 0x11];
+        let part2 = vec![0x22, 0x33];
+        let mut data = record(22, &part1);
+        data.extend_from_slice(&record(22, &part2));
+        let mut cur = Cursor::new(data);
+        let (typ, _hdr, body) = read_handshake_assembled(&mut cur).await.unwrap();
+        assert_eq!(typ, 22);
+        assert_eq!(body, [22, 0, 0, 3, 0x11, 0x22, 0x33]);
+    }
+
+    #[tokio::test]
+    async fn read_handshake_assembled_rejects_interleaved_non_handshake() {
+        // 第一条 22 不完整，第二条却是 23 application data：交错报错。
+        let part1 = vec![22u8, 0, 0, 3, 0x11];
+        let mut data = record(22, &part1);
+        data.extend_from_slice(&record(23, &[0xAA]));
+        let mut cur = Cursor::new(data);
+        let err = read_handshake_assembled(&mut cur).await.unwrap_err();
+        assert!(err.to_string().contains("interleaved"));
+    }
+}
