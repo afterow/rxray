@@ -10826,3 +10826,371 @@ mod inbound_fields_tests {
         assert!(ok(ss, "shadowsocks"));
     }
 }
+
+#[cfg(test)]
+mod settings_shape_tests {
+    use super::*;
+
+    /// raw 直接是 settings 对象文本，取其字段切片。
+    fn fields(raw: &str) -> Vec<Field> {
+        let root = parse(raw).expect("合法 JSON");
+        match root.kind {
+            Kind::Object(f) => f,
+            _ => panic!("settings 根必须是对象"),
+        }
+    }
+
+    fn err(raw: &str, proto: &str) -> String {
+        let f = fields(raw);
+        settings_shape_error(raw, &f, proto, "HEAD> ", "DETOUR> ")
+            .unwrap_or_else(|| panic!("期望报错: {} / {}", proto, raw))
+    }
+
+    fn ok(raw: &str, proto: &str) -> bool {
+        let f = fields(raw);
+        settings_shape_error(raw, &f, proto, "HEAD> ", "DETOUR> ").is_none()
+    }
+
+    #[test]
+    fn shape_unknown_proto_and_null_fields() {
+        // 未知协议直接放行。
+        assert!(ok(r#"{"users":"x"}"#, "unknown"));
+        // 各协议字段为 null 时跳过。
+        assert!(ok(
+            r#"{"users":null,"clients":null,"default":null}"#,
+            "vmess"
+        ));
+        assert!(ok(r#"{"network":null}"#, "shadowsocks"));
+    }
+
+    #[test]
+    fn shape_vmess_vless() {
+        let e = err(r#"{"users":"x"}"#, "vmess");
+        assert!(
+            e.contains("VMessInboundConfig.users of type []jsontext.Value"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"default":123}"#, "vmess");
+        assert!(
+            e.contains("VMessInboundConfig.default of type conf.VMessDefaultConfig"),
+            "{}",
+            e
+        );
+
+        let e = err(r#"{"clients":{}}"#, "vless");
+        assert!(
+            e.contains("VLessInboundConfig.clients of type []jsontext.Value"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"fallbacks":"x"}"#, "vless");
+        assert!(
+            e.contains("VLessInboundConfig.fallbacks of type []*conf.VLessInboundFallback"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"flow":123}"#, "vless");
+        assert!(
+            e.contains("VLessInboundConfig.flow of type string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"testseed":"x"}"#, "vless");
+        assert!(
+            e.contains("VLessInboundConfig.testseed of type []uint32"),
+            "{}",
+            e
+        );
+        // testseed 元素类型错（无 Go struct field 前缀）。
+        let e = err(r#"{"testseed":[1,"x"]}"#, "vless");
+        assert!(
+            e.contains("VLessInboundConfig.testseed.1 of type uint32"),
+            "{}",
+            e
+        );
+
+        assert!(ok(r#"{"users":[],"clients":[],"default":{}}"#, "vmess"));
+        assert!(ok(
+            r#"{"users":[],"clients":[],"fallbacks":[],"flow":"xtls-rprx-vision","testseed":[1,2]}"#,
+            "vless"
+        ));
+    }
+
+    #[test]
+    fn shape_trojan() {
+        let e = err(r#"{"users":"x"}"#, "trojan");
+        assert!(
+            e.contains("TrojanServerConfig.users of type []jsontext.Value"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"clients":{}}"#, "trojan");
+        assert!(
+            e.contains("TrojanServerConfig.clients of type []*conf.TrojanUserConfig"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"fallbacks":123}"#, "trojan");
+        assert!(
+            e.contains("TrojanServerConfig.fallbacks of type []*conf.TrojanInboundFallback"),
+            "{}",
+            e
+        );
+
+        // clients 元素字段。
+        let e = err(r#"{"clients":[{"password":1}]}"#, "trojan");
+        assert!(
+            e.contains("TrojanServerConfig.clients.0.password of type string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"clients":[{"email":false}]}"#, "trojan");
+        assert!(
+            e.contains("TrojanServerConfig.clients.0.email of type string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"clients":[{"flow":1}]}"#, "trojan");
+        assert!(
+            e.contains("TrojanServerConfig.clients.0.flow of type string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"clients":[{"level":"x"}]}"#, "trojan");
+        assert!(
+            e.contains("TrojanServerConfig.clients.0.level of type uint32"),
+            "{}",
+            e
+        );
+
+        assert!(ok(
+            r#"{"users":[],"clients":[{"password":"p","email":"e","flow":"f","level":1}],"fallbacks":[]}"#,
+            "trojan"
+        ));
+    }
+
+    #[test]
+    fn shape_shadowsocks() {
+        let e = err(r#"{"users":"x"}"#, "shadowsocks");
+        assert!(
+            e.contains("ShadowsocksServerConfig.users of type []*conf.ShadowsocksUserConfig"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"clients":{}}"#, "shadowsocks");
+        assert!(
+            e.contains("ShadowsocksServerConfig.clients of type []*conf.ShadowsocksUserConfig"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"network":123}"#, "shadowsocks");
+        assert!(e.contains("unknown format of a string list: 123"), "{}", e);
+
+        // users 元素字段。
+        let e = err(r#"{"users":[{"method":1}]}"#, "shadowsocks");
+        assert!(
+            e.contains("ShadowsocksServerConfig.users.0.method of type string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"users":[{"password":false}]}"#, "shadowsocks");
+        assert!(
+            e.contains("ShadowsocksServerConfig.users.0.password of type string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"users":[{"address":1}]}"#, "shadowsocks");
+        assert!(
+            e.contains("ShadowsocksServerConfig.users.0.address of type string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"users":[{"email":1}]}"#, "shadowsocks");
+        assert!(
+            e.contains("ShadowsocksServerConfig.users.0.email of type string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"users":[{"level":"x"}]}"#, "shadowsocks");
+        assert!(
+            e.contains("ShadowsocksServerConfig.users.0.level of type uint32"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"users":[{"port":"x"}]}"#, "shadowsocks");
+        assert!(
+            e.contains("ShadowsocksServerConfig.users.0.port of type uint16"),
+            "{}",
+            e
+        );
+
+        // clients 元素字段。
+        let e = err(r#"{"clients":[{"method":1}]}"#, "shadowsocks");
+        assert!(
+            e.contains("ShadowsocksServerConfig.clients.0.method of type string"),
+            "{}",
+            e
+        );
+
+        assert!(ok(
+            r#"{"network":["tcp","udp"],"users":[{"method":"m","password":"p","address":"a","email":"e","level":1,"port":8388}],"clients":[]}"#,
+            "shadowsocks"
+        ));
+    }
+
+    #[test]
+    fn shape_socks_http() {
+        for (proto, ty, acct) in [
+            ("socks", "SocksServerConfig", "SocksAccount"),
+            ("http", "HTTPServerConfig", "HTTPAccount"),
+        ] {
+            let e = err(r#"{"users":"x"}"#, proto);
+            assert!(
+                e.contains(&format!("{ty}.users of type []jsontext.Value")),
+                "{}",
+                e
+            );
+            let e = err(r#"{"accounts":{}}"#, proto);
+            assert!(
+                e.contains(&format!("{ty}.accounts of type []*conf.{acct}")),
+                "{}",
+                e
+            );
+
+            // accounts 元素。
+            let e = err(r#"{"accounts":[{"user":1}]}"#, proto);
+            assert!(
+                e.contains(&format!("{ty}.accounts.0.user of type string")),
+                "{}",
+                e
+            );
+            let e = err(r#"{"accounts":[{"pass":false}]}"#, proto);
+            assert!(
+                e.contains(&format!("{ty}.accounts.0.pass of type string")),
+                "{}",
+                e
+            );
+        }
+
+        // socks 独有标量。
+        let e = err(r#"{"auth":123}"#, "socks");
+        assert!(e.contains("SocksServerConfig.auth of type string"), "{}", e);
+        let e = err(r#"{"udp":"yes"}"#, "socks");
+        assert!(e.contains("SocksServerConfig.udp of type bool"), "{}", e);
+        let e = err(r#"{"ip":123}"#, "socks");
+        assert!(e.contains("SocksServerConfig.ip of type string"), "{}", e);
+        let e = err(r#"{"userLevel":"x"}"#, "socks");
+        assert!(
+            e.contains("SocksServerConfig.userLevel of type uint32"),
+            "{}",
+            e
+        );
+
+        // http 独有标量。
+        let e = err(r#"{"allowTransparent":"yes"}"#, "http");
+        assert!(
+            e.contains("HTTPServerConfig.allowTransparent of type bool"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"userLevel":"x"}"#, "http");
+        assert!(
+            e.contains("HTTPServerConfig.userLevel of type uint32"),
+            "{}",
+            e
+        );
+
+        assert!(ok(
+            r#"{"users":[],"accounts":[{"user":"u","pass":"p"}],"auth":"noauth","udp":true,"ip":"127.0.0.1","userLevel":1}"#,
+            "socks"
+        ));
+        assert!(ok(
+            r#"{"users":[],"accounts":[{"user":"u","pass":"p"}],"allowTransparent":false,"userLevel":1}"#,
+            "http"
+        ));
+    }
+
+    #[test]
+    fn shape_dokodemo() {
+        let e = err(r#"{"address":123}"#, "dokodemo-door");
+        assert!(e.contains("DokodemoConfig.address of type string"), "{}", e);
+        let e = err(r#"{"port":"x"}"#, "dokodemo-door");
+        assert!(e.contains("DokodemoConfig.port of type uint16"), "{}", e);
+        let e = err(r#"{"network":123}"#, "dokodemo-door");
+        assert!(e.contains("unknown format of a string list"), "{}", e);
+        let e = err(r#"{"allowedNetwork":123}"#, "dokodemo-door");
+        assert!(e.contains("unknown format of a string list"), "{}", e);
+        let e = err(r#"{"followRedirect":"yes"}"#, "dokodemo-door");
+        assert!(
+            e.contains("DokodemoConfig.followRedirect of type bool"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"userLevel":"x"}"#, "dokodemo-door");
+        assert!(
+            e.contains("DokodemoConfig.userLevel of type uint32"),
+            "{}",
+            e
+        );
+
+        // portMap 是 map，子字段值必须为字符串。
+        let e = err(r#"{"portMap":{"80":"http","bad":123}}"#, "dokodemo-door");
+        assert!(
+            e.contains("DokodemoConfig.portMap.bad of type string"),
+            "{}",
+            e
+        );
+
+        // 合法配置（portMap 全字符串值）。
+        assert!(ok(
+            r#"{"address":"1.2.3.4","port":80,"portMap":{"80":"http"},"network":["tcp"],"allowedNetwork":["tcp","udp"],"followRedirect":true,"userLevel":1}"#,
+            "dokodemo-door"
+        ));
+    }
+
+    #[test]
+    fn shape_tun() {
+        let e = err(r#"{"name":123}"#, "tun");
+        assert!(e.contains("TunConfig.name of type string"), "{}", e);
+        let e = err(r#"{"desc":123}"#, "tun");
+        assert!(e.contains("TunConfig.desc of type string"), "{}", e);
+        let e = err(r#"{"mtu":"x"}"#, "tun");
+        assert!(e.contains("TunConfig.mtu of type uint32"), "{}", e);
+        let e = err(r#"{"gateway":"x"}"#, "tun");
+        assert!(e.contains("TunConfig.gateway of type []string"), "{}", e);
+        let e = err(r#"{"dns":{}}"#, "tun");
+        assert!(e.contains("TunConfig.dns of type []string"), "{}", e);
+        let e = err(r#"{"userLevel":"x"}"#, "tun");
+        assert!(e.contains("TunConfig.userLevel of type uint32"), "{}", e);
+        let e = err(r#"{"autoSystemRoutingTable":123}"#, "tun");
+        assert!(
+            e.contains("TunConfig.autoSystemRoutingTable of type []string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"autoOutboundsInterface":123}"#, "tun");
+        assert!(
+            e.contains("TunConfig.autoOutboundsInterface of type *string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"autoSystemDnsToGateway":"yes"}"#, "tun");
+        assert!(
+            e.contains("TunConfig.autoSystemDnsToGateway of type bool"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"autoSystemWfpBlockLeak":{}}"#, "tun");
+        assert!(
+            e.contains("TunConfig.autoSystemWfpBlockLeak of type []string"),
+            "{}",
+            e
+        );
+
+        assert!(ok(
+            r#"{"name":"tun0","desc":"d","mtu":1500,"gateway":["10.0.0.1"],"dns":["1.1.1.1"],"userLevel":1,"autoSystemRoutingTable":[],"autoOutboundsInterface":"eth0","autoSystemDnsToGateway":true,"autoSystemWfpBlockLeak":[]}"#,
+            "tun"
+        ));
+    }
+}
