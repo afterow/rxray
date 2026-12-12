@@ -1355,4 +1355,306 @@ mod tests {
     fn unknown_type_fails_like_official() {
         assert!(dump_typed_message("xray.foo.Bar", &[0x0a, 0x01, 0x61], false).is_none());
     }
+
+    use serde_json::json;
+
+    #[test]
+    fn read_varint_decodes_and_advances() {
+        let mut pos = 0;
+        assert_eq!(read_varint(&[0x00], &mut pos), Some(0));
+        assert_eq!(pos, 1);
+        pos = 0;
+        assert_eq!(read_varint(&[0x7f], &mut pos), Some(127));
+        assert_eq!(pos, 1);
+        pos = 0;
+        assert_eq!(read_varint(&[0x80, 0x01], &mut pos), Some(128));
+        assert_eq!(pos, 2);
+        pos = 0;
+        assert_eq!(read_varint(&[0xac, 0x02], &mut pos), Some(300));
+        assert_eq!(pos, 2);
+        // 截断（continuation 后无后续字节）→ None
+        let mut p = 0;
+        assert!(read_varint(&[0x80], &mut p).is_none());
+        // 空缓冲 → None
+        let mut p2 = 0;
+        assert!(read_varint(&[], &mut p2).is_none());
+        // 超过 64 位仍未结束 → None
+        let long = [0x80u8; 10];
+        let mut p3 = 0;
+        assert!(read_varint(&long, &mut p3).is_none());
+    }
+
+    #[test]
+    fn read_fixed32_64_little_endian() {
+        let mut p = 0;
+        assert_eq!(
+            read_fixed32(&[0x01, 0x02, 0x03, 0x04], &mut p),
+            Some(0x0403_0201)
+        );
+        assert_eq!(p, 4);
+        let mut p2 = 0;
+        assert_eq!(
+            read_fixed64(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08], &mut p2),
+            Some(0x0807_0605_0403_0201)
+        );
+        assert_eq!(p2, 8);
+        let mut p3 = 0;
+        assert!(read_fixed32(&[1, 2, 3], &mut p3).is_none());
+        let mut p4 = 0;
+        assert!(read_fixed64(&[1, 2, 3], &mut p4).is_none());
+    }
+
+    #[test]
+    fn read_fields_wire_format_groups_and_rejects() {
+        // field1 varint=15；field2 bytes "ab"
+        let buf = [0x08, 0x0f, 0x12, 0x02, b'a', b'b'];
+        let f = read_fields(&buf).unwrap();
+        assert!(matches!(&f[&1][0].1, Raw::Varint(15)));
+        assert!(matches!(&f[&2][0].1, Raw::Bytes(b) if b.as_slice() == b"ab"));
+        // 同字段重复出现 → 保留多条
+        let f2 = read_fields(&[0x08, 0x01, 0x08, 0x02]).unwrap();
+        assert_eq!(f2[&1].len(), 2);
+        // field 号为 0 → None
+        assert!(read_fields(&[0x00]).is_none());
+        // 未知 wire type 6 → None
+        assert!(read_fields(&[0x0e]).is_none());
+        // tag 声明 varint 但缺 value → None
+        assert!(read_fields(&[0x08]).is_none());
+    }
+
+    #[test]
+    fn varint_to_i32_and_zigzag() {
+        assert_eq!(varint_to_i32(0xFFFF_FFFF), -1);
+        assert_eq!(varint_to_i32(0x8000_0000), -2_147_483_648);
+        assert_eq!(varint_to_i32(0x7FFF_FFFF), 2_147_483_647);
+        assert_eq!(zigzag(0), 0);
+        assert_eq!(zigzag(1), -1);
+        assert_eq!(zigzag(2), 1);
+        assert_eq!(zigzag(3), -2);
+        assert_eq!(zigzag(u64::MAX), i64::MIN);
+    }
+
+    #[test]
+    fn scalar_json_basic_types() {
+        assert_eq!(
+            scalar_json("bool", &Raw::Varint(1), None),
+            Some(json!(true))
+        );
+        assert_eq!(
+            scalar_json("bool", &Raw::Varint(0), None),
+            Some(json!(false))
+        );
+        assert_eq!(scalar_json("bool", &Raw::Bytes(vec![]), None), None);
+        assert_eq!(
+            scalar_json("int32", &Raw::Varint(0xFFFF_FFFF), None),
+            Some(json!(-1))
+        );
+        assert_eq!(scalar_json("sint32", &Raw::Varint(2), None), Some(json!(1)));
+        assert_eq!(
+            scalar_json("int64", &Raw::Varint(123), None),
+            Some(json!(123))
+        );
+        assert_eq!(
+            scalar_json("uint32", &Raw::Varint(42), None),
+            Some(json!(42))
+        );
+        assert_eq!(
+            scalar_json("fixed32", &Raw::Fixed32(0x3f80_0000), None),
+            Some(json!(1_065_353_216))
+        );
+        assert_eq!(
+            scalar_json("sfixed32", &Raw::Fixed32(0xFFFF_FFFF), None),
+            Some(json!(-1))
+        );
+        assert_eq!(
+            scalar_json("fixed64", &Raw::Fixed64(1), None),
+            Some(json!(1))
+        );
+        assert_eq!(
+            scalar_json("string", &Raw::Bytes(b"hi".to_vec()), None),
+            Some(json!("hi"))
+        );
+        assert_eq!(
+            scalar_json("bytes", &Raw::Bytes(vec![1, 2]), None),
+            Some(json!([1, 2]))
+        );
+        // float 位模式 1.0
+        let f = scalar_json("float", &Raw::Fixed32(0x3f80_0000), None).unwrap();
+        assert_eq!(f.as_f64(), Some(1.0));
+        // enum 无 schema 名时回退为数字字符串
+        assert_eq!(scalar_json("enum", &Raw::Varint(7), None), Some(json!("7")));
+        // 未知 kind、类型不符 → None
+        assert_eq!(scalar_json("nope", &Raw::Varint(1), None), None);
+        assert_eq!(scalar_json("int32", &Raw::Fixed32(1), None), None);
+    }
+
+    #[test]
+    fn is_zero_matrix() {
+        assert!(is_zero("bool", &json!(false)));
+        assert!(!is_zero("bool", &json!(true)));
+        assert!(is_zero("int32", &json!(0)));
+        assert!(is_zero("uint64", &json!(0)));
+        assert!(is_zero("float", &json!(0.0)));
+        assert!(is_zero("string", &json!("")));
+        assert!(is_zero("bytes", &json!([])));
+        assert!(!is_zero("int32", &json!(1)));
+        assert!(!is_zero("string", &json!("a")));
+        assert!(!is_zero("bytes", &json!([0])));
+        // 类型不符 / 未知 kind 一律非零
+        assert!(!is_zero("int32", &json!("0")));
+        assert!(!is_zero("unknown", &json!(0)));
+    }
+
+    #[test]
+    fn decode_ip_or_domain_forms() {
+        let mut v4 = BTreeMap::new();
+        v4.insert(1, vec![(0, Raw::Bytes(vec![192, 168, 1, 1]))]);
+        assert_eq!(decode_ip_or_domain(&v4), Some(json!("192.168.1.1")));
+
+        let mut v6 = BTreeMap::new();
+        v6.insert(
+            1,
+            vec![(
+                0,
+                Raw::Bytes(vec![
+                    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            )],
+        );
+        assert_eq!(decode_ip_or_domain(&v6), Some(json!("[2001:db8::1]")));
+
+        // field1 存在但长度非法（5 字节）→ None，不回退到 domain
+        let mut bad = BTreeMap::new();
+        bad.insert(1, vec![(0, Raw::Bytes(vec![1, 2, 3, 4, 5]))]);
+        assert_eq!(decode_ip_or_domain(&bad), None);
+
+        // 无 field1，field2 非空域名
+        let mut domain = BTreeMap::new();
+        domain.insert(2, vec![(0, Raw::Bytes(b"example.com".to_vec()))]);
+        assert_eq!(decode_ip_or_domain(&domain), Some(json!("example.com")));
+
+        // field2 为空 → None
+        let mut empty = BTreeMap::new();
+        empty.insert(2, vec![(0, Raw::Bytes(vec![]))]);
+        assert_eq!(decode_ip_or_domain(&empty), None);
+
+        // 两个字段都没有 → None
+        assert_eq!(decode_ip_or_domain(&BTreeMap::new()), None);
+    }
+
+    #[test]
+    fn decode_port_list_single_range_and_csv() {
+        // 单个 from==to → 数字
+        let mut sub = Vec::new();
+        put_varint_field(&mut sub, 1, 80);
+        put_varint_field(&mut sub, 2, 80);
+        let mut single = BTreeMap::new();
+        single.insert(1, vec![(0, Raw::Bytes(sub))]);
+        assert_eq!(
+            decode_port_list(&single),
+            Some(Value::Number(serde_json::Number::from(80)))
+        );
+
+        // 多段区间 → 逗号分隔字符串
+        let mut sub1 = Vec::new();
+        put_varint_field(&mut sub1, 1, 80);
+        put_varint_field(&mut sub1, 2, 100);
+        let mut sub2 = Vec::new();
+        put_varint_field(&mut sub2, 1, 443);
+        put_varint_field(&mut sub2, 2, 443);
+        let mut multi = BTreeMap::new();
+        multi.insert(1, vec![(0, Raw::Bytes(sub1)), (1, Raw::Bytes(sub2))]);
+        assert_eq!(decode_port_list(&multi), Some(json!("80-100,443")));
+
+        // 空 ranges → 空字符串
+        assert_eq!(
+            decode_port_list(&BTreeMap::new()),
+            Some(Value::String(String::new()))
+        );
+    }
+
+    #[test]
+    fn sort_json_keys_recursive() {
+        let mut v: Value =
+            serde_json::from_str(r#"{"z":1,"a":{"y":2,"b":3},"m":[{"d":1,"c":2}]}"#).unwrap();
+        sort_json_keys(&mut v);
+        let s = to_json_string(&v);
+        let a = s.find("\"a\"").unwrap();
+        let m = s.find("\"m\"").unwrap();
+        let z = s.find("\"z\"").unwrap();
+        assert!(a < m && m < z);
+        let b = s.find("\"b\"").unwrap();
+        let y = s.find("\"y\"").unwrap();
+        assert!(b < y);
+        let c = s.find("\"c\"").unwrap();
+        let d = s.find("\"d\"").unwrap();
+        assert!(c < d);
+    }
+
+    #[test]
+    fn varint_zigzag_encode_roundtrip_and_layout() {
+        for v in [0u64, 1, 127, 128, 300, 16383, 16384, u64::MAX] {
+            let mut out = Vec::new();
+            put_varint(&mut out, v);
+            let mut pos = 0;
+            assert_eq!(read_varint(&out, &mut pos), Some(v), "v={v}");
+            assert_eq!(pos, out.len());
+        }
+        // zigzag 编码/解码往返（避开 i64 极值左移溢出）
+        for v in [0i64, 1, -1, 2, -2, 100, -100] {
+            assert_eq!(zigzag(zigzag_encode(v)), v);
+        }
+        // tag / 长度字段 / varint 字段的线格式布局
+        let mut tag = Vec::new();
+        put_tag(&mut tag, 1, 2);
+        assert_eq!(tag, vec![0x0a]);
+        let mut lenf = Vec::new();
+        put_len_field(&mut lenf, 3, b"ab");
+        assert_eq!(lenf, vec![0x1a, 0x02, b'a', b'b']);
+        let mut vf = Vec::new();
+        put_varint_field(&mut vf, 2, 15);
+        assert_eq!(vf, vec![0x10, 0x0f]);
+    }
+
+    #[test]
+    fn number_i64_format_of_merge_configs() {
+        assert_eq!(number_i64(&json!(42)), Some(42));
+        assert_eq!(number_i64(&json!(-7)), Some(-7));
+        assert_eq!(number_i64(&json!(42.0)), Some(42));
+        assert_eq!(number_i64(&json!(42.5)), None);
+        assert_eq!(number_i64(&json!("x")), None);
+
+        assert_eq!(format_of("a.pb"), "protobuf");
+        assert_eq!(format_of("a.protobuf"), "protobuf");
+        assert_eq!(format_of("a.yaml"), "yaml");
+        assert_eq!(format_of("a.yml"), "yaml");
+        assert_eq!(format_of("a.toml"), "toml");
+        assert_eq!(format_of("a.json"), "json");
+        assert_eq!(format_of("a.jsonc"), "json");
+        assert_eq!(format_of("a.txt"), "");
+        assert_eq!(format_of("noext"), "");
+
+        // inbounds/outbounds 追加，其余键整体覆盖
+        let mut base = json!({
+            "inbounds": [{"tag": "a"}],
+            "outbounds": [{"tag": "o1"}],
+            "log": {"level": "info"}
+        });
+        let next = json!({
+            "inbounds": [{"tag": "b"}],
+            "outbounds": [{"tag": "o2"}],
+            "log": {"level": "debug"},
+            "new": 1
+        });
+        merge_configs(&mut base, &next);
+        assert_eq!(base["inbounds"].as_array().unwrap().len(), 2);
+        assert_eq!(base["outbounds"].as_array().unwrap().len(), 2);
+        assert_eq!(base["log"]["level"], "debug");
+        assert_eq!(base["new"], 1);
+
+        // base 非对象时直接返回，不 panic
+        let mut arr = json!([1]);
+        merge_configs(&mut arr, &json!({"a": 1}));
+        assert_eq!(arr, json!([1]));
+    }
 }
