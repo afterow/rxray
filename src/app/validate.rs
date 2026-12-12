@@ -3021,3 +3021,65 @@ infra/conf: failed to parse to strategy config. > bad"
         );
     }
 }
+
+#[cfg(test)]
+mod validate_mask_chain_gap_tests {
+    use super::*;
+
+    fn entry(kind: &str) -> config::MaskEntry {
+        config::MaskEntry {
+            kind: kind.to_string(),
+            settings: None,
+        }
+    }
+
+    #[test]
+    fn empty_chain_is_ok_for_both_directions() {
+        assert!(validate_mask_chain("p", &[], TCP_MASK_KINDS, false).is_ok());
+        assert!(validate_mask_chain("p", &[], UDP_MASK_KINDS, true).is_ok());
+    }
+
+    #[test]
+    fn validate_finalmask_empty_settings_is_ok() {
+        let fm = config::FinalMaskSettings::default();
+        assert!(validate_finalmask("p", &fm).is_ok());
+    }
+
+    #[test]
+    fn unknown_mask_kind_reports_official_unknown_config_id() {
+        let chain = vec![entry("bogus")];
+        let err = validate_mask_chain("finalmask", &chain, TCP_MASK_KINDS, false)
+            .expect_err("未知 type 必须报错");
+        assert!(err.contains("unknown config id: bogus"), "{err}");
+        assert!(err.contains("type bogus"), "{err}");
+        assert!(err.contains("finalmask > infra/conf"), "{err}");
+    }
+
+    #[test]
+    fn unknown_mask_kind_on_udp_chain_keeps_prefix_and_kind() {
+        let chain = vec![entry("mystery")];
+        let err = validate_mask_chain("udp", &chain, UDP_MASK_KINDS, true)
+            .expect_err("未知 type 必须报错");
+        assert!(err.contains("unknown config id: mystery"), "{err}");
+        assert!(err.contains("udp > infra/conf"), "{err}");
+    }
+
+    #[test]
+    fn first_unknown_kind_short_circuits_chain() {
+        let chain = vec![entry("aaa"), entry("bbb")];
+        let err = validate_mask_chain("p", &chain, TCP_MASK_KINDS, false).unwrap_err();
+        assert!(err.contains("unknown config id: aaa"), "{err}");
+        assert!(!err.contains("bbb"), "短路后不应出现第二个 kind: {err}");
+    }
+
+    #[test]
+    fn validate_finalmask_propagates_tcp_chain_error() {
+        let fm = config::FinalMaskSettings {
+            tcp: vec![entry("bogus")],
+            ..Default::default()
+        };
+        let err = validate_finalmask("fm", &fm).unwrap_err();
+        assert!(err.contains("unknown config id: bogus"), "{err}");
+        assert!(err.contains("fm > infra/conf"), "{err}");
+    }
+}
