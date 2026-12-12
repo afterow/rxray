@@ -1238,3 +1238,69 @@ mod dnsconf_server_domains_gap_tests {
         assert!(dns_server_domains(Some(&serde_json::json!([]))).is_empty());
     }
 }
+
+#[cfg(test)]
+mod dnsconf_apply_strategy_gap_tests {
+    use super::*;
+
+    fn server(strategy: Option<&str>, endpoint: &str) -> dns::DnsServer {
+        let mut s = dns::DnsServer::new("1.1.1.1:53".parse().unwrap());
+        s.strategy = strategy.map(str::to_string);
+        s.endpoint = endpoint.to_string();
+        s
+    }
+
+    #[test]
+    fn none_strategy_is_skipped_and_keeps_default_flags() {
+        let mut servers = vec![server(None, "udp://1.1.1.1:53")];
+        assert!(apply_server_strategy((true, true), &mut servers).is_ok());
+        assert!(servers[0].v4);
+        assert!(servers[0].v6);
+    }
+
+    #[test]
+    fn useip4_intersects_global_and_clears_v6() {
+        let mut servers = vec![server(Some("useip4"), "udp://1.1.1.1:53")];
+        apply_server_strategy((true, true), &mut servers).unwrap();
+        assert!(servers[0].v4);
+        assert!(!servers[0].v6);
+    }
+
+    #[test]
+    fn useip6_with_global_v4_only_yields_no_available() {
+        let mut servers = vec![server(Some("useip6"), "udp://1.1.1.1:53")];
+        let err = apply_server_strategy((true, false), &mut servers).unwrap_err();
+        assert!(err.contains("no QueryStrategy available"), "{err}");
+        assert!(err.contains("udp://1.1.1.1:53"), "{err}");
+    }
+
+    #[test]
+    fn global_disabled_both_returns_error_with_endpoint() {
+        let mut servers = vec![server(Some("useip4"), "tcp://dns.example.com:53")];
+        let err = apply_server_strategy((false, false), &mut servers).unwrap_err();
+        assert!(err.contains("tcp://dns.example.com:53"), "{err}");
+    }
+
+    #[test]
+    fn usesys_enables_both_when_global_allows() {
+        let mut servers = vec![server(Some("usesys"), "udp://1.1.1.1:53")];
+        apply_server_strategy((true, true), &mut servers).unwrap();
+        assert!(servers[0].v4);
+        assert!(servers[0].v6);
+    }
+
+    #[test]
+    fn first_valid_server_then_second_invalid_short_circuits() {
+        let mut servers = vec![
+            server(Some("useip4"), "ok-endpoint"),
+            server(Some("useip6"), "bad-endpoint"),
+        ];
+        // global=(true,false)：useip4 可行（v4=true），useip6 不可行 → 报第二个 endpoint。
+        let err = apply_server_strategy((true, false), &mut servers).unwrap_err();
+        assert!(err.contains("bad-endpoint"), "{err}");
+        assert!(
+            !err.contains("ok-endpoint"),
+            "短路后不应含第一个 endpoint: {err}"
+        );
+    }
+}
