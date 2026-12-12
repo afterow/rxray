@@ -11564,3 +11564,77 @@ mod ip_rule_tests {
         assert_eq!(e, "empty code");
     }
 }
+
+#[cfg(test)]
+mod domain_rule_tests {
+    use super::*;
+
+    fn err(rule: &str) -> String {
+        domain_rule_error(rule).unwrap_or_else(|| panic!("期望报错: {}", rule))
+    }
+
+    #[test]
+    fn domain_rule_plain_and_dotless() {
+        // 无特殊前缀的普通规则直接放行。
+        for rule in [
+            "example.com",
+            "domain:example.com",
+            "regexp:^a",
+            "full:example.com",
+        ] {
+            assert!(domain_rule_error(rule).is_none(), "{}", rule);
+        }
+        // dotless 不含点合法（含空 sub）。
+        for rule in ["dotless:example", "dotless:", "dotless:abc123"] {
+            assert!(domain_rule_error(rule).is_none(), "{}", rule);
+        }
+        // dotless 含点报错。
+        let e = err("dotless:example.com");
+        assert_eq!(e, "substr in dotless rule should not contain a dot");
+        let e = err("dotless:a.b.c");
+        assert_eq!(e, "substr in dotless rule should not contain a dot");
+    }
+
+    #[test]
+    fn domain_rule_geosite_syntax() {
+        // geosite: 后空 code（rewritten 为 geosite.dat:，code 为空）。
+        let e = err("geosite:");
+        assert_eq!(e, "empty code");
+        // code 以 @ 结尾或含 @@ 均为空属性。
+        let e = err("geosite:cn@");
+        assert_eq!(e, "empty attr");
+        let e = err("geosite:cn@@attr");
+        assert_eq!(e, "empty attr");
+    }
+
+    #[test]
+    fn domain_rule_ext_syntax() {
+        // ext / ext-domain / ext-site 缺少 file:code 分隔。
+        for rule in [
+            "ext:geoip.dat",
+            "ext:",
+            "ext-domain:geoip.dat",
+            "ext-site:geoip.dat",
+        ] {
+            assert_eq!(err(rule), "syntax error", "{}", rule);
+        }
+
+        // 空 file（冒号前为空）。
+        let e = err("ext::code");
+        assert_eq!(e, "empty file");
+        let e = err("ext-domain::code");
+        assert_eq!(e, "empty file");
+        let e = err("ext-site::");
+        assert_eq!(e, "empty file");
+
+        // 空 code。
+        let e = err("ext:geoip.dat:");
+        assert_eq!(e, "empty code");
+
+        // 空属性（@ 结尾 / @@）。
+        let e = err("ext:geoip.dat:cn@");
+        assert_eq!(e, "empty attr");
+        let e = err("ext-site:geoip.dat:cn@@x");
+        assert_eq!(e, "empty attr");
+    }
+}
