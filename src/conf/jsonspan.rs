@@ -11194,3 +11194,149 @@ mod settings_shape_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod inbound_build_tests {
+    use super::*;
+
+    /// 把单个 inbound 对象包成完整配置 `{"inbounds":[...]}`。
+    fn wrap(inbound: &str) -> String {
+        format!(r#"{{"inbounds":[{inbound}]}}"#)
+    }
+
+    fn err(inbound: &str) -> String {
+        let raw = wrap(inbound);
+        inbound_build_error(&raw).unwrap_or_else(|| panic!("期望报错: {}", raw))
+    }
+
+    fn ok(inbound: &str) -> bool {
+        let raw = wrap(inbound);
+        inbound_build_error(&raw).is_none()
+    }
+
+    #[test]
+    fn inbound_empty_and_non_array() {
+        // 完整配置层面：无 inbounds、inbounds 非数组、元素非对象均放行。
+        assert!(inbound_build_error(r#"{}"#).is_none());
+        assert!(inbound_build_error(r#"{"inbounds":"x"}"#).is_none());
+        assert!(inbound_build_error(r#"{"inbounds":[123]}"#).is_none());
+    }
+
+    #[test]
+    fn inbound_missing_port() {
+        // 无 listen：AnyIP 文案，带 tag。
+        let e = err(r#"{"protocol":"socks","tag":"in1"}"#);
+        assert!(
+            e.contains("failed to build inbound config with tag in1"),
+            "{}",
+            e
+        );
+        assert!(e.contains("Listen on AnyIP but no Port(s) set"), "{}", e);
+
+        // 有 listen：指定 IP 文案。
+        let e = err(r#"{"protocol":"socks","tag":"in2","listen":"127.0.0.1"}"#);
+        assert!(e.contains("Listen on specific ip without port"), "{}", e);
+
+        // port 为 null 视为缺失。
+        let e = err(r#"{"protocol":"socks","port":null}"#);
+        assert!(e.contains("Listen on AnyIP but no Port(s) set"), "{}", e);
+
+        // tun 协议跳过端口检查。
+        assert!(ok(r#"{"protocol":"tun","tag":"t","settings":{}}"#));
+        // 有端口即通过该检查。
+        assert!(ok(
+            r#"{"protocol":"socks","tag":"t","port":1080,"settings":{"auth":"noauth","udp":true}}"#
+        ));
+    }
+
+    #[test]
+    fn inbound_stream_errors_propagate() {
+        let e = err(r#"{"protocol":"socks","port":1080,"streamSettings":{"network":"http"}}"#);
+        assert!(e.contains("HTTP transport"), "{}", e);
+        assert!(e.contains("failed to build inbound config"), "{}", e);
+
+        let e = err(r#"{"protocol":"socks","port":1080,"streamSettings":{"network":"quic"}}"#);
+        assert!(e.contains("QUIC transport"), "{}", e);
+
+        let e = err(r#"{"protocol":"socks","port":1080,"streamSettings":{"network":"foo"}}"#);
+        assert!(e.contains("unknown transport protocol: foo"), "{}", e);
+
+        // reality 仅允许 RAW/XHTTP/gRPC。
+        let e = err(
+            r#"{"protocol":"vless","port":443,"streamSettings":{"security":"reality","network":"ws"}}"#,
+        );
+        assert!(
+            e.contains("REALITY only supports RAW, XHTTP and gRPC"),
+            "{}",
+            e
+        );
+    }
+
+    #[test]
+    fn inbound_protocol_missing_and_settings_error() {
+        // protocol 为 null / 缺失：unknown config id。
+        let e = err(r#"{"protocol":null,"port":1080}"#);
+        assert!(e.contains("unknown config id: "), "{}", e);
+        let e = err(r#"{"port":1080}"#);
+        assert!(e.contains("unknown config id: "), "{}", e);
+
+        // inbound settings 字段错误透传。
+        let e = err(r#"{"protocol":"vless","port":443,"settings":{"decryption":null}}"#);
+        assert!(
+            e.contains("please add/set \"decryption\":\"none\""),
+            "{}",
+            e
+        );
+    }
+
+    #[test]
+    fn inbound_xdrive_masque_protocol_restriction() {
+        // xdrive 仅允许 VLESS。
+        let e = err(r#"{"protocol":"socks","port":1080,"streamSettings":{"network":"xdrive"}}"#);
+        assert!(
+            e.contains("the xdrive transport can only be used by VLESS"),
+            "{}",
+            e
+        );
+        assert!(ok(
+            r#"{"protocol":"vless","port":443,"streamSettings":{"network":"xdrive"}}"#
+        ));
+
+        // masque 仅允许 masque inbound。
+        let e = err(r#"{"protocol":"vless","port":443,"streamSettings":{"network":"masque"}}"#);
+        assert!(
+            e.contains("the masque transport can only be used by the masque inbound"),
+            "{}",
+            e
+        );
+        assert!(ok(
+            r#"{"protocol":"masque","port":443,"streamSettings":{"network":"masque"}}"#
+        ));
+    }
+
+    #[test]
+    fn inbound_settings_wrong_type_and_valid() {
+        // settings 非对象：按协议 Go 类型报错。
+        let e = err(r#"{"protocol":"socks","port":1080,"settings":"x"}"#);
+        assert!(
+            e.contains("cannot unmarshal string into Go value of type conf.SocksServerConfig"),
+            "{}",
+            e
+        );
+
+        // settings 为 null 放行。
+        assert!(ok(r#"{"protocol":"socks","port":1080,"settings":null}"#));
+
+        // 合法 vless inbound（decryption + clients）。
+        let vless = r#"{
+            "protocol":"vless","tag":"in","port":443,
+            "settings":{"decryption":"none","clients":[{"id":"u"}]},
+            "streamSettings":{"network":"tcp","security":"reality"}
+        }"#;
+        assert!(ok(vless));
+
+        // 合法 socks inbound。
+        let socks = r#"{"protocol":"socks","tag":"s","port":1080,"settings":{"auth":"noauth","udp":true,"userLevel":1}}"#;
+        assert!(ok(socks));
+    }
+}
