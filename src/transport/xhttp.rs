@@ -3528,4 +3528,121 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t1).await;
         let _ = t2.await;
     }
+
+    #[test]
+    fn urlencode_percent_encodes_every_non_unreserved_byte() {
+        // 白名单字符原样保留。
+        assert_eq!(urlencode("A-z_0.9~-"), "A-z_0.9~-");
+        // 空格、/、?、=、& 均被编码（与 query_string 的键值编码一致）。
+        assert_eq!(urlencode("/a b?x=1&y=2"), "%2Fa%20b%3Fx%3D1%26y%3D2");
+        // 中文按 UTF-8 字节逐字节编码。
+        assert_eq!(urlencode("中"), "%E4%B8%AD");
+    }
+
+    #[test]
+    fn norm_meta_placement_defaults_empty_to_path() {
+        assert_eq!(norm_meta_placement(""), PLACEMENT_PATH);
+        assert_eq!(norm_meta_placement("query"), "query");
+        assert_eq!(norm_meta_placement("header"), "header");
+    }
+
+    #[test]
+    fn split_cookie_header_extracts_cookies_and_keeps_others() {
+        let headers = vec![
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("Cookie".to_string(), "a=1; b=2 ; badpair; c=3".to_string()),
+            ("X-Other".to_string(), "v".to_string()),
+        ];
+        let (rest, cookies) = split_cookie_header(headers);
+        // 非 cookie 头原样保留（大小写不敏感匹配 cookie 键）。
+        assert_eq!(
+            rest,
+            vec![
+                ("Content-Type".to_string(), "text/plain".to_string()),
+                ("X-Other".to_string(), "v".to_string()),
+            ]
+        );
+        // 空白被裁剪，无等号的 pair 被跳过。
+        assert_eq!(
+            cookies,
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string()),
+                ("c".to_string(), "3".to_string()),
+            ]
+        );
+        // 空 cookie 头不产生 cookie；cookie 头本身被整体移除（不进入 rest）。
+        let (rest, cookies) = split_cookie_header(vec![("cookie".to_string(), "".to_string())]);
+        assert!(cookies.is_empty());
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn browser_uri_uses_cfg_host_and_strips_default_ports() {
+        let target = HttpTarget {
+            path: "/p".to_string(),
+            query: vec![("k".to_string(), "v".to_string())],
+            ..Default::default()
+        };
+        // 无 cfg.host：用 server 主机；http 默认 80、https 默认 443 省略端口。
+        let cfg = XhttpConfig::default();
+        assert_eq!(
+            browser_uri(&cfg, &target, "1.2.3.4:80", false),
+            "http://1.2.3.4/p?k=v"
+        );
+        assert_eq!(
+            browser_uri(&cfg, &target, "1.2.3.4:443", true),
+            "https://1.2.3.4/p?k=v"
+        );
+        // 非默认端口保留。
+        assert_eq!(
+            browser_uri(&cfg, &target, "1.2.3.4:8080", false),
+            "http://1.2.3.4:8080/p?k=v"
+        );
+        assert_eq!(
+            browser_uri(&cfg, &target, "1.2.3.4:8443", true),
+            "https://1.2.3.4:8443/p?k=v"
+        );
+        // 无端口 server 不拼端口。
+        assert_eq!(
+            browser_uri(&cfg, &target, "1.2.3.4", false),
+            "http://1.2.3.4/p?k=v"
+        );
+        // cfg.host 非空时覆盖目标主机，但端口仍取自 server。
+        let cfg = XhttpConfig {
+            host: Some("cdn.example.com".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            browser_uri(&cfg, &target, "1.2.3.4:8080", false),
+            "http://cdn.example.com:8080/p?k=v"
+        );
+        // 无 query 时不输出 '?'。
+        let noq = HttpTarget {
+            path: "/p".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            browser_uri(&cfg, &noq, "1.2.3.4:80", false),
+            "http://cdn.example.com/p"
+        );
+    }
+
+    #[test]
+    fn head_block_assembles_status_headers_and_tail() {
+        let headers = vec![
+            ("Content-Length".to_string(), "2".to_string()),
+            ("X-A".to_string(), "1".to_string()),
+        ];
+        let out = head_block("200 OK", &headers, "Connection: close\r\n");
+        assert_eq!(
+            out,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: 1\r\nConnection: close\r\n\r\n"
+        );
+        // 空头块也能拼装。
+        assert_eq!(
+            head_block("404 Not Found", &[], ""),
+            "HTTP/1.1 404 Not Found\r\n\r\n"
+        );
+    }
 }
