@@ -1207,3 +1207,77 @@ mod tests {
         assert_eq!(got2.get("cap").map(|v| v.as_slice()), Some(&[9u8][..]));
     }
 }
+
+#[cfg(test)]
+mod hdr_custom_saved_sizes_gap_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn collect_saved_sizes_measures_packet_rand_and_var_chain() {
+        let items = vec![
+            Item {
+                packet: vec![1u8, 2, 3, 4],
+                save: "cap1".to_string(),
+                ..Default::default()
+            },
+            Item {
+                rand: 10,
+                save: "cap2".to_string(),
+                ..Default::default()
+            },
+            Item {
+                var: "cap1".to_string(),
+                save: "cap3".to_string(),
+                ..Default::default()
+            },
+        ];
+        let sizes = collect_saved_sizes(&items);
+        assert_eq!(sizes.get("cap1"), Some(&4));
+        assert_eq!(sizes.get("cap2"), Some(&10));
+        assert_eq!(sizes.get("cap3"), Some(&4));
+        assert_eq!(sizes.len(), 3);
+    }
+
+    #[test]
+    fn collect_saved_sizes_skips_failed_measure_and_empty_save() {
+        let items = vec![
+            // 引用不存在的变量 → measure 失败，即使有 save 也不入库。
+            Item {
+                var: "missing".to_string(),
+                save: "bad".to_string(),
+                ..Default::default()
+            },
+            // 测量成功但 save 为空 → 不写入尺寸表。
+            Item {
+                packet: vec![0u8; 3],
+                save: String::new(),
+                ..Default::default()
+            },
+            Item {
+                packet: vec![1u8, 2],
+                save: "ok".to_string(),
+                ..Default::default()
+            },
+        ];
+        let sizes = collect_saved_sizes(&items);
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes.get("ok"), Some(&2));
+        assert!(!sizes.contains_key("bad"));
+    }
+
+    #[test]
+    fn collect_saved_sizes_empty_input() {
+        assert!(collect_saved_sizes(&[]).is_empty());
+    }
+
+    #[test]
+    fn ipv4_u32_matches_network_byte_order() {
+        assert_eq!(ipv4_u32(Ipv4Addr::new(0, 0, 0, 0)), Some(0));
+        assert_eq!(ipv4_u32(Ipv4Addr::new(1, 2, 3, 4)), Some(0x0102_0304));
+        assert_eq!(
+            ipv4_u32(Ipv4Addr::new(255, 255, 255, 255)),
+            Some(u64::from(u32::MAX))
+        );
+    }
+}
