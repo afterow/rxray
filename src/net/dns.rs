@@ -2521,3 +2521,80 @@ mod tests {
         assert_eq!(srv.addr_text(), "dns.example.com:53");
     }
 }
+
+#[cfg(test)]
+mod dns_server_name_gap_tests {
+    use super::*;
+
+    fn srv(addr: &str) -> DnsServer {
+        DnsServer::new(addr.parse().unwrap())
+    }
+
+    #[test]
+    fn name_udp_fake_local_fixed_forms() {
+        let udp = srv("1.1.1.1:53");
+        assert_eq!(udp.name(), "UDP:1.1.1.1:53");
+
+        let mut fake = srv("0.0.0.0:53");
+        fake.kind = ServerKind::Fake;
+        assert_eq!(fake.name(), "FakeDNS");
+
+        let mut local = srv("127.0.0.1:53");
+        local.kind = ServerKind::Local;
+        assert_eq!(local.name(), "localhost");
+    }
+
+    #[test]
+    fn name_tcp_uses_prefix_and_addr_text() {
+        let mut tcp = srv("1.2.3.4:53");
+        tcp.kind = ServerKind::Tcp;
+        assert_eq!(tcp.name(), "TCP//1.2.3.4:53");
+
+        tcp.via_local = true;
+        assert_eq!(tcp.name(), "TCPL//1.2.3.4:53");
+
+        // 域名 host 优先于占位 SocketAddr。
+        tcp.host = Some("dns.example.com".to_string());
+        assert_eq!(tcp.name(), "TCPL//dns.example.com:53");
+    }
+
+    #[test]
+    fn name_doh_extracts_host_from_url_and_honors_local() {
+        let mut doh = srv("1.2.3.4:443");
+        doh.kind = ServerKind::Doh;
+        doh.url = Some("https://dns.google/dns-query".to_string());
+        assert_eq!(doh.name(), "DOH//dns.google");
+
+        doh.via_local = true;
+        assert_eq!(doh.name(), "DOHL//dns.google");
+
+        // URL 带端口时保留 host:port，路径被截掉。
+        doh.via_local = false;
+        doh.url = Some("https://dns.google:443/dns-query".to_string());
+        assert_eq!(doh.name(), "DOH//dns.google:443");
+
+        // 无 scheme 的异常 URL：按原串截到首个 '/'。
+        doh.url = Some("dns.google/dns-query".to_string());
+        assert_eq!(doh.name(), "DOH//dns.google");
+    }
+
+    #[test]
+    fn name_doq_uses_quic_local_prefix() {
+        let mut doq = srv("1.2.3.4:853");
+        doq.kind = ServerKind::Doq;
+        assert_eq!(doq.name(), "quic+local://1.2.3.4:853");
+
+        // DoQ 固定走 addr_text，host 优先。
+        doq.host = Some("doq.example.com".to_string());
+        assert_eq!(doq.name(), "quic+local://doq.example.com:853");
+    }
+
+    #[test]
+    fn server_tags_falls_back_to_addr_when_tag_empty() {
+        let mut tagged = srv("1.1.1.1:53");
+        tagged.tag = "custom-tag".to_string();
+        let untagged = srv("8.8.8.8:53");
+        let resolver = Resolver::new(vec![tagged, untagged]);
+        assert_eq!(resolver.server_tags(), vec!["custom-tag", "8.8.8.8:53"]);
+    }
+}
