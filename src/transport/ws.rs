@@ -1005,4 +1005,134 @@ mod tests {
         c.read_exact(&mut got).await.expect("read first chunk");
         assert_eq!(got, b"FIRSTCHUNK");
     }
+
+    #[test]
+    fn ws_config_path_or_default() {
+        assert_eq!(WsConfig::default().path_or_default(), "/");
+        let cfg = WsConfig {
+            path: "/ws".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.path_or_default(), "/ws");
+        let root = WsConfig {
+            path: "/".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(root.path_or_default(), "/");
+    }
+
+    #[test]
+    fn sha1_known_vectors() {
+        // 标准 SHA-1 空串与 "abc" 向量，锁定精简实现的填充与压缩。
+        assert_eq!(
+            sha1(b""),
+            [
+                0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95, 0x60,
+                0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09
+            ]
+        );
+        assert_eq!(
+            sha1(b"abc"),
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+            ]
+        );
+    }
+
+    #[test]
+    fn request_path_parses_request_line() {
+        let head = "GET /ws?x=1 HTTP/1.1\r\nHost: x\r\n\r\n";
+        assert_eq!(request_path(head), Some("/ws?x=1"));
+        let head2 = "POST /a/b HTTP/1.1\r\n\r\n";
+        assert_eq!(request_path(head2), Some("/a/b"));
+        // 空串、无请求行、只有方法都返回 None。
+        assert_eq!(request_path(""), None);
+        assert_eq!(request_path("garbage\r\n"), None);
+        assert_eq!(request_path("GET\r\n"), None);
+    }
+
+    #[test]
+    fn header_value_case_insensitive_and_trimmed() {
+        let head =
+            "GET / HTTP/1.1\r\nHost: example.com\r\nX-Custom:  hello  \r\nx-custom: second\r\n\r\n";
+        assert_eq!(header_value(head, "host"), Some("example.com".into()));
+        assert_eq!(header_value(head, "HOST"), Some("example.com".into()));
+        // 同名取第一个匹配，值做 trim。
+        assert_eq!(header_value(head, "X-Custom"), Some("hello".into()));
+        // 无冒号行被跳过。
+        let head2 = "GET / HTTP/1.1\r\nBadLineNoColon\r\nX-Y: v\r\n\r\n";
+        assert_eq!(header_value(head2, "x-y"), Some("v".into()));
+        // 不存在返回 None；冒号后空白归一为空串。
+        assert_eq!(header_value(head, "missing"), None);
+        let head3 = "X-Empty:   \r\n\r\n";
+        assert_eq!(header_value(head3, "x-empty"), Some("".into()));
+    }
+
+    #[test]
+    fn browser_fingerprint_headers_inject_mode_and_key() {
+        let h = browser_fingerprint_headers("websocket", "KEY123");
+        let map: std::collections::BTreeMap<&str, &str> =
+            h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(map.get("Sec-Fetch-Mode"), Some(&"websocket"));
+        assert_eq!(map.get("Sec-WebSocket-Key"), Some(&"KEY123"));
+        assert_eq!(map.get("Sec-WebSocket-Version"), Some(&"13"));
+        assert_eq!(map.get("Sec-Fetch-Dest"), Some(&"empty"));
+        assert_eq!(map.get("Accept"), Some(&"*/*"));
+        assert_eq!(h.len(), 13);
+        // xhttp 场景 mode 用 cors。
+        let h2 = browser_fingerprint_headers("cors", "K");
+        let mode = h2
+            .iter()
+            .find(|(k, _)| *k == "Sec-Fetch-Mode")
+            .expect("应有 Sec-Fetch-Mode");
+        assert_eq!(mode.1, "cors");
+    }
+
+    #[test]
+    fn write_sorted_headers_lexicographic_and_override() {
+        let base: Vec<(&'static str, String)> = vec![
+            ("Zeta", "z".to_string()),
+            ("Alpha", "a".to_string()),
+            ("Mid", "m".to_string()),
+        ];
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("Alpha".to_string(), "overridden".to_string());
+        overrides.insert("Beta".to_string(), "b".to_string());
+        let mut buf = String::new();
+        write_sorted_headers(&mut buf, &base, &overrides);
+        // BTreeMap 按 key 字典序：Alpha(覆盖)、Beta、Mid、Zeta。
+        assert_eq!(buf, "Alpha: overridden\r\nBeta: b\r\nMid: m\r\nZeta: z\r\n");
+        // 空 base 与空 override 输出空串。
+        let mut empty = String::new();
+        write_sorted_headers(&mut empty, &[], &std::collections::BTreeMap::new());
+        assert_eq!(empty, "");
+    }
+
+    #[test]
+    fn base64url_strips_padding_and_uses_url_alphabet() {
+        // 经典向量：去填充、无 +/ 字符。
+        assert_eq!(base64url(b"hello"), "aGVsbG8");
+        assert_eq!(base64url(b"f"), "Zg");
+        assert_eq!(base64url(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64url(b""), "");
+        // 含 +/ 的输入：与标准 base64 对照，确认替换 +→-、/→_ 并去填充。
+        let data = [0xfbu8, 0xff, 0xbf, 0x00, 0x01, 0x02];
+        let std = base64(&data);
+        let url = base64url(&data);
+        let expected = std
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_string();
+        assert_eq!(url, expected);
+        assert!(!url.contains('='));
+    }
+
+    #[test]
+    fn prefixed_exposes_prefix_and_inner() {
+        let p = Prefixed::new(7u8, vec![1u8, 2, 3]);
+        assert_eq!(p.prefix(), &[1u8, 2, 3]);
+        assert_eq!(p.into_inner(), 7u8);
+    }
 }
