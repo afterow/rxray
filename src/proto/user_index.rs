@@ -292,4 +292,123 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "User A already exists.");
     }
+
+    #[test]
+    fn default_and_policy_constructors() {
+        let d = UserIndex::<U>::default();
+        assert_eq!(d.policy, IndexPolicy::UniqueEmail);
+        assert_eq!(d.count(), 0);
+        assert!(d.auth().is_empty());
+        assert!(d.all().is_empty());
+
+        // new() 默认 UniqueEmail：空 email 不进索引。
+        let mut unique = UserIndex::new();
+        insert(&mut unique, mk("k1", "", 0)).unwrap();
+        assert_eq!(unique.count(), 0);
+        assert_eq!(unique.auth().len(), 1);
+
+        // with_policy(Append)：空 email 也进索引。
+        let mut append = UserIndex::with_policy(IndexPolicy::Append);
+        insert(&mut append, mk("k1", "", 0)).unwrap();
+        assert_eq!(append.count(), 1);
+        assert_eq!(append.all().len(), 1);
+    }
+
+    #[test]
+    fn from_users_success_maps_keys_and_lowercases_email() {
+        let index = UserIndex::from_users(vec![mk("k1", "Alice", 1), mk("k2", "bob", 2)], |u| {
+            u.key.to_string()
+        })
+        .unwrap();
+        assert_eq!(index.count(), 2);
+        let auth = index.auth();
+        assert_eq!(auth.len(), 2);
+        assert_eq!(auth[0].key, "k1");
+        assert_eq!(auth[0].level, 1);
+        assert_eq!(auth[1].key, "k2");
+        // email 索引按小写存储，查询大小写不敏感。
+        assert_eq!(index.by_email("ALICE").unwrap().key, "k1");
+        assert_eq!(index.by_email("bob").unwrap().key, "k2");
+        assert!(index.by_email("nobody").is_none());
+    }
+
+    #[test]
+    fn from_users_with_append_keeps_multiple_empty_emails() {
+        let index = UserIndex::from_users_with(
+            IndexPolicy::Append,
+            vec![mk("k1", "", 0), mk("k2", "", 0), mk("k3", "c", 0)],
+            |u| u.key.to_string(),
+        )
+        .unwrap();
+        // Append 下空 email 不参与重复拦截，两条空 email 都入索引。
+        assert_eq!(index.count(), 3);
+        assert_eq!(index.all().len(), 3);
+        assert_eq!(index.auth().len(), 3);
+    }
+
+    #[test]
+    fn duplicate_email_rejects_before_auth_write() {
+        // UniqueEmail：重复 email 报错时，失败用户不得写入认证表。
+        let mut index = UserIndex::new();
+        insert(&mut index, mk("k1", "a", 0)).unwrap();
+        let err = insert(&mut index, mk("k2", "A", 0)).unwrap_err();
+        assert_eq!(err, "User A already exists.");
+        assert_eq!(index.auth().len(), 1);
+        assert_eq!(index.auth()[0].key, "k1");
+        assert_eq!(index.count(), 1);
+
+        // Append 策略同样拦截非空重复 email。
+        let mut append = UserIndex::with_policy(IndexPolicy::Append);
+        insert(&mut append, mk("k1", "a", 0)).unwrap();
+        let err = insert(&mut append, mk("k2", "a", 0)).unwrap_err();
+        assert_eq!(err, "User a already exists.");
+        assert_eq!(append.auth().len(), 1);
+        assert_eq!(append.count(), 1);
+    }
+
+    #[test]
+    fn unique_email_remove_preserves_order_and_by_email() {
+        let mut index = UserIndex::new();
+        insert(&mut index, mk("k1", "a", 0)).unwrap();
+        insert(&mut index, mk("k2", "b", 0)).unwrap();
+        insert(&mut index, mk("k3", "c", 0)).unwrap();
+        // UniqueEmail 用 remove 保持顺序（区别于 Append 的 swap_remove）。
+        index.remove("b").unwrap();
+        let emails: Vec<&str> = index.all().into_iter().map(|u| u.email).collect();
+        assert_eq!(emails, vec!["a", "c"]);
+        // 独立 key 的 email 被删后，索引与认证都移除。
+        assert!(index.by_email("b").is_none());
+        assert!(index.by_email("A").is_some());
+        assert!(index.auth().iter().all(|u| u.key != "k2"));
+        assert_eq!(index.auth().len(), 2);
+    }
+
+    #[test]
+    fn remove_empty_email_rejected_in_both_policies() {
+        // UniqueEmail：空 email 本就不进索引（count=0），remove("") 仍先报参数错误。
+        let mut unique = UserIndex::new();
+        insert(&mut unique, mk("k1", "", 0)).unwrap();
+        assert_eq!(unique.count(), 0);
+        assert_eq!(unique.remove("").unwrap_err(), "Email must not be empty.");
+        assert_eq!(unique.count(), 0);
+
+        // Append：空 email 在索引里，remove("") 报错且不删除。
+        let mut append = UserIndex::with_policy(IndexPolicy::Append);
+        insert(&mut append, mk("k1", "", 0)).unwrap();
+        assert_eq!(append.count(), 1);
+        assert_eq!(append.remove("").unwrap_err(), "Email must not be empty.");
+        assert_eq!(append.count(), 1);
+    }
+
+    #[test]
+    fn auth_snapshot_is_independent_clone() {
+        let mut index = UserIndex::new();
+        insert(&mut index, mk("k1", "a", 0)).unwrap();
+        let mut snap = index.auth();
+        assert_eq!(snap.len(), 1);
+        snap[0].level = 99;
+        // 修改返回的克隆不影响内部认证表。
+        let again = index.auth();
+        assert_eq!(again[0].level, 0);
+    }
 }
