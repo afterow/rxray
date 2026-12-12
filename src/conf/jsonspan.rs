@@ -9105,3 +9105,169 @@ mod misc_helpers_tests {
         assert!(msg.contains("cannot unmarshal bool into Go struct field F.Port of type int32"));
     }
 }
+
+#[cfg(test)]
+mod port_stringlist_tests {
+    use super::*;
+
+    /// 解析 `{"v":<value>}` 并取出字段 v 的节点。
+    fn value_node(raw: &str) -> Node {
+        let root = parse(raw).expect("合法 JSON");
+        match root.kind {
+            Kind::Object(fields) => fields
+                .into_iter()
+                .find(|f| f.key == "v")
+                .map(|f| f.value)
+                .expect("缺少字段 v"),
+            _ => panic!("根节点应为对象"),
+        }
+    }
+
+    #[test]
+    fn port_kind_issue_accepts_null_string_and_valid_numbers() {
+        // null 与字符串端口不在此判错（字符串走地址解析）。
+        assert!(port_kind_issue(&value_node(r#"{"v":null}"#), r#"{"v":null}"#).is_none());
+        assert!(port_kind_issue(&value_node(r#"{"v":"80"}"#), r#"{"v":"80"}"#).is_none());
+        // 合法非负整数，含 65536 与 u32::MAX（官方 PortList 不做 65535 上限）。
+        for raw in [r#"{"v":80}"#, r#"{"v":65536}"#, r#"{"v":4294967295}"#] {
+            assert!(port_kind_issue(&value_node(raw), raw).is_none(), "{}", raw);
+        }
+    }
+
+    #[test]
+    fn port_kind_issue_rejects_bool_array_object_and_bad_numbers() {
+        let (msg, ch) = port_kind_issue(&value_node(r#"{"v":true}"#), r#"{"v":true}"#).unwrap();
+        assert!(msg.contains("cannot unmarshal bool into Go value of type uint32"));
+        assert_eq!(ch, Some(4));
+
+        let (msg, ch) = port_kind_issue(&value_node(r#"{"v":[80]}"#), r#"{"v":[80]}"#).unwrap();
+        assert!(msg.contains("cannot unmarshal array into Go value of type uint32"));
+        assert_eq!(ch, Some(1));
+
+        let (msg, ch) =
+            port_kind_issue(&value_node(r#"{"v":{"a":1}}"#), r#"{"v":{"a":1}}"#).unwrap();
+        assert!(msg.contains("cannot unmarshal object into Go value of type uint32"));
+        assert_eq!(ch, Some(1));
+
+        // 负数、浮点、科学计数、超 u32、超 u64 均报错，char 为数字文本长度。
+        let cases: &[(&str, &str, u32)] = &[
+            (r#"{"v":-1}"#, "number -1", 2),
+            (r#"{"v":80.5}"#, "number 80.5", 4),
+            (r#"{"v":1e3}"#, "number 1e3", 3),
+            (r#"{"v":4294967296}"#, "number 4294967296", 10),
+            (
+                r#"{"v":99999999999999999999}"#,
+                "number 99999999999999999999",
+                20,
+            ),
+        ];
+        for (raw, needle, len) in cases {
+            let (msg, ch) =
+                port_kind_issue(&value_node(raw), raw).unwrap_or_else(|| panic!("{}", raw));
+            assert!(msg.contains(needle), "{} => {}", raw, msg);
+            assert_eq!(ch, Some(*len), "{}", raw);
+        }
+    }
+
+    #[test]
+    fn string_list_field_skips_valid_elements() {
+        let mut out = Vec::new();
+        // 正常字符串数组。
+        let raw = r#"{"tags":["a","b"]}"#;
+        let root = parse(raw).unwrap();
+        string_list_field(raw, &root, "tags", "Config.Tags", &mut out);
+        assert!(out.is_empty());
+
+        // 含 null 元素也跳过。
+        let raw = r#"{"tags":["a",null]}"#;
+        let root = parse(raw).unwrap();
+        string_list_field(raw, &root, "tags", "Config.Tags", &mut out);
+        assert!(out.is_empty());
+
+        // 字段缺失或为 null 时直接返回。
+        let raw = r#"{"other":[]}"#;
+        let root = parse(raw).unwrap();
+        string_list_field(raw, &root, "tags", "Config.Tags", &mut out);
+        assert!(out.is_empty());
+        let raw = r#"{"tags":null}"#;
+        let root = parse(raw).unwrap();
+        string_list_field(raw, &root, "tags", "Config.Tags", &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn string_list_field_reports_bad_array_elements() {
+        // 数字元素带索引与节点偏移。
+        let raw = r#"{"tags":["a",42]}"#;
+        let root = parse(raw).unwrap();
+        let mut out = Vec::new();
+        string_list_field(raw, &root, "tags", "Config.Tags", &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0]
+                .1
+                .contains("number into Config.Tags.1 of type string"),
+            "{}",
+            out[0].1
+        );
+        assert_eq!(out[0].0, raw.find("42").unwrap() + 2);
+
+        // 布尔元素索引 0。
+        let raw = r#"{"tags":[true]}"#;
+        let root = parse(raw).unwrap();
+        let mut out = Vec::new();
+        string_list_field(raw, &root, "tags", "Config.Tags", &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].1.contains("bool into Config.Tags.0 of type string"),
+            "{}",
+            out[0].1
+        );
+
+        // 对象元素偏移为 start+1。
+        let raw = r#"{"tags":[{}]}"#;
+        let root = parse(raw).unwrap();
+        let mut out = Vec::new();
+        string_list_field(raw, &root, "tags", "Config.Tags", &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0]
+                .1
+                .contains("object into Config.Tags.0 of type string"),
+            "{}",
+            out[0].1
+        );
+        assert_eq!(out[0].0, raw.find("{}").unwrap() + 1);
+    }
+
+    #[test]
+    fn string_list_field_rejects_non_array_scalar() {
+        // 字符串标量走 []string 类型错误。
+        let raw = r#"{"tags":"x"}"#;
+        let root = parse(raw).unwrap();
+        let mut out = Vec::new();
+        string_list_field(raw, &root, "tags", "Config.Tags", &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].1.contains(
+                "cannot unmarshal string into Go struct field Config.Tags of type []string"
+            ),
+            "{}",
+            out[0].1
+        );
+
+        // 数字标量同样报 []string。
+        let raw = r#"{"tags":123}"#;
+        let root = parse(raw).unwrap();
+        let mut out = Vec::new();
+        string_list_field(raw, &root, "tags", "Config.Tags", &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].1.contains(
+                "cannot unmarshal number into Go struct field Config.Tags of type []string"
+            ),
+            "{}",
+            out[0].1
+        );
+    }
+}
