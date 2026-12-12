@@ -387,4 +387,171 @@ mod tests {
         let v6 = FakeDnsPool::new("::/0", 100).expect("v6 /0 池不应 panic");
         assert!(v6.contains("::1".parse::<IpAddr>().unwrap()));
     }
+
+    #[test]
+    fn parse_cidr_masks_and_validates() {
+        // v4 主机位被清零。
+        assert_eq!(parse_cidr("10.111.123.45/16"), Some((0x0a6f_0000, 32)));
+        assert_eq!(parse_cidr("192.168.1.100/24"), Some((0xc0a8_0100, 32)));
+        // /32 保留全部位，/0 归零。
+        assert_eq!(parse_cidr("10.0.0.1/32"), Some((0x0a00_0001, 32)));
+        assert_eq!(parse_cidr("10.0.0.0/0"), Some((0, 32)));
+        // v6 掩码与位宽。
+        let (base, bits) = parse_cidr("fc00::1/18").unwrap();
+        assert_eq!(bits, 128);
+        assert_eq!(base, 0xfc00_0000_0000_0000_0000_0000_0000_0000u128);
+        assert_eq!(parse_cidr("::1/128"), Some((1, 128)));
+        assert_eq!(parse_cidr("::/0"), Some((0, 128)));
+        // 非法输入。
+        assert!(parse_cidr("10.0.0.0/33").is_none()); // v4 前缀越界
+        assert!(parse_cidr("fc00::/129").is_none()); // v6 前缀越界
+        assert!(parse_cidr("10.0.0.0").is_none()); // 无斜杠
+        assert!(parse_cidr("10.0.0.0/ab").is_none()); // 坏前缀
+        assert!(parse_cidr("not-a-cidr/8").is_none()); // 坏地址
+    }
+
+    #[test]
+    fn prefix_len_of_falls_back_to_bits() {
+        assert_eq!(prefix_len_of("10.0.0.0/16", 32), 16);
+        assert_eq!(prefix_len_of("fc00::/18", 128), 18);
+        // 无斜杠、坏前缀、超位宽都回退到位宽。
+        assert_eq!(prefix_len_of("10.0.0.0", 32), 32);
+        assert_eq!(prefix_len_of("10.0.0.0/ab", 32), 32);
+        assert_eq!(prefix_len_of("10.0.0.0/40", 32), 32);
+        assert_eq!(prefix_len_of("fc00::/129", 128), 128);
+    }
+
+    #[test]
+    fn ip_key_v4_v6_distinct() {
+        assert_eq!(ip_key(Ipv4Addr::new(10, 0, 0, 1).into()), vec![10, 0, 0, 1]);
+        let v6 = ip_key("::1".parse::<IpAddr>().unwrap());
+        assert_eq!(v6.len(), 16);
+        assert_eq!(v6[15], 1);
+        assert!(v6[..15].iter().all(|&b| b == 0));
+        // v4 与 v6 键长度不同，不会混淆。
+        assert_ne!(
+            ip_key(Ipv4Addr::new(0, 0, 0, 1).into()),
+            ip_key("::1".parse::<IpAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn touch_moves_to_tail_and_dedups() {
+        let mut st = PoolState::default();
+        st.order.push_back("a".into());
+        st.order.push_back("b".into());
+        st.order.push_back("c".into());
+        touch(&mut st, "a");
+        assert_eq!(st.order.iter().collect::<Vec<_>>(), vec![&"b", &"c", &"a"]);
+        // 再次 touch 同一 key 不产生重复。
+        touch(&mut st, "a");
+        assert_eq!(st.order.iter().collect::<Vec<_>>(), vec![&"b", &"c", &"a"]);
+        // 不存在的 key 直接追加到队尾。
+        touch(&mut st, "x");
+        assert_eq!(
+            st.order.iter().collect::<Vec<_>>(),
+            vec![&"b", &"c", &"a", &"x"]
+        );
+    }
+
+    #[test]
+    fn contains_pool_boundaries_and_family() {
+        let v4 = FakeDnsPool::new("10.0.0.0/8", 100).unwrap();
+        assert!(v4.contains(Ipv4Addr::new(10, 255, 255, 255).into()));
+        assert!(!v4.contains(Ipv4Addr::new(11, 0, 0, 1).into()));
+        // /30 池含 4 个地址（/32 时 rooms=0，任何 LRU 都无法建池）。
+        let host = FakeDnsPool::new("10.0.0.0/30", 1).unwrap();
+        assert!(host.contains(Ipv4Addr::new(10, 0, 0, 1).into()));
+        assert!(host.contains(Ipv4Addr::new(10, 0, 0, 3).into()));
+        assert!(!host.contains(Ipv4Addr::new(10, 0, 0, 4).into()));
+        // v6 网段边界。
+        let v6 = FakeDnsPool::new("fc00::/18", 100).unwrap();
+        assert!(v6.contains("fc00::1".parse::<IpAddr>().unwrap()));
+        assert!(!v6.contains("fd00::1".parse::<IpAddr>().unwrap()));
+        // 跨族不匹配。
+        assert!(!v4.contains("::1".parse::<IpAddr>().unwrap()));
+        assert!(!v6.contains(Ipv4Addr::new(10, 0, 0, 1).into()));
+    }
+
+    #[test]
+    fn get_domain_outside_pool_and_unassigned() {
+        let p = FakeDnsPool::new("10.0.0.0/8", 100).unwrap();
+        // 池外 IP 直接空串。
+        assert_eq!(p.get_domain(Ipv4Addr::new(8, 8, 8, 8).into()), "");
+        // 池内但未分配的 IP（表中无映射）也空串：用 /31 池动态取另一个地址。
+        let small = FakeDnsPool::new("10.0.0.0/31", 1).unwrap();
+        let ip = small.get_fake_ip("d.test")[0];
+        let other: IpAddr = if ip == IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)) {
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+        } else {
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0))
+        };
+        assert_eq!(small.get_domain(other), "");
+        assert_eq!(small.get_domain(ip), "d.test");
+    }
+
+    #[test]
+    fn fake_dns_pools_config_errors_and_multi_pool_lookup() {
+        // 非对象/数组的标量配置。
+        assert_eq!(
+            FakeDnsPools::from_config(&serde_json::json!("hello"))
+                .err()
+                .as_deref(),
+            Some("invalid fakedns config")
+        );
+        assert_eq!(
+            FakeDnsPools::from_config(&serde_json::json!(123))
+                .err()
+                .as_deref(),
+            Some("invalid fakedns config")
+        );
+        // 数组元素非对象。
+        assert_eq!(
+            FakeDnsPools::from_config(&serde_json::json!([123]))
+                .err()
+                .as_deref(),
+            Some("fakedns 元素必须是对象")
+        );
+        // 缺 ipPool / 空 ipPool / poolSize=0。
+        assert_eq!(
+            FakeDnsPools::from_config(&serde_json::json!({"poolSize": 100}))
+                .err()
+                .as_deref(),
+            Some("invalid fakeDNS setting")
+        );
+        assert_eq!(
+            FakeDnsPools::from_config(&serde_json::json!({"ipPool": "", "poolSize": 100}))
+                .err()
+                .as_deref(),
+            Some("invalid fakeDNS setting")
+        );
+        assert_eq!(
+            FakeDnsPools::from_config(&serde_json::json!({"ipPool": "10.0.0.0/8", "poolSize": 0}))
+                .err()
+                .as_deref(),
+            Some("invalid fakeDNS setting")
+        );
+        // 坏 CIDR 错误透传。
+        let err = match FakeDnsPools::from_config(
+            &serde_json::json!({"ipPool": "bad/8", "poolSize": 100}),
+        ) {
+            Ok(_) => panic!("坏 CIDR 应报错"),
+            Err(e) => e,
+        };
+        assert!(err.contains("Unable to parse CIDR"), "{err}");
+        // 空 pools：is_empty 与 any_contains。
+        let empty = FakeDnsPools::new(vec![]);
+        assert!(empty.is_empty());
+        assert!(!empty.any_contains(Ipv4Addr::new(10, 0, 0, 1).into()));
+        // 多池 get_domain 跨池回退：v4 池与 v6 池，两个地址都能反查回域名。
+        let pools = FakeDnsPools::new(vec![
+            FakeDnsPool::new("10.0.0.0/8", 100).unwrap(),
+            FakeDnsPool::new("fc00::/18", 100).unwrap(),
+        ]);
+        let got = pools.get_fake_ip_for_domain3("multi.test", true, true);
+        assert_eq!(got.len(), 2);
+        for ip in &got {
+            assert_eq!(pools.get_domain(*ip), "multi.test");
+        }
+    }
 }
