@@ -8610,3 +8610,144 @@ mod port_scan_tests {
         assert_eq!(err.1, "common/net: invalid port range: 70000");
     }
 }
+
+#[cfg(test)]
+mod settings_type_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn canon_keys_normalizes_case_insensitive_names() {
+        let mut m = serde_json::Map::new();
+        m.insert("LogLevel".into(), json!(1));
+        canon_keys(&mut m, &["logLevel"]);
+        assert_eq!(m.get("logLevel"), Some(&json!(1)));
+        assert!(m.get("LogLevel").is_none());
+
+        // 全小写也规范化。
+        let mut m2 = serde_json::Map::new();
+        m2.insert("loglevel".into(), json!("warn"));
+        canon_keys(&mut m2, &["logLevel"]);
+        assert_eq!(m2.get("logLevel"), Some(&json!("warn")));
+
+        // 目标规范键已存在时不覆盖、不删除旧键。
+        let mut m3 = serde_json::Map::new();
+        m3.insert("logLevel".into(), json!(1));
+        m3.insert("LOGLEVEL".into(), json!(2));
+        canon_keys(&mut m3, &["logLevel"]);
+        assert_eq!(m3.get("logLevel"), Some(&json!(1)));
+        assert_eq!(m3.get("LOGLEVEL"), Some(&json!(2)));
+
+        // 不匹配的键原样保留。
+        let mut m4 = serde_json::Map::new();
+        m4.insert("other".into(), json!(true));
+        canon_keys(&mut m4, &["logLevel"]);
+        assert_eq!(m4.get("other"), Some(&json!(true)));
+
+        // 多个候选名按大小写不敏感匹配。
+        let mut m5 = serde_json::Map::new();
+        m5.insert("HOST".into(), json!("a"));
+        canon_keys(&mut m5, &["host", "port"]);
+        assert_eq!(m5.get("host"), Some(&json!("a")));
+    }
+
+    #[test]
+    fn outbound_settings_type_maps_known_protocols() {
+        assert_eq!(
+            outbound_settings_type("freedom"),
+            Some("conf.FreedomConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("blackhole"),
+            Some("conf.BlackholeConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("vless"),
+            Some("conf.VLessOutboundConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("vmess"),
+            Some("conf.VMessOutboundConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("trojan"),
+            Some("conf.TrojanClientConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("shadowsocks"),
+            Some("conf.ShadowsocksClientConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("socks"),
+            Some("conf.SocksClientConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("http"),
+            Some("conf.HTTPClientConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("loopback"),
+            Some("conf.LoopbackConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("dns"),
+            Some("conf.DNSOutboundConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("wireguard"),
+            Some("conf.WireGuardConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("hysteria"),
+            Some("conf.HysteriaClientConfig")
+        );
+        assert_eq!(
+            outbound_settings_type("masque"),
+            Some("conf.MasqueClientConfig")
+        );
+        assert_eq!(outbound_settings_type("unknown"), None);
+    }
+
+    #[test]
+    fn inbound_settings_type_maps_known_protocols() {
+        assert_eq!(
+            inbound_settings_type("socks"),
+            Some("conf.SocksServerConfig")
+        );
+        assert_eq!(inbound_settings_type("http"), Some("conf.HTTPServerConfig"));
+        assert_eq!(
+            inbound_settings_type("mixed"),
+            Some("conf.SocksServerConfig")
+        );
+        assert_eq!(
+            inbound_settings_type("dokodemo-door"),
+            Some("conf.DokodemoConfig")
+        );
+        assert_eq!(inbound_settings_type("tunnel"), Some("conf.DokodemoConfig"));
+        assert_eq!(
+            inbound_settings_type("vless"),
+            Some("conf.VLessInboundConfig")
+        );
+        assert_eq!(
+            inbound_settings_type("vmess"),
+            Some("conf.VMessInboundConfig")
+        );
+        assert_eq!(
+            inbound_settings_type("trojan"),
+            Some("conf.TrojanServerConfig")
+        );
+        assert_eq!(
+            inbound_settings_type("shadowsocks"),
+            Some("conf.ShadowsocksServerConfig")
+        );
+        assert_eq!(
+            inbound_settings_type("hysteria"),
+            Some("conf.HysteriaServerConfig")
+        );
+        assert_eq!(
+            inbound_settings_type("masque"),
+            Some("conf.MasqueServerConfig")
+        );
+        assert_eq!(inbound_settings_type("unknown"), None);
+    }
+}
