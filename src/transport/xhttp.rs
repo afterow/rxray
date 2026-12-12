@@ -3646,3 +3646,95 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod xhttp_config_getters_gap_tests {
+    use super::*;
+
+    fn cfg() -> XhttpConfig {
+        XhttpConfig::default()
+    }
+
+    #[test]
+    fn max_post_limit_defaults_and_clamps_lower_bound() {
+        let mut c = cfg();
+        assert_eq!(c.max_post_limit(), 1_000_000); // to<=0 走默认 1MB
+        c.max_post_to = 100_000;
+        assert_eq!(c.max_post_limit(), 100_000);
+        c.max_post_to = 30; // 低于 64 下限
+        assert_eq!(c.max_post_limit(), 64);
+        c.max_post_to = -5; // 负数同样走默认
+        assert_eq!(c.max_post_limit(), 1_000_000);
+        c.max_post_to = 64;
+        assert_eq!(c.max_post_limit(), 64);
+    }
+
+    #[test]
+    fn header_budget_defaults_to_4096_and_passes_through() {
+        let mut c = cfg();
+        assert_eq!(c.header_budget(), 4096);
+        c.server_max_header_bytes = 8192;
+        assert_eq!(c.header_budget(), 8192);
+        c.server_max_header_bytes = 1; // 无下限钳制，原样返回
+        assert_eq!(c.header_budget(), 1);
+    }
+
+    #[test]
+    fn grpc_content_type_follows_no_grpc_header() {
+        let mut c = cfg();
+        assert!(c.grpc_content_type()); // 默认写 grpc 头
+        c.no_grpc_header = true;
+        assert!(!c.grpc_content_type());
+    }
+
+    #[test]
+    fn max_post_bytes_default_and_random_range_clamped() {
+        // 默认 from==to=1_000_000，span=1，结果确定。
+        assert_eq!(cfg().max_post_bytes(), 1_000_000);
+
+        let mut c = cfg();
+        c.max_post_from = 100;
+        c.max_post_to = 200;
+        for _ in 0..200 {
+            let v = c.max_post_bytes();
+            assert!((100..200).contains(&v), "{}", v);
+        }
+
+        // 配置上界过小：随机值被 clamp 到 64 下限。
+        let mut small = cfg();
+        small.max_post_to = 10;
+        for _ in 0..50 {
+            assert_eq!(small.max_post_bytes(), 64);
+        }
+
+        // 超大上界被 clamp 到 8MiB。
+        let mut big = cfg();
+        big.max_post_from = 8_000_000;
+        big.max_post_to = 9_000_000;
+        for _ in 0..100 {
+            let v = big.max_post_bytes();
+            assert!((64..=8 * 1024 * 1024).contains(&v), "{}", v);
+        }
+    }
+
+    #[test]
+    fn min_interval_ms_default_and_random_range() {
+        // 默认 from==to=30，确定。
+        assert_eq!(cfg().min_interval_ms(), 30);
+
+        let mut c = cfg();
+        c.min_interval_from = 10;
+        c.min_interval_to = 50;
+        for _ in 0..200 {
+            let v = c.min_interval_ms();
+            assert!((10..50).contains(&v), "{}", v);
+        }
+
+        let mut low = cfg();
+        low.min_interval_to = 5;
+        for _ in 0..50 {
+            let v = low.min_interval_ms();
+            assert!(v < 5, "{}", v);
+        }
+    }
+}
