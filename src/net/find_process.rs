@@ -267,4 +267,144 @@ mod tests {
         assert!(!name.is_empty(), "应拿到进程名");
         drop(client);
     }
+
+    #[test]
+    fn norm_v4_unmaps_ipv4_mapped() {
+        assert_eq!(
+            norm_v4("127.0.0.1".parse().unwrap()),
+            IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            norm_v4("::ffff:127.0.0.1".parse().unwrap()),
+            IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            norm_v4("::1".parse().unwrap()),
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn proc_net_address_v4_v6_and_mapped() {
+        assert_eq!(
+            proc_net_address("0.0.0.0".parse().unwrap(), 0),
+            "00000000:0000"
+        );
+        assert_eq!(
+            proc_net_address("255.255.255.255".parse().unwrap(), 65535),
+            "FFFFFFFF:FFFF"
+        );
+        // ::1 末 4 字节 [0,0,0,1] 在小端本机序下打印为 01000000。
+        assert_eq!(
+            proc_net_address("::1".parse().unwrap(), 80),
+            "00000000000000000000000001000000:0050"
+        );
+        // IPv4-mapped IPv6 折成 v4 表示。
+        assert_eq!(
+            proc_net_address("::ffff:127.0.0.1".parse().unwrap(), 80),
+            "0100007F:0050"
+        );
+    }
+
+    #[test]
+    fn is_local_handles_mapped_v6_and_loopback_range() {
+        assert!(is_local("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_local("127.255.255.255".parse().unwrap()));
+        assert!(!is_local("::ffff:8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn find_inode_exact_wildcard_fallback_and_missing_file() {
+        let dir = std::env::temp_dir();
+        let f1 = dir.join(format!("__rxray_tcp_{}.txt", std::process::id()));
+        let f2 = dir.join(format!("__rxray_udp_{}.txt", std::process::id()));
+        let f3 = dir.join(format!("__rxray_v6_{}.txt", std::process::id()));
+        struct Cleanup(Vec<std::path::PathBuf>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let _guard = Cleanup(vec![f1.clone(), f2.clone(), f3.clone()]);
+
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let line = |local: &str, inode: u32| {
+            format!(
+                "   0: {local} 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {inode} 0 1 100 0 0 10 0\n"
+            )
+        };
+        // f1：精确行 + v4 通配 UDP 行 + 一行字段不足的脏行。
+        let mut content = header.to_string();
+        content.push_str(&line("0100007F:0050", 111));
+        content.push_str(&line("00000000:1F90", 222));
+        content.push_str("  0: short line\n");
+        std::fs::write(&f1, content).unwrap();
+
+        // 精确匹配优先。
+        assert_eq!(
+            find_inode(&[f1.to_str().unwrap()], "0100007F:0050", None).unwrap(),
+            "111"
+        );
+        // 无精确目标时，UDP 通配地址按端口后缀兜底。
+        assert_eq!(
+            find_inode(&[f1.to_str().unwrap()], "0100007F:0051", Some(":1F90")).unwrap(),
+            "222"
+        );
+        // 端口后缀不匹配通配地址 → 空。
+        assert_eq!(
+            find_inode(&[f1.to_str().unwrap()], "0100007F:0051", Some(":9999")).unwrap(),
+            ""
+        );
+        // 第二文件不存在（idx>0）被跳过，第一文件命中。
+        let missing = dir.join(format!("__rxray_nope_{}.txt", std::process::id()));
+        assert_eq!(
+            find_inode(
+                &[f1.to_str().unwrap(), missing.to_str().unwrap()],
+                "0100007F:0050",
+                None
+            )
+            .unwrap(),
+            "111"
+        );
+        // 首个文件不存在直接报错。
+        assert!(find_inode(&[missing.to_str().unwrap()], "0100007F:0050", None).is_err());
+
+        // f2：另一个精确端口，验证跨文件回退。
+        std::fs::write(&f2, format!("{header}{}", line("0100007F:0060", 333))).unwrap();
+        assert_eq!(
+            find_inode(
+                &[f1.to_str().unwrap(), f2.to_str().unwrap()],
+                "0100007F:0060",
+                None
+            )
+            .unwrap(),
+            "333"
+        );
+
+        // f3：v6 通配地址（32 个 0）按端口兜底。
+        std::fs::write(
+            &f3,
+            format!(
+                "{header}{}",
+                line("00000000000000000000000000000000:1F90", 444)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            find_inode(&[f3.to_str().unwrap()], "0100007F:0051", Some(":1F90")).unwrap(),
+            "444"
+        );
+    }
+
+    #[test]
+    fn find_process_rejects_bad_inputs() {
+        let err = find_process("tcp", "not-an-ip", 1234, "", 0).unwrap_err();
+        assert!(err.contains("invalid source IP"), "{err}");
+        let err = find_process("tcp", "8.8.8.8", 1234, "", 0).unwrap_err();
+        assert_eq!(err, ERR_NOT_LOCAL);
+        let err = find_process("icmp", "127.0.0.1", 1234, "", 0).unwrap_err();
+        assert!(err.contains("requires TCP or UDP"), "{err}");
+    }
 }
