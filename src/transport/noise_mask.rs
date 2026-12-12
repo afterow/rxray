@@ -631,4 +631,282 @@ mod tests {
         let cfg = NoiseCfg::from_settings(Some(&json!({}))).unwrap();
         assert!(cfg.items.is_empty());
     }
+
+    #[test]
+    fn random_helpers_bounds() {
+        // rand_between：max<=min 短路返回 min。
+        assert_eq!(rand_between(5, 5), 5);
+        assert_eq!(rand_between(10, 3), 10);
+        for _ in 0..200 {
+            let v = rand_between(4, 9);
+            assert!((4..=9).contains(&v));
+        }
+        // fill_range：max<=min 时整段填 min；否则每字节落在区间。
+        let mut fixed = [0u8; 8];
+        fill_range(&mut fixed, 7, 3);
+        assert!(fixed.iter().all(|&b| b == 7));
+        fill_range(&mut fixed, 5, 5);
+        assert!(fixed.iter().all(|&b| b == 5));
+        let mut buf = [0u8; 64];
+        fill_range(&mut buf, 1, 9);
+        assert!(buf.iter().all(|&b| (1..=9).contains(&b)));
+    }
+
+    #[test]
+    fn clamp_range_and_settings_top_level() {
+        // clamp_range：负数拒绝；正常区间 second 不小于 first。
+        assert_eq!(clamp_range((1, 3), "reset").unwrap(), (1, 3));
+        assert_eq!(clamp_range((10, 3), "reset").unwrap(), (10, 10));
+        assert_eq!(
+            clamp_range((-1, 3), "reset").unwrap_err(),
+            "reset must be non-negative"
+        );
+        assert_eq!(
+            clamp_range((1, -2), "reset").unwrap_err(),
+            "reset must be non-negative"
+        );
+
+        // 顶层必须是 object。
+        assert!(NoiseCfg::from_settings(None)
+            .unwrap_err()
+            .contains("must be an object"));
+        assert!(NoiseCfg::from_settings(Some(&json!([1, 2])))
+            .unwrap_err()
+            .contains("must be an object"));
+        // 空白 script 视为未设置，不报错。
+        let cfg = NoiseCfg::from_settings(Some(&json!({"script": "   "}))).unwrap();
+        assert!(cfg.items.is_empty());
+        // reset 解析与缺省。
+        let cfg = NoiseCfg::from_settings(Some(&json!({"reset": "3-7"}))).unwrap();
+        assert_eq!(cfg.reset, (3, 7));
+        let cfg = NoiseCfg::from_settings(Some(&json!({}))).unwrap();
+        assert_eq!(cfg.reset, (0, 0));
+        assert!(NoiseCfg::from_settings(Some(&json!({"reset": -5}))).is_err());
+        // noise 非数组时忽略；数组内非 object 报错。
+        let cfg = NoiseCfg::from_settings(Some(&json!({"noise": {"a": 1}}))).unwrap();
+        assert!(cfg.items.is_empty());
+        assert!(NoiseCfg::from_settings(Some(&json!({"noise": ["x"]}))).is_err());
+    }
+
+    #[test]
+    fn parse_item_fields_and_validation() {
+        // exp 类型大小写不敏感；缺 packet / packet 非字符串报错。
+        let cfg = NoiseCfg::from_settings(Some(&json!({
+            "noise": [{"type": "EXP", "packet": "<b 0x41>"}]
+        })))
+        .unwrap();
+        assert!(cfg.items[0].segments.is_some());
+        assert!(NoiseCfg::from_settings(Some(&json!({"noise": [{"type": "exp"}]}))).is_err());
+        let err = NoiseCfg::from_settings(Some(&json!({
+            "noise": [{"type": "exp", "packet": 123}]
+        })))
+        .unwrap_err();
+        assert!(err.contains("must be a string") && err.contains("number"));
+
+        // delay / rand 解析与负数拒绝。
+        let cfg = NoiseCfg::from_settings(Some(&json!({
+            "noise": [{"delay": "1-2", "rand": "4-6"}]
+        })))
+        .unwrap();
+        assert_eq!(cfg.items[0].delay, (1, 2));
+        assert_eq!(cfg.items[0].rand, Some((4, 6)));
+        assert!(NoiseCfg::from_settings(Some(&json!({"noise": [{"delay": -1}]}))).is_err());
+        assert!(NoiseCfg::from_settings(Some(&json!({"noise": [{"rand": -1}]}))).is_err());
+
+        // randRange 负数拒绝；空 packet 与 rand 共存不冲突。
+        assert!(NoiseCfg::from_settings(Some(&json!({"noise": [{"randRange": -5}]}))).is_err());
+        let cfg = NoiseCfg::from_settings(Some(&json!({
+            "noise": [{"packet": [], "rand": "8-12"}]
+        })))
+        .unwrap();
+        assert_eq!(cfg.items[0].rand, Some((8, 12)));
+        assert!(cfg.items[0].packet.is_some());
+    }
+
+    #[test]
+    fn parse_packet_codecs_and_errors() {
+        // str / hex / base64。
+        assert_eq!(parse_packet(&json!("abc"), "str").unwrap(), b"abc");
+        assert_eq!(
+            parse_packet(&json!("4142"), "hex").unwrap(),
+            vec![0x41, 0x42]
+        );
+        assert_eq!(parse_packet(&json!("QQ=="), "base64").unwrap(), vec![0x41]);
+        // 默认 array 形态：JSON 字节数组，或兼容 base64 字符串。
+        assert_eq!(parse_packet(&json!([1, 2, 3]), "").unwrap(), vec![1, 2, 3]);
+        assert_eq!(parse_packet(&json!("QQ=="), "").unwrap(), vec![0x41]);
+        // 错误：hex 奇数/非法、base64 非法、数组越界/元素类型、未知 type、str 传数字、对象当数组。
+        assert!(parse_packet(&json!("abc"), "hex")
+            .unwrap_err()
+            .contains("odd length"));
+        assert!(parse_packet(&json!("0g"), "hex")
+            .unwrap_err()
+            .contains("invalid byte"));
+        assert!(parse_packet(&json!("!!!!"), "base64")
+            .unwrap_err()
+            .contains("illegal base64"));
+        let e = parse_packet(&json!([256]), "").unwrap_err();
+        assert!(e.contains("cannot unmarshal number 256") && e.contains(".0"));
+        assert!(parse_packet(&json!(["x"]), "").unwrap_err().contains(".0"));
+        assert_eq!(
+            parse_packet(&json!("x"), "bogus").unwrap_err(),
+            "unknown type"
+        );
+        assert!(parse_packet(&json!(1), "str")
+            .unwrap_err()
+            .contains("type string"));
+        assert!(parse_packet(&json!({"a": 1}), "")
+            .unwrap_err()
+            .contains("[]uint8"));
+    }
+
+    #[test]
+    fn json_type_helpers() {
+        assert_eq!(raw_number(&json!(256)), "256");
+        assert_eq!(raw_number(&json!("x")), "\"x\"");
+        assert_eq!(raw_number(&json!(true)), "true");
+        assert_eq!(raw_number(&Value::Null), "null");
+        assert_eq!(raw_number(&json!([1])), "");
+        assert_eq!(
+            go_unmarshal(&Value::Null, "string"),
+            "json: cannot unmarshal null into Go value of type string"
+        );
+        assert_eq!(
+            go_unmarshal(&json!(true), "string"),
+            "json: cannot unmarshal bool into Go value of type string"
+        );
+        assert_eq!(
+            go_unmarshal(&json!(1), "string"),
+            "json: cannot unmarshal number into Go value of type string"
+        );
+        assert_eq!(
+            go_unmarshal(&json!("s"), "string"),
+            "json: cannot unmarshal string into Go value of type string"
+        );
+        assert_eq!(
+            go_unmarshal(&json!([1]), "string"),
+            "json: cannot unmarshal array into Go value of type string"
+        );
+        assert_eq!(
+            go_unmarshal(&json!({"a": 1}), "string"),
+            "json: cannot unmarshal object into Go value of type string"
+        );
+    }
+
+    #[test]
+    fn parse_exp_syntax_and_errors() {
+        // 多段、key 大小写不敏感、0x 前缀可选。
+        let segs = parse_exp("<B 0x41><R 2-3><b 42>").unwrap();
+        assert_eq!(segs[0], Seg::Bytes(vec![0x41]));
+        assert_eq!(segs[1], Seg::Random { min: 2, max: 3 });
+        assert_eq!(segs[2], Seg::Bytes(vec![0x42]));
+        // 语法错误。
+        assert!(parse_exp("").unwrap_err().contains("empty noise exp"));
+        assert!(parse_exp("<b 0x41")
+            .unwrap_err()
+            .contains("invalid noise exp"));
+        assert!(parse_exp("no-bracket").is_err());
+        assert!(parse_exp("<x 1>").is_err());
+        assert!(parse_exp("<b>").unwrap_err().contains("empty bytes"));
+        assert!(parse_exp("<b 0xZZ>").unwrap_err().contains("invalid hex"));
+    }
+
+    #[test]
+    fn parse_exp_segments_and_size_rules() {
+        // rc/rd 类型段与无参段。
+        let segs = parse_exp("<rc 2-4><rd 3-5><t><c><n>").unwrap();
+        assert_eq!(segs[0], Seg::Ascii { min: 2, max: 4 });
+        assert_eq!(segs[1], Seg::Digit { min: 3, max: 5 });
+        assert_eq!(segs[2], Seg::Timestamp);
+        assert_eq!(segs[3], Seg::Counter);
+        assert_eq!(segs[4], Seg::Nonce);
+        // size 规则：缺参、非数字、超 65535、倒置。
+        assert!(size_pair("r", "").unwrap_err().contains("needs a size"));
+        assert!(size_pair("r", "abc")
+            .unwrap_err()
+            .contains("invalid range string"));
+        assert!(size_pair("r", "100000")
+            .unwrap_err()
+            .contains("invalid size"));
+        assert!(size_pair("r", "3-2").unwrap_err().contains("invalid size"));
+        // 无参段带参数报错。
+        assert!(parse_exp("<t x>").is_err());
+        assert!(parse_exp("<c x>").is_err());
+        assert!(parse_exp("<n x>").is_err());
+    }
+
+    #[test]
+    fn hex_and_base64_error_helpers() {
+        assert_eq!(decode_hex_go_like("4142").unwrap(), vec![0x41, 0x42]);
+        assert_eq!(
+            decode_hex_go_like("ABCDEF").unwrap(),
+            vec![0xAB, 0xCD, 0xEF]
+        );
+        assert!(decode_hex_go_like("abc").is_err());
+        let e = decode_hex_go_like("0g").unwrap_err();
+        assert!(e.contains("U+0067") && e.contains("'g'"));
+        // first_bad_base64：合法整串返回末尾位置；非法字符返回其下标。
+        assert_eq!(first_bad_base64("QQ=="), 4);
+        assert_eq!(first_bad_base64("!!!!"), 0);
+        assert_eq!(first_bad_base64("QQ=!"), 3);
+        // hex_val / hex_bad_byte。
+        assert_eq!(hex_val(b'0'), Some(0));
+        assert_eq!(hex_val(b'f'), Some(15));
+        assert_eq!(hex_val(b'F'), Some(15));
+        assert_eq!(hex_val(b'z'), None);
+        assert_eq!(hex_bad_byte(b'g'), "encoding/hex: invalid byte: U+0067 'g'");
+    }
+
+    #[test]
+    fn build_seg_invariants() {
+        // Bytes 原样克隆。
+        assert_eq!(build_seg(&Seg::Bytes(vec![1, 2, 3])), vec![1, 2, 3]);
+        // 固定长度随机段。
+        let r = build_seg(&Seg::Random { min: 2, max: 2 });
+        assert_eq!(r.len(), 2);
+        let a = build_seg(&Seg::Ascii { min: 3, max: 3 });
+        assert_eq!(a.len(), 3);
+        assert!(a.iter().all(|b| b.is_ascii_alphabetic()));
+        let d = build_seg(&Seg::Digit { min: 4, max: 4 });
+        assert_eq!(d.len(), 4);
+        assert!(d.iter().all(|b| b.is_ascii_digit()));
+        // Timestamp 4 字节大端且为合理当前秒。
+        let ts = build_seg(&Seg::Timestamp);
+        assert_eq!(ts.len(), 4);
+        let secs = u32::from_be_bytes(ts.try_into().unwrap());
+        assert!(secs > 1_600_000_000);
+        // Counter 单调递增（同测试内连续两次，无其他 Counter 调用）。
+        let c1 = u32::from_be_bytes(build_seg(&Seg::Counter).try_into().unwrap());
+        let c2 = u32::from_be_bytes(build_seg(&Seg::Counter).try_into().unwrap());
+        assert_eq!(c2, c1 + 1);
+        // Nonce 固定 8 字节。
+        assert_eq!(build_seg(&Seg::Nonce).len(), 8);
+    }
+
+    #[test]
+    fn build_packet_precedence_and_fallback() {
+        // segments 优先于 rand。
+        let item = Item {
+            rand: Some((1, 3)),
+            segments: Some(vec![Seg::Bytes(vec![0xAA])]),
+            ..Item::default()
+        };
+        assert_eq!(NoiseCfg::default().build_packet(&item), vec![0xAA]);
+        // rand max=0 不生成随机内容，回退固定 packet。
+        let item = Item {
+            rand: Some((0, 0)),
+            packet: Some(vec![1, 2]),
+            ..Item::default()
+        };
+        assert_eq!(NoiseCfg::default().build_packet(&item), vec![1, 2]);
+        // 无 rand 时用 packet；都没有则空。
+        let item = Item {
+            packet: Some(vec![9]),
+            ..Item::default()
+        };
+        assert_eq!(NoiseCfg::default().build_packet(&item), vec![9]);
+        assert!(NoiseCfg::default()
+            .build_packet(&Item::default())
+            .is_empty());
+    }
 }
