@@ -312,4 +312,50 @@ mod tests {
         let v = VarInt::decode(&mut buf).unwrap();
         assert_eq!(v.into_inner(), 0x3f << 56);
     }
+
+    #[test]
+    fn buf_ext_write_and_read_var() {
+        let mut buf = BytesMut::new();
+        buf.write_var(0);
+        buf.write_var(63);
+        buf.write_var(64);
+        buf.write_var(16384);
+        buf.write_var(1 << 40);
+        // 前四档的线字节布局。
+        assert_eq!(&buf[..2], &[0, 63]);
+        assert_eq!(&buf[2..4], &[0x40, 0x40]);
+        assert_eq!(&buf[4..8], &[0x80, 0x00, 0x40, 0x00]);
+
+        let mut slice: &[u8] = &buf;
+        assert_eq!(slice.get_var().unwrap(), 0);
+        assert_eq!(slice.get_var().unwrap(), 63);
+        assert_eq!(slice.get_var().unwrap(), 64);
+        assert_eq!(slice.get_var().unwrap(), 16384);
+        assert_eq!(slice.get_var().unwrap(), 1 << 40);
+        assert!(slice.is_empty());
+
+        // 空缓冲读取报错。
+        let mut empty: &[u8] = &[];
+        assert!(empty.get_var().is_err());
+    }
+
+    #[test]
+    fn conversions_div_and_display() {
+        // From<u8/u16/u32>
+        assert_eq!(VarInt::from(63u8).into_inner(), 63);
+        assert_eq!(VarInt::from(16384u16).into_inner(), 16384);
+        assert_eq!(VarInt::from(1u32).into_inner(), 1);
+        // From<VarInt> for u64
+        assert_eq!(u64::from(VarInt::from_u64(12345).unwrap()), 12345);
+        // TryFrom<usize>
+        assert_eq!(VarInt::try_from(100usize).unwrap().into_inner(), 100);
+        assert!(VarInt::try_from(usize::MAX).is_err());
+        // Div<u64>（整数除法）
+        assert_eq!((VarInt::from_u64(100).unwrap() / 10).into_inner(), 10);
+        assert_eq!((VarInt::from_u64(7).unwrap() / 3).into_inner(), 2);
+        // Display / Debug 均为十进制值。
+        let v = VarInt::from_u64(42).unwrap();
+        assert_eq!(format!("{v}"), "42");
+        assert_eq!(format!("{v:?}"), "42");
+    }
 }
