@@ -3072,3 +3072,82 @@ mod util_tests {
         assert_eq!(observatory_decode_error(&json!({"observatory": "x"})), None);
     }
 }
+
+#[cfg(test)]
+mod config_spec_accessors_gap_tests {
+    use super::*;
+
+    #[test]
+    fn address_value_one_and_many_accessors() {
+        let one = AddressValue::One("1.2.3.4".to_string());
+        assert_eq!(one.all(), vec!["1.2.3.4".to_string()]);
+        assert_eq!(one.list(), vec!["1.2.3.4".to_string()]);
+        assert_eq!(one.text(), Some("1.2.3.4".to_string()));
+        assert_eq!(one.text_or_empty(), "1.2.3.4");
+
+        let many = AddressValue::Many(vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]);
+        assert_eq!(
+            many.all(),
+            vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]
+        );
+        assert_eq!(
+            many.list(),
+            vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]
+        );
+        assert_eq!(many.text(), Some("1.1.1.1".to_string()));
+        assert_eq!(many.text_or_empty(), "1.1.1.1");
+
+        // 空数组：text 为 None，text_or_empty 回落空串，all/list 为空。
+        let empty = AddressValue::Many(vec![]);
+        assert_eq!(empty.text(), None);
+        assert_eq!(empty.text_or_empty(), "");
+        assert!(empty.all().is_empty());
+        assert!(empty.list().is_empty());
+    }
+
+    #[test]
+    fn network_spec_one_splits_trims_and_filters() {
+        let one = NetworkSpec::One("tcp, udp".to_string());
+        assert_eq!(one.all(), vec!["tcp", "udp"]);
+
+        // 多余空白与空段被 trim/过滤。
+        let messy = NetworkSpec::One(" tcp ,  udp ,, ".to_string());
+        assert_eq!(messy.all(), vec!["tcp", "udp"]);
+
+        let single = NetworkSpec::One("tcp".to_string());
+        assert_eq!(single.all(), vec!["tcp"]);
+
+        let many = NetworkSpec::Many(vec!["tcp".to_string(), "udp".to_string()]);
+        assert_eq!(many.all(), vec!["tcp", "udp"]);
+    }
+
+    #[test]
+    fn port_spec_text_renders_number_and_preserves_string() {
+        assert_eq!(PortSpec::One(53).text(), "53");
+        assert_eq!(PortSpec::One(70000).text(), "70000"); // u32 原样渲染
+        assert_eq!(PortSpec::Text("1000-2000".to_string()).text(), "1000-2000");
+        assert_eq!(PortSpec::Text("443".to_string()).text(), "443");
+    }
+
+    #[test]
+    fn address_value_untagged_deserialization() {
+        let one: AddressValue = serde_json::from_str(r#""1.2.3.4""#).unwrap();
+        assert!(matches!(one, AddressValue::One(_)));
+        let many: AddressValue = serde_json::from_str(r#"["1.1.1.1","8.8.8.8"]"#).unwrap();
+        assert!(matches!(many, AddressValue::Many(_)));
+    }
+
+    #[test]
+    fn network_and_port_spec_untagged_deserialization() {
+        let n: NetworkSpec = serde_json::from_str(r#""tcp,udp""#).unwrap();
+        assert_eq!(n.all(), vec!["tcp", "udp"]);
+        let nm: NetworkSpec = serde_json::from_str(r#"["tcp","udp"]"#).unwrap();
+        assert_eq!(nm.all(), vec!["tcp", "udp"]);
+
+        // JSON 数字走 One(u32)，字符串走 Text。
+        let p: PortSpec = serde_json::from_str("53").unwrap();
+        assert_eq!(p.text(), "53");
+        let pt: PortSpec = serde_json::from_str(r#""1000-2000""#).unwrap();
+        assert_eq!(pt.text(), "1000-2000");
+    }
+}
