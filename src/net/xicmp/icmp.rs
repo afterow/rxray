@@ -246,4 +246,40 @@ mod tests {
         assert!(!would_drop(UDPSIZE - 8, 8));
         assert!(would_drop(UDPSIZE - 7, 8));
     }
+
+    #[test]
+    fn parse_handles_short_code_and_ipv6_without_checksum() {
+        // 不足 8 字节头部：空包与 7 字节均返回 None（先于校验和判断）。
+        assert!(parse(&[], true).is_none());
+        assert!(parse(&[0u8; 7], true).is_none());
+        assert!(parse(&[0u8; 7], false).is_none());
+
+        // IPv4 合法 echo reply：code 字段透传，改 code 后重算校验和。
+        let mut pkt = marshal(V4_ECHO_REPLY, 0xABCD, 0x0002, b"payload", true);
+        pkt[1] = 7;
+        pkt[2] = 0;
+        pkt[3] = 0;
+        let sum = checksum(&pkt);
+        pkt[2] = (sum & 0xff) as u8;
+        pkt[3] = (sum >> 8) as u8;
+        let (e, data) = parse(&pkt, true).expect("合法 IPv4 包应解析");
+        assert_eq!(e.ty, V4_ECHO_REPLY);
+        assert_eq!(e.code, 7);
+        assert_eq!(e.id, 0xABCD);
+        assert_eq!(e.seq, 2);
+        assert_eq!(data, b"payload");
+
+        // IPv6 模式不校验 checksum：校验和字段为 0 的原生 v6 包可解析。
+        let v6 = marshal(V6_ECHO_REQUEST, 0x1122, 0x3344, b"v6data", false);
+        let (e6, data6) = parse(&v6, false).expect("IPv6 包应解析");
+        assert_eq!(e6.ty, V6_ECHO_REQUEST);
+        assert_eq!(e6.id, 0x1122);
+        assert_eq!(e6.seq, 0x3344);
+        assert_eq!(data6, b"v6data");
+
+        // IPv6 模式下篡改校验和字节也不拒绝（IPv6 由内核填校验和，parse 不校验）。
+        let mut bad6 = v6.clone();
+        bad6[2] ^= 0xFF;
+        assert!(parse(&bad6, false).is_some());
+    }
 }
