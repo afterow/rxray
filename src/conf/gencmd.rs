@@ -566,4 +566,23 @@ mod tests {
         // encode 仅给 -gzip 标志、无位置参数。
         assert!(run_base64_cli(&["encode".to_string(), "-gzip".to_string()]).is_err());
     }
+
+    #[test]
+    fn fmt_uuid_formats_groups_and_roundtrips() {
+        // 全零字节。
+        assert_eq!(fmt_uuid(&[0u8; 16]), "00000000-0000-0000-0000-000000000000");
+        // 已知字节按 8-4-4-4-12 分组、小写 hex。
+        let bytes = [
+            0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef, 0x12, 0x34, 0x56, 0x78, 0x90, 0xab,
+            0xcd, 0xef,
+        ];
+        assert_eq!(fmt_uuid(&bytes), "12345678-90ab-cdef-1234-567890abcdef");
+
+        // 与 parse_uuid_text 往返：大写输入解析后格式化为小写标准形式。
+        let parsed = parse_uuid_text("12345678-90AB-CDEF-1234-567890ABCDEF").unwrap();
+        assert_eq!(fmt_uuid(&parsed), "12345678-90ab-cdef-1234-567890abcdef");
+
+        // 与官方固定向量 cmd_uuid("example") 一致（cmd_uuid 内部走 fmt_uuid）。
+        assert_eq!(cmd_uuid("example"), "feb54431-301b-52bb-a6dd-e1e93e81bb9e");
+    }
 }
