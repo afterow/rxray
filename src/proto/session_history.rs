@@ -74,4 +74,45 @@ mod tests {
         // `now + 200s` 已过该条目过期时间，因此会被清掉并接受。
         assert!(check_at(key, now + Duration::from_secs(200), WINDOW));
     }
+
+    #[test]
+    fn window_constant_is_three_minutes() {
+        // 官方 `time.Minute * 3`，锁定 180s 窗口。
+        assert_eq!(WINDOW, Duration::from_secs(180));
+    }
+
+    #[test]
+    fn key_of_lays_out_48_bytes_in_order() {
+        let user = [1u8; 16];
+        let body_key = [2u8; 16];
+        let body_iv = [3u8; 16];
+        let k = key_of(&user, &body_key, &body_iv);
+        assert_eq!(k.len(), 48);
+        assert_eq!(&k[0..16], &user);
+        assert_eq!(&k[16..32], &body_key);
+        assert_eq!(&k[32..48], &body_iv);
+    }
+
+    #[test]
+    fn different_triples_produce_distinct_keys() {
+        let base = key_of(&[1u8; 16], &[2u8; 16], &[3u8; 16]);
+        let other_iv = key_of(&[1u8; 16], &[2u8; 16], &[4u8; 16]);
+        let other_user = key_of(&[9u8; 16], &[2u8; 16], &[3u8; 16]);
+        let other_key = key_of(&[1u8; 16], &[8u8; 16], &[3u8; 16]);
+        assert_ne!(base, other_iv);
+        assert_ne!(base, other_user);
+        assert_ne!(base, other_key);
+    }
+
+    #[test]
+    fn check_at_strict_expiry_boundary() {
+        // 用唯一三元组避免与其它测试的全局缓存状态碰撞。
+        let key = key_of(&[40u8; 16], &[41u8; 16], &[42u8; 16]);
+        let now = Instant::now();
+        assert!(check_at(key, now, WINDOW));
+        // 179s 仍在窗口内：expires=now+180 > now+179，条目保留，判重放。
+        assert!(!check_at(key, now + Duration::from_secs(179), WINDOW));
+        // 恰好 180s：retain 用严格 `expires > now`，到期条目被清，重新接受。
+        assert!(check_at(key, now + Duration::from_secs(180), WINDOW));
+    }
 }
