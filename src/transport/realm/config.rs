@@ -1148,3 +1148,131 @@ mod tests {
         assert!(err.contains("PortMapping.timeout of type int64"), "{}", err);
     }
 }
+
+#[cfg(test)]
+mod url_parse_gap_tests {
+    use super::*;
+
+    #[test]
+    fn parse_url_full_fields_and_normalization() {
+        let u = parse_url("https://user:pass@example.com:8443/path/to?x=1#frag").unwrap();
+        assert_eq!(u.scheme, "https");
+        assert_eq!(u.user, "user:pass");
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.port, "8443");
+        assert_eq!(u.escaped_path, "/path/to");
+
+        // scheme 大小写归一，host 保留原样（Go url.Parse 不强制小写），query/fragment 剥离。
+        let u = parse_url("HTTP://Example.COM/Path?a=b#f").unwrap();
+        assert_eq!(u.scheme, "http");
+        assert_eq!(u.host, "Example.COM");
+        assert_eq!(u.escaped_path, "/Path");
+    }
+
+    #[test]
+    fn parse_url_authority_and_path_shapes() {
+        // 无 scheme 但有 //authority。
+        let u = parse_url("//example.com:8080/path").unwrap();
+        assert_eq!(u.scheme, "");
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.port, "8080");
+        assert_eq!(u.escaped_path, "/path");
+
+        // 无 authority 的绝对路径。
+        let u = parse_url("/a/b").unwrap();
+        assert_eq!(u.host, "");
+        assert_eq!(u.escaped_path, "/a/b");
+
+        // 相对路径不加前导斜杠。
+        let u = parse_url("a/b").unwrap();
+        assert_eq!(u.escaped_path, "a/b");
+
+        // 空串得到默认值。
+        let u = parse_url("").unwrap();
+        assert_eq!(u.escaped_path, "");
+        assert_eq!(u.host, "");
+    }
+
+    #[test]
+    fn parse_url_userinfo_and_ipv6() {
+        // 无密码 userinfo。
+        let u = parse_url("https://user@host/p").unwrap();
+        assert_eq!(u.user, "user");
+
+        // user/pass 分别百分号解码后用冒号拼回。
+        let u = parse_url("https://us%40er:p%40ss@host/").unwrap();
+        assert_eq!(u.user, "us@er:p@ss");
+
+        // IPv6 带端口与不带端口。
+        let u = parse_url("http://[2001:db8::1]:8080/p").unwrap();
+        assert_eq!(u.host, "2001:db8::1");
+        assert_eq!(u.port, "8080");
+        let u = parse_url("http://[2001:db8::1]/p").unwrap();
+        assert_eq!(u.host, "2001:db8::1");
+        assert_eq!(u.port, "");
+    }
+
+    #[test]
+    fn parse_url_error_wrapping() {
+        // scheme 段内含 ?/# 触发 first path segment 报错。
+        let e = parse_url("http?x://host").unwrap_err();
+        assert!(
+            e.contains("first path segment in URL cannot contain colon"),
+            "{}",
+            e
+        );
+        let e = parse_url("http#x://host").unwrap_err();
+        assert!(
+            e.contains("first path segment in URL cannot contain colon"),
+            "{}",
+            e
+        );
+
+        // 非数字端口。
+        let e = parse_url("http://host:abc/").unwrap_err();
+        assert!(e.contains("invalid port \":abc\" after host"), "{}", e);
+
+        // IPv6 缺右括号。
+        let e = parse_url("http://[2001:db8::1/p").unwrap_err();
+        assert!(e.contains("missing ']' in host"), "{}", e);
+
+        // 非 bracket 的多冒号主机（端口为纯数字时才走到 too many colons）。
+        let e = parse_url("http://2001:db8::1:80/p").unwrap_err();
+        assert!(e.contains("too many colons in address"), "{}", e);
+
+        // path 非法/截断转义。
+        let e = parse_url("http://host/%zz").unwrap_err();
+        assert!(e.contains("invalid URL escape \"%zz\""), "{}", e);
+        let e = parse_url("http://host/%2").unwrap_err();
+        assert!(e.contains("invalid URL escape \"%2\""), "{}", e);
+
+        // 错误带 parse 前缀。
+        let e = parse_url("http://host:abc/").unwrap_err();
+        assert!(e.starts_with("parse \"http://host:abc/\": "), "{}", e);
+    }
+
+    #[test]
+    fn split_host_port_url_variants() {
+        assert_eq!(
+            split_host_port_url("[::1]:443").unwrap(),
+            ("::1".to_string(), "443".to_string())
+        );
+        assert_eq!(
+            split_host_port_url("[::1]").unwrap(),
+            ("::1".to_string(), String::new())
+        );
+        assert_eq!(
+            split_host_port_url("1.2.3.4:80").unwrap(),
+            ("1.2.3.4".to_string(), "80".to_string())
+        );
+        assert_eq!(
+            split_host_port_url("1.2.3.4").unwrap(),
+            ("1.2.3.4".to_string(), String::new())
+        );
+
+        assert!(split_host_port_url("host:abc").is_err());
+        assert!(split_host_port_url("[::1").is_err());
+        // 端口合法但主机含多个冒号。
+        assert!(split_host_port_url("a:b:80").is_err());
+    }
+}
