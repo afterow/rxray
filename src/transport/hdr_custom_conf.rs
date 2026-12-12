@@ -552,4 +552,325 @@ mod tests {
         assert_eq!(cfg.clients[0].items[0].packet, vec![0x0a, 0x0b]);
         assert_eq!(cfg.clients[0].items[1].packet, vec![0, 1, 2]);
     }
+
+    #[test]
+    fn var_name_rules() {
+        for ok in ["a", "_x", "A1_b", "_", "abc123"] {
+            assert!(is_valid_var_name(ok), "应合法: {ok}");
+        }
+        for bad in ["", "1a", "a-b", "a.b", "a b", "a$", "中文"] {
+            assert!(!is_valid_var_name(bad), "应非法: {bad}");
+        }
+    }
+
+    #[test]
+    fn parse_byte_slice_array_and_str() {
+        // 缺省 / null / 空数组 → 空。
+        assert_eq!(parse_byte_slice(None, "").unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            parse_byte_slice(Some(&serde_json::Value::Null), "array").unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            parse_byte_slice(Some(&json!([0, 255, 128])), "array").unwrap(),
+            vec![0, 255, 128]
+        );
+        // 越界或非数字元素报错。
+        assert_eq!(
+            parse_byte_slice(Some(&json!([256])), "array").unwrap_err(),
+            "invalid byte in array"
+        );
+        assert_eq!(
+            parse_byte_slice(Some(&json!(["x"])), "array").unwrap_err(),
+            "invalid byte in array"
+        );
+        // array 形态却给字符串。
+        assert!(parse_byte_slice(Some(&json!("abc")), "")
+            .unwrap_err()
+            .contains("non-array"));
+        // str 形态：类型大小写不敏感，原样取字节；非字符串报错。
+        assert_eq!(
+            parse_byte_slice(Some(&json!("abc")), "str").unwrap(),
+            b"abc".to_vec()
+        );
+        assert_eq!(
+            parse_byte_slice(Some(&json!("ABC")), "STR").unwrap(),
+            b"ABC".to_vec()
+        );
+        assert!(parse_byte_slice(Some(&json!(1)), "str")
+            .unwrap_err()
+            .contains("non-string"));
+    }
+
+    #[test]
+    fn parse_byte_slice_hex_base64_and_unknown() {
+        // hex：大写、空串、null、奇数长度、非法字符。
+        assert_eq!(
+            parse_byte_slice(Some(&json!("ABCD")), "hex").unwrap(),
+            vec![0xAB, 0xCD]
+        );
+        assert_eq!(
+            parse_byte_slice(Some(&json!("")), "hex").unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            parse_byte_slice(Some(&serde_json::Value::Null), "hex").unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            parse_byte_slice(Some(&json!("abc")), "hex").unwrap_err(),
+            "encoding/hex: odd length hex string"
+        );
+        assert!(parse_byte_slice(Some(&json!("0g")), "hex")
+            .unwrap_err()
+            .contains("invalid byte"));
+        // base64：标准填充、空串、非法字符（错误带输入偏移）。
+        assert_eq!(
+            parse_byte_slice(Some(&json!("AQID")), "base64").unwrap(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            parse_byte_slice(Some(&json!("")), "base64").unwrap(),
+            Vec::<u8>::new()
+        );
+        assert!(parse_byte_slice(Some(&json!("!!!!")), "base64")
+            .unwrap_err()
+            .starts_with("illegal base64 data at input byte"));
+        // 未知 type。
+        assert_eq!(
+            parse_byte_slice(Some(&json!("x")), "xml").unwrap_err(),
+            "unknown type"
+        );
+    }
+
+    #[test]
+    fn validate_item_accepts_empty_and_rejects_bad_reuse() {
+        let empty = RawItem {
+            delay: (0, 0),
+            rand: 0,
+            rand_range: None,
+            capture: String::new(),
+            typ: String::new(),
+            reuse: String::new(),
+            transform: None,
+            packet: None,
+        };
+        // 无任何 kind 且无 capture 的空项合法。
+        assert!(validate_item(&empty).is_ok());
+        // reuse 变量名非法在 kind 计数前拦截。
+        let bad_reuse = RawItem {
+            reuse: "9bad".into(),
+            ..empty
+        };
+        assert_eq!(
+            validate_item(&bad_reuse).unwrap_err(),
+            "invalid variable name"
+        );
+    }
+
+    #[test]
+    fn raw_item_defaults_and_non_object() {
+        match raw_item(&json!("nope")) {
+            Err(e) => assert!(e.contains("cannot unmarshal object")),
+            Ok(_) => panic!("非对象 item 应报错"),
+        }
+        let item = raw_item(&json!({})).unwrap();
+        assert_eq!(item.delay, (0, 0));
+        assert_eq!(item.rand, 0);
+        assert_eq!(item.rand_range, None);
+        assert_eq!(item.capture, "");
+        assert_eq!(item.typ, "");
+        assert_eq!(item.reuse, "");
+        assert!(item.transform.is_none());
+        assert!(item.packet.is_none());
+
+        let full = raw_item(&json!({
+            "delay": "1-3", "rand": 5, "randRange": "2-4",
+            "capture": "c", "type": "hex", "reuse": "r",
+            "transform": {"op": "be16", "args": [{"u64": 1}]},
+            "packet": [1, 2]
+        }))
+        .unwrap();
+        assert_eq!(full.delay, (1, 3));
+        assert_eq!(full.rand, 5);
+        assert_eq!(full.rand_range, Some((2, 4)));
+        assert_eq!(full.capture, "c");
+        assert_eq!(full.typ, "hex");
+        assert_eq!(full.reuse, "r");
+        assert!(full.transform.is_some());
+        assert_eq!(full.packet, Some(json!([1, 2])));
+    }
+
+    #[test]
+    fn build_transform_and_arg_branches() {
+        // transform 非对象 / args 非数组。
+        assert!(build_transform(&json!(1))
+            .unwrap_err()
+            .contains("non-object"));
+        assert_eq!(
+            build_transform(&json!({"op": "x", "args": {}})).unwrap_err(),
+            "transform args are required"
+        );
+
+        // arg 非对象 / 零值（五种 kind 必须恰好一个）。
+        assert!(build_transform_arg(&json!(1))
+            .unwrap_err()
+            .contains("non-object"));
+        assert_eq!(
+            build_transform_arg(&json!({})).unwrap_err(),
+            "transform arg must set exactly one value"
+        );
+
+        // 五种合法 kind。
+        match build_transform_arg(&json!({"type": "hex", "bytes": "0a0b"})).unwrap() {
+            ExprArg::Bytes(b) => assert_eq!(b, vec![0x0a, 0x0b]),
+            other => panic!("应为 Bytes，实际 {other:?}"),
+        }
+        match build_transform_arg(&json!({"u64": 42})).unwrap() {
+            ExprArg::U64(n) => assert_eq!(n, 42),
+            other => panic!("应为 U64，实际 {other:?}"),
+        }
+        match build_transform_arg(&json!({"reuse": "v"})).unwrap() {
+            ExprArg::Var(s) => assert_eq!(s, "v"),
+            other => panic!("应为 Var，实际 {other:?}"),
+        }
+        match build_transform_arg(&json!({"metadata": "dst_port"})).unwrap() {
+            ExprArg::Metadata(s) => assert_eq!(s, "dst_port"),
+            other => panic!("应为 Metadata，实际 {other:?}"),
+        }
+        match build_transform_arg(&json!({"transform": {"op": "be16", "args": [{"u64": 1}]}}))
+            .unwrap()
+        {
+            ExprArg::Expr(e) => assert_eq!(e.op, "be16"),
+            other => panic!("应为 Expr，实际 {other:?}"),
+        }
+
+        // u64 非数字、reuse 非法名。
+        assert_eq!(
+            build_transform_arg(&json!({"u64": "12"})).unwrap_err(),
+            "json: cannot unmarshal number into Go value of type uint64"
+        );
+        assert_eq!(
+            build_transform_arg(&json!({"reuse": "9x"})).unwrap_err(),
+            "invalid variable name"
+        );
+    }
+
+    #[test]
+    fn build_item_defaults_and_range() {
+        fn base_item() -> RawItem {
+            RawItem {
+                delay: (0, 0),
+                rand: 0,
+                rand_range: None,
+                capture: String::new(),
+                typ: String::new(),
+                reuse: String::new(),
+                transform: None,
+                packet: None,
+            }
+        }
+        // 缺省 randRange 0-255，空 packet、无 transform。
+        let item = build_item(base_item()).unwrap();
+        assert_eq!(item.rand_min, 0);
+        assert_eq!(item.rand_max, 255);
+        assert!(item.packet.is_empty());
+        assert!(item.expr.is_none());
+
+        // 显式区间透传。
+        let item = build_item(RawItem {
+            rand_range: Some((10, 20)),
+            ..base_item()
+        })
+        .unwrap();
+        assert_eq!((item.rand_min, item.rand_max), (10, 20));
+
+        // 越界：负 min / 超 255 max。
+        assert_eq!(
+            build_item(RawItem {
+                rand_range: Some((-1, 10)),
+                ..base_item()
+            })
+            .unwrap_err(),
+            "invalid randRange"
+        );
+        assert_eq!(
+            build_item(RawItem {
+                rand_range: Some((0, 256)),
+                ..base_item()
+            })
+            .unwrap_err(),
+            "invalid randRange"
+        );
+    }
+
+    #[test]
+    fn from_settings_top_level_and_chain_errors() {
+        // None / 空对象 / 三链 null → 三链皆空。
+        let cfg = from_settings(None).unwrap();
+        assert!(cfg.clients.is_empty() && cfg.servers.is_empty() && cfg.errors.is_empty());
+        let cfg = from_settings(Some(&json!({}))).unwrap();
+        assert!(cfg.clients.is_empty() && cfg.servers.is_empty() && cfg.errors.is_empty());
+        let cfg = from_settings(Some(
+            &json!({"clients": null, "servers": null, "errors": null}),
+        ))
+        .unwrap();
+        assert!(cfg.clients.is_empty() && cfg.servers.is_empty() && cfg.errors.is_empty());
+
+        // 顶层非对象。
+        assert!(from_settings(Some(&json!([1, 2])))
+            .unwrap_err()
+            .contains("must be an object"));
+        // 链 key 非数组。
+        assert_eq!(
+            from_settings(Some(&json!({"clients": {}}))).unwrap_err(),
+            "json: cannot unmarshal non-array into Go value of type [][]TCPItem"
+        );
+        // 序列非数组（外层数组元素不是数组）。
+        assert_eq!(
+            from_settings(Some(&json!({"clients": ["x"]}))).unwrap_err(),
+            "json: cannot unmarshal non-array into Go value of type []TCPItem"
+        );
+        // 序列内 item 非对象。
+        assert!(from_settings(Some(&json!({"clients": [["x"]]})))
+            .unwrap_err()
+            .contains("cannot unmarshal object"));
+    }
+
+    #[test]
+    fn from_udp_settings_top_level() {
+        // None → Prefix 空配置。
+        let cfg = from_udp_settings(None).unwrap();
+        assert_eq!(cfg.mode, UdpMode::Prefix);
+        assert!(cfg.client.is_empty() && cfg.server.is_empty());
+        // 顶层非对象。
+        assert!(from_udp_settings(Some(&json!(1)))
+            .unwrap_err()
+            .contains("must be an object"));
+        // mode 大小写敏感：未知值（含大写 PREFIX）报错；standalone 合法。
+        assert_eq!(
+            from_udp_settings(Some(&json!({"mode": "PREFIX"}))).unwrap_err(),
+            "unknown udp mode"
+        );
+        assert_eq!(
+            from_udp_settings(Some(&json!({"mode": "standalone"})))
+                .unwrap()
+                .mode,
+            UdpMode::Standalone
+        );
+        // client/server 非数组。
+        assert_eq!(
+            from_udp_settings(Some(&json!({"client": {}}))).unwrap_err(),
+            "json: cannot unmarshal non-array into Go value of type []UDPItem"
+        );
+        // 序列项非对象。
+        assert!(from_udp_settings(Some(&json!({"client": ["x"]})))
+            .unwrap_err()
+            .contains("cannot unmarshal object"));
+        // 空对象缺省 Prefix。
+        assert_eq!(
+            from_udp_settings(Some(&json!({}))).unwrap().mode,
+            UdpMode::Prefix
+        );
+    }
 }
