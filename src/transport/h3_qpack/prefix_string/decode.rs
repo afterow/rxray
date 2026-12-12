@@ -415,3 +415,50 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod hpack_read_bits_gap_tests {
+    use super::*;
+
+    #[test]
+    fn read_bits_single_byte_window() {
+        let src = [0b1011_0011u8];
+        // 高 4 位
+        assert_eq!(read_bits(&src, 0, 0, 4), Ok(0b1011));
+        // 整字节
+        assert_eq!(read_bits(&src, 0, 0, 8), Ok(0b1011_0011));
+        // 从 bit2 起取 4 位：位 2..5 = 1100
+        assert_eq!(read_bits(&src, 0, 2, 4), Ok(0b1100));
+        // 从 bit5 起取低 3 位：位 5..7 = 011
+        assert_eq!(read_bits(&src, 0, 5, 3), Ok(0b011));
+    }
+
+    #[test]
+    fn read_bits_crosses_byte_boundary() {
+        let src = [0xAAu8, 0x55u8]; // 10101010 01010101
+                                    // 从 bit2 起跨字节取 8 位 = 101010 01 = 0xA9
+        assert_eq!(read_bits(&src, 0, 2, 8), Ok(0xA9));
+        // 从 bit3 起取 6 位 = 01010 0 = 20
+        assert_eq!(read_bits(&src, 0, 3, 6), Ok(20));
+        // 从 bit4 起取 4 位仍在首字节内 = 0xA
+        assert_eq!(read_bits(&src, 0, 4, 4), Ok(0x0A));
+    }
+
+    #[test]
+    fn read_bits_normalizes_bit_offset_over_one_byte() {
+        let src = [0x00u8, 0xB3u8];
+        // 绝对位 10 落在第 2 字节 bit2，取 4 位 = 0xB3 的 bit2..5 = 1100
+        assert_eq!(read_bits(&src, 0, 10, 4), Ok(0b1100));
+        assert_eq!(read_bits(&src, 1, 2, 4), Ok(0b1100));
+    }
+
+    #[test]
+    fn read_bits_rejects_invalid_ranges() {
+        let src = [0xFFu8];
+        assert_eq!(read_bits(&src, 0, 0, 0), Err(())); // len=0
+        assert_eq!(read_bits(&src, 0, 0, 9), Err(())); // len>8
+        assert_eq!(read_bits(&src, 0, 6, 4), Err(())); // 超出字节位宽
+        assert_eq!(read_bits(&src, 1, 0, 1), Err(())); // byte 偏移越界
+        assert_eq!(read_bits(&[], 0, 0, 1), Err(())); // 空切片
+    }
+}
