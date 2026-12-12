@@ -331,4 +331,56 @@ mod tests {
             derive_key_raw(&[0x17u8, 3, 3, 0, 0x11, 0xff, 0x01], b"payload")
         );
     }
+
+    #[test]
+    fn left_subtree_len_picks_largest_power_of_two_chunks() {
+        // 仅在 > CHUNK_LEN 时调用（debug_assert），锁定 BLAKE3 树的左子树切分。
+        assert_eq!(left_subtree_len(1025), 1024);
+        assert_eq!(left_subtree_len(2048), 1024);
+        assert_eq!(left_subtree_len(2049), 2048);
+        assert_eq!(left_subtree_len(3072), 2048);
+        assert_eq!(left_subtree_len(3073), 2048);
+        assert_eq!(left_subtree_len(4096), 2048);
+        assert_eq!(left_subtree_len(4097), 4096);
+        assert_eq!(left_subtree_len(8192), 4096);
+        assert_eq!(left_subtree_len(8193), 8192);
+        assert_eq!(left_subtree_len(16384), 8192);
+    }
+
+    #[test]
+    fn word_layout_helpers_use_little_endian() {
+        assert_eq!(words_from_block(&[]), [0u32; 16]);
+        let w = words_from_block(&[1, 2, 3, 4]);
+        assert_eq!(w[0], 0x0403_0201);
+        assert_eq!(w[1], 0);
+        let partial = words_from_block(&[0xff, 0, 0]);
+        assert_eq!(partial[0], 0xff);
+        let block64: Vec<u8> = (0..64).collect();
+        let w64 = words_from_block(&block64);
+        assert_eq!(w64[15], u32::from_le_bytes([60, 61, 62, 63]));
+
+        let mut out = [0u32; 16];
+        out[0] = 0x0102_0304;
+        out[7] = 0xdead_beef;
+        let b = out_bytes(&out);
+        assert_eq!(&b[0..4], &[4, 3, 2, 1]);
+        assert_eq!(&b[28..32], &[0xef, 0xbe, 0xad, 0xde]);
+
+        let key: [u8; 32] = (0..32).collect::<Vec<u8>>().try_into().unwrap();
+        let kw = key_words(&key);
+        assert_eq!(kw[0], 0x0302_0100);
+        assert_eq!(kw[7], 0x1f1e_1d1c);
+    }
+
+    #[test]
+    fn derive_key_raw_sensitivity_and_length() {
+        let k1 = derive_key_raw(b"ctx", b"m1");
+        let k2 = derive_key_raw(b"ctx", b"m2");
+        let k3 = derive_key_raw(b"ctx2", b"m1");
+        assert_eq!(k1.len(), 32);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        // 同输入可复现。
+        assert_eq!(k1, derive_key_raw(b"ctx", b"m1"));
+    }
 }
