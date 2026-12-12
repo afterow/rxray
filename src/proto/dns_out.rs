@@ -646,4 +646,72 @@ mod tests {
         assert_eq!(split_host_port("::1"), ("::1".to_string(), None));
         assert_eq!(split_host_port("[::1]:53"), ("::1".to_string(), Some(53)));
     }
+
+    #[test]
+    fn decode_name_plain_labels_and_trailing_offset() {
+        // 普通多标签：3www 7example 3com 0，返回带尾点名字，off 指向终止 0 字节之后。
+        let msg = [
+            3u8, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o',
+            b'm', 0,
+        ];
+        let (name, off) = decode_name(&msg, 0).expect("普通名字应解码");
+        assert_eq!(name, "www.example.com.");
+        assert_eq!(off, msg.len());
+
+        // 空名（仅根标签 0）。
+        let (name, off) = decode_name(&[0u8], 0).expect("根标签应解码为空名");
+        assert_eq!(name, "");
+        assert_eq!(off, 1);
+
+        // 从非 0 偏移开始解码，end 相对整个报文。
+        let msg = [0xAA, 0xBB, 3, b'a', b'b', b'c', 0];
+        let (name, off) = decode_name(&msg, 2).expect("偏移解码");
+        assert_eq!(name, "abc.");
+        assert_eq!(off, 7);
+    }
+
+    #[test]
+    fn decode_name_compression_pointer() {
+        // 偏移 0 放指针 0xC00C 指向偏移 12；偏移 2..12 为占位（指针直接跳转不读）。
+        let mut msg = vec![0xC0, 0x0C];
+        msg.extend(std::iter::repeat_n(0xAAu8, 10));
+        assert_eq!(msg.len(), 12);
+        msg.extend_from_slice(&[
+            3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm',
+            0,
+        ]);
+        let (name, off) = decode_name(&msg, 0).expect("压缩指针应解码");
+        assert_eq!(name, "www.example.com.");
+        // 首次跳转时 end 记为指针两字节之后（off=2），不跟随到目标末尾。
+        assert_eq!(off, 2);
+
+        // 指针指向后续标签：偏移 0 指针 0xC002，偏移 2 起为 3a 0。
+        let msg = [0xC0, 0x02, 3, b'a', b'b', b'c', 0];
+        let (name, off) = decode_name(&msg, 0).expect("前向指针应解码");
+        assert_eq!(name, "abc.");
+        assert_eq!(off, 2);
+    }
+
+    #[test]
+    fn decode_name_rejects_bad_pointer_and_loop() {
+        // 指针越界（0xC0FF 指向 255，报文仅 4 字节）。
+        assert!(decode_name(&[0xC0, 0xFF, 0, 0], 0).is_none());
+        // 指针截断（只有首字节 0xC0，缺第二字节）。
+        assert!(decode_name(&[0xC0], 0).is_none());
+        // 标签长度越界（声明 10 字节但报文不足）。
+        assert!(decode_name(&[10, b'a', b'b'], 0).is_none());
+        // 循环指针：偏移 0 指向偏移 0，hops 超过 8 后拒绝。
+        let msg = [0xC0, 0x00];
+        assert!(decode_name(&msg, 0).is_none());
+    }
+
+    #[test]
+    fn non_ip_query_parse_branches() {
+        assert_eq!(NonIpQuery::parse(""), Some(NonIpQuery::Reject));
+        assert_eq!(NonIpQuery::parse("reject"), Some(NonIpQuery::Reject));
+        assert_eq!(NonIpQuery::parse("drop"), Some(NonIpQuery::Drop));
+        assert_eq!(NonIpQuery::parse("skip"), Some(NonIpQuery::Skip));
+        assert_eq!(NonIpQuery::parse("REJECT"), None);
+        assert_eq!(NonIpQuery::parse("unknown"), None);
+    }
 }
