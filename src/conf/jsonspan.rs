@@ -8751,3 +8751,121 @@ mod settings_type_tests {
         assert_eq!(inbound_settings_type("unknown"), None);
     }
 }
+
+#[cfg(test)]
+mod node_helper_tests {
+    use super::*;
+
+    /// 解析 `{"v":<value>}` 并取出字段 v 的节点。
+    fn value_node(raw: &str) -> Node {
+        let root = parse(raw).expect("合法 JSON");
+        match root.kind {
+            Kind::Object(fields) => fields
+                .into_iter()
+                .find(|f| f.key == "v")
+                .map(|f| f.value)
+                .expect("缺少字段 v"),
+            _ => panic!("根节点应为对象"),
+        }
+    }
+
+    #[test]
+    fn node_str_unquotes_string_leaf() {
+        let raw = r#"{"v":"hello"}"#;
+        assert_eq!(node_str(raw, &value_node(raw)), Some("hello".to_string()));
+
+        let raw = r#"{"v":"a-b"}"#;
+        assert_eq!(node_str(raw, &value_node(raw)), Some("a-b".to_string()));
+
+        let raw = r#"{"v":""}"#;
+        assert_eq!(node_str(raw, &value_node(raw)), Some(String::new()));
+
+        // 非字符串叶子返回 None。
+        let raw = r#"{"v":123}"#;
+        assert_eq!(node_str(raw, &value_node(raw)), None);
+        let raw = r#"{"v":null}"#;
+        assert_eq!(node_str(raw, &value_node(raw)), None);
+    }
+
+    #[test]
+    fn node_num_parses_integer_leaf() {
+        let raw = r#"{"v":42}"#;
+        assert_eq!(node_num(raw, &value_node(raw)), Some(42));
+        let raw = r#"{"v":-7}"#;
+        assert_eq!(node_num(raw, &value_node(raw)), Some(-7));
+
+        // 字符串不按数字解析。
+        let raw = r#"{"v":"42"}"#;
+        assert_eq!(node_num(raw, &value_node(raw)), None);
+        // 浮点与溢出整数 parse i64 失败。
+        let raw = r#"{"v":1.5}"#;
+        assert_eq!(node_num(raw, &value_node(raw)), None);
+        let raw = r#"{"v":99999999999999999999}"#;
+        assert_eq!(node_num(raw, &value_node(raw)), None);
+    }
+
+    #[test]
+    fn int32_range_ok_accepts_number_and_range_string() {
+        // 数字整数（含负号）放行，浮点/科学计数拒绝。
+        let raw = r#"{"v":123}"#;
+        assert!(int32_range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":-5}"#;
+        assert!(int32_range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":1.5}"#;
+        assert!(!int32_range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":1e3}"#;
+        assert!(!int32_range_ok(raw, &value_node(raw)));
+
+        // 字符串：纯数字、a-b 范围、空串放行。
+        let raw = r#"{"v":"123"}"#;
+        assert!(int32_range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":"1-100"}"#;
+        assert!(int32_range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":""}"#;
+        assert!(int32_range_ok(raw, &value_node(raw)));
+
+        // 非法字符串。
+        let raw = r#"{"v":"abc"}"#;
+        assert!(!int32_range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":"1-abc"}"#;
+        assert!(!int32_range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":"1-2-3"}"#;
+        assert!(!int32_range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":"-5"}"#;
+        assert!(!int32_range_ok(raw, &value_node(raw)));
+
+        // 非 number/string 叶子拒绝。
+        let raw = r#"{"v":true}"#;
+        assert!(!int32_range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":null}"#;
+        assert!(!int32_range_ok(raw, &value_node(raw)));
+    }
+
+    #[test]
+    fn int16_ok_enforces_i16_range() {
+        let raw = r#"{"v":32767}"#;
+        assert!(int16_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":-32768}"#;
+        assert!(int16_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":0}"#;
+        assert!(int16_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":32768}"#;
+        assert!(!int16_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":-32769}"#;
+        assert!(!int16_ok(raw, &value_node(raw)));
+
+        // 浮点/科学计数/非整数文本拒绝。
+        let raw = r#"{"v":1.5}"#;
+        assert!(!int16_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":1e3}"#;
+        assert!(!int16_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":"abc"}"#;
+        assert!(!int16_ok(raw, &value_node(raw)));
+
+        // 非 number 叶子拒绝。
+        let raw = r#"{"v":"123"}"#;
+        assert!(!int16_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":true}"#;
+        assert!(!int16_ok(raw, &value_node(raw)));
+    }
+}
