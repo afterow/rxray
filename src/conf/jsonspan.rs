@@ -9485,3 +9485,221 @@ mod blackhole_settings_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod freedom_settings_tests {
+    use super::*;
+
+    fn settings(raw: &str) -> Node {
+        parse(raw).expect("合法 JSON")
+    }
+
+    fn err_of(raw: &str, tag: &str) -> String {
+        freedom_settings_error(raw, &settings(raw), tag)
+            .unwrap_or_else(|| panic!("期望报错: {}", raw))
+    }
+
+    #[test]
+    fn freedom_accepts_empty_null_and_full_valid() {
+        // 非对象 settings 与空对象放行。
+        assert!(freedom_settings_error(r#""x""#, &settings(r#""x""#), "t").is_none());
+        assert!(freedom_settings_error(r#"{}"#, &settings(r#"{}"#), "t").is_none());
+        // 各字段为 null 时跳过。
+        let nulls = r#"{"domainStrategy":null,"userLevel":null,"fragment":null,"noises":null,"finalRules":null,"ipsBlocked":null}"#;
+        assert!(freedom_settings_error(nulls, &settings(nulls), "t").is_none());
+        // 完整合法配置。
+        let full = r#"{
+            "domainStrategy":"UseIPv4","targetStrategy":"UseIPv4","redirect":"127.0.0.1:8080",
+            "userLevel":1,"proxyProtocol":2,
+            "fragment":{"packets":"tlshello","length":"1-2","interval":3,"maxSplit":"2-4"},
+            "noises":[{"type":"rand","packet":"abc","applyTo":"ip","delay":"1-3"}],
+            "finalRules":[{"action":"block","logLevel":"info","delay":"1-2","blockDelay":3,
+                          "network":["tcp","udp"],"ip":["1.1.1.1"],"port":80}],
+            "ipsBlocked":["1.1.1.1","2.2.2.2"]
+        }"#;
+        assert!(freedom_settings_error(full, &settings(full), "t").is_none());
+        // 字符串形式的 list 与字符串端口也合法。
+        let loose = r#"{"ipsBlocked":"1.1.1.1","finalRules":[{"network":"tcp","ip":"1.1.1.1","port":"80"}]}"#;
+        assert!(freedom_settings_error(loose, &settings(loose), "t").is_none());
+    }
+
+    #[test]
+    fn freedom_rejects_top_level_string_and_uint32() {
+        let e = err_of(r#"{"domainStrategy":123}"#, "mytag");
+        assert!(
+            e.contains("failed to build outbound config with tag mytag"),
+            "{}",
+            e
+        );
+        assert!(
+            e.contains("FreedomConfig.domainStrategy of type string"),
+            "{}",
+            e
+        );
+
+        let e = err_of(r#"{"targetStrategy":true}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.targetStrategy of type string"),
+            "{}",
+            e
+        );
+
+        let e = err_of(r#"{"redirect":[1]}"#, "t");
+        assert!(e.contains("FreedomConfig.redirect of type string"), "{}", e);
+
+        let e = err_of(r#"{"userLevel":"x"}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.userLevel of type uint32"),
+            "{}",
+            e
+        );
+
+        let e = err_of(r#"{"proxyProtocol":-1}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.proxyProtocol of type uint32"),
+            "{}",
+            e
+        );
+    }
+
+    #[test]
+    fn freedom_validates_fragment() {
+        let e = err_of(r#"{"fragment":"x"}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.fragment of type conf.Fragment"),
+            "{}",
+            e
+        );
+
+        let e = err_of(r#"{"fragment":{"packets":1}}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.fragment.packets of type string"),
+            "{}",
+            e
+        );
+
+        let e = err_of(r#"{"fragment":{"length":"bad"}}"#, "t");
+        assert!(e.contains("Invalid integer range"), "{}", e);
+
+        let e = err_of(r#"{"fragment":{"interval":1.5}}"#, "t");
+        assert!(e.contains("Invalid integer range"), "{}", e);
+
+        let e = err_of(r#"{"fragment":{"maxSplit":[1]}}"#, "t");
+        assert!(e.contains("Invalid integer range"), "{}", e);
+
+        // 未知子字段忽略。
+        assert!(freedom_settings_error(
+            r#"{"fragment":{"unknown":1}}"#,
+            &settings(r#"{"fragment":{"unknown":1}}"#),
+            "t"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn freedom_validates_noises() {
+        let e = err_of(r#"{"noises":"x"}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.noises of type []*conf.Noise"),
+            "{}",
+            e
+        );
+
+        // 数组元素非对象时跳过。
+        assert!(freedom_settings_error(
+            r#"{"noises":[123]}"#,
+            &settings(r#"{"noises":[123]}"#),
+            "t"
+        )
+        .is_none());
+
+        let e = err_of(r#"{"noises":[{"type":1}]}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.noises.0.type of type string"),
+            "{}",
+            e
+        );
+
+        let e = err_of(r#"{"noises":[{"delay":"bad"}]}"#, "t");
+        assert!(e.contains("Invalid integer range"), "{}", e);
+
+        // 多元素索引。
+        let e = err_of(r#"{"noises":[{},{"applyTo":false}]}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.noises.1.applyTo of type string"),
+            "{}",
+            e
+        );
+    }
+
+    #[test]
+    fn freedom_validates_final_rules() {
+        let e = err_of(r#"{"finalRules":"x"}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.finalRules of type []*conf.FreedomFinalRuleConfig"),
+            "{}",
+            e
+        );
+
+        let e = err_of(r#"{"finalRules":[{"action":1}]}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.finalRules.0.action of type string"),
+            "{}",
+            e
+        );
+
+        let e = err_of(r#"{"finalRules":[{"logLevel":false}]}"#, "t");
+        assert!(
+            e.contains("FreedomConfig.finalRules.0.logLevel of type string"),
+            "{}",
+            e
+        );
+
+        let e = err_of(r#"{"finalRules":[{"delay":"x"}]}"#, "t");
+        assert!(e.contains("Invalid integer range"), "{}", e);
+
+        let e = err_of(r#"{"finalRules":[{"blockDelay":2.5}]}"#, "t");
+        assert!(e.contains("Invalid integer range"), "{}", e);
+
+        // network/ip 必须是字符串或字符串数组。
+        let e = err_of(r#"{"finalRules":[{"network":123}]}"#, "t");
+        assert!(e.contains("unknown format of a string list"), "{}", e);
+
+        let e = err_of(r#"{"finalRules":[{"ip":{"a":1}}]}"#, "t");
+        assert!(e.contains("unknown format of a string list"), "{}", e);
+
+        // port：浮点与复合类型报错，字符串/整数放行。
+        let e = err_of(r#"{"finalRules":[{"port":1.5}]}"#, "t");
+        assert!(e.contains("invalid port: 1.5"), "{}", e);
+        assert!(e.contains("cannot unmarshal number"), "{}", e);
+
+        let e = err_of(r#"{"finalRules":[{"port":[80]}]}"#, "t");
+        assert!(e.contains("invalid port: [80]"), "{}", e);
+        assert!(
+            e.contains("cannot unmarshal array into Go value of type uint32"),
+            "{}",
+            e
+        );
+
+        // 元素非对象跳过。
+        assert!(freedom_settings_error(
+            r#"{"finalRules":[123]}"#,
+            &settings(r#"{"finalRules":[123]}"#),
+            "t"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn freedom_validates_ips_blocked_list() {
+        let e = err_of(r#"{"ipsBlocked":123}"#, "t");
+        assert!(e.contains("unknown format of a string list: 123"), "{}", e);
+
+        let e = err_of(r#"{"ipsBlocked":{"a":1}}"#, "t");
+        assert!(e.contains("unknown format of a string list"), "{}", e);
+
+        // 字符串数组（含 null 元素）合法。
+        let ok = r#"{"ipsBlocked":["1.1.1.1",null,"2.2.2.2"]}"#;
+        assert!(freedom_settings_error(ok, &settings(ok), "t").is_none());
+    }
+}
