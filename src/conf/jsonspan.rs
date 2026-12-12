@@ -9271,3 +9271,120 @@ mod port_stringlist_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod lowlevel_helpers_tests {
+    use super::*;
+
+    /// 解析 `{"v":<value>}` 并取出字段 v 的节点。
+    fn value_node(raw: &str) -> Node {
+        let root = parse(raw).expect("合法 JSON");
+        match root.kind {
+            Kind::Object(fields) => fields
+                .into_iter()
+                .find(|f| f.key == "v")
+                .map(|f| f.value)
+                .expect("缺少字段 v"),
+            _ => panic!("根节点应为对象"),
+        }
+    }
+
+    #[test]
+    fn string_end_finds_closing_quote_and_escapes() {
+        let mut p = Parser {
+            b: b"\"abc\"",
+            i: 0,
+        };
+        assert_eq!(p.string_end(), Some(5));
+
+        let mut p = Parser { b: b"\"\"", i: 0 };
+        assert_eq!(p.string_end(), Some(2));
+
+        // 转义引号不提前结束。
+        let mut p = Parser {
+            b: r#""a\"b""#.as_bytes(),
+            i: 0,
+        };
+        assert_eq!(p.string_end(), Some(6));
+
+        // 无闭合引号返回 None。
+        let mut p = Parser { b: b"\"abc", i: 0 };
+        assert_eq!(p.string_end(), None);
+
+        // 起始位置不是引号返回 None。
+        let mut p = Parser { b: b"abc", i: 0 };
+        assert_eq!(p.string_end(), None);
+    }
+
+    #[test]
+    fn is_int_text_excludes_float_and_exponent() {
+        assert!(is_int_text("123"));
+        assert!(is_int_text("-5"));
+        assert!(is_int_text("0"));
+        // 该函数只做字符排除，空串与非数字文本也返回 true。
+        assert!(is_int_text(""));
+        assert!(is_int_text("abc"));
+        assert!(!is_int_text("1.5"));
+        assert!(!is_int_text("1e3"));
+        assert!(!is_int_text("1E3"));
+        assert!(!is_int_text("1e"));
+    }
+
+    #[test]
+    fn is_null_matches_only_null_leaf() {
+        assert!(is_null(&value_node(r#"{"v":null}"#)));
+        assert!(!is_null(&value_node(r#"{"v":"x"}"#)));
+        assert!(!is_null(&value_node(r#"{"v":0}"#)));
+        assert!(!is_null(&value_node(r#"{"v":[]}"#)));
+        assert!(!is_null(&value_node(r#"{"v":{}}"#)));
+    }
+
+    #[test]
+    fn kind_name_maps_all_variants() {
+        assert_eq!(kind_name(&Kind::Leaf("string")), "string");
+        assert_eq!(kind_name(&Kind::Leaf("number")), "number");
+        assert_eq!(kind_name(&Kind::Leaf("bool")), "bool");
+        assert_eq!(kind_name(&Kind::Leaf("null")), "null");
+        assert_eq!(kind_name(&Kind::Array(Vec::new())), "array");
+        assert_eq!(kind_name(&Kind::Object(Vec::new())), "object");
+    }
+
+    #[test]
+    fn err_offset_leaf_uses_end_container_uses_start_plus_one() {
+        // 叶子节点偏移为值结束位置（紧凑 JSON 中即闭合花括号前）。
+        let raw = r#"{"v":42}"#;
+        let n = value_node(raw);
+        assert_eq!(err_offset(&n), raw.len() - 1);
+
+        let raw = r#"{"v":"x"}"#;
+        let n = value_node(raw);
+        assert_eq!(err_offset(&n), raw.len() - 1);
+
+        // 容器节点偏移为起始字符 +1。
+        let raw = r#"{"v":[1]}"#;
+        let n = value_node(raw);
+        assert_eq!(err_offset(&n), raw.find('[').unwrap() + 1);
+
+        let raw = r#"{"v":{}}"#;
+        let n = value_node(raw);
+        // 根对象与 v 值各有一个 '{'，取最后一个（v 的内层对象）。
+        assert_eq!(err_offset(&n), raw.rfind('{').unwrap() + 1);
+    }
+
+    #[test]
+    fn field_finds_exact_then_case_insensitive() {
+        let root = parse(r#"{"Host":"x","port":80}"#).unwrap();
+        // 精确命中。
+        let f = field(&root, "Host").unwrap();
+        assert!(matches!(f.kind, Kind::Leaf("string")));
+        // 大小写不敏感命中。
+        assert!(field(&root, "host").is_some());
+        assert!(field(&root, "PORT").is_some());
+        // 缺失返回 None。
+        assert!(field(&root, "missing").is_none());
+
+        // 非对象根节点返回 None。
+        let arr = parse(r#"[1,2]"#).unwrap();
+        assert!(field(&arr, "Host").is_none());
+    }
+}
