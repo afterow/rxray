@@ -1306,4 +1306,66 @@ mod tests {
         assert_eq!(got.status, STATUS_END);
         assert!(got.target.is_none());
     }
+
+    #[test]
+    fn port_addr_v4_wire_layout_and_roundtrip() {
+        let t = Target::new("192.168.1.1", 443);
+        let mut out = Vec::new();
+        put_port_addr(&mut out, &t);
+        // 端口大端 0x01bb，kind=0x01，4 字节 IPv4
+        assert_eq!(&out[..2], &[0x01, 0xbb]);
+        assert_eq!(out[2], 0x01);
+        assert_eq!(&out[3..7], &[192, 168, 1, 1]);
+        assert_eq!(out.len(), 7);
+        let (got, consumed) = read_port_addr(&out).expect("parse");
+        assert_eq!(got.host, "192.168.1.1");
+        assert_eq!(got.port, 443);
+        assert_eq!(consumed, out.len());
+    }
+
+    #[test]
+    fn port_addr_v6_wire_layout_and_roundtrip() {
+        let t = Target::new("2001:db8::1", 443);
+        let mut out = Vec::new();
+        put_port_addr(&mut out, &t);
+        assert_eq!(&out[..2], &[0x01, 0xbb]);
+        assert_eq!(out[2], 0x03);
+        assert_eq!(out.len(), 2 + 1 + 16);
+        let (got, consumed) = read_port_addr(&out).expect("parse");
+        assert_eq!(got.host, "2001:db8::1");
+        assert_eq!(got.port, 443);
+        assert_eq!(consumed, out.len());
+    }
+
+    #[test]
+    fn port_addr_domain_wire_layout_and_roundtrip() {
+        let t = Target::new("example.com", 80);
+        let mut out = Vec::new();
+        put_port_addr(&mut out, &t);
+        // 端口 0x0050，kind=0x02，长度前缀 11，随后域名
+        assert_eq!(&out[..2], &[0x00, 0x50]);
+        assert_eq!(out[2], 0x02);
+        assert_eq!(out[3], 11);
+        assert_eq!(&out[4..], b"example.com");
+        let (got, consumed) = read_port_addr(&out).expect("parse");
+        assert_eq!(got.host, "example.com");
+        assert_eq!(got.port, 80);
+        assert_eq!(consumed, out.len());
+    }
+
+    #[test]
+    fn read_port_addr_rejects_malformed() {
+        // 不足 3 字节（连端口+kind 都不完整）
+        assert!(read_port_addr(&[0x00, 0x50]).is_none());
+        // 未知 kind
+        assert!(read_port_addr(&[0x00, 0x50, 0x09]).is_none());
+        // v4 kind=0x01 但地址不足 4 字节
+        assert!(read_port_addr(&[0x00, 0x50, 0x01, 1, 2]).is_none());
+        // v6 kind=0x03 但地址不足 16 字节
+        assert!(read_port_addr(&[0x00, 0x50, 0x03, 0, 0]).is_none());
+        // domain 长度前缀声明 10 但实际字节不足
+        assert!(read_port_addr(&[0x00, 0x50, 0x02, 10, b'a', b'b']).is_none());
+        // domain kind=0x02 后缺长度字节
+        assert!(read_port_addr(&[0x00, 0x50, 0x02]).is_none());
+    }
 }
