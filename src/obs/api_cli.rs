@@ -1541,3 +1541,52 @@ mod tests {
         assert_eq!(&sb2[10..24], &format!("{:<14}", "b"));
     }
 }
+
+#[cfg(test)]
+mod util_tests {
+    use super::*;
+
+    #[test]
+    fn decode_section_extracts_array_and_defaults_to_empty() {
+        let bytes = br#"{"inbounds":[{"tag":"a"},{"tag":"b"}]}"#;
+        let rows = decode_section(bytes, "inbounds", "f.json").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["tag"], "a");
+        assert_eq!(rows[1]["tag"], "b");
+        // 键缺失 → 空数组。
+        assert!(decode_section(bytes, "outbounds", "f.json")
+            .unwrap()
+            .is_empty());
+        // 键对应非数组（对象/字符串）→ 空数组。
+        let obj = br#"{"inbounds":{"tag":"a"}}"#;
+        assert!(decode_section(obj, "inbounds", "f.json")
+            .unwrap()
+            .is_empty());
+        let s = br#"{"inbounds":"x"}"#;
+        assert!(decode_section(s, "inbounds", "f.json").unwrap().is_empty());
+        // 顶层数组没有该键 → 空数组。
+        assert!(decode_section(b"[1,2,3]", "inbounds", "f.json")
+            .unwrap()
+            .is_empty());
+        // 非法 JSON 报错并带输入名。
+        let err = decode_section(b"{not json", "inbounds", "f.json").unwrap_err();
+        assert!(err.contains("failed to decode f.json"), "{err}");
+    }
+
+    #[test]
+    fn build_user_operation_add_rejected_remove_emits_json() {
+        // add 路径由协议 account 构建，这里直接报错。
+        let err = build_user_operation(true, "a@x.com", "", "").unwrap_err();
+        assert!(err.contains("add user operation"), "{err}");
+        // remove 路径产出 RemoveUserOperation JSON。
+        let op = build_user_operation(false, "", "", "user@x.com").unwrap();
+        assert_eq!(
+            op["_TypedMessage_"],
+            "xray.app.proxyman.command.RemoveUserOperation"
+        );
+        assert_eq!(op["email"], "user@x.com");
+        // remove_email 为空时仍产出结构（email 为空串）。
+        let op = build_user_operation(false, "ignored@x.com", "acct", "").unwrap();
+        assert_eq!(op["email"], "");
+    }
+}
