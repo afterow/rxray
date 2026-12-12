@@ -2186,3 +2186,104 @@ mod batch321_tests {
         assert_eq!(out["log"]["logLevel"], json!("warning"));
     }
 }
+
+#[cfg(test)]
+mod norm_util_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_int_trims_and_rejects_non_integer() {
+        assert_eq!(parse_int("  42 "), Some(42));
+        assert_eq!(parse_int("0"), Some(0));
+        assert_eq!(parse_int("-7"), Some(-7));
+        assert_eq!(parse_int("abc"), None);
+        assert_eq!(parse_int(""), None);
+        assert_eq!(parse_int("1.5"), None);
+        assert_eq!(parse_int("99999999999999999999999"), None);
+    }
+
+    #[test]
+    fn apply_unit_matches_go_duration_factors() {
+        assert_eq!(apply_unit("1", "ns"), Some(1.0));
+        assert_eq!(apply_unit("1", "us"), Some(1_000.0));
+        assert_eq!(apply_unit("1", "µs"), Some(1_000.0));
+        assert_eq!(apply_unit("2", "ms"), Some(2_000_000.0));
+        assert_eq!(apply_unit("1", "s"), Some(1_000_000_000.0));
+        assert_eq!(apply_unit("1", "m"), Some(60_000_000_000.0));
+        assert_eq!(apply_unit("1", "h"), Some(3_600_000_000_000.0));
+        assert_eq!(apply_unit("1", "bad"), None);
+        assert_eq!(apply_unit("abc", "s"), None);
+    }
+
+    #[test]
+    fn norm_range_normalizes_numbers_and_sorts_bounds() {
+        assert_eq!(norm_range(&json!(10)), json!(10));
+        assert_eq!(norm_range(&json!("10")), json!(10));
+        assert_eq!(norm_range(&json!(" 5 ")), json!(5));
+        assert_eq!(norm_range(&json!("")), json!(0));
+        assert_eq!(norm_range(&json!("10-20")), json!("10-20"));
+        // 倒序范围被摆正。
+        assert_eq!(norm_range(&json!("20-10")), json!("10-20"));
+        // 上下界相等输出数字。
+        assert_eq!(norm_range(&json!("5-5")), json!(5));
+        // 非范围非数字原样保留。
+        assert_eq!(norm_range(&json!("abc")), json!("abc"));
+        assert_eq!(norm_range(&json!(1.5)), json!(1.5));
+    }
+
+    #[test]
+    fn norm_strlist_splits_csv_and_trims() {
+        assert_eq!(norm_strlist(&json!(["a", "b"])), json!(["a", "b"]));
+        assert_eq!(norm_strlist(&json!("a, b ,c")), json!(["a", "b", "c"]));
+        // 空段被过滤。
+        assert_eq!(norm_strlist(&json!("a,,b,")), json!(["a", "b"]));
+        // 非数组非字符串原样返回。
+        assert_eq!(norm_strlist(&json!(42)), json!(42));
+        assert_eq!(norm_strlist(&json!(null)), json!(null));
+    }
+
+    #[test]
+    fn parse_go_duration_parses_units_and_combos() {
+        assert_eq!(parse_go_duration("1ns"), Some(1));
+        assert_eq!(parse_go_duration("1µs"), Some(1_000));
+        assert_eq!(parse_go_duration("500us"), Some(500_000));
+        assert_eq!(parse_go_duration("100ms"), Some(100_000_000));
+        assert_eq!(parse_go_duration("1s"), Some(1_000_000_000));
+        assert_eq!(parse_go_duration("1m30s"), Some(90_000_000_000));
+        assert_eq!(parse_go_duration("2h"), Some(7_200_000_000_000));
+        assert_eq!(parse_go_duration("1h30m"), Some(5_400_000_000_000));
+        assert_eq!(parse_go_duration("1.5s"), Some(1_500_000_000));
+        // 非法形态。
+        assert_eq!(parse_go_duration(""), None);
+        assert_eq!(parse_go_duration("abc"), None);
+        assert_eq!(parse_go_duration("1"), None);
+        assert_eq!(parse_go_duration("s"), None);
+        assert_eq!(parse_go_duration("1x"), None);
+    }
+
+    #[test]
+    fn norm_custom_sockopt_lowercases_known_keys_keeps_values() {
+        let out = norm_custom_sockopt(&json!({
+            "System": "1",
+            "Network": "tcp",
+            "Level": 0,
+            "Opt": "x",
+            "Value": "v",
+            "Type": "int"
+        }));
+        assert_eq!(out["system"], json!("1"));
+        assert_eq!(out["network"], json!("tcp"));
+        assert_eq!(out["level"], json!(0));
+        assert_eq!(out["opt"], json!("x"));
+        assert_eq!(out["value"], json!("v"));
+        assert_eq!(out["type"], json!("int"));
+        assert!(out.get("System").is_none());
+        // 未知键保留原大小写，不主动丢弃。
+        let unknown = norm_custom_sockopt(&json!({"FooBar": "baz"}));
+        assert_eq!(unknown["FooBar"], json!("baz"));
+        // 非对象原样返回。
+        assert_eq!(norm_custom_sockopt(&json!([1, 2])), json!([1, 2]));
+        assert_eq!(norm_custom_sockopt(&json!("x")), json!("x"));
+    }
+}
