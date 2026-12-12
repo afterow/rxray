@@ -1331,3 +1331,110 @@ tags = [\"a\", \"b\"]
         }
     }
 }
+
+#[cfg(test)]
+mod configfmt_gap_tests {
+    use super::*;
+    use serde_json::{json, Map, Value};
+
+    #[test]
+    fn dash_item_detects_yaml_sequence_marker() {
+        assert!(is_dash_item("-"));
+        assert!(is_dash_item("- "));
+        assert!(is_dash_item("-\t"));
+        // 无空格的 "-x" 不是序列项；前导空格也不匹配（函数不 trim）。
+        assert!(!is_dash_item("-x"));
+        assert!(!is_dash_item("--"));
+        assert!(!is_dash_item(" -"));
+        assert!(!is_dash_item(""));
+    }
+
+    #[test]
+    fn split_key_colon_respects_quotes_and_brackets() {
+        assert_eq!(split_key_colon("key: value"), Some(("key", "value")));
+        assert_eq!(split_key_colon("key:"), Some(("key", "")));
+        // 冒号后既无空格也不在结尾，不算 YAML 键值分隔。
+        assert_eq!(split_key_colon("key:value"), None);
+        // 引号 / 方括号内的冒号不分割。
+        assert_eq!(split_key_colon(r#""a:b": v"#), Some(("\"a:b\"", "v")));
+        assert_eq!(split_key_colon("'a:b': v"), Some(("'a:b'", "v")));
+        assert_eq!(split_key_colon("[a:b]: v"), Some(("[a:b]", "v")));
+        // 多个冒号取第一个合法分隔，值保留剩余冒号。
+        assert_eq!(split_key_colon("a: b: c"), Some(("a", "b: c")));
+        assert_eq!(split_key_colon("no colon"), None);
+    }
+
+    #[test]
+    fn parse_yaml_plain_scalar_coercion() {
+        // null 变体。
+        for s in ["", "~", "null", "Null", "NULL"] {
+            assert_eq!(parse_yaml_plain(s), Value::Null, "{}", s);
+        }
+        // 布尔真值/假值。
+        for s in ["y", "Y", "yes", "true", "on"] {
+            assert_eq!(parse_yaml_plain(s), Value::Bool(true), "{}", s);
+        }
+        for s in ["n", "N", "no", "false", "off"] {
+            assert_eq!(parse_yaml_plain(s), Value::Bool(false), "{}", s);
+        }
+        // 十六进制与十进制整数。
+        assert_eq!(parse_yaml_plain("0x1f"), json!(31));
+        assert_eq!(parse_yaml_plain("42"), json!(42));
+        // 整数值浮点转 i64，非整浮点保留 Number。
+        assert_eq!(parse_yaml_plain("10.0"), json!(10));
+        assert_eq!(parse_yaml_plain("3.5"), json!(3.5));
+        // 含下划线的数字不被接受为数值，回落字符串。
+        assert_eq!(
+            parse_yaml_plain("1_000"),
+            Value::String("1_000".to_string())
+        );
+        // 普通文本与非法十六进制回落字符串。
+        assert_eq!(
+            parse_yaml_plain("hello"),
+            Value::String("hello".to_string())
+        );
+        assert_eq!(parse_yaml_plain("0xZZ"), Value::String("0xZZ".to_string()));
+    }
+
+    #[test]
+    fn unescape_double_decodes_escapes_and_rejects_bad() {
+        assert_eq!(unescape_double("abc").unwrap(), "abc");
+        assert_eq!(unescape_double(r"a\nb").unwrap(), "a\nb");
+        assert_eq!(unescape_double(r"tab\there").unwrap(), "tab\there");
+        assert_eq!(unescape_double(r#"quote\"end"#).unwrap(), "quote\"end");
+        assert_eq!(unescape_double(r"back\\slash").unwrap(), "back\\slash");
+        assert_eq!(
+            unescape_double(r"\0\a\b\f\r\v\e").unwrap(),
+            "\0\u{7}\u{8}\u{c}\r\u{b}\u{1b}"
+        );
+        // Unicode 转义（x/u/U）。
+        assert_eq!(unescape_double(r"\u0041").unwrap(), "A");
+        assert_eq!(unescape_double(r"\x41").unwrap(), "A");
+        assert_eq!(unescape_double(r"\U00000041").unwrap(), "A");
+
+        // 孤立尾反斜杠、未知转义、非法/截断十六进制均报错。
+        assert!(unescape_double(r"abc\").is_err());
+        let e = unescape_double(r"\z").unwrap_err();
+        assert!(e.contains("unknown escape character"), "{}", e);
+        assert!(unescape_double(r"\uZZZZ").is_err());
+        assert!(unescape_double(r"\u00").is_err());
+    }
+
+    #[test]
+    fn remove_ci_deletes_case_insensitive_key() {
+        let mut m = Map::new();
+        m.insert("Tag".to_string(), json!(1));
+        m.insert("other".to_string(), json!(2));
+        // 命中大小写不同的 key 并移除，返回原值。
+        let removed = remove_ci(&mut m, "tag");
+        assert_eq!(removed, Some(json!(1)));
+        assert!(!m.contains_key("Tag"));
+        assert!(m.contains_key("other"));
+        // 不存在的 key 返回 None 且不改动。
+        assert_eq!(remove_ci(&mut m, "missing"), None);
+        assert_eq!(m.len(), 1);
+        // 全大写匹配。
+        m.insert("TAG".to_string(), json!(3));
+        assert_eq!(remove_ci(&mut m, "tag"), Some(json!(3)));
+    }
+}
