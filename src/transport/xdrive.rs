@@ -1043,4 +1043,110 @@ mod tests {
         assert!(s.resolve("sessions/1-x").is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn millis_seconds_capped_direct() {
+        let fb = Duration::from_secs(7);
+        assert_eq!(millis(None, fb), fb);
+        assert_eq!(millis(Some(0), fb), fb);
+        assert_eq!(millis(Some(250), fb), Duration::from_millis(250));
+        assert_eq!(seconds(None, fb), fb);
+        assert_eq!(seconds(Some(0), fb), fb);
+        assert_eq!(seconds(Some(30), fb), Duration::from_secs(30));
+        assert_eq!(capped(None, 100, 256), 100);
+        assert_eq!(capped(Some(0), 100, 256), 100);
+        assert_eq!(capped(Some(50), 100, 256), 50);
+        assert_eq!(capped(Some(9999), 100, 256), 256);
+    }
+
+    #[test]
+    fn params_from_settings_none_and_normal_values() {
+        assert_eq!(
+            Params::from_settings(None).segment_bytes,
+            DEFAULT_SEGMENT_BYTES
+        );
+        let x = XdriveSettings {
+            segment_bytes: Some(1024),
+            flush_interval_ms: Some(200),
+            poll_interval_ms: Some(100),
+            max_poll_interval_ms: Some(500),
+            eager_window_ms: Some(1500),
+            hole_timeout_ms: Some(4000),
+            session_ttl_seconds: Some(3600),
+            concurrency: Some(4),
+            ..Default::default()
+        };
+        let p = Params::from_settings(Some(&x));
+        assert_eq!(p.segment_bytes, 1024);
+        assert_eq!(p.flush_interval, Duration::from_millis(200));
+        assert_eq!(p.min_poll_interval, Duration::from_millis(100));
+        assert_eq!(p.max_poll_interval, Duration::from_millis(500));
+        assert_eq!(p.eager_window, Duration::from_millis(1500));
+        assert_eq!(p.hole_timeout, Duration::from_millis(4000));
+        assert_eq!(p.session_ttl, Duration::from_secs(3600));
+        assert_eq!(p.concurrency, 4);
+    }
+
+    #[test]
+    fn object_name_zero_padding_and_suffix() {
+        assert_eq!(
+            object_name("streams/s/c2s", 0, SEG_SUFFIX),
+            "streams/s/c2s/000000000.seg"
+        );
+        assert_eq!(object_name("p", 7, END_SUFFIX), "p/000000007.end");
+        // 超过 9 位宽度时原样输出，不截断。
+        assert_eq!(
+            object_name("p", 1234567890123, ERR_SUFFIX),
+            "p/1234567890123.err"
+        );
+    }
+
+    #[test]
+    fn prefix_helpers_build_official_layout() {
+        assert_eq!(announce_name(123, "sess"), "sessions/123-sess");
+        assert_eq!(session_prefix("sess"), "streams/sess");
+        assert_eq!(uplink_prefix("sess"), "streams/sess/c2s");
+        assert_eq!(downlink_prefix("sess"), "streams/sess/s2c");
+    }
+
+    #[test]
+    fn parse_announce_edge_cases() {
+        assert_eq!(parse_announce("007-abc"), Some(("abc", 7)));
+        // 第一个 dash 分隔 nanos 与 session，session 自身可含 dash。
+        assert_eq!(parse_announce("123-a-b"), Some(("a-b", 123)));
+        assert_eq!(
+            parse_announce("340282366920938463463374607431768211455-x"),
+            Some(("x", u128::MAX))
+        );
+        assert_eq!(parse_announce(""), None);
+        assert_eq!(parse_announce("-"), None);
+        assert_eq!(parse_announce("abc-x"), None); // nanos 非数字
+    }
+
+    #[test]
+    fn parse_entry_edge_cases() {
+        assert_eq!(parse_entry("000000000.seg"), Some((0, SEG_SUFFIX)));
+        assert_eq!(
+            parse_entry("1234567890123.end"),
+            Some((1234567890123, END_SUFFIX))
+        );
+        assert_eq!(parse_entry("noext"), None);
+        assert_eq!(parse_entry("a.b.seg"), None); // seq 段含点，解析失败
+        assert_eq!(parse_entry("000000007.SEG"), None); // 后缀大小写敏感
+        assert_eq!(parse_entry(".seg"), None); // 空 seq
+        assert_eq!(parse_entry("1-2.seg"), None); // 中间负号导致 parse 失败
+    }
+
+    #[test]
+    fn local_storage_new_empty_root_and_dot_segment() {
+        assert!(LocalStorage::new("").is_err());
+        let dir = std::env::temp_dir().join(format!("rxray-xdrive-edge-{}", new_session_id()));
+        let s = LocalStorage::new(dir.to_str().unwrap()).unwrap();
+        assert!(s.resolve("a/./b").is_ok());
+        assert!(s.resolve("").is_err());
+        // 前导斜杠被当作空段跳过，映射到 root 内，不会逃逸。
+        let abs = s.resolve("/etc/passwd").unwrap();
+        assert!(abs.starts_with(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
