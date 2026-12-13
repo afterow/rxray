@@ -928,3 +928,30 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod bump_key_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bump_key_accumulates_uplink_and_downlink() {
+        let key = "test>>>bump-key-direct";
+        bump_key(key, 10, 20);
+        bump_key(key, 5, 7);
+        let m = map().lock().unwrap();
+        let c = m.get(key).expect("计数器已创建");
+        assert_eq!(c.uplink.load(Ordering::Relaxed), 15);
+        assert_eq!(c.downlink.load(Ordering::Relaxed), 27);
+    }
+
+    #[test]
+    fn bump_key_zero_side_does_not_add() {
+        let key = "test>>>bump-key-zero-side";
+        bump_key(key, 11, 0);
+        bump_key(key, 0, 3);
+        let m = map().lock().unwrap();
+        let c = m.get(key).expect("entry 仍创建");
+        assert_eq!(c.uplink.load(Ordering::Relaxed), 11);
+        assert_eq!(c.downlink.load(Ordering::Relaxed), 3);
+    }
+}
