@@ -13891,3 +13891,52 @@ mod port_from_string_gap_tests {
         assert_eq!(port_from_string("").unwrap_err(), "invalid port range: ");
     }
 }
+
+#[cfg(test)]
+mod string_list_field_gap_tests {
+    use super::*;
+
+    fn obj(json: Value) -> Map<String, Value> {
+        json.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn slf_array_strings_converted() {
+        let o = obj(json!({"subjectSelector": ["a", "b"]}));
+        assert_eq!(
+            string_list_field(&o, "subjectSelector"),
+            vec![json!("a"), json!("b")]
+        );
+    }
+
+    #[test]
+    fn slf_filters_non_string_items() {
+        let o = obj(json!({"subjectSelector": ["a", 1, true, "b", null]}));
+        assert_eq!(
+            string_list_field(&o, "subjectSelector"),
+            vec![json!("a"), json!("b")]
+        );
+    }
+
+    #[test]
+    fn slf_missing_or_non_array_returns_empty() {
+        // key 缺失。
+        let o = obj(json!({"other": ["a"]}));
+        assert!(string_list_field(&o, "subjectSelector").is_empty());
+        // 值为字符串（非数组）→ 空，不做逗号切分。
+        let o = obj(json!({"subjectSelector": "a,b"}));
+        assert!(string_list_field(&o, "subjectSelector").is_empty());
+        // Null 与空数组 → 空。
+        let o = obj(json!({"subjectSelector": null}));
+        assert!(string_list_field(&o, "subjectSelector").is_empty());
+        let o = obj(json!({"subjectSelector": []}));
+        assert!(string_list_field(&o, "subjectSelector").is_empty());
+    }
+
+    #[test]
+    fn slf_case_insensitive_key_lookup() {
+        // get_ci 大小写不敏感：对象用大写键，查询用小写。
+        let o = obj(json!({"SubjectSelector": ["x"]}));
+        assert_eq!(string_list_field(&o, "subjectselector"), vec![json!("x")]);
+    }
+}
