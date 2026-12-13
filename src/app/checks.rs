@@ -1676,4 +1676,230 @@ mod tests {
         // 无内层 xhttpSettings 时薄包装直接放行。
         assert!(check_xhttp_download_settings(&config::StreamSettings::default()).is_ok());
     }
+
+    fn warp_b64(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// 构造仅含 EC + P-256 OID 字节序列的伪私钥 DER（校验只做字节窗口匹配，不解析 ASN.1）。
+    fn warp_private_key() -> String {
+        let mut der = vec![0x30u8, 0x00];
+        der.extend_from_slice(&[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
+        der.extend_from_slice(&[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
+        warp_b64(&der)
+    }
+
+    /// 构造含 `03 42 00 04` 窗口的伪公钥字节。
+    fn warp_public_key() -> String {
+        warp_b64(&[0x03, 0x42, 0x00, 0x04])
+    }
+
+    fn warp_settings() -> config::MasqueWarpSettings {
+        config::MasqueWarpSettings {
+            private_key: Some(warp_private_key()),
+            public_key: Some(warp_public_key()),
+            address: Some(vec![
+                "1.1.1.1/32".to_string(),
+                "2606:4700::1/128".to_string(),
+            ]),
+        }
+    }
+
+    fn warp_stream(
+        warp: Option<config::MasqueWarpSettings>,
+        user: Option<&str>,
+        pass: Option<&str>,
+    ) -> config::StreamSettings {
+        config::StreamSettings {
+            network: Some("masque".to_string()),
+            masque_settings: Some(config::MasqueStreamSettings {
+                user: user.map(str::to_string),
+                pass: pass.map(str::to_string),
+                warp,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn masque_warp_early_return_ok() {
+        // 非 masque 网络直接放行。
+        let tcp = config::StreamSettings {
+            network: Some("tcp".into()),
+            ..Default::default()
+        };
+        assert!(check_masque_warp(&tcp).is_ok());
+        assert!(check_masque_warp(&config::StreamSettings::default()).is_ok());
+        // masque 但无 masqueSettings。
+        let no_ms = config::StreamSettings {
+            network: Some("masque".into()),
+            ..Default::default()
+        };
+        assert!(check_masque_warp(&no_ms).is_ok());
+        // 有 masqueSettings 但无 warp。
+        assert!(check_masque_warp(&warp_stream(None, None, None)).is_ok());
+    }
+
+    #[test]
+    fn masque_warp_user_pass_conflict() {
+        for (u, p) in [
+            (Some("u"), None::<&str>),
+            (None, Some("p")),
+            (Some("u"), Some("p")),
+        ] {
+            let ss = warp_stream(Some(config::MasqueWarpSettings::default()), u, p);
+            let err = check_masque_warp(&ss).unwrap_err();
+            assert!(err.contains("can't be used with \"warp\""), "{err}");
+        }
+    }
+
+    #[test]
+    fn masque_warp_empty_private_key() {
+        let w = config::MasqueWarpSettings {
+            private_key: Some("   ".into()),
+            ..Default::default()
+        };
+        let err = check_masque_warp(&warp_stream(Some(w), None, None)).unwrap_err();
+        assert!(err.contains("invalid \"privateKey\" in \"warp\""), "{err}");
+        assert!(err.contains("empty key"), "{err}");
+    }
+
+    #[test]
+    fn masque_warp_illegal_private_base64() {
+        let w = config::MasqueWarpSettings {
+            private_key: Some("!!!bad".into()),
+            ..Default::default()
+        };
+        let err = check_masque_warp(&warp_stream(Some(w), None, None)).unwrap_err();
+        assert!(err.contains("illegal base64 data at input byte 0"), "{err}");
+    }
+
+    #[test]
+    fn masque_warp_private_not_der() {
+        // "xxxx" 的标准 base64，首字节 0x78 != 0x30。
+        let w = config::MasqueWarpSettings {
+            private_key: Some("eHh4eA==".into()),
+            ..Default::default()
+        };
+        let err = check_masque_warp(&warp_stream(Some(w), None, None)).unwrap_err();
+        assert!(
+            err.contains("neither a PKCS #8 nor a SEC 1 private key"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn masque_warp_private_missing_oid() {
+        // 首字节 0x30 但不含 EC/P-256 OID 窗口。
+        let w = config::MasqueWarpSettings {
+            private_key: Some(warp_b64(&[0x30, 0x02, 0x01, 0x00])),
+            ..Default::default()
+        };
+        let err = check_masque_warp(&warp_stream(Some(w), None, None)).unwrap_err();
+        assert!(err.contains("not an ECDSA P-256 key"), "{err}");
+    }
+
+    #[test]
+    fn masque_warp_empty_public_key() {
+        let w = config::MasqueWarpSettings {
+            private_key: Some(warp_private_key()),
+            public_key: None,
+            ..Default::default()
+        };
+        let err = check_masque_warp(&warp_stream(Some(w), None, None)).unwrap_err();
+        assert!(err.contains("invalid \"publicKey\" in \"warp\""), "{err}");
+        assert!(err.contains("empty key"), "{err}");
+    }
+
+    #[test]
+    fn masque_warp_illegal_public_base64() {
+        let w = config::MasqueWarpSettings {
+            private_key: Some(warp_private_key()),
+            public_key: Some("!!!".into()),
+            ..Default::default()
+        };
+        let err = check_masque_warp(&warp_stream(Some(w), None, None)).unwrap_err();
+        assert!(err.contains("invalid \"publicKey\" in \"warp\""), "{err}");
+        assert!(err.contains("illegal base64 data at input byte 0"), "{err}");
+    }
+
+    #[test]
+    fn masque_warp_public_not_pkix() {
+        let w = config::MasqueWarpSettings {
+            private_key: Some(warp_private_key()),
+            public_key: Some("eHh4eA==".into()),
+            ..Default::default()
+        };
+        let err = check_masque_warp(&warp_stream(Some(w), None, None)).unwrap_err();
+        assert!(err.contains("not a PKIX public key"), "{err}");
+    }
+
+    #[test]
+    fn masque_warp_address_missing() {
+        let w = config::MasqueWarpSettings {
+            private_key: Some(warp_private_key()),
+            public_key: Some(warp_public_key()),
+            address: None,
+        };
+        let err = check_masque_warp(&warp_stream(Some(w), None, None)).unwrap_err();
+        assert!(err.contains("\"address\" in \"warp\" is not set"), "{err}");
+    }
+
+    #[test]
+    fn masque_warp_invalid_address() {
+        for a in ["not-an-ip", "1.2.3.4/99", "1.2.3.4/abc", "999.1.1.1"] {
+            let w = config::MasqueWarpSettings {
+                private_key: Some(warp_private_key()),
+                public_key: Some(warp_public_key()),
+                address: Some(vec![a.to_string()]),
+            };
+            let err = check_masque_warp(&warp_stream(Some(w), None, None)).unwrap_err();
+            assert!(
+                err.contains("invalid \"address\" in \"warp\""),
+                "{a} -> {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn masque_warp_duplicate_address_family() {
+        let v4 = config::MasqueWarpSettings {
+            private_key: Some(warp_private_key()),
+            public_key: Some(warp_public_key()),
+            address: Some(vec!["1.1.1.1".to_string(), "2.2.2.2".to_string()]),
+        };
+        let err = check_masque_warp(&warp_stream(Some(v4), None, None)).unwrap_err();
+        assert!(
+            err.contains("at most one IPv4 and one IPv6 address"),
+            "{err}"
+        );
+        let v6 = config::MasqueWarpSettings {
+            private_key: Some(warp_private_key()),
+            public_key: Some(warp_public_key()),
+            address: Some(vec!["2001:db8::1".to_string(), "2001:db8::2".to_string()]),
+        };
+        let err = check_masque_warp(&warp_stream(Some(v6), None, None)).unwrap_err();
+        assert!(
+            err.contains("at most one IPv4 and one IPv6 address"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn masque_warp_happy_path_no_prefix() {
+        let w = config::MasqueWarpSettings {
+            private_key: Some(warp_private_key()),
+            public_key: Some(warp_public_key()),
+            address: Some(vec!["1.1.1.1".to_string(), "2606:4700::1".to_string()]),
+        };
+        assert!(check_masque_warp(&warp_stream(Some(w), None, None)).is_ok());
+    }
+
+    #[test]
+    fn masque_warp_happy_path_prefix_boundaries() {
+        // /32 与 /128 为 v4/v6 合法前缀上界。
+        assert!(check_masque_warp(&warp_stream(Some(warp_settings()), None, None)).is_ok());
+    }
 }
