@@ -21314,3 +21314,133 @@ mod httpupgrade_settings_build_gap_tests {
         assert_eq!(out["acceptProxyProtocol"].as_bool(), Some(true));
     }
 }
+
+#[cfg(test)]
+mod grpc_settings_build_gap_tests {
+    use super::*;
+
+    const GRPC_MARKER: &str = "xray.transport.internet.grpc.encoding.Config";
+
+    #[test]
+    fn bgr_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_grpc_settings(&v).unwrap_err();
+            assert!(err.contains("grpcSettings 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bgr_unknown_key_rejected() {
+        let err = build_grpc_settings(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("grpcSettings"), "{err}");
+    }
+
+    #[test]
+    fn bgr_empty_object_only_marker() {
+        let out = build_grpc_settings(&json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(GRPC_MARKER));
+        assert_eq!(out.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bgr_string_fields() {
+        let out = build_grpc_settings(&json!({
+            "authority": "auth.example",
+            "serviceName": "svc",
+            "user_agent": "ua/1.0"
+        }))
+        .unwrap();
+        assert_eq!(out["authority"].as_str(), Some("auth.example"));
+        assert_eq!(out["serviceName"].as_str(), Some("svc"));
+        // user_agent 下划线键映射为驼峰 userAgent。
+        assert_eq!(out["userAgent"].as_str(), Some("ua/1.0"));
+        // 空串与非字符串不写出。
+        let out = build_grpc_settings(&json!({
+            "authority": "",
+            "serviceName": 123,
+            "user_agent": false
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("authority"));
+        assert!(!out.as_object().unwrap().contains_key("serviceName"));
+        assert!(!out.as_object().unwrap().contains_key("userAgent"));
+    }
+
+    #[test]
+    fn bgr_multi_mode() {
+        let out = build_grpc_settings(&json!({"multiMode": true})).unwrap();
+        assert_eq!(out["multiMode"].as_bool(), Some(true));
+        for bad in [json!(false), json!(1), Value::Null] {
+            let out = build_grpc_settings(&json!({"multiMode": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("multiMode"));
+        }
+    }
+
+    #[test]
+    fn bgr_permit_without_stream() {
+        let out = build_grpc_settings(&json!({"permit_without_stream": true})).unwrap();
+        assert_eq!(out["permitWithoutStream"].as_bool(), Some(true));
+        for bad in [json!(false), json!(1), Value::Null] {
+            let out = build_grpc_settings(&json!({"permit_without_stream": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("permitWithoutStream"));
+        }
+    }
+
+    #[test]
+    fn bgr_idle_timeout() {
+        let out = build_grpc_settings(&json!({"idle_timeout": 30})).unwrap();
+        assert_eq!(out["idleTimeout"].as_i64(), Some(30));
+        // 零、负数、浮点/字符串均不写。
+        for bad in [json!(0), json!(-1), json!(30.5), json!("30")] {
+            let out = build_grpc_settings(&json!({"idle_timeout": bad})).unwrap();
+            assert!(
+                !out.as_object().unwrap().contains_key("idleTimeout"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn bgr_health_check_timeout() {
+        let out = build_grpc_settings(&json!({"health_check_timeout": 5})).unwrap();
+        assert_eq!(out["healthCheckTimeout"].as_i64(), Some(5));
+        for bad in [json!(0), json!(-5)] {
+            let out = build_grpc_settings(&json!({"health_check_timeout": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("healthCheckTimeout"));
+        }
+    }
+
+    #[test]
+    fn bgr_initial_windows_size() {
+        let out = build_grpc_settings(&json!({"initial_windows_size": 65536})).unwrap();
+        assert_eq!(out["initialWindowsSize"].as_i64(), Some(65536));
+        for bad in [json!(0), json!(-1)] {
+            let out = build_grpc_settings(&json!({"initial_windows_size": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("initialWindowsSize"));
+        }
+    }
+
+    #[test]
+    fn bgr_full_config() {
+        let out = build_grpc_settings(&json!({
+            "authority": "auth.example",
+            "serviceName": "svc",
+            "multiMode": true,
+            "idle_timeout": 30,
+            "health_check_timeout": 5,
+            "permit_without_stream": true,
+            "initial_windows_size": 65536,
+            "user_agent": "ua/1.0"
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(GRPC_MARKER));
+        assert_eq!(out["authority"].as_str(), Some("auth.example"));
+        assert_eq!(out["serviceName"].as_str(), Some("svc"));
+        assert_eq!(out["userAgent"].as_str(), Some("ua/1.0"));
+        assert_eq!(out["multiMode"].as_bool(), Some(true));
+        assert_eq!(out["permitWithoutStream"].as_bool(), Some(true));
+        assert_eq!(out["idleTimeout"].as_i64(), Some(30));
+        assert_eq!(out["healthCheckTimeout"].as_i64(), Some(5));
+        assert_eq!(out["initialWindowsSize"].as_i64(), Some(65536));
+    }
+}
