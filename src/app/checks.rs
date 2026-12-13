@@ -949,4 +949,203 @@ mod tests {
             "{err}"
         );
     }
+
+    fn xdrive_ss(x: Option<config::XdriveSettings>) -> config::StreamSettings {
+        config::StreamSettings {
+            xdrive_settings: x,
+            ..Default::default()
+        }
+    }
+
+    fn xdrive_cfg(
+        service: Option<&str>,
+        secrets: Vec<&str>,
+        folder: Option<&str>,
+        s3: Option<serde_json::Value>,
+        template: Option<serde_json::Value>,
+    ) -> config::XdriveSettings {
+        config::XdriveSettings {
+            service: service.map(str::to_string),
+            secrets: secrets.into_iter().map(str::to_string).collect(),
+            remote_folder: folder.map(str::to_string),
+            s3,
+            template,
+            ..Default::default()
+        }
+    }
+
+    fn s3_json(endpoint: &str, bucket: &str) -> serde_json::Value {
+        json!({"endpoint": endpoint, "bucket": bucket})
+    }
+
+    #[test]
+    fn check_xdrive_none_settings_ok() {
+        assert!(check_xdrive_build(&xdrive_ss(None)).is_ok());
+    }
+
+    #[test]
+    fn check_xdrive_local_service_ok() {
+        let local = xdrive_cfg(Some("local"), vec![], None, None, None);
+        assert!(check_xdrive_build(&xdrive_ss(Some(local))).is_ok());
+    }
+
+    #[test]
+    fn check_xdrive_unknown_and_empty_service() {
+        let dropbox = xdrive_cfg(Some("dropbox"), vec![], None, None, None);
+        let err = check_xdrive_build(&xdrive_ss(Some(dropbox))).unwrap_err();
+        assert!(
+            err.starts_with("infra/conf: Failed to build XDRIVE config. > "),
+            "{err}"
+        );
+        assert!(err.contains("unknown \"service\": \"dropbox\""), "{err}");
+        let empty = xdrive_cfg(None, vec![], None, None, None);
+        let err2 = check_xdrive_build(&xdrive_ss(Some(empty))).unwrap_err();
+        assert!(err2.contains("unknown \"service\": \"\""), "{err2}");
+    }
+
+    #[test]
+    fn check_xdrive_google_drive_requires_three_secrets() {
+        let two = xdrive_cfg(Some("google-drive"), vec!["id", "sec"], None, None, None);
+        let err = check_xdrive_build(&xdrive_ss(Some(two))).unwrap_err();
+        assert!(err.contains("needs 3 secrets"), "{err}");
+        let three = xdrive_cfg(
+            Some("google-drive"),
+            vec!["id", "sec", "tok"],
+            None,
+            None,
+            None,
+        );
+        assert!(check_xdrive_build(&xdrive_ss(Some(three))).is_ok());
+    }
+
+    #[test]
+    fn check_xdrive_template_requires_object() {
+        let missing = xdrive_cfg(Some("template"), vec![], None, None, None);
+        let err = check_xdrive_build(&xdrive_ss(Some(missing))).unwrap_err();
+        assert!(err.contains("needs a \"template\" object"), "{err}");
+        let ok = xdrive_cfg(
+            Some("template"),
+            vec![],
+            None,
+            None,
+            Some(json!({"name": "t"})),
+        );
+        assert!(check_xdrive_build(&xdrive_ss(Some(ok))).is_ok());
+    }
+
+    #[test]
+    fn check_xdrive_s3_requires_object() {
+        let missing = xdrive_cfg(Some("s3"), vec!["ak", "sk"], None, None, None);
+        let err = check_xdrive_build(&xdrive_ss(Some(missing))).unwrap_err();
+        assert!(err.contains("needs an \"s3\" object"), "{err}");
+    }
+
+    #[test]
+    fn check_xdrive_s3_endpoint_validation() {
+        for bad in [
+            "ftp://s3.example.com",
+            "https://user@host",
+            "https://host?x=1",
+            "https://host#frag",
+        ] {
+            let cfg = xdrive_cfg(
+                Some("s3"),
+                vec!["ak", "sk"],
+                Some("prefix"),
+                Some(s3_json(bad, "b")),
+                None,
+            );
+            let err = check_xdrive_build(&xdrive_ss(Some(cfg))).unwrap_err();
+            assert!(
+                err.contains("S3 endpoint must be an http(s) URL"),
+                "{bad} -> {err}"
+            );
+        }
+        let ok = xdrive_cfg(
+            Some("s3"),
+            vec!["ak", "sk"],
+            Some("prefix"),
+            Some(s3_json("https://s3.example.com", "b")),
+            None,
+        );
+        assert!(check_xdrive_build(&xdrive_ss(Some(ok))).is_ok());
+    }
+
+    #[test]
+    fn check_xdrive_s3_bucket_validation() {
+        for bad in ["", "a/b"] {
+            let cfg = xdrive_cfg(
+                Some("s3"),
+                vec!["ak", "sk"],
+                Some("prefix"),
+                Some(s3_json("https://s3.example.com", bad)),
+                None,
+            );
+            let err = check_xdrive_build(&xdrive_ss(Some(cfg))).unwrap_err();
+            assert!(err.contains("S3 needs a bucket name"), "{bad:?} -> {err}");
+        }
+        let ok = xdrive_cfg(
+            Some("s3"),
+            vec!["ak", "sk"],
+            Some("prefix"),
+            Some(s3_json("https://s3.example.com", "my-bucket")),
+            None,
+        );
+        assert!(check_xdrive_build(&xdrive_ss(Some(ok))).is_ok());
+    }
+
+    #[test]
+    fn check_xdrive_s3_folder_validation() {
+        for bad in ["", "/abs", "a//b", ".", "a/../b"] {
+            let cfg = xdrive_cfg(
+                Some("s3"),
+                vec!["ak", "sk"],
+                Some(bad),
+                Some(s3_json("https://s3.example.com", "b")),
+                None,
+            );
+            let err = check_xdrive_build(&xdrive_ss(Some(cfg))).unwrap_err();
+            assert!(err.contains("S3 remoteFolder must be"), "{bad:?} -> {err}");
+        }
+        // folder 缺省（None）等同空串。
+        let none_folder = xdrive_cfg(
+            Some("s3"),
+            vec!["ak", "sk"],
+            None,
+            Some(s3_json("https://s3.example.com", "b")),
+            None,
+        );
+        assert!(check_xdrive_build(&xdrive_ss(Some(none_folder)))
+            .unwrap_err()
+            .contains("S3 remoteFolder must be"));
+        let ok = xdrive_cfg(
+            Some("s3"),
+            vec!["ak", "sk"],
+            Some("data/prefix"),
+            Some(s3_json("https://s3.example.com", "b")),
+            None,
+        );
+        assert!(check_xdrive_build(&xdrive_ss(Some(ok))).is_ok());
+    }
+
+    #[test]
+    fn check_xdrive_s3_secrets_min_two_and_full_valid() {
+        let one = xdrive_cfg(
+            Some("s3"),
+            vec!["only"],
+            Some("prefix"),
+            Some(s3_json("https://s3.example.com", "b")),
+            None,
+        );
+        let err = check_xdrive_build(&xdrive_ss(Some(one))).unwrap_err();
+        assert!(err.contains("S3 needs AccessKeyID"), "{err}");
+        let full = xdrive_cfg(
+            Some("s3"),
+            vec!["ak", "sk", "token"],
+            Some("data/prefix"),
+            Some(s3_json("https://s3.example.com", "my-bucket")),
+            None,
+        );
+        assert!(check_xdrive_build(&xdrive_ss(Some(full))).is_ok());
+    }
 }
