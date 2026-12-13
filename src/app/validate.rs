@@ -3020,6 +3020,149 @@ mod tests {
 infra/conf: failed to parse to strategy config. > bad"
         );
     }
+
+    fn mk_noise_item(
+        kind: &str,
+        packet: Option<&str>,
+        delay: Option<IntRange>,
+        apply_to: Option<&str>,
+    ) -> config::FreedomNoise {
+        config::FreedomNoise {
+            kind: Some(kind.to_string()),
+            packet: packet.map(str::to_string),
+            delay,
+            apply_to: apply_to.map(str::to_string),
+        }
+    }
+
+    fn mk_noise_out(noises: Option<Vec<config::FreedomNoise>>) -> config::OutSettings {
+        config::OutSettings {
+            noises,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn noise_cfgs_none_and_empty_list() {
+        assert!(noise_cfgs_from(&mk_noise_out(None)).is_empty());
+        assert!(noise_cfgs_from(&mk_noise_out(Some(vec![]))).is_empty());
+    }
+
+    #[test]
+    fn noise_cfgs_rand_range_delay_and_apply_to() {
+        let st = mk_noise_out(Some(vec![mk_noise_item(
+            "rand",
+            Some("10-20"),
+            Some(IntRange::Str("5-9".into())),
+            Some("ipv4"),
+        )]));
+        let cfgs = noise_cfgs_from(&st);
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!(
+            cfgs[0],
+            freedom_noise::NoiseCfg {
+                apply_to: freedom_noise::ApplyTo::V4,
+                packet: None,
+                len_min: 10,
+                len_max: 20,
+                delay_min: 5,
+                delay_max: 9,
+            }
+        );
+    }
+
+    #[test]
+    fn noise_cfgs_str_packet_defaults_apply_to_all() {
+        let st = mk_noise_out(Some(vec![mk_noise_item("str", Some("hello"), None, None)]));
+        let cfgs = noise_cfgs_from(&st);
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!(cfgs[0].packet, Some(b"hello".to_vec()));
+        assert_eq!(cfgs[0].apply_to, freedom_noise::ApplyTo::All);
+        assert_eq!((cfgs[0].len_min, cfgs[0].len_max), (0, 0));
+        assert_eq!((cfgs[0].delay_min, cfgs[0].delay_max), (0, 0));
+    }
+
+    #[test]
+    fn noise_cfgs_hex_and_base64_packets() {
+        let st = mk_noise_out(Some(vec![
+            mk_noise_item("hex", Some("deadbeef"), None, None),
+            mk_noise_item("base64", Some("Zm9v"), None, None),
+        ]));
+        let cfgs = noise_cfgs_from(&st);
+        assert_eq!(cfgs.len(), 2);
+        assert_eq!(cfgs[0].packet, Some(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(cfgs[1].packet, Some(b"foo".to_vec()));
+    }
+
+    #[test]
+    fn noise_cfgs_invalid_hex_base64_skipped() {
+        let st = mk_noise_out(Some(vec![
+            mk_noise_item("hex", Some("abc"), None, None),
+            mk_noise_item("base64", Some("!!!"), None, None),
+        ]));
+        assert!(noise_cfgs_from(&st).is_empty());
+    }
+
+    #[test]
+    fn noise_cfgs_unknown_kind_skipped_even_with_packet() {
+        let st = mk_noise_out(Some(vec![
+            mk_noise_item("bogus", None, None, None),
+            mk_noise_item("weird", Some("x"), None, None),
+        ]));
+        assert!(noise_cfgs_from(&st).is_empty());
+    }
+
+    #[test]
+    fn noise_cfgs_rand_bad_length_range_emits_zero() {
+        let st = mk_noise_out(Some(vec![mk_noise_item("rand", Some("bad"), None, None)]));
+        let cfgs = noise_cfgs_from(&st);
+        assert_eq!(cfgs.len(), 1, "rand 类型不因长度串非法而跳过");
+        assert_eq!(cfgs[0].packet, None);
+        assert_eq!((cfgs[0].len_min, cfgs[0].len_max), (0, 0));
+    }
+
+    #[test]
+    fn noise_cfgs_bad_delay_falls_back_to_zero() {
+        let st = mk_noise_out(Some(vec![mk_noise_item(
+            "str",
+            Some("a"),
+            Some(IntRange::Str("bad".into())),
+            None,
+        )]));
+        let cfgs = noise_cfgs_from(&st);
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!((cfgs[0].delay_min, cfgs[0].delay_max), (0, 0));
+    }
+
+    #[test]
+    fn noise_cfgs_apply_to_aliases_and_case() {
+        let st = mk_noise_out(Some(vec![
+            mk_noise_item("str", Some("a"), None, Some("ipv6")),
+            mk_noise_item("str", Some("b"), None, Some("IPV4")),
+            mk_noise_item("str", Some("c"), None, Some("all")),
+            mk_noise_item("str", Some("d"), None, Some("")),
+        ]));
+        let cfgs = noise_cfgs_from(&st);
+        assert_eq!(cfgs.len(), 4);
+        assert_eq!(cfgs[0].apply_to, freedom_noise::ApplyTo::V6);
+        assert_eq!(cfgs[1].apply_to, freedom_noise::ApplyTo::V4);
+        assert_eq!(cfgs[2].apply_to, freedom_noise::ApplyTo::All);
+        assert_eq!(cfgs[3].apply_to, freedom_noise::ApplyTo::All);
+    }
+
+    #[test]
+    fn noise_cfgs_negative_ranges_clamped() {
+        let st = mk_noise_out(Some(vec![mk_noise_item(
+            "rand",
+            Some("-5-10"),
+            Some(IntRange::Str("-3-9".into())),
+            None,
+        )]));
+        let cfgs = noise_cfgs_from(&st);
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!((cfgs[0].len_min, cfgs[0].len_max), (0, 10));
+        assert_eq!((cfgs[0].delay_min, cfgs[0].delay_max), (0, 9));
+    }
 }
 
 #[cfg(test)]
