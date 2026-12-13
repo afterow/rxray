@@ -19927,3 +19927,155 @@ mod dokodemo_build_gap_tests {
         assert_eq!(out["userLevel"].as_u64(), Some(2));
     }
 }
+
+#[cfg(test)]
+mod sniffing_build_gap_tests {
+    use super::*;
+
+    const MARKER: &str = "xray.app.proxyman.SniffingConfig";
+
+    #[test]
+    fn bsn_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_sniffing(&v).unwrap_err();
+            assert!(err.contains("sniffing 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bsn_unknown_key_rejected() {
+        let err = build_sniffing(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("sniffing"), "{err}");
+    }
+
+    #[test]
+    fn bsn_empty_object_only_marker() {
+        let out = build_sniffing(&json!({})).unwrap();
+        assert_eq!(out.as_object().unwrap().len(), 1);
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+    }
+
+    #[test]
+    fn bsn_enabled_bool() {
+        let out = build_sniffing(&json!({"enabled": true})).unwrap();
+        assert_eq!(out["enabled"].as_bool(), Some(true));
+        for bad in [json!(false), json!("true"), json!(1), Value::Null] {
+            let out = build_sniffing(&json!({"enabled": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("enabled"));
+        }
+    }
+
+    #[test]
+    fn bsn_dest_override_mapping() {
+        let out = build_sniffing(&json!({
+            "destOverride": ["http", "tls", "https", "ssl", "quic", "fakedns", "fakedns+others"]
+        }))
+        .unwrap();
+        assert_eq!(
+            out["destinationOverride"],
+            json!(["http", "tls", "tls", "tls", "quic", "fakedns", "fakedns"])
+        );
+        // 大小写不敏感。
+        let out = build_sniffing(&json!({"destOverride": ["HTTP", "TLS", "QUIC"]})).unwrap();
+        assert_eq!(out["destinationOverride"], json!(["http", "tls", "quic"]));
+    }
+
+    #[test]
+    fn bsn_dest_override_empty_array_omitted() {
+        let out = build_sniffing(&json!({"destOverride": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("destinationOverride"));
+    }
+
+    #[test]
+    fn bsn_dest_override_not_array() {
+        let err = build_sniffing(&json!({"destOverride": "http"})).unwrap_err();
+        assert!(err.contains("destOverride 必须是数组"), "{err}");
+    }
+
+    #[test]
+    fn bsn_dest_override_non_string_element() {
+        let err = build_sniffing(&json!({"destOverride": [1]})).unwrap_err();
+        assert!(err.contains("destOverride 元素必须是字符串"), "{err}");
+    }
+
+    #[test]
+    fn bsn_dest_override_unknown_protocol() {
+        let err = build_sniffing(&json!({"destOverride": ["ftp"]})).unwrap_err();
+        assert!(err.contains("unknown protocol: ftp"), "{err}");
+    }
+
+    #[test]
+    fn bsn_dest_override_null_omitted() {
+        let out = build_sniffing(&json!({"destOverride": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("destinationOverride"));
+    }
+
+    #[test]
+    fn bsn_domains_excluded() {
+        let out = build_sniffing(&json!({
+            "domainsExcluded": ["example.com", "full:test.org"]
+        }))
+        .unwrap();
+        assert_eq!(out["domainsExcluded"].as_array().unwrap().len(), 2);
+        for bad in [json!([]), Value::Null] {
+            let out = build_sniffing(&json!({"domainsExcluded": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("domainsExcluded"));
+        }
+    }
+
+    #[test]
+    fn bsn_ips_excluded() {
+        let out = build_sniffing(&json!({"ipsExcluded": ["1.2.3.4", "10.0.0.0/8"]})).unwrap();
+        assert_eq!(out["ipsExcluded"].as_array().unwrap().len(), 2);
+        for bad in [json!([]), Value::Null] {
+            let out = build_sniffing(&json!({"ipsExcluded": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("ipsExcluded"));
+        }
+    }
+
+    #[test]
+    fn bsn_metadata_and_route_only() {
+        let out = build_sniffing(&json!({"metadataOnly": true})).unwrap();
+        assert_eq!(out["metadataOnly"].as_bool(), Some(true));
+        let out = build_sniffing(&json!({"routeOnly": true})).unwrap();
+        assert_eq!(out["routeOnly"].as_bool(), Some(true));
+        for bad in [json!(false), json!("true"), json!(1)] {
+            let out = build_sniffing(&json!({"metadataOnly": bad, "routeOnly": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("metadataOnly"));
+            assert!(!out.as_object().unwrap().contains_key("routeOnly"));
+        }
+    }
+
+    #[test]
+    fn bsn_full_config() {
+        let out = build_sniffing(&json!({
+            "enabled": true,
+            "destOverride": ["http", "tls"],
+            "domainsExcluded": ["a.com"],
+            "ipsExcluded": ["1.2.3.4"],
+            "metadataOnly": true,
+            "routeOnly": true
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+        assert_eq!(out["enabled"].as_bool(), Some(true));
+        assert_eq!(out["destinationOverride"], json!(["http", "tls"]));
+        assert_eq!(out["domainsExcluded"].as_array().unwrap().len(), 1);
+        assert_eq!(out["ipsExcluded"].as_array().unwrap().len(), 1);
+        assert_eq!(out["metadataOnly"].as_bool(), Some(true));
+        assert_eq!(out["routeOnly"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn bsn_case_insensitive_keys() {
+        let out = build_sniffing(&json!({
+            "Enabled": true,
+            "DestOverride": ["http"],
+            "MetadataOnly": true
+        }))
+        .unwrap();
+        assert_eq!(out["enabled"].as_bool(), Some(true));
+        assert_eq!(out["destinationOverride"], json!(["http"]));
+        assert_eq!(out["metadataOnly"].as_bool(), Some(true));
+    }
+}
