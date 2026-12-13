@@ -18703,3 +18703,164 @@ mod user_message_build_gap_tests {
         assert_eq!(keys, vec!["account", "email", "level"]);
     }
 }
+
+#[cfg(test)]
+mod freedom_final_rule_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bffr_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_freedom_final_rule(&v).unwrap_err();
+            assert!(err.contains("finalRules 元素必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bffr_unknown_key_rejected() {
+        let err = build_freedom_final_rule(&json!({"action": "allow", "bogus": 1})).unwrap_err();
+        assert!(err.contains("finalRules"), "{err}");
+    }
+
+    #[test]
+    fn bffr_action_missing_or_invalid() {
+        // 缺省 action 归一为空串，落入 unknown action。
+        let err = build_freedom_final_rule(&json!({})).unwrap_err();
+        assert!(err.contains("unknown action"), "{err}");
+        let err = build_freedom_final_rule(&json!({"action": "deny"})).unwrap_err();
+        assert!(err.contains("deny"), "{err}");
+        let err = build_freedom_final_rule(&json!({"action": 1})).unwrap_err();
+        assert!(err.contains("unknown action"), "{err}");
+    }
+
+    #[test]
+    fn bffr_allow_minimal_empty_object() {
+        let out = build_freedom_final_rule(&json!({"action": "allow"})).unwrap();
+        // allow 不写 action/logLevel/delay，最小输出为空对象。
+        assert_eq!(out.as_object().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn bffr_block_minimal_writes_action_and_default_level() {
+        let out = build_freedom_final_rule(&json!({"action": "block"})).unwrap();
+        assert_eq!(out["action"].as_str(), Some("Block"));
+        // block 恒写 logLevel，缺省等价 info。
+        assert_eq!(out["logLevel"].as_str(), Some("Info"));
+        assert!(!out.as_object().unwrap().contains_key("delay"));
+    }
+
+    #[test]
+    fn bffr_action_case_insensitive() {
+        let allow = build_freedom_final_rule(&json!({"action": "ALLOW"})).unwrap();
+        assert!(!allow.as_object().unwrap().contains_key("action"));
+        let block = build_freedom_final_rule(&json!({"action": "Block"})).unwrap();
+        assert_eq!(block["action"].as_str(), Some("Block"));
+    }
+
+    #[test]
+    fn bffr_allow_rejects_delay_and_block_delay() {
+        let err = build_freedom_final_rule(&json!({"action": "allow", "delay": 100})).unwrap_err();
+        assert!(err.contains("only supported for block"), "{err}");
+        let err =
+            build_freedom_final_rule(&json!({"action": "allow", "blockDelay": 100})).unwrap_err();
+        assert!(err.contains("only supported for block"), "{err}");
+    }
+
+    #[test]
+    fn bffr_allow_rejects_nonempty_loglevel() {
+        let err =
+            build_freedom_final_rule(&json!({"action": "allow", "logLevel": "info"})).unwrap_err();
+        assert!(err.contains("only supported for block"), "{err}");
+    }
+
+    #[test]
+    fn bffr_allow_empty_or_nonstring_loglevel_ok() {
+        let out = build_freedom_final_rule(&json!({"action": "allow", "logLevel": ""})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("logLevel"));
+        let out = build_freedom_final_rule(&json!({"action": "allow", "logLevel": 123})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("logLevel"));
+    }
+
+    #[test]
+    fn bffr_block_delay_numeric_range() {
+        let out = build_freedom_final_rule(&json!({"action": "block", "delay": 100})).unwrap();
+        assert_eq!(out["delay"]["min"].as_i64(), Some(100));
+        assert_eq!(out["delay"]["max"].as_i64(), Some(100));
+    }
+
+    #[test]
+    fn bffr_block_delay_string_range() {
+        let out = build_freedom_final_rule(&json!({"action": "block", "delay": "10-20"})).unwrap();
+        assert_eq!(out["delay"]["min"].as_i64(), Some(10));
+        assert_eq!(out["delay"]["max"].as_i64(), Some(20));
+    }
+
+    #[test]
+    fn bffr_block_delay_zero_omitted() {
+        let out = build_freedom_final_rule(&json!({"action": "block", "delay": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("delay"));
+    }
+
+    #[test]
+    fn bffr_block_blockdelay_fallback() {
+        // 无 delay 时回退使用 blockDelay。
+        let out = build_freedom_final_rule(&json!({"action": "block", "blockDelay": 50})).unwrap();
+        assert_eq!(out["delay"]["min"].as_i64(), Some(50));
+        assert_eq!(out["delay"]["max"].as_i64(), Some(50));
+    }
+
+    #[test]
+    fn bffr_block_invalid_delay_propagates() {
+        let err =
+            build_freedom_final_rule(&json!({"action": "block", "delay": {"min": 1}})).unwrap_err();
+        assert!(err.contains("invalid range"), "{err}");
+    }
+
+    #[test]
+    fn bffr_block_loglevel_mapping() {
+        for (input, expected) in [
+            ("", "Info"),
+            ("info", "Info"),
+            ("none", "Unknown"),
+            ("debug", "Debug"),
+            ("warning", "Warning"),
+            ("error", "Error"),
+            ("DEBUG", "Debug"),
+        ] {
+            let out =
+                build_freedom_final_rule(&json!({"action": "block", "logLevel": input})).unwrap();
+            assert_eq!(out["logLevel"].as_str(), Some(expected), "input={input}");
+        }
+    }
+
+    #[test]
+    fn bffr_block_unknown_loglevel_errors() {
+        let err = build_freedom_final_rule(&json!({"action": "block", "logLevel": "verbose"}))
+            .unwrap_err();
+        assert!(
+            err.contains("unknown finalRules.logLevel: verbose"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bffr_network_port_ip_passthrough() {
+        let out = build_freedom_final_rule(&json!({
+            "action": "block",
+            "network": "tcp",
+            "port": 80,
+            "ip": ["1.2.3.4"]
+        }))
+        .unwrap();
+        assert_eq!(out["networks"], json!(["TCP"]));
+        // port_value 对标量原样保留（字段名虽为 portList，值为标量）。
+        assert_eq!(out["portList"], json!(80));
+        assert_eq!(out["ip"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bffr_empty_ip_omitted() {
+        let out = build_freedom_final_rule(&json!({"action": "block", "ip": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("ip"));
+    }
+}
