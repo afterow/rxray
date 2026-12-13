@@ -17183,3 +17183,280 @@ mod ip_rules_build_gap_tests {
         assert!(err.contains("illegal ip rule"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod reality_config_gap_tests {
+    use super::*;
+
+    /// 32 个 0x00 字节的 URL-safe no-pad base64（43 个 'A'）。
+    fn pk32() -> String {
+        "A".repeat(43)
+    }
+
+    fn minimal_server() -> Value {
+        json!({
+            "target": "example.com:443",
+            "serverNames": ["example.com"],
+            "privateKey": pk32(),
+            "shortIds": ["01"]
+        })
+    }
+
+    #[test]
+    fn brc_non_object_and_unknown_key() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_reality_config(&v).unwrap_err();
+            assert!(err.contains("realitySettings 必须是对象"), "{err}");
+        }
+        let err = build_reality_config(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn brc_server_minimal_tcp_output() {
+        let out = build_reality_config(&minimal_server()).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.transport.internet.reality.Config")
+        );
+        assert_eq!(o["type"].as_str(), Some("tcp"));
+        assert_eq!(o["dest"].as_str(), Some("example.com:443"));
+        assert_eq!(o["serverNames"], json!(["example.com"]));
+
+        let pk = o["privateKey"].as_array().unwrap();
+        assert_eq!(pk.len(), 32);
+        assert!(pk.iter().all(|b| b.as_u64() == Some(0)));
+
+        let ids = o["shortIds"].as_array().unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].as_array().unwrap().len(), 8);
+        assert_eq!(ids[0][0].as_u64(), Some(1));
+
+        // 两个 limitFallback 即使未配置也以空对象写出。
+        assert_eq!(o["limitFallbackUpload"], json!({}));
+        assert_eq!(o["limitFallbackDownload"], json!({}));
+        assert!(!o.contains_key("xver"));
+        assert!(!o.contains_key("maxTimeDiff"));
+        assert!(!o.contains_key("minClientVer"));
+        assert!(!o.contains_key("maxClientVer"));
+    }
+
+    #[test]
+    fn brc_server_numeric_target_becomes_localhost_tcp() {
+        let mut cfg = minimal_server();
+        cfg["target"] = json!(443);
+        let out = build_reality_config(&cfg).unwrap();
+        assert_eq!(out["type"].as_str(), Some("tcp"));
+        assert_eq!(out["dest"].as_str(), Some("localhost:443"));
+    }
+
+    #[test]
+    fn brc_server_unix_at_target() {
+        let mut cfg = minimal_server();
+        cfg["target"] = json!("@/tmp/sock");
+        let out = build_reality_config(&cfg).unwrap();
+        assert_eq!(out["type"].as_str(), Some("unix"));
+        assert_eq!(out["dest"].as_str(), Some("@/tmp/sock"));
+    }
+
+    #[test]
+    fn brc_server_target_without_inferable_type_errors() {
+        // bool 目标被文本化为空串，且未显式给 type，无法推断。
+        let mut cfg = minimal_server();
+        cfg["target"] = json!(true);
+        let err = build_reality_config(&cfg).unwrap_err();
+        assert!(
+            err.contains("please fill in a valid value for \"target\""),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn brc_server_xver_range() {
+        let mut bad = minimal_server();
+        bad["xver"] = json!(3);
+        assert!(build_reality_config(&bad).unwrap_err().contains("xver"));
+
+        let mut ok = minimal_server();
+        ok["xver"] = json!(2);
+        let out = build_reality_config(&ok).unwrap();
+        assert_eq!(out["xver"].as_u64(), Some(2));
+
+        let mut zero = minimal_server();
+        zero["xver"] = json!(0);
+        let out0 = build_reality_config(&zero).unwrap();
+        assert!(!out0.as_object().unwrap().contains_key("xver"));
+    }
+
+    #[test]
+    fn brc_server_required_fields_errors() {
+        let mut no_names = minimal_server();
+        no_names["serverNames"] = json!([]);
+        assert!(build_reality_config(&no_names)
+            .unwrap_err()
+            .contains("empty \"serverNames\""));
+
+        let mut no_pk = minimal_server();
+        no_pk["privateKey"] = json!("");
+        assert!(build_reality_config(&no_pk)
+            .unwrap_err()
+            .contains("empty \"privateKey\""));
+
+        let mut bad_pk = minimal_server();
+        bad_pk["privateKey"] = json!("AAAA");
+        assert!(build_reality_config(&bad_pk)
+            .unwrap_err()
+            .contains("invalid \"privateKey\""));
+
+        let mut no_ids = minimal_server();
+        no_ids["shortIds"] = json!([]);
+        assert!(build_reality_config(&no_ids)
+            .unwrap_err()
+            .contains("empty \"shortIds\""));
+    }
+
+    #[test]
+    fn brc_server_short_id_validation() {
+        let mut too_long = minimal_server();
+        too_long["shortIds"] = json!(["0123456789abcdef01"]);
+        let err = build_reality_config(&too_long).unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+
+        let mut bad_hex = minimal_server();
+        bad_hex["shortIds"] = json!(["zz"]);
+        let err = build_reality_config(&bad_hex).unwrap_err();
+        assert!(err.contains("invalid \"shortIds[0]\""), "{err}");
+    }
+
+    #[test]
+    fn brc_server_time_diff_and_client_versions() {
+        let mut cfg = minimal_server();
+        cfg["maxTimeDiff"] = json!(1000);
+        cfg["minClientVer"] = json!("1.0.0");
+        cfg["maxClientVer"] = json!("2.0.0");
+        let out = build_reality_config(&cfg).unwrap();
+        assert_eq!(out["maxTimeDiff"].as_u64(), Some(1000));
+        assert!(out["minClientVer"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()));
+        assert!(out["maxClientVer"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()));
+    }
+
+    #[test]
+    fn brc_server_mldsa_seed_must_differ_from_private_key() {
+        let mut cfg = minimal_server();
+        cfg["mldsa65Seed"] = json!(pk32());
+        let err = build_reality_config(&cfg).unwrap_err();
+        assert!(err.contains("can not be the same value"), "{err}");
+    }
+
+    fn minimal_client() -> Value {
+        json!({ "publicKey": pk32(), "shortId": "01" })
+    }
+
+    #[test]
+    fn brc_client_minimal_output() {
+        let out = build_reality_config(&minimal_client()).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["Fingerprint"].as_str(), Some(""));
+        assert_eq!(o["publicKey"].as_array().unwrap().len(), 32);
+        assert_eq!(o["shortId"].as_array().unwrap().len(), 8);
+        assert_eq!(o["spiderX"].as_str(), Some("/"));
+        assert_eq!(o["spiderY"].as_array().unwrap().len(), 10);
+        assert!(!o.contains_key("serverName"));
+    }
+
+    #[test]
+    fn brc_client_fingerprint_validation() {
+        for fp in ["unsafe", "hellogolang"] {
+            let mut cfg = minimal_client();
+            cfg["fingerprint"] = json!(fp);
+            let err = build_reality_config(&cfg).unwrap_err();
+            assert!(err.contains("fingerprint"), "{fp}: {err}");
+        }
+        let mut unknown = minimal_client();
+        unknown["fingerprint"] = json!("bogusfp");
+        let err = build_reality_config(&unknown).unwrap_err();
+        assert!(err.contains("unknown \"fingerprint\""), "{err}");
+    }
+
+    #[test]
+    fn brc_client_rejects_server_side_fields() {
+        let mut names = minimal_client();
+        names["serverNames"] = json!(["a.example.com"]);
+        assert!(build_reality_config(&names)
+            .unwrap_err()
+            .contains("please use \"serverName\" instead"));
+
+        let mut ids = minimal_client();
+        ids["shortIds"] = json!(["01"]);
+        assert!(build_reality_config(&ids)
+            .unwrap_err()
+            .contains("please use \"shortId\" instead"));
+    }
+
+    #[test]
+    fn brc_client_public_key_validation() {
+        let mut empty = minimal_client();
+        empty.as_object_mut().unwrap().remove("publicKey");
+        assert!(build_reality_config(&empty)
+            .unwrap_err()
+            .contains("empty \"password\""));
+
+        let mut padded = minimal_client();
+        padded["publicKey"] = json!(format!("{}=", pk32()));
+        assert!(build_reality_config(&padded)
+            .unwrap_err()
+            .contains("invalid \"password\""));
+
+        let mut short = minimal_client();
+        short["publicKey"] = json!("AAAA");
+        assert!(build_reality_config(&short)
+            .unwrap_err()
+            .contains("invalid \"password\""));
+    }
+
+    #[test]
+    fn brc_client_short_id_validation() {
+        let mut too_long = minimal_client();
+        too_long["shortId"] = json!("0123456789abcdef01");
+        assert!(build_reality_config(&too_long)
+            .unwrap_err()
+            .contains("too long"));
+
+        let mut bad_hex = minimal_client();
+        bad_hex["shortId"] = json!("zz");
+        assert!(build_reality_config(&bad_hex)
+            .unwrap_err()
+            .contains("invalid \"shortId\""));
+    }
+
+    #[test]
+    fn brc_client_spider_x_must_start_with_slash() {
+        let mut cfg = minimal_client();
+        cfg["spiderX"] = json!("path");
+        let err = build_reality_config(&cfg).unwrap_err();
+        assert!(err.contains("invalid \"spiderX\""), "{err}");
+    }
+
+    #[test]
+    fn brc_client_server_name_passthrough() {
+        let mut cfg = minimal_client();
+        cfg["serverName"] = json!("example.com");
+        let out = build_reality_config(&cfg).unwrap();
+        assert_eq!(out["serverName"].as_str(), Some("example.com"));
+    }
+
+    #[test]
+    fn brc_client_password_overrides_public_key() {
+        // password 非空时覆盖 publicKey，故非法的 publicKey="bad" 不被校验。
+        let cfg = json!({ "publicKey": "bad", "password": pk32(), "shortId": "01" });
+        let out = build_reality_config(&cfg).unwrap();
+        let pk = out["publicKey"].as_array().unwrap();
+        assert_eq!(pk.len(), 32);
+        assert!(pk.iter().all(|b| b.as_u64() == Some(0)));
+    }
+}
