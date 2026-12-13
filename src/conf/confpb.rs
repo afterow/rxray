@@ -23694,3 +23694,183 @@ mod noise_mask_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("items"));
     }
 }
+
+#[cfg(test)]
+mod custom_header_udp_build_gap_tests {
+    use super::*;
+
+    // 被测函数收 &Map，测试用 Value 入口包一层。
+    fn udp_build(v: Value) -> Result<Value, String> {
+        let obj = v.as_object().ok_or("input must be object")?;
+        build_custom_header_udp(obj)
+    }
+
+    const UDP_CONFIG_MARKER: &str = "xray.transport.internet.finalmask.header.custom.UDPConfig";
+    const UDP_STANDALONE_MARKER: &str =
+        "xray.transport.internet.finalmask.header.custom.UDPStandaloneConfig";
+
+    #[test]
+    fn cuh_non_object_item_errors() {
+        let err = udp_build(json!({"client": ["x"]})).unwrap_err();
+        assert!(err.contains("type struct"), "{err}");
+    }
+
+    #[test]
+    fn cuh_group_not_array_errors() {
+        let err = udp_build(json!({"client": "x"})).unwrap_err();
+        assert!(err.contains("[]conf.UDPItem"), "{err}");
+    }
+
+    #[test]
+    fn cuh_empty_defaults() {
+        let out = udp_build(json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(UDP_CONFIG_MARKER));
+        assert!(!out.as_object().unwrap().contains_key("client"));
+        assert!(!out.as_object().unwrap().contains_key("server"));
+    }
+
+    #[test]
+    fn cuh_mode_prefix_and_standalone() {
+        let out = udp_build(json!({"mode": "prefix"})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(UDP_CONFIG_MARKER));
+        let out = udp_build(json!({"mode": "standalone"})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(UDP_STANDALONE_MARKER));
+    }
+
+    #[test]
+    fn cuh_unknown_mode_errors() {
+        let err = udp_build(json!({"mode": "bogus"})).unwrap_err();
+        assert!(err.contains("unknown udp mode"), "{err}");
+    }
+
+    #[test]
+    fn cuh_client_packet_defaults() {
+        let out = udp_build(json!({"client": [{"packet": "AB", "type": "str"}]})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(UDP_CONFIG_MARKER));
+        let item = &out["client"][0];
+        assert_eq!(item["packet"][0].as_u64(), Some(65));
+        assert_eq!(item["packet"][1].as_u64(), Some(66));
+        // 缺省 randRange 0..255，恒写 randMax=255。
+        assert_eq!(item["randMax"].as_i64(), Some(255));
+        assert!(!item.as_object().unwrap().contains_key("randMin"));
+        assert!(!item.as_object().unwrap().contains_key("rand"));
+        // UDP 输出层不写 delay。
+        assert!(!item.as_object().unwrap().contains_key("delayMin"));
+    }
+
+    #[test]
+    fn cuh_server_packet() {
+        let out = udp_build(json!({"server": [{"packet": "AB", "type": "str"}]})).unwrap();
+        assert_eq!(out["server"][0]["packet"][0].as_u64(), Some(65));
+    }
+
+    #[test]
+    fn cuh_rand_only_and_range() {
+        // rand 单独作为主 kind（与 packet 互斥）。
+        let out = udp_build(json!({"client": [{"rand": 3}]})).unwrap();
+        let item = &out["client"][0];
+        assert_eq!(item["rand"].as_i64(), Some(3));
+        assert_eq!(item["randMax"].as_i64(), Some(255));
+        assert!(!item.as_object().unwrap().contains_key("packet"));
+        // 合法区间。
+        let out = udp_build(json!({"client": [{"rand": 1, "randRange": "10-20"}]})).unwrap();
+        let item = &out["client"][0];
+        assert_eq!(item["randMin"].as_i64(), Some(10));
+        assert_eq!(item["randMax"].as_i64(), Some(20));
+    }
+
+    #[test]
+    fn cuh_rand_range_bounds() {
+        let err = udp_build(json!({"client": [{"rand": 1, "randRange": -1}]})).unwrap_err();
+        assert!(err.contains("invalid randRange"), "{err}");
+        let err = udp_build(json!({"client": [{"rand": 1, "randRange": 256}]})).unwrap_err();
+        assert!(err.contains("invalid randRange"), "{err}");
+    }
+
+    #[test]
+    fn cuh_capture_save() {
+        let out = udp_build(json!({
+            "client": [{"packet": "AB", "type": "str", "capture": "cap1"}]
+        }))
+        .unwrap();
+        let item = &out["client"][0];
+        assert_eq!(item["save"].as_str(), Some("cap1"));
+    }
+
+    #[test]
+    fn cuh_reuse_var() {
+        let out = udp_build(json!({"server": [{"reuse": "v1"}]})).unwrap();
+        let item = &out["server"][0];
+        assert_eq!(item["var"].as_str(), Some("v1"));
+        assert!(!item.as_object().unwrap().contains_key("packet"));
+    }
+
+    #[test]
+    fn cuh_transform_expr() {
+        let out = udp_build(json!({
+            "client": [{"transform": {"op": "xor", "args": [{"u64": 1}]}}]
+        }))
+        .unwrap();
+        let expr = &out["client"][0]["expr"];
+        assert_eq!(
+            expr["_TypedMessage_"].as_str(),
+            Some("xray.transport.internet.finalmask.header.custom.Expr")
+        );
+        assert_eq!(expr["op"].as_str(), Some("xor"));
+    }
+
+    #[test]
+    fn cuh_multiple_kinds_error() {
+        let err =
+            udp_build(json!({"client": [{"packet": "AB", "type": "str", "rand": 3}]})).unwrap_err();
+        assert!(err.contains("exactly one item kind"), "{err}");
+    }
+
+    #[test]
+    fn cuh_capture_without_kind_error() {
+        let err = udp_build(json!({"client": [{"capture": "cap1"}]})).unwrap_err();
+        assert!(err.contains("exactly one item kind"), "{err}");
+    }
+
+    #[test]
+    fn cuh_type_without_packet_error() {
+        let err = udp_build(json!({"client": [{"type": "hex"}]})).unwrap_err();
+        assert!(err.contains("unexpected end of JSON input"), "{err}");
+    }
+
+    #[test]
+    fn cuh_client_and_server_groups() {
+        let out = udp_build(json!({
+            "client": [{"packet": "AB", "type": "str"}],
+            "server": [{"reuse": "s1"}]
+        }))
+        .unwrap();
+        assert_eq!(out["client"][0]["packet"][0].as_u64(), Some(65));
+        assert_eq!(out["server"][0]["var"].as_str(), Some("s1"));
+    }
+
+    #[test]
+    fn cuh_empty_and_null_group_skipped() {
+        let out = udp_build(json!({"client": [], "server": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("client"));
+        assert!(!out.as_object().unwrap().contains_key("server"));
+    }
+
+    #[test]
+    fn cuh_bad_hex_packet_error() {
+        assert!(udp_build(json!({"client": [{"packet": "zz", "type": "hex"}]})).is_err());
+    }
+
+    #[test]
+    fn cuh_delay_ignored() {
+        // UDP 不解析/输出 delay，即便传入也不影响构建。
+        let out = udp_build(json!({
+            "client": [{"packet": "AB", "type": "str", "delay": 10}]
+        }))
+        .unwrap();
+        assert!(!out["client"][0]
+            .as_object()
+            .unwrap()
+            .contains_key("delayMin"));
+    }
+}
