@@ -15163,3 +15163,27 @@ mod warp_addresses_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod vmess_security_gap_tests {
+    use super::*;
+
+    #[test]
+    fn vs_known_ciphers_case_insensitive() {
+        assert_eq!(vmess_security("aes-128-gcm"), "AES128_GCM");
+        assert_eq!(vmess_security("AES-128-GCM"), "AES128_GCM");
+        assert_eq!(vmess_security("Aes-128-Gcm"), "AES128_GCM");
+        assert_eq!(vmess_security("chacha20-poly1305"), "CHACHA20_POLY1305");
+        assert_eq!(vmess_security("CHACHA20-POLY1305"), "CHACHA20_POLY1305");
+    }
+
+    #[test]
+    fn vs_unknown_and_empty_fall_back_to_auto() {
+        assert_eq!(vmess_security(""), "AUTO");
+        assert_eq!(vmess_security("auto"), "AUTO");
+        assert_eq!(vmess_security("none"), "AUTO");
+        assert_eq!(vmess_security("aes-256-gcm"), "AUTO");
+        // 仅做小写归一，带空白等非精确匹配也落到 AUTO。
+        assert_eq!(vmess_security(" aes-128-gcm"), "AUTO");
+    }
+}
