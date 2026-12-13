@@ -15904,3 +15904,95 @@ mod value_parsing_gap_tests {
             .contains("invalid duration"));
     }
 }
+
+#[cfg(test)]
+mod fakedns_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn fb_pool_omits_empty_fields_and_sets_type() {
+        let full = build_fakedns_pool("198.18.0.0/15", 1000);
+        let o = full.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.app.dns.fakedns.FakeDnsPool")
+        );
+        assert_eq!(o["ipPool"].as_str(), Some("198.18.0.0/15"));
+        assert_eq!(o["lruSize"].as_i64(), Some(1000));
+
+        let minimal = build_fakedns_pool("", 0);
+        let m = minimal.as_object().unwrap();
+        assert_eq!(
+            m["_TypedMessage_"].as_str(),
+            Some("xray.app.dns.fakedns.FakeDnsPool")
+        );
+        assert!(!m.contains_key("ipPool"));
+        assert!(!m.contains_key("lruSize"));
+    }
+
+    #[test]
+    fn fb_element_parses_fields_case_insensitive_and_defaults() {
+        let (ip, size) =
+            fakedns_element(&json!({"ipPool": "198.18.0.0/15", "poolSize": 1000})).unwrap();
+        assert_eq!(ip, "198.18.0.0/15");
+        assert_eq!(size, 1000);
+
+        // 大小写不敏感；浮点 poolSize 向零截断；缺省为空串与 0。
+        let (ip2, size2) =
+            fakedns_element(&json!({"IPPOOL": "10.0.0.0/8", "POOLSIZE": 100.9})).unwrap();
+        assert_eq!(ip2, "10.0.0.0/8");
+        assert_eq!(size2, 100);
+
+        let (ip3, size3) = fakedns_element(&json!({})).unwrap();
+        assert_eq!(ip3, "");
+        assert_eq!(size3, 0);
+    }
+
+    #[test]
+    fn fb_element_rejects_non_object_and_unknown_key() {
+        assert!(fakedns_element(&json!([1, 2])).is_err());
+        assert!(fakedns_element(&json!("x")).is_err());
+        assert!(fakedns_element(&Value::Null).is_err());
+        let err = fakedns_element(&json!({"ipPool": "x", "bogus": 1})).unwrap_err();
+        assert!(err.contains("fakedns"), "{err}");
+    }
+
+    #[test]
+    fn fb_build_wraps_single_object_and_array() {
+        let single = build_fakedns(&json!({"ipPool": "198.18.0.0/15", "poolSize": 100})).unwrap();
+        let so = single.as_object().unwrap();
+        assert_eq!(
+            so["_TypedMessage_"].as_str(),
+            Some("xray.app.dns.fakedns.FakeDnsPoolMulti")
+        );
+        let pools = so["pools"].as_array().unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0]["ipPool"].as_str(), Some("198.18.0.0/15"));
+        assert_eq!(pools[0]["lruSize"].as_i64(), Some(100));
+
+        let multi = build_fakedns(&json!([
+            {"ipPool": "198.18.0.0/15", "poolSize": 100},
+            {"ipPool": "198.19.0.0/16"}
+        ]))
+        .unwrap();
+        let mp = multi.as_object().unwrap()["pools"].as_array().unwrap();
+        assert_eq!(mp.len(), 2);
+        assert_eq!(mp[1]["ipPool"].as_str(), Some("198.19.0.0/16"));
+        assert!(!mp[1].as_object().unwrap().contains_key("lruSize"));
+    }
+
+    #[test]
+    fn fb_build_empty_array_has_no_pools_and_rejects_bad() {
+        let empty = build_fakedns(&json!([])).unwrap();
+        let eo = empty.as_object().unwrap();
+        assert_eq!(
+            eo["_TypedMessage_"].as_str(),
+            Some("xray.app.dns.fakedns.FakeDnsPoolMulti")
+        );
+        assert!(!eo.contains_key("pools"));
+
+        assert!(build_fakedns(&json!([null])).is_err());
+        assert!(build_fakedns(&json!("x")).is_err());
+        assert!(build_fakedns(&json!(123)).is_err());
+    }
+}
