@@ -14782,3 +14782,88 @@ mod string_map_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod parse_cidr_gap_tests {
+    use super::*;
+
+    #[test]
+    fn pc_ipv4_with_prefix_and_default() {
+        assert_eq!(
+            parse_cidr("1.2.3.4/24"),
+            Ok(json!({"ip": [1, 2, 3, 4], "prefix": 24}))
+        );
+        // 无斜杠时前缀取 IPv4 最大值 32。
+        assert_eq!(
+            parse_cidr("1.2.3.4"),
+            Ok(json!({"ip": [1, 2, 3, 4], "prefix": 32}))
+        );
+        // 斜杠后为空同样取最大值。
+        assert_eq!(
+            parse_cidr("1.2.3.4/"),
+            Ok(json!({"ip": [1, 2, 3, 4], "prefix": 32}))
+        );
+    }
+
+    #[test]
+    fn pc_prefix_zero_omits_field() {
+        let v = parse_cidr("0.0.0.0/0").unwrap();
+        assert_eq!(v.get("ip"), Some(&json!([0, 0, 0, 0])));
+        assert!(v.get("prefix").is_none());
+    }
+
+    #[test]
+    fn pc_ipv6_bytes_and_prefix() {
+        let v = parse_cidr("::1/128").unwrap();
+        let ip = v.get("ip").unwrap().as_array().unwrap();
+        assert_eq!(ip.len(), 16);
+        assert_eq!(ip[15], json!(1));
+        assert_eq!(v.get("prefix"), Some(&json!(128)));
+
+        let v64 = parse_cidr("2001:db8::1/64").unwrap();
+        assert_eq!(v64.get("prefix"), Some(&json!(64)));
+        let ip64 = v64.get("ip").unwrap().as_array().unwrap();
+        assert_eq!(ip64[0], json!(0x20));
+        assert_eq!(ip64[3], json!(0xb8));
+        assert_eq!(ip64[15], json!(1));
+    }
+
+    #[test]
+    fn pc_invalid_ip_reports_unsupported_family() {
+        for text in ["example.com/24", "999.1.1.1/24", "1.2.3/24", ""] {
+            let err = parse_cidr(text).unwrap_err();
+            assert_eq!(
+                err,
+                format!("illegal ip rule: {text} (unsupported address family)")
+            );
+        }
+    }
+
+    #[test]
+    fn pc_invalid_prefix_reports_length_error() {
+        for text in [
+            "1.2.3.4/abc",
+            "1.2.3.4/-1",
+            "1.2.3.4/999999999999",
+            "1.2.3.4/24/extra",
+        ] {
+            let err = parse_cidr(text).unwrap_err();
+            assert_eq!(
+                err,
+                format!("illegal ip rule: {text} (invalid CIDR prefix length)")
+            );
+        }
+    }
+
+    #[test]
+    fn pc_prefix_exceeds_max_reports_exceeded() {
+        assert_eq!(
+            parse_cidr("1.2.3.4/33").unwrap_err(),
+            "illegal ip rule: 1.2.3.4/33 (CIDR prefix length exceeds max)"
+        );
+        assert_eq!(
+            parse_cidr("::1/129").unwrap_err(),
+            "illegal ip rule: ::1/129 (CIDR prefix length exceeds max)"
+        );
+    }
+}
