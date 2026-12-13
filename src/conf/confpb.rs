@@ -12112,3 +12112,69 @@ mod port_list_ranges_gap_tests {
         assert!(err.starts_with("invalid port range: env:"), "实际: {err}");
     }
 }
+
+#[cfg(test)]
+mod ip_bytes_gap_tests {
+    use super::*;
+
+    #[test]
+    fn ib_ipv4_octets() {
+        assert_eq!(
+            ip_bytes("127.0.0.1").unwrap(),
+            vec![json!(127), json!(0), json!(0), json!(1)]
+        );
+        assert_eq!(
+            ip_bytes("255.255.255.255").unwrap(),
+            vec![json!(255), json!(255), json!(255), json!(255)]
+        );
+        assert_eq!(ip_bytes("0.0.0.0").unwrap(), vec![json!(0); 4]);
+    }
+
+    #[test]
+    fn ib_ipv6_octets() {
+        // ::1 为 16 字节，仅末字节为 1。
+        let v6 = ip_bytes("::1").unwrap();
+        assert_eq!(v6.len(), 16);
+        assert_eq!(v6[..15].to_vec(), vec![json!(0); 15]);
+        assert_eq!(v6[15], json!(1));
+
+        // 2001:db8::1 的精确字节序列。
+        let expected: Vec<Value> = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+            .into_iter()
+            .map(|b| json!(b))
+            .collect();
+        assert_eq!(ip_bytes("2001:db8::1").unwrap(), expected);
+    }
+
+    #[test]
+    fn ib_ipv4_mapped_ipv6_uses_v6_branch() {
+        // ::ffff:127.0.0.1 被解析为 Ipv6，输出 16 字节。
+        let mapped = ip_bytes("::ffff:127.0.0.1").unwrap();
+        assert_eq!(mapped.len(), 16);
+        // 前 10 字节为 0，随后 ff ff 7f 00 00 01（共 16 字节）。
+        let expected: Vec<Value> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]
+            .into_iter()
+            .map(|b| json!(b))
+            .collect();
+        assert_eq!(mapped, expected);
+    }
+
+    #[test]
+    fn ib_invalid_addresses() {
+        assert_eq!(
+            ip_bytes("not-an-ip").unwrap_err(),
+            "not an IP address: not-an-ip"
+        );
+        assert_eq!(
+            ip_bytes("999.1.1.1").unwrap_err(),
+            "not an IP address: 999.1.1.1"
+        );
+        assert_eq!(ip_bytes("1.2.3").unwrap_err(), "not an IP address: 1.2.3");
+        assert_eq!(ip_bytes("").unwrap_err(), "not an IP address: ");
+        // 带端口的地址不是纯 IP。
+        assert_eq!(
+            ip_bytes("127.0.0.1:8080").unwrap_err(),
+            "not an IP address: 127.0.0.1:8080"
+        );
+    }
+}
