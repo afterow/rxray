@@ -12958,3 +12958,49 @@ mod int32_range_i32_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod go_atoi_gap_tests {
+    use super::*;
+
+    #[test]
+    fn ga_positive_zero_and_leading_zero() {
+        assert_eq!(go_atoi("0"), Some(0));
+        assert_eq!(go_atoi("123"), Some(123));
+        assert_eq!(go_atoi("007"), Some(7));
+        assert_eq!(go_atoi("+5"), Some(5));
+    }
+
+    #[test]
+    fn ga_negative() {
+        assert_eq!(go_atoi("-123"), Some(-123));
+        assert_eq!(go_atoi("-0"), Some(0));
+        assert_eq!(go_atoi("-9223372036854775808"), Some(i64::MIN));
+    }
+
+    #[test]
+    fn ga_i64_boundaries() {
+        assert_eq!(go_atoi("9223372036854775807"), Some(i64::MAX));
+        // 正向上溢 i64::MAX。
+        assert_eq!(go_atoi("9223372036854775808"), None);
+        // 负向下溢 i64::MIN。
+        assert_eq!(go_atoi("-9223372036854775809"), None);
+    }
+
+    #[test]
+    fn ga_invalid_returns_none() {
+        for s in [
+            "",
+            "+",
+            "-",
+            "abc",
+            "12a",
+            "1.5",
+            " 123",
+            "123 ",
+            "999999999999999999999999999999",
+        ] {
+            assert_eq!(go_atoi(s), None, "{s:?} 应解析失败");
+        }
+    }
+}
