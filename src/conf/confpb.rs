@@ -16352,3 +16352,88 @@ mod basic_helpers_gap_tests {
         assert_eq!(o.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod observatory_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn ob_empty_object_returns_typed_empty_config() {
+        let out = build_observatory(&json!({})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.core.app.observatory.Config")
+        );
+        assert_eq!(o.len(), 1); // 仅类型标记，无业务字段
+    }
+
+    #[test]
+    fn ob_full_fields_mapped_with_camel_case_and_ns() {
+        let out = build_observatory(&json!({
+            "subjectSelector": ["a", "b"],
+            "probeURL": "https://example.com/health",
+            "probeInterval": "1s",
+            "enableConcurrency": true
+        }))
+        .unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["subjectSelector"].as_array().unwrap().len(), 2);
+        assert_eq!(o["probeUrl"].as_str(), Some("https://example.com/health"));
+        assert_eq!(o["probeInterval"].as_i64(), Some(1_000_000_000));
+        assert_eq!(o["enableConcurrency"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn ob_empty_url_zero_interval_and_false_concurrency_omitted() {
+        let out = build_observatory(&json!({
+            "probeURL": "",
+            "probeInterval": "0s",
+            "enableConcurrency": false
+        }))
+        .unwrap();
+        let o = out.as_object().unwrap();
+        assert!(!o.contains_key("probeUrl"));
+        assert!(!o.contains_key("probeInterval"));
+        assert!(!o.contains_key("enableConcurrency"));
+        assert!(!o.contains_key("subjectSelector"));
+    }
+
+    #[test]
+    fn ob_concurrency_non_bool_ignored() {
+        let out = build_observatory(&json!({"enableConcurrency": "yes"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("enableConcurrency"));
+    }
+
+    #[test]
+    fn ob_non_object_errors() {
+        assert!(build_observatory(&json!([])).is_err());
+        assert!(build_observatory(&json!("x")).is_err());
+        assert!(build_observatory(&Value::Null).is_err());
+        let err = build_observatory(&json!([])).unwrap_err();
+        assert!(err.contains("observatory 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn ob_unknown_key_rejected() {
+        let err = build_observatory(&json!({"probeURL": "u", "bogus": 1})).unwrap_err();
+        assert!(err.contains("observatory"), "{err}");
+    }
+
+    #[test]
+    fn ob_invalid_interval_propagates_duration_error() {
+        assert!(build_observatory(&json!({"probeInterval": "abc"})).is_err());
+    }
+
+    #[test]
+    fn ob_subject_selector_filters_non_strings() {
+        let out =
+            build_observatory(&json!({"subjectSelector": ["a", 1, true, "b", null]})).unwrap();
+        let arr = out.as_object().unwrap()["subjectSelector"]
+            .as_array()
+            .unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0], json!("a"));
+        assert_eq!(arr[1], json!("b"));
+    }
+}
