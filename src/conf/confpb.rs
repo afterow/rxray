@@ -13602,3 +13602,49 @@ mod wfp_expand_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod str_list_values_gap_tests {
+    use super::*;
+
+    #[test]
+    fn slv_string_splits_trims_and_drops_empty() {
+        let v = json!(" a , b ,, c , ");
+        assert_eq!(str_list_values(&v, "ctx").unwrap(), vec!["a", "b", "c"]);
+        // 空串与纯分隔符/空白 → 空列表。
+        assert_eq!(
+            str_list_values(&json!(""), "ctx").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            str_list_values(&json!(" , , "), "ctx").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn slv_array_keeps_strings_verbatim() {
+        // 数组分支不做 trim，元素原样保留。
+        let v = json!(["x", " y ", "z"]);
+        assert_eq!(
+            str_list_values(&v, "ctx").unwrap(),
+            vec!["x".to_string(), " y ".to_string(), "z".to_string()]
+        );
+    }
+
+    #[test]
+    fn slv_array_non_string_errors_with_ctx() {
+        let err = str_list_values(&json!(["ok", 1]), "headers.X").unwrap_err();
+        assert!(err.contains("headers.X 必须是字符串数组"), "{err}");
+        let err = str_list_values(&json!(["ok", null]), "headers.Y").unwrap_err();
+        assert!(err.contains("headers.Y 必须是字符串数组"), "{err}");
+    }
+
+    #[test]
+    fn slv_unsupported_top_level_errors_with_ctx() {
+        for v in [json!(1), json!(true), json!(null), json!({"a": 1})] {
+            let err = str_list_values(&v, "ctx").unwrap_err();
+            assert!(err.contains("ctx 必须是字符串或字符串数组"), "{err}");
+        }
+    }
+}
