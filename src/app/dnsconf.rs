@@ -1390,3 +1390,199 @@ mod dnsconf_endpoint_quote_gap_tests {
         assert!(weird.contains(r#"address:{domain:"[::1]:53"}"#), "{weird}");
     }
 }
+
+#[cfg(test)]
+mod dns_server_from_address_gap_tests {
+    use super::*;
+    use crate::net::dns::ServerKind;
+
+    fn server(base: &str, port: Option<u16>) -> crate::net::dns::DnsServer {
+        dns_server_from_address(base, port)
+            .expect("不应返回 Err")
+            .expect("应解析出服务器")
+    }
+
+    #[test]
+    fn dsfa_plain_ipv4_defaults_to_udp_53() {
+        let s = server("1.1.1.1", None);
+        assert_eq!(s.kind, ServerKind::Udp);
+        assert_eq!(
+            s.addr.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))
+        );
+        assert_eq!(s.addr.port(), 53);
+        assert!(!s.via_local);
+        assert!(s.url.is_none());
+        assert!(s.host.is_none());
+        assert!(s.endpoint.contains(r"\x01\x01\x01\x01"), "{}", s.endpoint);
+        assert!(
+            !s.endpoint.contains("port:"),
+            "缺省端口不应写入 endpoint: {}",
+            s.endpoint
+        );
+    }
+
+    #[test]
+    fn dsfa_plain_ipv4_explicit_port() {
+        let s = server("8.8.8.8", Some(5353));
+        assert_eq!(s.kind, ServerKind::Udp);
+        assert_eq!(s.addr.port(), 5353);
+        assert!(s.endpoint.contains("port:5353"), "{}", s.endpoint);
+    }
+
+    #[test]
+    fn dsfa_bracketed_ipv6_default_and_port() {
+        let s = server("[::1]", None);
+        assert_eq!(s.kind, ServerKind::Udp);
+        assert!(s.addr.is_ipv6());
+        assert_eq!(s.addr.port(), 53);
+        assert!(s.endpoint.contains("address:{ip:"));
+        assert!(!s.endpoint.contains("domain:"));
+
+        let s2 = server("[2001:db8::1]", Some(5353));
+        assert!(s2.addr.is_ipv6());
+        assert_eq!(s2.addr.port(), 5353);
+    }
+
+    #[test]
+    fn dsfa_fakedns_special_name_case_insensitive() {
+        let s = server("FakeDNS", None);
+        assert_eq!(s.kind, ServerKind::Fake);
+        assert_eq!(s.endpoint, "fakedns");
+        assert_eq!(s.addr.port(), 0);
+        assert!(s.url.is_none());
+    }
+
+    #[test]
+    fn dsfa_localhost_special_name_case_insensitive() {
+        let s = server("LOCALHOST", None);
+        assert_eq!(s.kind, ServerKind::Local);
+        assert_eq!(s.endpoint, "localhost");
+    }
+
+    #[test]
+    fn dsfa_special_name_with_port_falls_back_to_none() {
+        // 带端口后不再走 fakedns/localhost 特殊分支，普通解析器也拒绝这些前缀。
+        assert!(dns_server_from_address("fakedns", Some(53))
+            .unwrap()
+            .is_none());
+        assert!(dns_server_from_address("localhost", Some(53))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn dsfa_doh_https_basic_and_local() {
+        let s = server("https://dns.google/dns-query", None);
+        assert_eq!(s.kind, ServerKind::Doh);
+        assert_eq!(s.url.as_deref(), Some("https://dns.google/dns-query"));
+        assert!(!s.via_local);
+        assert!(
+            s.endpoint
+                .contains(r#"domain:"https://dns.google/dns-query""#),
+            "{}",
+            s.endpoint
+        );
+
+        let local = server("https+local://1.1.1.1/dns-query", None);
+        assert_eq!(local.kind, ServerKind::Doh);
+        assert!(local.via_local);
+        assert_eq!(local.url.as_deref(), Some("https://1.1.1.1/dns-query"));
+    }
+
+    #[test]
+    fn dsfa_doh_h2c_scheme_maps_to_http() {
+        let s = server("h2c://dns.example.com:8443/dns", None);
+        assert_eq!(s.kind, ServerKind::Doh);
+        assert!(!s.via_local);
+        assert_eq!(s.url.as_deref(), Some("http://dns.example.com:8443/dns"));
+
+        let local = server("h2c+local://dns.example.com/", None);
+        assert!(local.via_local);
+        assert_eq!(local.url.as_deref(), Some("http://dns.example.com/"));
+    }
+
+    #[test]
+    fn dsfa_doh_empty_rest_is_none() {
+        assert!(dns_server_from_address("https://", None).unwrap().is_none());
+        assert!(dns_server_from_address("h2c+local://", None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn dsfa_doq_default_port_853_and_explicit() {
+        let s = server("quic+local://dns.example.com", None);
+        assert_eq!(s.kind, ServerKind::Doq);
+        assert!(s.via_local);
+        assert_eq!(s.host.as_deref(), Some("dns.example.com"));
+        assert_eq!(s.addr.port(), 853);
+
+        let explicit = server("quic+local://dns.example.com:8853", None);
+        assert_eq!(explicit.addr.port(), 8853);
+        assert_eq!(explicit.host.as_deref(), Some("dns.example.com"));
+    }
+
+    #[test]
+    fn dsfa_tcp_proxy_and_local_variants() {
+        let proxy = server("tcp://dns.example.com:5353", None);
+        assert_eq!(proxy.kind, ServerKind::Tcp);
+        assert!(!proxy.via_local);
+        assert_eq!(proxy.host.as_deref(), Some("dns.example.com"));
+        assert_eq!(proxy.addr.port(), 5353);
+
+        let local = server("tcp+local://dns.example.com", None);
+        assert_eq!(local.kind, ServerKind::Tcp);
+        assert!(local.via_local);
+        assert_eq!(local.host.as_deref(), Some("dns.example.com"));
+        assert_eq!(local.addr.port(), 53);
+    }
+
+    #[test]
+    fn dsfa_tcp_empty_host_is_none() {
+        assert!(dns_server_from_address("tcp://", None).unwrap().is_none());
+        assert!(dns_server_from_address("tcp+local://", None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn dsfa_url_error_domain_with_colon() {
+        let err = dns_server_from_address("dns.example.com:53", None).unwrap_err();
+        assert!(
+            err.contains("first path segment in URL cannot contain colon"),
+            "{err}"
+        );
+        assert!(err.contains(r#"parse "dns.example.com:53""#), "{err}");
+    }
+
+    #[test]
+    fn dsfa_url_error_control_character_quoted() {
+        let err = dns_server_from_address("bad\n", None).unwrap_err();
+        assert!(err.contains("invalid control character in URL"), "{err}");
+        // go_quote 把换行转义成字面 \n。
+        assert!(err.contains(r#"parse "bad\n""#), "{err}");
+    }
+
+    #[test]
+    fn dsfa_bracketed_ipv6_with_port_is_url_error() {
+        // [::1]:53 不是裸方括号 IP，官方 url.Parse 把冒号判为路径段错误。
+        let err = dns_server_from_address("[::1]:53", None).unwrap_err();
+        assert!(
+            err.contains("first path segment in URL cannot contain colon"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn dsfa_unknown_scheme_and_plain_domain_are_none() {
+        // 官方没有 tls:// DoT 写法，落到普通 UDP 解析失败返回 None。
+        assert!(dns_server_from_address("tls://1.1.1.1", None)
+            .unwrap()
+            .is_none());
+        // 纯域名无端口无法解析成 SocketAddr，返回 None（不报错）。
+        assert!(dns_server_from_address("dns.example.com", None)
+            .unwrap()
+            .is_none());
+    }
+}
