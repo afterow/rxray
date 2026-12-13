@@ -18021,3 +18021,86 @@ mod xmux_settings_build_gap_tests {
         assert!(err.contains("maxConcurrency"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod domain_rules_build_gap_tests {
+    use super::*;
+
+    fn custom(item: &Value) -> &Value {
+        &item["Value"]["Custom"]
+    }
+
+    #[test]
+    fn bdr_none_and_empty() {
+        assert!(build_domain_rules(None).unwrap().is_empty());
+        assert!(build_domain_rules(Some(&json!([]))).unwrap().is_empty());
+        assert!(build_domain_rules(Some(&json!(""))).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bdr_string_array_order_default_substr() {
+        let out = build_domain_rules(Some(&json!(["example.com", "test.local"]))).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(custom(&out[0])["value"].as_str(), Some("example.com"));
+        assert_eq!(custom(&out[1])["value"].as_str(), Some("test.local"));
+        // 默认 Substr 省略 type。
+        assert!(!custom(&out[0]).as_object().unwrap().contains_key("type"));
+    }
+
+    #[test]
+    fn bdr_string_comma_split_trim() {
+        let out = build_domain_rules(Some(&json!("a.com, b.com ,c.com"))).unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(custom(&out[0])["value"].as_str(), Some("a.com"));
+        assert_eq!(custom(&out[1])["value"].as_str(), Some("b.com"));
+        assert_eq!(custom(&out[2])["value"].as_str(), Some("c.com"));
+    }
+
+    #[test]
+    fn bdr_prefix_types_mapped() {
+        let out = build_domain_rules(Some(&json!([
+            "domain:a.com",
+            "full:b.com",
+            "regexp:c",
+            "keyword:d"
+        ])))
+        .unwrap();
+        assert_eq!(custom(&out[0])["type"].as_str(), Some("Domain"));
+        assert_eq!(custom(&out[0])["value"].as_str(), Some("a.com"));
+        assert_eq!(custom(&out[1])["type"].as_str(), Some("Full"));
+        assert_eq!(custom(&out[1])["value"].as_str(), Some("b.com"));
+        assert_eq!(custom(&out[2])["type"].as_str(), Some("Regex"));
+        assert_eq!(custom(&out[2])["value"].as_str(), Some("c"));
+        // keyword 映射为 Substr，省略 type。
+        assert_eq!(custom(&out[3])["value"].as_str(), Some("d"));
+        assert!(!custom(&out[3]).as_object().unwrap().contains_key("type"));
+    }
+
+    #[test]
+    fn bdr_dotless_generates_regex() {
+        let out = build_domain_rules(Some(&json!(["dotless:abc", "dotless:"]))).unwrap();
+        assert_eq!(custom(&out[0])["type"].as_str(), Some("Regex"));
+        assert_eq!(custom(&out[0])["value"].as_str(), Some("^[^.]*abc[^.]*$"));
+        assert_eq!(custom(&out[1])["type"].as_str(), Some("Regex"));
+        assert_eq!(custom(&out[1])["value"].as_str(), Some("^[^.]*$"));
+    }
+
+    #[test]
+    fn bdr_dotless_with_dot_errors() {
+        let err = build_domain_rules(Some(&json!(["dotless:a.b"]))).unwrap_err();
+        assert!(err.contains("dotless"), "{err}");
+    }
+
+    #[test]
+    fn bdr_non_string_items_filtered() {
+        let out = build_domain_rules(Some(&json!([123, true, null, "a.com", {"x": 1}]))).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(custom(&out[0])["value"].as_str(), Some("a.com"));
+    }
+
+    #[test]
+    fn bdr_invalid_entry_propagates() {
+        let err = build_domain_rules(Some(&json!(["a.com", "dotless:x.y"]))).unwrap_err();
+        assert!(err.contains("dotless"), "{err}");
+    }
+}
