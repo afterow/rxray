@@ -19230,3 +19230,162 @@ mod freedom_build_gap_tests {
         assert_eq!(out["finalRules"].as_array().unwrap().len(), 1);
     }
 }
+
+#[cfg(test)]
+mod freedom_fragment_gap_tests {
+    use super::*;
+
+    fn base() -> Value {
+        json!({"length": 10, "interval": 5})
+    }
+
+    #[test]
+    fn bffrag_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_freedom_fragment(&v).unwrap_err();
+            assert!(err.contains("fragment 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bffrag_unknown_key_rejected() {
+        let mut v = base();
+        v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
+        let err = build_freedom_fragment(&v).unwrap_err();
+        assert!(err.contains("fragment"), "{err}");
+    }
+
+    #[test]
+    fn bffrag_missing_length() {
+        let err = build_freedom_fragment(&json!({"interval": 5})).unwrap_err();
+        assert!(err.contains("Length can't be empty"), "{err}");
+    }
+
+    #[test]
+    fn bffrag_missing_interval() {
+        let err = build_freedom_fragment(&json!({"length": 10})).unwrap_err();
+        assert!(err.contains("Interval can't be empty"), "{err}");
+    }
+
+    #[test]
+    fn bffrag_length_min_zero_rejected() {
+        let err = build_freedom_fragment(&json!({"length": 0, "interval": 5})).unwrap_err();
+        assert!(err.contains("LengthMin can't be 0"), "{err}");
+        let err = build_freedom_fragment(&json!({"length": "0-10", "interval": 5})).unwrap_err();
+        assert!(err.contains("LengthMin can't be 0"), "{err}");
+    }
+
+    #[test]
+    fn bffrag_interval_zero_allowed_but_omitted() {
+        let out = build_freedom_fragment(&json!({"length": 10, "interval": 0})).unwrap();
+        assert_eq!(out["lengthMin"].as_i64(), Some(10));
+        assert_eq!(out["lengthMax"].as_i64(), Some(10));
+        assert!(!out.as_object().unwrap().contains_key("intervalMin"));
+        assert!(!out.as_object().unwrap().contains_key("intervalMax"));
+    }
+
+    #[test]
+    fn bffrag_packets_tlshello() {
+        let mut v = base();
+        v.as_object_mut()
+            .unwrap()
+            .insert("packets".into(), json!("TLSHELLO"));
+        let out = build_freedom_fragment(&v).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("packetsFrom"));
+        assert_eq!(out["packetsTo"].as_i64(), Some(1));
+    }
+
+    #[test]
+    fn bffrag_packets_empty() {
+        let mut v = base();
+        v.as_object_mut()
+            .unwrap()
+            .insert("packets".into(), json!(""));
+        let out = build_freedom_fragment(&v).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("packetsFrom"));
+        assert!(!out.as_object().unwrap().contains_key("packetsTo"));
+    }
+
+    #[test]
+    fn bffrag_packets_range() {
+        let mut v = base();
+        v.as_object_mut()
+            .unwrap()
+            .insert("packets".into(), json!("1-3"));
+        let out = build_freedom_fragment(&v).unwrap();
+        assert_eq!(out["packetsFrom"].as_i64(), Some(1));
+        assert_eq!(out["packetsTo"].as_i64(), Some(3));
+    }
+
+    #[test]
+    fn bffrag_packets_single_value() {
+        let mut v = base();
+        v.as_object_mut()
+            .unwrap()
+            .insert("packets".into(), json!("2"));
+        let out = build_freedom_fragment(&v).unwrap();
+        assert_eq!(out["packetsFrom"].as_i64(), Some(2));
+        assert_eq!(out["packetsTo"].as_i64(), Some(2));
+    }
+
+    #[test]
+    fn bffrag_packets_invalid_string() {
+        let mut v = base();
+        v.as_object_mut()
+            .unwrap()
+            .insert("packets".into(), json!("abc"));
+        let err = build_freedom_fragment(&v).unwrap_err();
+        assert!(err.contains("invalid range string: abc"), "{err}");
+    }
+
+    #[test]
+    fn bffrag_packets_from_zero_rejected() {
+        let mut v = base();
+        v.as_object_mut()
+            .unwrap()
+            .insert("packets".into(), json!("0-3"));
+        let err = build_freedom_fragment(&v).unwrap_err();
+        assert!(err.contains("PacketsFrom can't be 0"), "{err}");
+    }
+
+    #[test]
+    fn bffrag_max_split_range() {
+        let mut v = base();
+        v.as_object_mut()
+            .unwrap()
+            .insert("maxSplit".into(), json!("2-4"));
+        let out = build_freedom_fragment(&v).unwrap();
+        assert_eq!(out["maxSplitMin"].as_i64(), Some(2));
+        assert_eq!(out["maxSplitMax"].as_i64(), Some(4));
+    }
+
+    #[test]
+    fn bffrag_max_split_null_omitted() {
+        let mut v = base();
+        v.as_object_mut()
+            .unwrap()
+            .insert("maxSplit".into(), Value::Null);
+        let out = build_freedom_fragment(&v).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("maxSplitMin"));
+        assert!(!out.as_object().unwrap().contains_key("maxSplitMax"));
+    }
+
+    #[test]
+    fn bffrag_full_mapping() {
+        let out = build_freedom_fragment(&json!({
+            "packets": "1-3",
+            "length": "10-20",
+            "interval": "5-8",
+            "maxSplit": "2-4"
+        }))
+        .unwrap();
+        assert_eq!(out["packetsFrom"].as_i64(), Some(1));
+        assert_eq!(out["packetsTo"].as_i64(), Some(3));
+        assert_eq!(out["lengthMin"].as_i64(), Some(10));
+        assert_eq!(out["lengthMax"].as_i64(), Some(20));
+        assert_eq!(out["intervalMin"].as_i64(), Some(5));
+        assert_eq!(out["intervalMax"].as_i64(), Some(8));
+        assert_eq!(out["maxSplitMin"].as_i64(), Some(2));
+        assert_eq!(out["maxSplitMax"].as_i64(), Some(4));
+    }
+}
