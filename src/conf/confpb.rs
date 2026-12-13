@@ -12894,3 +12894,67 @@ mod geodata_validate_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod int32_range_i32_gap_tests {
+    use super::*;
+
+    const ERR: &str =
+        "Invalid integer range, expected either string of form \"1-2\" or plain integer.";
+
+    #[test]
+    fn iri_none_null_default_zero() {
+        assert_eq!(int32_range_i32(None), Ok((0, 0)));
+        assert_eq!(int32_range_i32(Some(&Value::Null)), Ok((0, 0)));
+    }
+
+    #[test]
+    fn iri_number_valid_and_boundary() {
+        let cases: [(i64, (i32, i32)); 5] = [
+            (5, (5, 5)),
+            (-3, (-3, -3)),
+            (0, (0, 0)),
+            (i32::MAX as i64, (i32::MAX, i32::MAX)),
+            (i32::MIN as i64, (i32::MIN, i32::MIN)),
+        ];
+        for (n, expect) in cases {
+            let v = json!(n);
+            assert_eq!(int32_range_i32(Some(&v)), Ok(expect), "数字 {n} 应通过");
+        }
+    }
+
+    #[test]
+    fn iri_number_out_of_range_and_float() {
+        for n in [i32::MAX as i64 + 1, i32::MIN as i64 - 1] {
+            let v = json!(n);
+            assert_eq!(int32_range_i32(Some(&v)).unwrap_err(), ERR);
+        }
+        let float_v = json!(1.5);
+        assert_eq!(int32_range_i32(Some(&float_v)).unwrap_err(), ERR);
+    }
+
+    #[test]
+    fn iri_string_range_normalized() {
+        assert_eq!(int32_range_i32(Some(&json!("1-2"))), Ok((1, 2)));
+        assert_eq!(int32_range_i32(Some(&json!("10-20"))), Ok((10, 20)));
+        // 逆序区间按 From<=To 归一交换。
+        assert_eq!(int32_range_i32(Some(&json!("20-10"))), Ok((10, 20)));
+        assert_eq!(int32_range_i32(Some(&json!("7"))), Ok((7, 7)));
+        assert_eq!(int32_range_i32(Some(&json!(""))), Ok((0, 0)));
+    }
+
+    #[test]
+    fn iri_string_invalid() {
+        for s in ["abc", "-5-10", "2147483648-2147483649", "1-2-3"] {
+            let v = json!(s);
+            assert_eq!(int32_range_i32(Some(&v)).unwrap_err(), ERR, "{s:?} 应报错");
+        }
+    }
+
+    #[test]
+    fn iri_other_types_rejected() {
+        for v in [json!(true), json!([1, 2]), json!({"a": 1})] {
+            assert_eq!(int32_range_i32(Some(&v)).unwrap_err(), ERR);
+        }
+    }
+}
