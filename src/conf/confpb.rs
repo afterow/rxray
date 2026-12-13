@@ -14905,3 +14905,81 @@ mod cut_reverse_gap_tests {
         assert_eq!(cut_reverse("!a!b"), ("a!b".to_string(), true));
     }
 }
+
+#[cfg(test)]
+mod ss_network_gap_tests {
+    use super::*;
+
+    fn settings(json: Value) -> Map<String, Value> {
+        json.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn sn_missing_network_defaults_to_tcp() {
+        assert_eq!(ss_network(&Map::new()), vec![json!("TCP")]);
+        assert_eq!(ss_network(&settings(json!({}))), vec![json!("TCP")]);
+    }
+
+    #[test]
+    fn sn_string_network_case_insensitive_mapping() {
+        assert_eq!(
+            ss_network(&settings(json!({"network": "tcp"}))),
+            vec![json!("TCP")]
+        );
+        assert_eq!(
+            ss_network(&settings(json!({"network": "UDP"}))),
+            vec![json!("UDP")]
+        );
+        assert_eq!(
+            ss_network(&settings(json!({"network": "unix"}))),
+            vec![json!("UNIX")]
+        );
+        // 未知协议静默映射为 Unknown，不报错。
+        assert_eq!(
+            ss_network(&settings(json!({"network": "quic"}))),
+            vec![json!("Unknown")]
+        );
+    }
+
+    #[test]
+    fn sn_array_and_comma_string_preserve_order() {
+        assert_eq!(
+            ss_network(&settings(json!({"network": ["tcp", "udp", "unix", "foo"]}))),
+            vec![json!("TCP"), json!("UDP"), json!("UNIX"), json!("Unknown")]
+        );
+        // 逗号分隔字符串经 string_list 拆分后映射。
+        assert_eq!(
+            ss_network(&settings(json!({"network": "tcp, udp"}))),
+            vec![json!("TCP"), json!("UDP")]
+        );
+    }
+
+    #[test]
+    fn sn_explicit_null_and_empty_array() {
+        // 显式 null 走 build_networks，得到空数组（与键缺失的 [TCP] 不同）。
+        assert_eq!(
+            ss_network(&settings(json!({"network": null}))),
+            Vec::<Value>::new()
+        );
+        assert_eq!(
+            ss_network(&settings(json!({"network": []}))),
+            Vec::<Value>::new()
+        );
+    }
+
+    #[test]
+    fn bn_direct_mapping() {
+        // build_networks(None) 直接返回空数组（ss_network 才补 [TCP]）。
+        assert_eq!(build_networks(None), Vec::<Value>::new());
+        assert_eq!(
+            build_networks(Some(&json!(["tcp", "udp"]))),
+            vec![json!("TCP"), json!("UDP")]
+        );
+        assert_eq!(build_networks(Some(&json!("unix"))), vec![json!("UNIX")]);
+        assert_eq!(
+            build_networks(Some(&json!("weird"))),
+            vec![json!("Unknown")]
+        );
+        assert_eq!(build_networks(Some(&json!([]))), Vec::<Value>::new());
+    }
+}
