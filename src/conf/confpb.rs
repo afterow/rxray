@@ -15679,3 +15679,49 @@ mod b64_url_raw_decode_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod warp_key_der_gap_tests {
+    use super::*;
+
+    fn bytes_json(raw: &[u8]) -> Vec<Value> {
+        raw.iter().map(|b| json!(*b)).collect()
+    }
+
+    #[test]
+    fn wkd_plain_standard_base64_and_trim() {
+        // "hello" 的标准 base64（带 padding）。
+        assert_eq!(warp_key_der("aGVsbG8=").unwrap(), bytes_json(b"hello"));
+        // 首尾空白被 trim。
+        assert_eq!(warp_key_der("  aGVsbG8=  ").unwrap(), bytes_json(b"hello"));
+        // 空字节串编码为空数组。
+        assert_eq!(warp_key_der("").unwrap_err(), "empty key");
+        assert_eq!(warp_key_der("   ").unwrap_err(), "empty key");
+    }
+
+    #[test]
+    fn wkd_pem_body_extracted_and_decoded() {
+        let pem = "-----BEGIN PRIVATE KEY-----\naGVsbG8=\n-----END PRIVATE KEY-----";
+        assert_eq!(warp_key_der(pem).unwrap(), bytes_json(b"hello"));
+
+        // 多行 base64 拼接；含冒号的 PEM 头行（如 DEK-Info）被跳过。
+        let pem_multi = "-----BEGIN PRIVATE KEY-----\n\
+                         Proc-Type: 4,ENCRYPTED\n\
+                         aGVs\n\
+                         bG8=\n\
+                         -----END PRIVATE KEY-----";
+        assert_eq!(warp_key_der(pem_multi).unwrap(), bytes_json(b"hello"));
+    }
+
+    #[test]
+    fn wkd_invalid_base64_rejected() {
+        // 非 PEM 且无法按标准 base64 解码。
+        assert_eq!(
+            warp_key_der("!!!notb64").unwrap_err(),
+            "neither PEM nor base64"
+        );
+        // 含 BEGIN 但 body 非法。
+        let bad_pem = "-----BEGIN PRIVATE KEY-----\n!!!\n-----END PRIVATE KEY-----";
+        assert_eq!(warp_key_der(bad_pem).unwrap_err(), "neither PEM nor base64");
+    }
+}
