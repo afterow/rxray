@@ -15387,3 +15387,78 @@ mod asset_path_gap_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod geo_site_rule_gap_tests {
+    use super::*;
+
+    /// 构造最小 geosite 条目字节：外层 field1(0x0a)+body_len，内层 field1(0x0a)+code_len+code。
+    fn geosite_entry_bytes(code: &str) -> Vec<u8> {
+        let cb = code.as_bytes();
+        let body_len = 2 + cb.len();
+        let mut out = vec![0x0a, body_len as u8, 0x0a, cb.len() as u8];
+        out.extend_from_slice(cb);
+        out
+    }
+
+    #[test]
+    fn gsr_syntax_and_empty_fields_rejected_before_file_check() {
+        assert_eq!(
+            geo_site_rule("geosite.dat").unwrap_err(),
+            "illegal domain rule: syntax error"
+        );
+        assert_eq!(
+            geo_site_rule(":cn").unwrap_err(),
+            "illegal domain rule: :cn: empty file"
+        );
+        assert_eq!(
+            geo_site_rule("geosite.dat:cn@").unwrap_err(),
+            "illegal domain rule: geosite.dat:cn@: empty attr"
+        );
+        assert_eq!(
+            geo_site_rule("geosite.dat:cn@@x").unwrap_err(),
+            "illegal domain rule: geosite.dat:cn@@x: empty attr"
+        );
+        assert_eq!(
+            geo_site_rule("geosite.dat:@attr").unwrap_err(),
+            "illegal domain rule: geosite.dat:@attr: empty code"
+        );
+    }
+
+    #[test]
+    fn gsr_success_with_temp_geosite_and_attr_lowercased() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("rxray_gsr_gap_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&root).unwrap();
+        let site_file = root.join("geosite_test.dat");
+        std::fs::write(&site_file, geosite_entry_bytes("CN")).unwrap();
+        let file_text = site_file.to_string_lossy().to_string();
+
+        // 无 attrs：code 大写，嵌套 Geosite 结构。
+        let rest = format!("{file_text}:cn");
+        assert_eq!(
+            geo_site_rule(&rest).unwrap(),
+            json!({"Value": {"Geosite": {"file": file_text, "code": "CN"}}})
+        );
+
+        // 带 attrs：code 大写、attrs 归一为小写。
+        let rest_attr = format!("{file_text}:cn@Category");
+        assert_eq!(
+            geo_site_rule(&rest_attr).unwrap(),
+            json!({"Value": {"Geosite": {"file": file_text, "code": "CN", "attrs": "category"}}})
+        );
+
+        // 文件存在但不含目标 code：check_geo_file 透传 EOF 错误。
+        let other_file = root.join("geosite_other.dat");
+        std::fs::write(&other_file, geosite_entry_bytes("US")).unwrap();
+        let other_text = other_file.to_string_lossy().to_string();
+        let err = geo_site_rule(&format!("{other_text}:zz")).unwrap_err();
+        assert!(err.contains("EOF"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
