@@ -2118,3 +2118,33 @@ mod vless_nonce_gap_tests {
         assert_eq!(n, [0u8; 12]);
     }
 }
+
+#[cfg(test)]
+mod invalid_header_err_gap_tests {
+    use super::*;
+
+    #[test]
+    fn ihe_empty_and_short_slices() {
+        assert_eq!(invalid_header_err(&[]), "invalid header: []");
+        assert_eq!(invalid_header_err(&[23]), "invalid header: [23]");
+        assert_eq!(invalid_header_err(&[23, 3, 3]), "invalid header: [23 3 3]");
+    }
+
+    #[test]
+    fn ihe_takes_first_five_and_decimal() {
+        // 超过 5 字节只取前 5；字节按十进制、空格分隔。
+        assert_eq!(
+            invalid_header_err(&[1, 2, 3, 4, 5, 6, 7]),
+            "invalid header: [1 2 3 4 5]"
+        );
+        assert_eq!(
+            invalid_header_err(&[0xff, 0x00, 0x0a]),
+            "invalid header: [255 0 10]"
+        );
+        // 恰好 5 字节全量输出。
+        assert_eq!(
+            invalid_header_err(&[23, 3, 3, 0, 17]),
+            "invalid header: [23 3 3 0 17]"
+        );
+    }
+}
