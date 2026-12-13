@@ -14118,3 +14118,39 @@ mod dns_rule_of_gap_tests {
         assert_eq!(v1.get("rCode"), Some(&json!(1)));
     }
 }
+
+#[cfg(test)]
+mod mask_obj_gap_tests {
+    use super::*;
+
+    #[test]
+    fn mo_none_and_null_return_empty_static_map() {
+        let none = mask_obj(None, "tcp").unwrap();
+        assert!(none.is_empty());
+        let null = mask_obj(Some(&Value::Null), "tcp").unwrap();
+        assert!(null.is_empty());
+        // 两次缺省都返回同一个 OnceLock 静态空 map（与 mask_type 无关）。
+        let a = mask_obj(None, "tcp").unwrap();
+        let b = mask_obj(None, "udp").unwrap();
+        assert!(std::ptr::eq(a, b));
+    }
+
+    #[test]
+    fn mo_object_returned_by_reference() {
+        let v = json!({"blockedSourceIPs": ["1.1.1.1"], "x": 1});
+        let o = mask_obj(Some(&v), "tcp").unwrap();
+        assert_eq!(o, v.as_object().unwrap());
+        assert_eq!(o.get("x"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn mo_non_object_rejected() {
+        for v in [json!(1), json!(true), json!("s"), json!(["a"])] {
+            let err = mask_obj(Some(&v), "tcp").unwrap_err();
+            assert_eq!(
+                err,
+                "json: cannot unmarshal value into Go value of type struct"
+            );
+        }
+    }
+}
