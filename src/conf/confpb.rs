@@ -17057,3 +17057,129 @@ mod xmux_ranges_gap_tests {
         assert_eq!(max_conc_to, 5);
     }
 }
+
+#[cfg(test)]
+mod ip_rules_build_gap_tests {
+    use super::*;
+
+    fn custom_cidr(item: &Value) -> &Value {
+        &item["Value"]["Custom"]["cidr"]
+    }
+
+    #[test]
+    fn bir_none_empty_and_non_list() {
+        assert!(build_ip_rules(None).unwrap().is_empty());
+        assert!(build_ip_rules(Some(&json!([]))).unwrap().is_empty());
+        assert!(build_ip_rules(Some(&json!(""))).unwrap().is_empty());
+        // 数字/对象等非 String/Array 输入按空列表处理。
+        assert!(build_ip_rules(Some(&json!(123))).unwrap().is_empty());
+        assert!(build_ip_rules(Some(&json!({"a": 1}))).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bir_ipv4_bare_gets_prefix32() {
+        let out = build_ip_rules(Some(&json!(["1.2.3.4"]))).unwrap();
+        assert_eq!(out.len(), 1);
+        let cidr = custom_cidr(&out[0]);
+        assert_eq!(cidr["ip"], json!([1, 2, 3, 4]));
+        assert_eq!(cidr["prefix"].as_u64(), Some(32));
+        assert!(!out[0]["Value"]["Custom"]
+            .as_object()
+            .unwrap()
+            .contains_key("reverseMatch"));
+    }
+
+    #[test]
+    fn bir_ipv4_cidr_prefix_preserved() {
+        let out = build_ip_rules(Some(&json!(["10.0.0.0/8"]))).unwrap();
+        let cidr = custom_cidr(&out[0]);
+        assert_eq!(cidr["ip"], json!([10, 0, 0, 0]));
+        assert_eq!(cidr["prefix"].as_u64(), Some(8));
+    }
+
+    #[test]
+    fn bir_ipv6_bare_and_cidr() {
+        let bare = build_ip_rules(Some(&json!(["2001:db8::1"]))).unwrap();
+        let cidr = custom_cidr(&bare[0]);
+        assert_eq!(
+            cidr["ip"],
+            json!([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        );
+        assert_eq!(cidr["prefix"].as_u64(), Some(128));
+
+        let cidr64 = build_ip_rules(Some(&json!(["fd00::/64"]))).unwrap();
+        let c = custom_cidr(&cidr64[0]);
+        assert_eq!(
+            c["ip"],
+            json!([0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(c["prefix"].as_u64(), Some(64));
+    }
+
+    #[test]
+    fn bir_prefix_bang_reverse_parity() {
+        let one = build_ip_rules(Some(&json!(["!1.2.3.4"]))).unwrap();
+        assert_eq!(
+            one[0]["Value"]["Custom"]["reverseMatch"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(custom_cidr(&one[0])["ip"], json!([1, 2, 3, 4]));
+
+        // 两个前缀 ! 翻转两次，reverse=false，不插入 reverseMatch。
+        let two = build_ip_rules(Some(&json!(["!!1.2.3.4"]))).unwrap();
+        assert!(!two[0]["Value"]["Custom"]
+            .as_object()
+            .unwrap()
+            .contains_key("reverseMatch"));
+    }
+
+    #[test]
+    fn bir_string_comma_split_trim_and_drop_empty() {
+        let out = build_ip_rules(Some(&json!("1.1.1.1, 8.8.8.8 ,10.0.0.0/8"))).unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(custom_cidr(&out[0])["ip"], json!([1, 1, 1, 1]));
+        assert_eq!(custom_cidr(&out[1])["ip"], json!([8, 8, 8, 8]));
+        assert_eq!(custom_cidr(&out[2])["prefix"].as_u64(), Some(8));
+
+        let filtered = build_ip_rules(Some(&json!("1.1.1.1,,  ,8.8.8.8"))).unwrap();
+        assert_eq!(filtered.len(), 2);
+    }
+
+    #[test]
+    fn bir_array_order_preserved() {
+        let out = build_ip_rules(Some(&json!(["1.1.1.1", "2.2.2.2", "3.3.3.3"]))).unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(custom_cidr(&out[0])["ip"], json!([1, 1, 1, 1]));
+        assert_eq!(custom_cidr(&out[1])["ip"], json!([2, 2, 2, 2]));
+        assert_eq!(custom_cidr(&out[2])["ip"], json!([3, 3, 3, 3]));
+    }
+
+    #[test]
+    fn bir_non_string_array_items_filtered() {
+        let out = build_ip_rules(Some(&json!([123, true, null, "1.1.1.1", {"x": 1}]))).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(custom_cidr(&out[0])["ip"], json!([1, 1, 1, 1]));
+    }
+
+    #[test]
+    fn bir_invalid_entries_propagate() {
+        let err = build_ip_rules(Some(&json!(["not-an-ip"]))).unwrap_err();
+        assert!(err.contains("illegal ip rule"), "{err}");
+
+        let err2 = build_ip_rules(Some(&json!(["1.1.1.1", "bad"]))).unwrap_err();
+        assert!(err2.contains("bad"), "{err2}");
+
+        let err3 = build_ip_rules(Some(&json!(["1.2.3.4/99"]))).unwrap_err();
+        assert!(err3.contains("exceeds max"), "{err3}");
+
+        let err4 = build_ip_rules(Some(&json!(["1.2.3.4/ab"]))).unwrap_err();
+        assert!(err4.contains("invalid CIDR prefix length"), "{err4}");
+    }
+
+    #[test]
+    fn bir_suffix_bang_is_not_reverse() {
+        // 仅前缀 ! 被识别为反转；后缀 ! 进入 IP 解析导致报错。
+        let err = build_ip_rules(Some(&json!(["1.2.3.4!"]))).unwrap_err();
+        assert!(err.contains("illegal ip rule"), "{err}");
+    }
+}
