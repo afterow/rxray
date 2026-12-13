@@ -13004,3 +13004,94 @@ mod go_atoi_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod byte_slice_gap_tests {
+    use super::*;
+
+    #[test]
+    fn pbs_none_null_empty() {
+        assert_eq!(prase_byte_slice(None, "hex"), Ok(Vec::new()));
+        assert_eq!(prase_byte_slice(Some(&Value::Null), "str"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn pbs_str_type_raw_bytes() {
+        assert_eq!(
+            prase_byte_slice(Some(&json!("hello")), "str"),
+            Ok(b"hello".to_vec())
+        );
+        // 类型名大小写不敏感。
+        assert_eq!(
+            prase_byte_slice(Some(&json!("hi")), "STR"),
+            Ok(b"hi".to_vec())
+        );
+        let err = prase_byte_slice(Some(&json!(123)), "str").unwrap_err();
+        assert!(err.contains("cannot unmarshal non-string"), "{err}");
+    }
+
+    #[test]
+    fn pbs_hex_type_decode() {
+        assert_eq!(
+            prase_byte_slice(Some(&json!("48656c6c6f")), "hex"),
+            Ok(b"Hello".to_vec())
+        );
+        // 大写 hex 同样接受。
+        assert_eq!(
+            prase_byte_slice(Some(&json!("48656C6C6F")), "hex"),
+            Ok(b"Hello".to_vec())
+        );
+        assert!(prase_byte_slice(Some(&json!("zz")), "hex").is_err());
+        assert!(prase_byte_slice(Some(&json!([1])), "hex").is_err());
+    }
+
+    #[test]
+    fn pbs_base64_type_decode() {
+        assert_eq!(
+            prase_byte_slice(Some(&json!("SGVsbG8=")), "base64"),
+            Ok(b"Hello".to_vec())
+        );
+        assert_eq!(
+            prase_byte_slice(Some(&json!("SGVsbG8=")), "BASE64"),
+            Ok(b"Hello".to_vec())
+        );
+        assert!(prase_byte_slice(Some(&json!("!!!notb64")), "base64").is_err());
+        assert!(prase_byte_slice(Some(&json!(true)), "base64").is_err());
+    }
+
+    #[test]
+    fn pbs_array_default_and_unknown_type() {
+        // 空类型与 array 走 go_byte_slice：整数数组按字节收。
+        assert_eq!(
+            prase_byte_slice(Some(&json!([72, 105])), ""),
+            Ok(b"Hi".to_vec())
+        );
+        assert_eq!(
+            prase_byte_slice(Some(&json!([72, 105])), "array"),
+            Ok(b"Hi".to_vec())
+        );
+        assert_eq!(
+            prase_byte_slice(Some(&json!([72, 105])), "ARRAY"),
+            Ok(b"Hi".to_vec())
+        );
+        let err = prase_byte_slice(Some(&json!("x")), "yaml").unwrap_err();
+        assert!(err.contains("unknown type yaml"), "{err}");
+    }
+
+    #[test]
+    fn gbs_string_base64_and_array() {
+        // go_byte_slice 对字符串按标准 base64 解码。
+        assert_eq!(go_byte_slice(&json!("SGVsbG8=")), Ok(b"Hello".to_vec()));
+        assert_eq!(go_byte_slice(&json!([0, 255, 65])), Ok(vec![0u8, 255, 65]));
+    }
+
+    #[test]
+    fn gbs_array_invalid_and_other_types() {
+        assert!(go_byte_slice(&json!([1.5])).is_err());
+        assert!(go_byte_slice(&json!([256])).is_err());
+        assert!(go_byte_slice(&json!([-1])).is_err());
+        assert!(go_byte_slice(&json!(true)).is_err());
+        assert!(go_byte_slice(&json!({"a": 1})).is_err());
+        assert!(go_byte_slice(&json!(123)).is_err());
+    }
+}
