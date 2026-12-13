@@ -12435,3 +12435,72 @@ mod parse_spider_x_gap_tests {
         assert_eq!(y2, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 }
+
+#[cfg(test)]
+mod extract_ed_from_path_gap_tests {
+    use super::*;
+
+    #[test]
+    fn eep_no_ed_returns_none() {
+        assert_eq!(extract_ed_from_path("/path?a=1"), None);
+        assert_eq!(extract_ed_from_path("/path"), None);
+        // ed 显式为空值也视为缺失。
+        assert_eq!(extract_ed_from_path("/path?ed="), None);
+    }
+
+    #[test]
+    fn eep_ed_extracted_and_removed() {
+        assert_eq!(
+            extract_ed_from_path("/path?ed=256"),
+            Some((256, "/path".to_string()))
+        );
+        assert_eq!(
+            extract_ed_from_path("/path?a=1&ed=100&b=2"),
+            Some((100, "/path?a=1&b=2".to_string()))
+        );
+    }
+
+    #[test]
+    fn eep_ed_with_fragment() {
+        assert_eq!(
+            extract_ed_from_path("/path?ed=10#frag"),
+            Some((10, "/path#frag".to_string()))
+        );
+        // # 之后的 ? 属于 fragment，不参与 query 解析。
+        assert_eq!(
+            extract_ed_from_path("/path?ed=1#frag?x=2"),
+            Some((1, "/path#frag?x=2".to_string()))
+        );
+    }
+
+    #[test]
+    fn eep_multiple_ed_takes_first_removes_all() {
+        // find 取首个 ed=10；retain 移除全部 ed（含第二个 20）。
+        assert_eq!(
+            extract_ed_from_path("/path?ed=10&ed=20"),
+            Some((10, "/path".to_string()))
+        );
+    }
+
+    #[test]
+    fn eep_invalid_ed_falls_back_zero() {
+        assert_eq!(
+            extract_ed_from_path("/path?ed=abc"),
+            Some((0, "/path".to_string()))
+        );
+    }
+
+    #[test]
+    fn eep_bare_key_and_remaining_reencoded() {
+        // 裸键按空值保留为 flag=。
+        assert_eq!(
+            extract_ed_from_path("/path?flag&ed=5"),
+            Some((5, "/path?flag=".to_string()))
+        );
+        // 剩余键按字典序重排。
+        assert_eq!(
+            extract_ed_from_path("/path?z=1&ed=5&a=2"),
+            Some((5, "/path?a=2&z=1".to_string()))
+        );
+    }
+}
