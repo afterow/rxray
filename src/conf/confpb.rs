@@ -21740,3 +21740,165 @@ mod tcp_settings_build_gap_tests {
         assert_eq!(out["acceptProxyProtocol"].as_bool(), Some(true));
     }
 }
+
+#[cfg(test)]
+mod least_load_settings_build_gap_tests {
+    use super::*;
+
+    fn run(settings: Option<Value>) -> Value {
+        build_least_load_settings(settings.as_ref()).unwrap()
+    }
+
+    fn run_err(settings: Option<Value>) -> String {
+        build_least_load_settings(settings.as_ref()).unwrap_err()
+    }
+
+    #[test]
+    fn bll_none_and_non_object_empty() {
+        assert_eq!(run(None).as_object().unwrap().len(), 0);
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let out = run(Some(v));
+            assert_eq!(out.as_object().unwrap().len(), 0);
+        }
+    }
+
+    #[test]
+    fn bll_empty_object() {
+        let out = run(Some(json!({})));
+        assert_eq!(out.as_object().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn bll_costs_full_item() {
+        let out = run(Some(json!({
+            "costs": [{"regexp": true, "match": "^api", "value": 1.5}]
+        })));
+        let cost = &out["costs"][0];
+        assert_eq!(cost["regexp"].as_bool(), Some(true));
+        assert_eq!(cost["match"].as_str(), Some("^api"));
+        assert_eq!(cost["value"].as_f64(), Some(1.5));
+    }
+
+    #[test]
+    fn bll_costs_filters_empty_fields() {
+        let out = run(Some(json!({
+            "costs": [{
+                "regexp": false,
+                "match": "",
+                "value": 0.0,
+                "other": 1
+            }]
+        })));
+        // 三个有效字段均为空/假，整个 cost 为空对象，不进入列表。
+        assert!(!out.as_object().unwrap().contains_key("costs"));
+        // 空数组也不写。
+        let out = run(Some(json!({"costs": []})));
+        assert!(!out.as_object().unwrap().contains_key("costs"));
+    }
+
+    #[test]
+    fn bll_costs_non_object_elements_skipped() {
+        // 非对象元素经 Value::get 返回 None，不 panic，且无有效项。
+        let out = run(Some(json!({"costs": [1, "x", null]})));
+        assert!(!out.as_object().unwrap().contains_key("costs"));
+    }
+
+    #[test]
+    fn bll_costs_negative_value_kept() {
+        // value 仅排除 0.0，负数原样保留（无范围校验）。
+        let out = run(Some(json!({"costs": [{"value": -2.5}]})));
+        assert_eq!(out["costs"][0]["value"].as_f64(), Some(-2.5));
+    }
+
+    #[test]
+    fn bll_baselines_valid() {
+        let out = run(Some(
+            json!({"baselines": ["1s", "500ms", "100us", "10ns", "2m", "1h"]}),
+        ));
+        assert_eq!(
+            out["baselines"],
+            json!([
+                1_000_000_000i64,
+                500_000_000i64,
+                100_000i64,
+                10i64,
+                120_000_000_000i64,
+                3_600_000_000_000i64
+            ])
+        );
+    }
+
+    #[test]
+    fn bll_baselines_number_and_zero_omitted() {
+        // 数字按纳秒；0 项被跳过。
+        let out = run(Some(json!({"baselines": [100, 0, 5]})));
+        assert_eq!(out["baselines"], json!([100, 5]));
+        let out = run(Some(json!({"baselines": [0]})));
+        assert!(!out.as_object().unwrap().contains_key("baselines"));
+    }
+
+    #[test]
+    fn bll_baselines_invalid_propagates() {
+        let err = run_err(Some(json!({"baselines": ["not-a-duration"]})));
+        assert!(err.contains("invalid duration"), "{err}");
+        let err = run_err(Some(json!({"baselines": [null]})));
+        assert!(err.contains("invalid duration"), "{err}");
+    }
+
+    #[test]
+    fn bll_expected() {
+        let out = run(Some(json!({"expected": 100})));
+        assert_eq!(out["expected"].as_i64(), Some(100));
+        for bad in [json!(0), json!(-3), json!(1.5), json!("100")] {
+            let out = run(Some(json!({"expected": bad})));
+            assert!(!out.as_object().unwrap().contains_key("expected"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bll_max_rtt() {
+        let out = run(Some(json!({"maxRTT": "2s"})));
+        assert_eq!(out["maxRTT"].as_i64(), Some(2_000_000_000));
+        // 0 纳秒不写。
+        let out = run(Some(json!({"maxRTT": 0})));
+        assert!(!out.as_object().unwrap().contains_key("maxRTT"));
+        // null 经 parse_duration_ns 报错（现状固化）。
+        let err = run_err(Some(json!({"maxRTT": null})));
+        assert!(err.contains("invalid duration"), "{err}");
+    }
+
+    #[test]
+    fn bll_tolerance_clamp() {
+        let out = run(Some(json!({"tolerance": 0.5})));
+        assert_eq!(out["tolerance"].as_f64(), Some(0.5));
+        // 负数 clamp 到 0 后省略。
+        let out = run(Some(json!({"tolerance": -1.0})));
+        assert!(!out.as_object().unwrap().contains_key("tolerance"));
+        // 大于 1 clamp 到 1.0。
+        let out = run(Some(json!({"tolerance": 2.0})));
+        assert_eq!(out["tolerance"].as_f64(), Some(1.0));
+        // 0 与非数字省略。
+        for bad in [json!(0.0), json!("0.5"), Value::Null] {
+            let out = run(Some(json!({"tolerance": bad})));
+            assert!(!out.as_object().unwrap().contains_key("tolerance"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bll_full_config() {
+        let out = run(Some(json!({
+            "costs": [{"regexp": true, "match": "^a", "value": 2.0}],
+            "baselines": ["1s"],
+            "expected": 10,
+            "maxRTT": "500ms",
+            "tolerance": 0.25
+        })));
+        assert_eq!(out["costs"][0]["match"].as_str(), Some("^a"));
+        assert_eq!(out["baselines"], json!([1_000_000_000i64]));
+        assert_eq!(out["expected"].as_i64(), Some(10));
+        assert_eq!(out["maxRTT"].as_i64(), Some(500_000_000));
+        assert_eq!(out["tolerance"].as_f64(), Some(0.25));
+        // 纯对象，无 typed marker。
+        assert!(out["_TypedMessage_"].is_null());
+    }
+}
