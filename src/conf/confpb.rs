@@ -22170,3 +22170,250 @@ mod noise_segment_build_gap_tests {
         assert!(err.contains("unknown <x> in noise exp"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod quic_params_build_gap_tests {
+    use super::*;
+
+    const QUIC_MARKER: &str = "xray.transport.internet.QuicParams";
+
+    #[test]
+    fn bqp_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_quic_params(&v).unwrap_err();
+            assert!(err.contains("QuicParamsConfig"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bqp_empty_defaults() {
+        let out = build_quic_params(&json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(QUIC_MARKER));
+        // bbrProfile 恒写，缺省 standard；其余字段缺省不写。
+        assert_eq!(out["bbrProfile"].as_str(), Some("standard"));
+        for key in [
+            "congestion",
+            "brutalUp",
+            "brutalDown",
+            "initStreamReceiveWindow",
+            "maxStreamReceiveWindow",
+            "initConnReceiveWindow",
+            "maxConnReceiveWindow",
+            "maxIdleTimeout",
+            "keepAlivePeriod",
+            "maxIncomingStreams",
+        ] {
+            assert!(!out.as_object().unwrap().contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn bqp_bbr_profile_mapping() {
+        for (input, expected) in [
+            ("", "standard"),
+            ("standard", "standard"),
+            ("conservative", "conservative"),
+            ("aggressive", "aggressive"),
+            ("AGGRESSIVE", "aggressive"),
+        ] {
+            let out = build_quic_params(&json!({"bbrProfile": input})).unwrap();
+            assert_eq!(out["bbrProfile"].as_str(), Some(expected), "{input}");
+        }
+        let err = build_quic_params(&json!({"bbrProfile": "foo"})).unwrap_err();
+        assert!(err.contains("unknown bbr profile"), "{err}");
+    }
+
+    #[test]
+    fn bqp_congestion_mapping() {
+        // 空串不写 congestion 键。
+        let out = build_quic_params(&json!({"congestion": ""})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("congestion"));
+        for c in ["reno", "bbr", "brutal", "BBR"] {
+            let out = build_quic_params(&json!({"congestion": c})).unwrap();
+            assert_eq!(out["congestion"].as_str(), Some(c.to_lowercase().as_str()));
+        }
+        let err = build_quic_params(&json!({"congestion": "xxx"})).unwrap_err();
+        assert!(err.contains("unknown congestion control"), "{err}");
+    }
+
+    #[test]
+    fn bqp_force_brutal_requires_up() {
+        let err = build_quic_params(&json!({"congestion": "force-brutal"})).unwrap_err();
+        assert!(err.contains("force-brutal requires up"), "{err}");
+        // 带合法 brutalUp（512kbps 经 /8 换算为 65536 字节/秒）后通过。
+        let out = build_quic_params(&json!({
+            "congestion": "force-brutal",
+            "brutalUp": "512kbps"
+        }))
+        .unwrap();
+        assert_eq!(out["congestion"].as_str(), Some("force-brutal"));
+        assert_eq!(out["brutalUp"].as_u64(), Some(65536));
+    }
+
+    #[test]
+    fn bqp_brutal_bandwidth_min() {
+        for key in ["brutalUp", "brutalDown"] {
+            // "100" 经 /8 换算为 12 字节/秒，低于 65536 下限。
+            let mut bad = Map::new();
+            bad.insert(key.into(), json!("100"));
+            let err = build_quic_params(&Value::Object(bad)).unwrap_err();
+            assert!(err.contains("must be at least 65536"), "{key}: {err}");
+            // 0 不校验。
+            let mut zero = Map::new();
+            zero.insert(key.into(), json!("0"));
+            let out = build_quic_params(&Value::Object(zero)).unwrap();
+            assert!(!out.as_object().unwrap().contains_key(key));
+            // 512kbps 经 /8 换算恰为 65536 字节/秒，边界合法。
+            let mut ok = Map::new();
+            ok.insert(key.into(), json!("512kbps"));
+            let out = build_quic_params(&Value::Object(ok)).unwrap();
+            assert_eq!(out[key].as_u64(), Some(65536));
+        }
+        // 数字类型不被 bandwidth_bps 接受。
+        let err = build_quic_params(&json!({"brutalUp": 65536})).unwrap_err();
+        assert!(err.contains("Bandwidth"), "{err}");
+    }
+
+    #[test]
+    fn bqp_windows_min() {
+        // (输入键, 输出键, 错误名)；连接窗口输出键缩写为 Conn。
+        for (input, output, name) in [
+            (
+                "initStreamReceiveWindow",
+                "initStreamReceiveWindow",
+                "InitStreamReceiveWindow",
+            ),
+            (
+                "maxStreamReceiveWindow",
+                "maxStreamReceiveWindow",
+                "MaxStreamReceiveWindow",
+            ),
+            (
+                "initConnectionReceiveWindow",
+                "initConnReceiveWindow",
+                "InitConnectionReceiveWindow",
+            ),
+            (
+                "maxConnectionReceiveWindow",
+                "maxConnReceiveWindow",
+                "MaxConnectionReceiveWindow",
+            ),
+        ] {
+            let mut bad = Map::new();
+            bad.insert(input.into(), json!(100));
+            let err = build_quic_params(&Value::Object(bad)).unwrap_err();
+            assert!(
+                err.contains(&format!("{name} must be at least 16384")),
+                "{input}: {err}"
+            );
+            let mut ok = Map::new();
+            ok.insert(input.into(), json!(16384));
+            let out = build_quic_params(&Value::Object(ok)).unwrap();
+            assert_eq!(out[output].as_u64(), Some(16384));
+            // 0 跳过。
+            let mut zero = Map::new();
+            zero.insert(input.into(), json!(0));
+            let out = build_quic_params(&Value::Object(zero)).unwrap();
+            assert!(!out.as_object().unwrap().contains_key(output));
+        }
+    }
+
+    #[test]
+    fn bqp_idle_timeout_range() {
+        for bad in [3, 121] {
+            let err = build_quic_params(&json!({"maxIdleTimeout": bad})).unwrap_err();
+            assert!(
+                err.contains("MaxIdleTimeout must be between 4 and 120"),
+                "{bad}"
+            );
+        }
+        for ok in [4, 120] {
+            let out = build_quic_params(&json!({"maxIdleTimeout": ok})).unwrap();
+            assert_eq!(out["maxIdleTimeout"].as_i64(), Some(ok));
+        }
+        let out = build_quic_params(&json!({"maxIdleTimeout": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("maxIdleTimeout"));
+    }
+
+    #[test]
+    fn bqp_keepalive_range() {
+        for bad in [1, 61] {
+            let err = build_quic_params(&json!({"keepAlivePeriod": bad})).unwrap_err();
+            assert!(
+                err.contains("KeepAlivePeriod must be between 2 and 60"),
+                "{bad}"
+            );
+        }
+        for ok in [2, 60] {
+            let out = build_quic_params(&json!({"keepAlivePeriod": ok})).unwrap();
+            assert_eq!(out["keepAlivePeriod"].as_i64(), Some(ok));
+        }
+    }
+
+    #[test]
+    fn bqp_max_incoming_streams() {
+        let err = build_quic_params(&json!({"maxIncomingStreams": 7})).unwrap_err();
+        assert!(
+            err.contains("MaxIncomingStreams must be at least 8"),
+            "{err}"
+        );
+        let out = build_quic_params(&json!({"maxIncomingStreams": 8})).unwrap();
+        assert_eq!(out["maxIncomingStreams"].as_i64(), Some(8));
+        let out = build_quic_params(&json!({"maxIncomingStreams": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("maxIncomingStreams"));
+    }
+
+    #[test]
+    fn bqp_flags() {
+        let out = build_quic_params(&json!({
+            "brutalDisableLossCompensation": true,
+            "disablePathMTUDiscovery": true,
+            "disableChromeParrot": true,
+            "disableGSO": true,
+            "disableStatelessReset": true
+        }))
+        .unwrap();
+        assert_eq!(out["brutalDisableLossCompensation"].as_bool(), Some(true));
+        // 输入 disablePathMTUDiscovery 映射为驼峰 disablePathMtuDiscovery。
+        assert_eq!(out["disablePathMtuDiscovery"].as_bool(), Some(true));
+        assert_eq!(out["disableChromeParrot"].as_bool(), Some(true));
+        assert_eq!(out["disableGSO"].as_bool(), Some(true));
+        assert_eq!(out["disableStatelessReset"].as_bool(), Some(true));
+        // false/缺省不写。
+        let out = build_quic_params(&json!({"disableGSO": false})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("disableGSO"));
+    }
+
+    #[test]
+    fn bqp_full_config() {
+        let out = build_quic_params(&json!({
+            "bbrProfile": "aggressive",
+            "congestion": "brutal",
+            "brutalUp": "1mbps",
+            "brutalDown": "2mbps",
+            "initStreamReceiveWindow": 32768,
+            "maxStreamReceiveWindow": 65536,
+            "initConnectionReceiveWindow": 32768,
+            "maxConnectionReceiveWindow": 65536,
+            "maxIdleTimeout": 30,
+            "keepAlivePeriod": 15,
+            "maxIncomingStreams": 16,
+            "disableGSO": true
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(QUIC_MARKER));
+        assert_eq!(out["bbrProfile"].as_str(), Some("aggressive"));
+        assert_eq!(out["congestion"].as_str(), Some("brutal"));
+        // bandwidth_bps 按 bit/s 输入并 /8 换算为字节/秒：1mbps=131072，2mbps=262144。
+        assert_eq!(out["brutalUp"].as_u64(), Some(131072));
+        assert_eq!(out["brutalDown"].as_u64(), Some(262144));
+        assert_eq!(out["initStreamReceiveWindow"].as_u64(), Some(32768));
+        assert_eq!(out["maxStreamReceiveWindow"].as_u64(), Some(65536));
+        assert_eq!(out["initConnReceiveWindow"].as_u64(), Some(32768));
+        assert_eq!(out["maxConnReceiveWindow"].as_u64(), Some(65536));
+        assert_eq!(out["maxIdleTimeout"].as_i64(), Some(30));
+        assert_eq!(out["keepAlivePeriod"].as_i64(), Some(15));
+        assert_eq!(out["maxIncomingStreams"].as_i64(), Some(16));
+        assert_eq!(out["disableGSO"].as_bool(), Some(true));
+    }
+}
