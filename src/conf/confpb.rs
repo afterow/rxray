@@ -11613,3 +11613,97 @@ mod dns_query_strategy_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod parse_range_opt_gap_tests {
+    use super::*;
+
+    const CTX: &str = "test";
+
+    #[test]
+    fn pro_none_number_and_empty() {
+        assert_eq!(parse_range_opt(None, CTX), Ok((0, 0)));
+        assert_eq!(
+            parse_range_opt(Some(&serde_json::json!(100)), CTX),
+            Ok((100, 100))
+        );
+        assert_eq!(
+            parse_range_opt(Some(&serde_json::json!(-5)), CTX),
+            Ok((-5, -5))
+        );
+        // 浮点 Number 无法 as_i64。
+        let err = parse_range_opt(Some(&serde_json::json!(1.5)), CTX).unwrap_err();
+        assert!(err.contains("不是合法整数"), "浮点应报整数错误: {err}");
+        // 空字符串按 (0,0) 处理。
+        assert_eq!(
+            parse_range_opt(Some(&serde_json::json!("")), CTX),
+            Ok((0, 0))
+        );
+        assert_eq!(
+            parse_range_opt(Some(&serde_json::json!("   ")), CTX),
+            Ok((0, 0))
+        );
+    }
+
+    #[test]
+    fn pro_string_single_value() {
+        assert_eq!(
+            parse_range_opt(Some(&serde_json::json!("200")), CTX),
+            Ok((200, 200))
+        );
+        assert_eq!(
+            parse_range_opt(Some(&serde_json::json!(" 300 ")), CTX),
+            Ok((300, 300))
+        );
+        // 负号开头的整串先按单值解析。
+        assert_eq!(
+            parse_range_opt(Some(&serde_json::json!("-5")), CTX),
+            Ok((-5, -5))
+        );
+    }
+
+    #[test]
+    fn pro_string_range_and_ordering() {
+        assert_eq!(
+            parse_range_opt(Some(&serde_json::json!("100-200")), CTX),
+            Ok((100, 200))
+        );
+        // 反向区间自动排序为 (min, max)。
+        assert_eq!(
+            parse_range_opt(Some(&serde_json::json!("200-100")), CTX),
+            Ok((100, 200))
+        );
+        assert_eq!(
+            parse_range_opt(Some(&serde_json::json!("1-5")), CTX),
+            Ok((1, 5))
+        );
+        // 右端非整数。
+        let err = parse_range_opt(Some(&serde_json::json!("100-x")), CTX).unwrap_err();
+        assert!(err.contains("右端不是整数"), "{err}");
+        // 尾连字符右端为空。
+        assert!(parse_range_opt(Some(&serde_json::json!("5-")), CTX).is_err());
+        // 多连字符：右端 "2-3" 解析失败。
+        assert!(parse_range_opt(Some(&serde_json::json!("1-2-3")), CTX).is_err());
+    }
+
+    #[test]
+    fn pro_invalid_and_other_types() {
+        // 无分隔符的非数字串。
+        let err = parse_range_opt(Some(&serde_json::json!("abc")), CTX).unwrap_err();
+        assert!(err.contains("不是合法区间"), "{err}");
+        // 分隔符前是空格时不识别为区间（当前实现要求 '-' 紧贴数字）。
+        assert!(parse_range_opt(Some(&serde_json::json!("10 - 20")), CTX).is_err());
+        // 左端非数字时 '-' 前不是数字，按无区间处理。
+        assert!(parse_range_opt(Some(&serde_json::json!("x-20")), CTX).is_err());
+        // 非字符串/数字类型。
+        for v in [
+            serde_json::json!(true),
+            serde_json::json!(null),
+            serde_json::json!([1, 2]),
+            serde_json::json!({"a": 1}),
+        ] {
+            let err = parse_range_opt(Some(&v), CTX).unwrap_err();
+            assert!(err.contains("必须是整数"), "类型 {v} 应报类型错误: {err}");
+        }
+    }
+}
