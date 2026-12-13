@@ -408,3 +408,50 @@ mod tests {
         assert_eq!(format_value(&serde_json::json!({"a": "x"})), "map[a:x]");
     }
 }
+
+#[cfg(test)]
+mod duration_helpers_gap_tests {
+    use super::*;
+
+    #[test]
+    fn dh_unit_map_known_and_unknown() {
+        assert_eq!(unit_map("ns"), Some(1));
+        assert_eq!(unit_map("us"), Some(1_000));
+        assert_eq!(unit_map("\u{00b5}s"), Some(1_000));
+        assert_eq!(unit_map("\u{03bc}s"), Some(1_000));
+        assert_eq!(unit_map("ms"), Some(1_000_000));
+        assert_eq!(unit_map("s"), Some(1_000_000_000));
+        assert_eq!(unit_map("m"), Some(60 * 1_000_000_000));
+        assert_eq!(unit_map("h"), Some(3_600 * 1_000_000_000));
+        // 大小写敏感、空串与未知单位返回 None。
+        assert_eq!(unit_map("S"), None);
+        assert_eq!(unit_map("d"), None);
+        assert_eq!(unit_map(""), None);
+    }
+
+    #[test]
+    fn dh_leading_int_consumes_digits_and_overflows() {
+        assert_eq!(leading_int("123abc"), Ok((123, "abc")));
+        assert_eq!(leading_int("42"), Ok((42, "")));
+        assert_eq!(leading_int("007"), Ok((7, "")));
+        assert_eq!(leading_int(""), Ok((0, "")));
+        // 无前导数字时不消费。
+        assert_eq!(leading_int("abc"), Ok((0, "abc")));
+        // 超出 u64 溢出返回 Err。
+        assert!(leading_int("99999999999999999999999").is_err());
+    }
+
+    #[test]
+    fn dh_leading_fraction_scale_and_overflow() {
+        assert_eq!(leading_fraction("5"), (5, 10.0, ""));
+        assert_eq!(leading_fraction("50"), (50, 100.0, ""));
+        assert_eq!(leading_fraction("123"), (123, 1000.0, ""));
+        assert_eq!(leading_fraction("50ms"), (50, 100.0, "ms"));
+        assert_eq!(leading_fraction(""), (0, 1.0, ""));
+        assert_eq!(leading_fraction("abc"), (0, 1.0, "abc"));
+        // 超长数字不 panic，全部消费。
+        let long = "9".repeat(40);
+        let (_f, _scale, rest) = leading_fraction(&long);
+        assert_eq!(rest, "");
+    }
+}
