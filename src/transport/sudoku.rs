@@ -908,4 +908,85 @@ mod tests {
         };
         assert_eq!(m.padding(), (10, 100));
     }
+
+    fn sudoku_entry(kind: &str, settings: Option<serde_json::Value>) -> crate::config::MaskEntry {
+        crate::config::MaskEntry {
+            kind: kind.to_string(),
+            settings,
+        }
+    }
+
+    #[test]
+    fn smc_no_sudoku_returns_none() {
+        assert!(from_mask_chain(&[]).is_none());
+        let chain = [
+            sudoku_entry("tcp", Some(serde_json::json!({}))),
+            sudoku_entry("Sudoku", Some(serde_json::json!({"password": "p"}))),
+        ];
+        // kind 精确匹配，大写 Sudoku 不算。
+        assert!(from_mask_chain(&chain).is_none());
+    }
+
+    #[test]
+    fn smc_none_and_empty_object_yield_default() {
+        // settings=None：from_settings(None) 返回 Ok(default)，与 fragment 不同。
+        let cfg = from_mask_chain(&[sudoku_entry("sudoku", None)]).expect("None 应得到默认配置");
+        assert!(cfg.password.is_empty());
+        assert!(cfg.ascii.is_empty());
+        assert!(cfg.custom_table.is_empty());
+        assert!(cfg.custom_tables.is_empty());
+        assert_eq!(cfg.padding_min, 0);
+        assert_eq!(cfg.padding_max, 0);
+
+        // 空对象同样走默认（from_settings 不做内容校验）。
+        let cfg2 = from_mask_chain(&[sudoku_entry("sudoku", Some(serde_json::json!({})))])
+            .expect("空对象应得到默认配置");
+        assert!(cfg2.password.is_empty());
+        assert_eq!(cfg2.padding_max, 0);
+    }
+
+    #[test]
+    fn smc_non_object_settings_returns_none() {
+        let chain = [sudoku_entry(
+            "sudoku",
+            Some(serde_json::json!("not-an-object")),
+        )];
+        assert!(from_mask_chain(&chain).is_none());
+    }
+
+    #[test]
+    fn smc_valid_fields_passthrough() {
+        let chain = [sudoku_entry(
+            "sudoku",
+            Some(serde_json::json!({
+                "password": "secret",
+                "ascii": "prefer_ascii",
+                "paddingMin": 3,
+                "paddingMax": 9
+            })),
+        )];
+        let cfg = from_mask_chain(&chain).unwrap();
+        assert_eq!(cfg.password, "secret");
+        assert_eq!(cfg.ascii, "prefer_ascii");
+        assert_eq!(cfg.padding_min, 3);
+        assert_eq!(cfg.padding_max, 9);
+    }
+
+    #[test]
+    fn smc_takes_first_sudoku_and_does_not_fallback() {
+        let chain = [
+            sudoku_entry("tcp", None),
+            sudoku_entry("sudoku", Some(serde_json::json!({"password": "first"}))),
+            sudoku_entry("sudoku", Some(serde_json::json!({"password": "second"}))),
+        ];
+        let cfg = from_mask_chain(&chain).unwrap();
+        assert_eq!(cfg.password, "first");
+
+        // 首个 sudoku settings 非法（非对象）→ None，不回退到后续合法项。
+        let chain2 = [
+            sudoku_entry("sudoku", Some(serde_json::json!(123))),
+            sudoku_entry("sudoku", Some(serde_json::json!({"password": "second"}))),
+        ];
+        assert!(from_mask_chain(&chain2).is_none());
+    }
 }
