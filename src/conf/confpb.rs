@@ -11076,3 +11076,62 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 }
+
+#[cfg(test)]
+mod query_escape_gap_tests {
+    use super::*;
+
+    #[test]
+    fn qe_escape_keeps_safe_and_encodes() {
+        assert_eq!(go_query_escape(""), "");
+        // 字母数字与 Go 保留的 `-_.~` 原样保留。
+        assert_eq!(go_query_escape("aZ0-_.~"), "aZ0-_.~");
+        // 空格编码为 `+`。
+        assert_eq!(go_query_escape("a b"), "a+b");
+        assert_eq!(go_query_escape("  "), "++");
+        // 其余 ASCII 字节按大写百分号编码。
+        assert_eq!(go_query_escape("&=?/+"), "%26%3D%3F%2F%2B");
+        assert_eq!(go_query_escape("["), "%5B");
+        // 非 ASCII 按 UTF-8 字节逐段编码。
+        assert_eq!(go_query_escape("中"), "%E4%B8%AD");
+    }
+
+    #[test]
+    fn qe_unescape_plus_and_hex() {
+        assert_eq!(go_query_unescape(""), "");
+        assert_eq!(go_query_unescape("aZ0-_.~"), "aZ0-_.~");
+        // 字面 `+` 解码为空格。
+        assert_eq!(go_query_unescape("a+b"), "a b");
+        assert_eq!(go_query_unescape("++"), "  ");
+        // `%XX` 大小写 hex 均支持。
+        assert_eq!(go_query_unescape("%20"), " ");
+        assert_eq!(go_query_unescape("%2f"), "/");
+        assert_eq!(go_query_unescape("%2F"), "/");
+        assert_eq!(go_query_unescape("%41"), "A");
+        // 编码后的加号 `%2B` 还原为 `+`（区别于字面 `+`）。
+        assert_eq!(go_query_unescape("%2B"), "+");
+        // 多字节 UTF-8 还原。
+        assert_eq!(go_query_unescape("%E4%B8%AD"), "中");
+        // 混合：`%20` 与字面 `+` 都变空格。
+        assert_eq!(go_query_unescape("a%20b+c"), "a b c");
+    }
+
+    #[test]
+    fn qe_unescape_malformed_percent_preserved() {
+        // 末尾孤立 `%` 原样保留。
+        assert_eq!(go_query_unescape("%"), "%");
+        // 不足两位 hex：`%` 原样，后续字符按普通字节处理。
+        assert_eq!(go_query_unescape("%2"), "%2");
+        // 非 hex 字符：`%` 原样保留，不吞掉后续。
+        assert_eq!(go_query_unescape("%GG"), "%GG");
+        // 非法 UTF-8 字节走 lossy 替换，不 panic。
+        assert_eq!(go_query_unescape("%FF"), "\u{FFFD}");
+    }
+
+    #[test]
+    fn qe_escape_unescape_roundtrip() {
+        for s in ["", "a b", "中", "a&b=c?", "plus+plus", "~-_.", "100%"] {
+            assert_eq!(go_query_unescape(&go_query_escape(s)), s);
+        }
+    }
+}
