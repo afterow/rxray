@@ -20443,3 +20443,161 @@ mod sockopt_build_gap_tests {
         assert_eq!(out["happyEyeballs"]["interleave"].as_u64(), Some(2));
     }
 }
+
+#[cfg(test)]
+mod policy_build_gap_tests {
+    use super::*;
+
+    const CONFIG_MARKER: &str = "xray.app.policy.Config";
+    const SYSTEM_MARKER: &str = "xray.app.policy.SystemPolicy";
+    const STATS_MARKER: &str = "xray.app.policy.SystemPolicy.Stats";
+
+    #[test]
+    fn bpo_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_policy(&v).unwrap_err();
+            assert!(err.contains("policy 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bpo_unknown_key_rejected() {
+        let err = build_policy(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("policy"), "{err}");
+    }
+
+    #[test]
+    fn bpo_empty_object_only_marker() {
+        let out = build_policy(&json!({})).unwrap();
+        assert_eq!(out.as_object().unwrap().len(), 1);
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(CONFIG_MARKER));
+    }
+
+    #[test]
+    fn bpo_levels_valid() {
+        let out = build_policy(&json!({
+            "levels": {"0": {}, "2": {"bufferSize": 1024}}
+        }))
+        .unwrap();
+        let level = out["level"].as_object().unwrap();
+        assert!(level.contains_key("0"));
+        assert!(level.contains_key("2"));
+        // "2" 经 build_policy_level，bufferSize 正乘 1024 后写出 buffer。
+        assert!(level["2"].as_object().unwrap().contains_key("buffer"));
+    }
+
+    #[test]
+    fn bpo_levels_null_value_skipped() {
+        let out = build_policy(&json!({"levels": {"1": null, "2": {}}})).unwrap();
+        let level = out["level"].as_object().unwrap();
+        assert!(!level.contains_key("1"));
+        assert!(level.contains_key("2"));
+    }
+
+    #[test]
+    fn bpo_levels_non_numeric_key_errors() {
+        let err = build_policy(&json!({"levels": {"abc": {}}})).unwrap_err();
+        assert!(err.contains("policy.levels key 必须是数字: abc"), "{err}");
+    }
+
+    #[test]
+    fn bpo_levels_not_object() {
+        let err = build_policy(&json!({"levels": [1, 2]})).unwrap_err();
+        assert!(err.contains("policy.levels 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn bpo_levels_empty_and_null_omitted() {
+        let out = build_policy(&json!({"levels": {}})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("level"));
+        let out = build_policy(&json!({"levels": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("level"));
+    }
+
+    #[test]
+    fn bpo_system_stats_all_true() {
+        let out = build_policy(&json!({
+            "system": {
+                "statsInboundUplink": true,
+                "statsInboundDownlink": true,
+                "statsOutboundUplink": true,
+                "statsOutboundDownlink": true
+            }
+        }))
+        .unwrap();
+        let sys = &out["system"];
+        assert_eq!(sys["_TypedMessage_"].as_str(), Some(SYSTEM_MARKER));
+        let stats = &sys["stats"];
+        assert_eq!(stats["_TypedMessage_"].as_str(), Some(STATS_MARKER));
+        assert_eq!(stats["inboundUplink"].as_bool(), Some(true));
+        assert_eq!(stats["inboundDownlink"].as_bool(), Some(true));
+        assert_eq!(stats["outboundUplink"].as_bool(), Some(true));
+        assert_eq!(stats["outboundDownlink"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn bpo_system_stats_false_omitted() {
+        let out = build_policy(&json!({"system": {"statsInboundUplink": false}})).unwrap();
+        let stats = &out["system"]["stats"];
+        assert_eq!(stats["_TypedMessage_"].as_str(), Some(STATS_MARKER));
+        assert!(!stats.as_object().unwrap().contains_key("inboundUplink"));
+    }
+
+    #[test]
+    fn bpo_system_empty_object() {
+        let out = build_policy(&json!({"system": {}})).unwrap();
+        let sys = &out["system"];
+        assert_eq!(sys["_TypedMessage_"].as_str(), Some(SYSTEM_MARKER));
+        let stats = &sys["stats"];
+        assert_eq!(stats["_TypedMessage_"].as_str(), Some(STATS_MARKER));
+        // 无任何 stats 布尔键，仅 marker。
+        assert_eq!(stats.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bpo_system_not_object() {
+        let err = build_policy(&json!({"system": [1]})).unwrap_err();
+        assert!(err.contains("policy.system 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn bpo_system_unknown_key_rejected() {
+        let err = build_policy(&json!({"system": {"bogus": 1}})).unwrap_err();
+        assert!(err.contains("policy.system"), "{err}");
+    }
+
+    #[test]
+    fn bpo_system_null_omitted() {
+        let out = build_policy(&json!({"system": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("system"));
+    }
+
+    #[test]
+    fn bpo_full_config() {
+        let out = build_policy(&json!({
+            "levels": {"0": {}},
+            "system": {"statsInboundUplink": true, "statsOutboundDownlink": true}
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(CONFIG_MARKER));
+        assert!(out["level"].as_object().unwrap().contains_key("0"));
+        let stats = &out["system"]["stats"];
+        assert_eq!(stats["inboundUplink"].as_bool(), Some(true));
+        assert_eq!(stats["outboundDownlink"].as_bool(), Some(true));
+        assert!(!stats.as_object().unwrap().contains_key("inboundDownlink"));
+    }
+
+    #[test]
+    fn bpo_case_insensitive_keys() {
+        let out = build_policy(&json!({
+            "Levels": {"0": {}},
+            "System": {"StatsInboundUplink": true}
+        }))
+        .unwrap();
+        assert!(out["level"].as_object().unwrap().contains_key("0"));
+        assert_eq!(
+            out["system"]["stats"]["inboundUplink"].as_bool(),
+            Some(true)
+        );
+    }
+}
