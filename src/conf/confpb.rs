@@ -16631,3 +16631,120 @@ mod version_build_gap_tests {
         assert!(err.contains("version"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod api_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn ab_non_object_errors() {
+        assert!(build_api(&json!([])).is_err());
+        assert!(build_api(&json!("x")).is_err());
+        assert!(build_api(&json!(123)).is_err());
+        assert!(build_api(&Value::Null).is_err());
+        let err = build_api(&json!([])).unwrap_err();
+        assert!(err.contains("api 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn ab_tag_required() {
+        let err = build_api(&json!({})).unwrap_err();
+        assert!(err.contains("API tag can't be empty"), "{err}");
+        assert!(build_api(&json!({"tag": ""})).is_err());
+        // 非字符串 tag 按缺失处理。
+        assert!(build_api(&json!({"tag": 123})).is_err());
+    }
+
+    #[test]
+    fn ab_minimal_tag_only() {
+        let out = build_api(&json!({"tag": "api"})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.app.commander.Config")
+        );
+        assert_eq!(o["tag"].as_str(), Some("api"));
+        assert!(!o.contains_key("listen"));
+        assert!(!o.contains_key("service"));
+    }
+
+    #[test]
+    fn ab_listen_passthrough_and_empty_omitted() {
+        let out = build_api(&json!({"tag": "api", "listen": "127.0.0.1:1111"})).unwrap();
+        assert_eq!(
+            out.as_object().unwrap()["listen"].as_str(),
+            Some("127.0.0.1:1111")
+        );
+        let out2 = build_api(&json!({"tag": "api", "listen": ""})).unwrap();
+        assert!(!out2.as_object().unwrap().contains_key("listen"));
+    }
+
+    #[test]
+    fn ab_known_services_mapped_case_insensitive() {
+        let out = build_api(&json!({
+            "tag": "api",
+            "services": [
+                "reflectionservice",
+                "HandlerService",
+                "LoggerService",
+                "StatsService",
+                "ObservatoryService",
+                "RoutingService"
+            ]
+        }))
+        .unwrap();
+        let svcs = out.as_object().unwrap()["service"].as_array().unwrap();
+        assert_eq!(svcs.len(), 6);
+        assert_eq!(
+            svcs[0]["_TypedMessage_"].as_str(),
+            Some("xray.app.commander.ReflectionConfig")
+        );
+        assert_eq!(
+            svcs[1]["_TypedMessage_"].as_str(),
+            Some("xray.app.proxyman.command.Config")
+        );
+        assert_eq!(
+            svcs[2]["_TypedMessage_"].as_str(),
+            Some("xray.app.log.command.Config")
+        );
+        assert_eq!(
+            svcs[3]["_TypedMessage_"].as_str(),
+            Some("xray.app.stats.command.Config")
+        );
+        assert_eq!(
+            svcs[4]["_TypedMessage_"].as_str(),
+            Some("xray.core.app.observatory.command.Config")
+        );
+        assert_eq!(
+            svcs[5]["_TypedMessage_"].as_str(),
+            Some("xray.app.router.command.Config")
+        );
+    }
+
+    #[test]
+    fn ab_unknown_services_silently_skipped() {
+        let out = build_api(&json!({
+            "tag": "api",
+            "services": ["UnknownService", "ReflectionService", "Bogus"]
+        }))
+        .unwrap();
+        let svcs = out.as_object().unwrap()["service"].as_array().unwrap();
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(
+            svcs[0]["_TypedMessage_"].as_str(),
+            Some("xray.app.commander.ReflectionConfig")
+        );
+    }
+
+    #[test]
+    fn ab_empty_services_omits_service_key() {
+        let out = build_api(&json!({"tag": "api", "services": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("service"));
+    }
+
+    #[test]
+    fn ab_unknown_top_level_key_rejected() {
+        let err = build_api(&json!({"tag": "api", "bogus": 1})).unwrap_err();
+        assert!(err.contains("api"), "{err}");
+    }
+}
