@@ -12370,3 +12370,68 @@ mod validate_custom_var_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod parse_spider_x_gap_tests {
+    use super::*;
+
+    #[test]
+    fn psx_plain_path_unchanged_and_zero_y() {
+        let (out, y) = parse_spider_x("https://example.com/path");
+        assert_eq!(out, "https://example.com/path");
+        assert_eq!(y, [0i64; 10]);
+    }
+
+    #[test]
+    fn psx_single_and_range_params_extracted() {
+        let (out, y) = parse_spider_x("/path?p=100");
+        assert_eq!(out, "/path");
+        assert_eq!(y, [100, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let (out2, y2) = parse_spider_x("/path?p=10-20");
+        assert_eq!(out2, "/path");
+        assert_eq!(y2, [10, 20, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        // t/i/r 分别落在索引 4/6/8。
+        let (_, y3) = parse_spider_x("/path?t=10-20&i=30&r=40-50");
+        assert_eq!(y3, [0, 0, 0, 0, 10, 20, 30, 30, 40, 50]);
+    }
+
+    #[test]
+    fn psx_remaining_query_sorted_and_reencoded() {
+        let (out, y) = parse_spider_x("/path?z=1&p=5&a=2&c=3-4");
+        // p/c 被抽走，剩余键按字典序重排（a 在 z 前）。
+        assert_eq!(out, "/path?a=2&z=1");
+        assert_eq!(y, [5, 5, 3, 4, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn psx_fragment_preserved_and_hash_before_question() {
+        let (out, y) = parse_spider_x("/path?p=1#section");
+        assert_eq!(out, "/path#section");
+        assert_eq!(y[0], 1);
+
+        // # 之后的 ? 属于 fragment，不参与 query 切分。
+        let (out2, _) = parse_spider_x("/path?a=1#frag?x=2");
+        assert_eq!(out2, "/path?a=1#frag?x=2");
+    }
+
+    #[test]
+    fn psx_force_empty_query_keeps_question_mark() {
+        let (out, y) = parse_spider_x("/path?");
+        assert_eq!(out, "/path?");
+        assert_eq!(y, [0i64; 10]);
+    }
+
+    #[test]
+    fn psx_bare_key_and_invalid_number() {
+        // 无 '=' 的裸键按空值编码为 key=。
+        let (out, _) = parse_spider_x("/path?flag");
+        assert_eq!(out, "/path?flag=");
+
+        // 抽取参数数字非法时回落 0，且参数仍被移除。
+        let (out2, y2) = parse_spider_x("/path?p=abc");
+        assert_eq!(out2, "/path");
+        assert_eq!(y2, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+}
