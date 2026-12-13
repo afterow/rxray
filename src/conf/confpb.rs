@@ -11778,3 +11778,74 @@ mod parse_duration_ns_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod strict_keys_gap_tests {
+    use super::*;
+
+    fn obj(pairs: &[(&str, serde_json::Value)]) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        for (k, v) in pairs {
+            m.insert((*k).to_string(), v.clone());
+        }
+        m
+    }
+
+    #[test]
+    fn sk_allowed_keys_case_insensitive() {
+        let o = obj(&[("name", serde_json::json!(1))]);
+        assert_eq!(strict_keys(&o, &["NAME"], "ctx"), Ok(()));
+        let o2 = obj(&[("a", serde_json::json!(1)), ("b", serde_json::json!("x"))]);
+        assert_eq!(strict_keys(&o2, &["A", "b"], "ctx"), Ok(()));
+    }
+
+    #[test]
+    fn sk_unknown_non_empty_key_errors_with_ctx() {
+        let o = obj(&[("unknown", serde_json::json!(42))]);
+        let err = strict_keys(&o, &["a"], "tlsSettings").unwrap_err();
+        assert_eq!(err, "tlsSettings.unknown 暂未实现");
+    }
+
+    #[test]
+    fn sk_null_and_empty_like_values_skipped() {
+        // 未知键但值为 null / 空对象 / 空数组 / 空串 / false / 0 均跳过。
+        for (k, v) in [
+            ("n", serde_json::Value::Null),
+            ("o", serde_json::json!({})),
+            ("a", serde_json::json!([])),
+            ("s", serde_json::json!("")),
+            ("b", serde_json::json!(false)),
+            ("z", serde_json::json!(0)),
+        ] {
+            let o = obj(&[(k, v)]);
+            assert_eq!(
+                strict_keys(&o, &["allowed"], "ctx"),
+                Ok(()),
+                "键 {k} 的空样值应跳过"
+            );
+        }
+    }
+
+    #[test]
+    fn sk_non_empty_values_still_error() {
+        for (k, v) in [
+            ("o", serde_json::json!({"x": 1})),
+            ("a", serde_json::json!([1])),
+            ("s", serde_json::json!("x")),
+            ("b", serde_json::json!(true)),
+            ("n", serde_json::json!(1)),
+        ] {
+            let o = obj(&[(k, v)]);
+            assert!(
+                strict_keys(&o, &["allowed"], "ctx").is_err(),
+                "键 {k} 的非空值应报错"
+            );
+        }
+    }
+
+    #[test]
+    fn sk_empty_object_always_ok() {
+        let o = serde_json::Map::new();
+        assert_eq!(strict_keys(&o, &["a"], "ctx"), Ok(()));
+    }
+}
