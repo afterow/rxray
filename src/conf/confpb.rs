@@ -11908,3 +11908,101 @@ mod client_version_gap_tests {
         assert_eq!(err3, "\"x[0]\" should be less than 256");
     }
 }
+
+#[cfg(test)]
+mod noise_exp_gap_tests {
+    use super::*;
+
+    #[test]
+    fn ne_single_timestamp_segment() {
+        let segs = parse_noise_exp("<t>").unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0], serde_json::json!({ "kind": "TIMESTAMP" }));
+    }
+
+    #[test]
+    fn ne_multiple_segments_in_order() {
+        let segs = parse_noise_exp("<t><c><n>").unwrap();
+        assert_eq!(
+            segs,
+            vec![
+                serde_json::json!({ "kind": "TIMESTAMP" }),
+                serde_json::json!({ "kind": "COUNTER" }),
+                serde_json::json!({ "kind": "NONCE" }),
+            ]
+        );
+    }
+
+    #[test]
+    fn ne_bytes_hex_segment() {
+        // 0x 前缀与空白分隔均被容忍，解码为字节数组。
+        let segs = parse_noise_exp("<b 0xDE AD>").unwrap();
+        assert_eq!(segs[0], serde_json::json!({ "bytes": [222, 173] }));
+        // 不带 0x 前缀也按 hex 解码。
+        let segs2 = parse_noise_exp("<b deadbeef>").unwrap();
+        assert_eq!(
+            segs2[0],
+            serde_json::json!({ "bytes": [222, 173, 190, 239] })
+        );
+    }
+
+    #[test]
+    fn ne_random_size_segments() {
+        let segs = parse_noise_exp("<r 10-20>").unwrap();
+        assert_eq!(
+            segs[0],
+            serde_json::json!({ "kind": "RANDOM", "minSize": 10, "maxSize": 20 })
+        );
+        let segs2 = parse_noise_exp("<rc 5>").unwrap();
+        // 单值尺寸被解析为 [5,5]，min/max 均写入。
+        assert_eq!(
+            segs2[0],
+            serde_json::json!({ "kind": "RANDOM_ASCII", "minSize": 5, "maxSize": 5 })
+        );
+        let segs3 = parse_noise_exp("<rd 3-3>").unwrap();
+        assert_eq!(
+            segs3[0],
+            serde_json::json!({ "kind": "RANDOM_DIGIT", "minSize": 3, "maxSize": 3 })
+        );
+    }
+
+    #[test]
+    fn ne_whitespace_around_tags_allowed() {
+        let segs = parse_noise_exp("  < t >  < n > ").unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0], serde_json::json!({ "kind": "TIMESTAMP" }));
+        assert_eq!(segs[1], serde_json::json!({ "kind": "NONCE" }));
+    }
+
+    #[test]
+    fn ne_empty_exp_errors() {
+        assert_eq!(parse_noise_exp("").unwrap_err(), "empty noise exp: ");
+        assert_eq!(parse_noise_exp("   ").unwrap_err(), "empty noise exp:    ");
+    }
+
+    #[test]
+    fn ne_text_between_or_trailing_errors() {
+        let err = parse_noise_exp("<t>junk").unwrap_err();
+        assert_eq!(err, "invalid noise exp near junk");
+        let err2 = parse_noise_exp("junk<t>").unwrap_err();
+        assert_eq!(err2, "invalid noise exp near junk");
+        // 段间出现非空白文本同样报错。
+        let err3 = parse_noise_exp("<t> x <n>").unwrap_err();
+        assert_eq!(err3, "invalid noise exp near  x ");
+    }
+
+    #[test]
+    fn ne_unknown_key_and_bad_segment_arg_errors() {
+        let err = parse_noise_exp("<z>").unwrap_err();
+        assert_eq!(err, "unknown <z> in noise exp");
+        // <t> 不接受参数。
+        let err2 = parse_noise_exp("<t 1>").unwrap_err();
+        assert_eq!(err2, "<t> in noise exp takes no argument");
+        // <r> 必须给尺寸。
+        let err3 = parse_noise_exp("<r>").unwrap_err();
+        assert_eq!(err3, "<r> in noise exp needs a size");
+        // 非法 hex。
+        let err4 = parse_noise_exp("<b zz>").unwrap_err();
+        assert_eq!(err4, "invalid hex in noise exp: zz");
+    }
+}
