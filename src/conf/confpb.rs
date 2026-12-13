@@ -15828,3 +15828,79 @@ mod strategy_map_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod value_parsing_gap_tests {
+    use super::*;
+
+    #[test]
+    fn vp_opt_u32_reads_integer_case_insensitive_and_skips_null() {
+        let obj = json!({"port": 8080, "PORT2": 9, "missing": null, "str": "x"});
+        let m = obj.as_object().unwrap();
+        assert_eq!(opt_u32(m, "port"), Some(8080));
+        assert_eq!(opt_u32(m, "PORT2"), Some(9)); // get_ci 大小写不敏感
+        assert_eq!(opt_u32(m, "missing"), None); // 显式 null
+        assert_eq!(opt_u32(m, "str"), None); // 非数字
+        assert_eq!(opt_u32(m, "absent"), None); // 键缺失
+    }
+
+    #[test]
+    fn vp_opt_i64_reads_int_and_float_truncation() {
+        let obj = json!({"n": -5, "f": 3.9, "nullv": null, "s": "7"});
+        let m = obj.as_object().unwrap();
+        assert_eq!(opt_i64(m, "n"), Some(-5));
+        assert_eq!(opt_i64(m, "f"), Some(3)); // f64 向零截断为 i64
+        assert_eq!(opt_i64(m, "nullv"), None);
+        assert_eq!(opt_i64(m, "s"), None);
+        assert_eq!(opt_i64(m, "absent"), None);
+    }
+
+    #[test]
+    fn vp_go_duration_ns_parses_units_and_combined() {
+        assert_eq!(go_duration_ns("0s").unwrap(), 0);
+        assert_eq!(go_duration_ns("1s").unwrap(), 1_000_000_000);
+        assert_eq!(go_duration_ns("250ms").unwrap(), 250_000_000);
+        assert_eq!(go_duration_ns("1.5s").unwrap(), 1_500_000_000);
+        assert_eq!(go_duration_ns("0.5ms").unwrap(), 500_000);
+        assert_eq!(go_duration_ns("100us").unwrap(), 100_000);
+        assert_eq!(go_duration_ns("100µs").unwrap(), 100_000); // U+00B5
+        assert_eq!(go_duration_ns("100μs").unwrap(), 100_000); // U+03BC
+        assert_eq!(go_duration_ns("1h30m").unwrap(), 5_400_000_000_000);
+        assert_eq!(go_duration_ns("1m30s").unwrap(), 90_000_000_000);
+        assert_eq!(go_duration_ns("-2s").unwrap(), -2_000_000_000);
+        assert_eq!(go_duration_ns("+3s").unwrap(), 3_000_000_000);
+        assert_eq!(go_duration_ns("  2s  ").unwrap(), 2_000_000_000); // trim
+    }
+
+    #[test]
+    fn vp_go_duration_ns_rejects_bad_input() {
+        assert_eq!(go_duration_ns("").unwrap_err(), "invalid duration");
+        assert!(go_duration_ns("abc")
+            .unwrap_err()
+            .contains("invalid duration: abc"));
+        assert!(go_duration_ns("5")
+            .unwrap_err()
+            .contains("missing unit in duration: 5"));
+        // 当前复刻要求显式单位，裸 "0" 也报 missing unit（Go 接受裸 0，差异按现状固化）。
+        assert!(go_duration_ns("0")
+            .unwrap_err()
+            .contains("missing unit in duration: 0"));
+        assert!(go_duration_ns("1x")
+            .unwrap_err()
+            .contains("missing unit in duration: 1x"));
+        assert!(go_duration_ns("+")
+            .unwrap_err()
+            .contains("invalid duration: +"));
+    }
+
+    #[test]
+    fn vp_duration_field_accepts_string_only() {
+        assert_eq!(duration_field(&json!("1s")).unwrap(), 1_000_000_000);
+        assert!(duration_field(&json!(1000))
+            .unwrap_err()
+            .contains("invalid duration"));
+        assert!(duration_field(&Value::Null)
+            .unwrap_err()
+            .contains("invalid duration"));
+    }
+}
