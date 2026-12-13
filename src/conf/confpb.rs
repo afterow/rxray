@@ -14367,3 +14367,90 @@ mod parse_mlkem_gap_tests {
         assert!(parse_mlkem(text, true).is_none());
     }
 }
+
+#[cfg(test)]
+mod split_host_port_gap_tests {
+    use super::*;
+
+    #[test]
+    fn shp_plain_host_port() {
+        assert_eq!(
+            split_host_port("example.com:443"),
+            Some(("example.com".to_string(), "443".to_string()))
+        );
+        assert_eq!(
+            split_host_port("1.2.3.4:8080"),
+            Some(("1.2.3.4".to_string(), "8080".to_string()))
+        );
+        assert_eq!(
+            split_host_port("localhost:80"),
+            Some(("localhost".to_string(), "80".to_string()))
+        );
+    }
+
+    #[test]
+    fn shp_ipv6_bracketed() {
+        assert_eq!(
+            split_host_port("[::1]:443"),
+            Some(("::1".to_string(), "443".to_string()))
+        );
+        assert_eq!(
+            split_host_port("[2001:db8::1]:8443"),
+            Some(("2001:db8::1".to_string(), "8443".to_string()))
+        );
+    }
+
+    #[test]
+    fn shp_without_port_returns_none() {
+        assert_eq!(split_host_port("example.com"), None);
+        assert_eq!(split_host_port("1.2.3.4"), None);
+    }
+
+    #[test]
+    fn shp_bare_ipv6_without_brackets_splits_at_last_colon() {
+        // 函数不识别裸 IPv6：无方括号时走普通分支，按最后一个冒号切分。
+        assert_eq!(
+            split_host_port("::1"),
+            Some((":".to_string(), "1".to_string()))
+        );
+        assert_eq!(
+            split_host_port("2001:db8::1:443"),
+            Some(("2001:db8::1".to_string(), "443".to_string()))
+        );
+    }
+
+    #[test]
+    fn shp_empty_sides_and_last_colon_rule() {
+        // 空端口串仍返回 Some。
+        assert_eq!(
+            split_host_port("example.com:"),
+            Some(("example.com".to_string(), String::new()))
+        );
+        // 空主机串。
+        assert_eq!(
+            split_host_port(":443"),
+            Some((String::new(), "443".to_string()))
+        );
+        // 普通分支取最后一个冒号，不校验 host/port 合法性。
+        assert_eq!(
+            split_host_port("a:b:c"),
+            Some(("a:b".to_string(), "c".to_string()))
+        );
+    }
+
+    #[test]
+    fn shp_malformed_ipv6_brackets_return_none() {
+        // 有左括号无右括号。
+        assert_eq!(split_host_port("[::1"), None);
+        // 右括号后缺少冒号。
+        assert_eq!(split_host_port("[::1]443"), None);
+    }
+
+    #[test]
+    fn shp_bracketed_empty_port() {
+        assert_eq!(
+            split_host_port("[::1]:"),
+            Some(("::1".to_string(), String::new()))
+        );
+    }
+}
