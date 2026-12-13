@@ -15996,3 +15996,46 @@ mod fakedns_build_gap_tests {
         assert!(build_fakedns(&json!(123)).is_err());
     }
 }
+
+#[cfg(test)]
+mod ip_localhost_gap_tests {
+    use super::*;
+
+    #[test]
+    fn il_recognizes_ipv4_ipv6_and_localhost() {
+        for ok in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "192.168.1.1",
+            "255.255.255.255",
+            "::1",
+            "2001:db8::1",
+            "localhost",
+        ] {
+            assert!(is_ip_or_localhost(ok), "{ok} 应判定为 IP 或 localhost");
+        }
+    }
+
+    #[test]
+    fn il_rejects_hostname_port_brackets_and_case_variants() {
+        // 注意：IpAddr 不接受方括号/端口/空白，localhost 为精确小写匹配。
+        for bad in [
+            "",
+            "example.com",
+            "999.1.1.1",
+            "256.1.1.1",
+            "127.0.0.1:8080",
+            "[::1]",
+            "LOCALHOST",
+            "localhost ",
+            "  localhost",
+            ":::1",
+            "1.2.3",
+        ] {
+            assert!(
+                !is_ip_or_localhost(bad),
+                "{bad:?} 不应判定为 IP 或 localhost"
+            );
+        }
+    }
+}
