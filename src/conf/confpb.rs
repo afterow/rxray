@@ -12793,3 +12793,104 @@ mod parse_range_string_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod geodata_validate_gap_tests {
+    use super::*;
+
+    #[test]
+    fn vh_https_valid() {
+        for url in [
+            "https://example.com",
+            "https://example.com/path?q=1",
+            "https://1.2.3.4:443",
+            "https://foo",
+            "HTTPS://Example.COM/path",
+        ] {
+            assert!(validate_https(url).is_ok(), "{url} 应通过 https 校验");
+        }
+    }
+
+    #[test]
+    fn vh_https_invalid() {
+        for url in [
+            "http://example.com",
+            "ftp://example.com",
+            "example.com",
+            "",
+            "https://",
+            "https:///path",
+        ] {
+            let err = validate_https(url).unwrap_err();
+            assert_eq!(err, "scheme must be https", "{url:?} 应报 scheme 错误");
+        }
+    }
+
+    #[test]
+    fn mgu_official_dat_appends_gz() {
+        assert_eq!(
+            migrate_geodata_url("https://github.com/xtls/xray-rules-dat/geoip.dat"),
+            "https://github.com/xtls/xray-rules-dat/geoip.dat.gz"
+        );
+        assert_eq!(
+            migrate_geodata_url(
+                "https://raw.githubusercontent.com/xtls/xray-rules-dat/geosite.dat"
+            ),
+            "https://raw.githubusercontent.com/xtls/xray-rules-dat/geosite.dat.gz"
+        );
+        // 命中判定基于小写，但返回保留原始大小写并追加 .gz。
+        assert_eq!(
+            migrate_geodata_url("HTTPS://GITHUB.COM/xtls/xray-rules-dat/geoip.dat"),
+            "HTTPS://GITHUB.COM/xtls/xray-rules-dat/geoip.dat.gz"
+        );
+    }
+
+    #[test]
+    fn mgu_non_matching_unchanged() {
+        for url in [
+            "https://github.com/xtls/xray-rules-dat/geoip.dat.gz",
+            "https://github.com/other/repo/geoip.dat",
+            "https://example.com/geoip.dat",
+            "https://github.com/xtls/xray-rules-dat/geoip.txt",
+            "http://github.com/xtls/xray-rules-dat/geoip.dat",
+            "https://github.com/xtls/xray-rules-dat/geoip.dat?x=1",
+        ] {
+            assert_eq!(migrate_geodata_url(url), url, "{url} 不应被改写");
+        }
+    }
+
+    #[test]
+    fn vc_cron_aliases_every_and_five_fields() {
+        for spec in [
+            "@yearly",
+            "@annually",
+            "@monthly",
+            "@weekly",
+            "@daily",
+            "@midnight",
+            "@hourly",
+            "@every 1h",
+            "@every 30s",
+            "0 0 * * *",
+            "  0 0 * * *  ",
+        ] {
+            assert!(validate_cron(spec).is_ok(), "{spec:?} 应通过 cron 校验");
+        }
+    }
+
+    #[test]
+    fn vc_cron_invalid() {
+        for spec in [
+            "",
+            "   ",
+            "@unknown",
+            "@every",
+            "@every abc",
+            "@every 10",
+            "0 0 * *",
+            "0 0 * * * *",
+        ] {
+            assert!(validate_cron(spec).is_err(), "{spec:?} 应被 cron 校验拒绝");
+        }
+    }
+}
