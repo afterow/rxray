@@ -1002,3 +1002,99 @@ mod tests {
         assert_eq!(&t[14..15], "4");
     }
 }
+
+#[cfg(test)]
+mod browser_dialer_encoding_gap_tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn bde_sha1_known_vectors() {
+        assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(&sha1(b"The quick brown fox jumps over the lazy dog")),
+            "2fd4e1c67a2d28fced849ee1bb76e7391b93eb12"
+        );
+        // 56 字节消息填充后跨两个 64 字节块（NIST FIPS 180-2 向量）。
+        assert_eq!(
+            hex(&sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+    }
+
+    #[test]
+    fn bde_base64_std_rfc4648_vectors_and_padding() {
+        assert_eq!(base64_std(b""), "");
+        assert_eq!(base64_std(b"f"), "Zg==");
+        assert_eq!(base64_std(b"fo"), "Zm8=");
+        assert_eq!(base64_std(b"foo"), "Zm9v");
+        assert_eq!(base64_std(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_std(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_std(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_std(b"Man"), "TWFu");
+        assert_eq!(base64_std(b"pleasure."), "cGxlYXN1cmUu");
+        assert_eq!(base64_std(b"leasure."), "bGVhc3VyZS4=");
+    }
+
+    #[test]
+    fn bde_base64url_raw_strips_padding_and_urlsafe() {
+        assert_eq!(base64url_raw(b"f"), "Zg");
+        assert_eq!(base64url_raw(b"fo"), "Zm8");
+        assert_eq!(base64url_raw(b"foobar"), "Zm9vYmFy");
+        // 0xfb 0xff 0xbf 的标准 base64 是 "+/+/"，URL 安全化后为 "-_-_"。
+        assert_eq!(base64url_raw(&[0xfb, 0xff, 0xbf]), "-_-_");
+    }
+
+    #[test]
+    fn bde_ws_accept_key_rfc6455_vector() {
+        // RFC 6455 示例：key 拼接固定 GUID 后 SHA1 再标准 base64。
+        assert_eq!(
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        // 空 key 也产出 28 字符（20 字节 SHA1 的标准 base64，含一个填充）。
+        let accept = ws_accept_key("");
+        assert_eq!(accept.len(), 28);
+        assert!(accept.ends_with('='));
+    }
+
+    #[test]
+    fn bde_header_value_case_insensitive_and_trimmed() {
+        let head = "HTTP/1.1 101 Switching Protocols\r\n\
+                    Upgrade: websocket\r\n\
+                    Connection: Upgrade\r\n\
+                    Sec-WebSocket-Accept: abc=\r\n\
+                    X-Spaced :  v  \r\n\
+                    \r\n";
+        assert_eq!(header_value(head, "upgrade"), Some("websocket".to_string()));
+        assert_eq!(
+            header_value(head, "CONNECTION"),
+            Some("Upgrade".to_string())
+        );
+        assert_eq!(
+            header_value(head, "Sec-WebSocket-Accept"),
+            Some("abc=".to_string())
+        );
+        // 头名两侧空白被 trim，值也 trim。
+        assert_eq!(header_value(head, "X-Spaced"), Some("v".to_string()));
+        // 缺失头返回 None。
+        assert_eq!(header_value(head, "X-Missing"), None);
+    }
+
+    #[test]
+    fn bde_header_value_skips_colonless_lines() {
+        // 无冒号的杂行被跳过，后续正常头仍可提取。
+        let head = "HTTP/1.1 200 OK\r\nGarbageLine\r\nX-Foo: bar\r\n\r\n";
+        assert_eq!(header_value(head, "X-Foo"), Some("bar".to_string()));
+        assert_eq!(header_value(head, "GarbageLine"), None);
+    }
+}
