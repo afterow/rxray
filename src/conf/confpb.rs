@@ -16039,3 +16039,45 @@ mod ip_localhost_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mr_prime_gap_tests {
+    use super::*;
+
+    #[test]
+    fn mp_zero_one_and_small_primes() {
+        assert!(!mr_probably_prime(&BigUint::from(0u32), 20));
+        assert!(!mr_probably_prime(&BigUint::from(1u32), 20));
+        for p in [2u32, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+            assert!(mr_probably_prime(&BigUint::from(p), 20), "{p} 应为素数");
+        }
+    }
+
+    #[test]
+    fn mp_small_composites_rejected_by_trial_division() {
+        for c in [4u32, 6, 8, 9, 10, 12, 15, 25, 49, 77, 121] {
+            assert!(!mr_probably_prime(&BigUint::from(c), 20), "{c} 应为合数");
+        }
+    }
+
+    #[test]
+    fn mp_primes_above_table_pass_miller_rabin() {
+        // 41/43 超出小素数表，走 MR 路径；大素数对任意轮次都不会被误判为合数。
+        assert!(mr_probably_prime(&BigUint::from(41u32), 10));
+        assert!(mr_probably_prime(&BigUint::from(43u32), 10));
+        for p in [
+            1_000_000_007u64,
+            1_000_000_009u64,
+            2_305_843_009_213_693_951u64,
+        ] {
+            assert!(mr_probably_prime(&BigUint::from(p), 20), "{p} 应为素数");
+        }
+    }
+
+    #[test]
+    fn mp_large_semiprime_rejected() {
+        // 两个已知大素数之积，MR 多轮应稳定判为合数。
+        let composite = BigUint::from(1_000_000_007u64) * BigUint::from(1_000_000_009u64);
+        assert!(!mr_probably_prime(&composite, 20));
+    }
+}
