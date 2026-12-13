@@ -14727,3 +14727,58 @@ mod vless_facts_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod string_map_gap_tests {
+    use super::*;
+
+    #[test]
+    fn sm_none_and_empty_object_yield_empty_map() {
+        assert!(string_map(None, "ctx").unwrap().is_empty());
+        assert!(string_map(Some(&json!({})), "ctx").unwrap().is_empty());
+    }
+
+    #[test]
+    fn sm_null_value_is_not_an_object() {
+        // 显式 Null 与 None（键缺失）不同：Null 不是对象，报错。
+        let err = string_map(Some(&Value::Null), "headers").unwrap_err();
+        assert_eq!(err, "headers 必须是对象");
+    }
+
+    #[test]
+    fn sm_string_entries_copied() {
+        let m = string_map(
+            Some(&json!({"a": "1", "b": "two", "X-Custom": "", "sp ace": "v"})),
+            "ctx",
+        )
+        .unwrap();
+        assert_eq!(m.len(), 4);
+        assert_eq!(m.get("a"), Some(&json!("1")));
+        assert_eq!(m.get("b"), Some(&json!("two")));
+        assert_eq!(m.get("X-Custom"), Some(&json!("")));
+        assert_eq!(m.get("sp ace"), Some(&json!("v")));
+    }
+
+    #[test]
+    fn sm_non_object_errors_with_context() {
+        for v in [json!("x"), json!([1]), json!(123), json!(true), json!(null)] {
+            let err = string_map(Some(&v), "headers").unwrap_err();
+            assert_eq!(err, "headers 必须是对象");
+        }
+    }
+
+    #[test]
+    fn sm_non_string_value_errors_with_key() {
+        let cases = [
+            (json!({"a": 1}), "a"),
+            (json!({"b": true}), "b"),
+            (json!({"c": null}), "c"),
+            (json!({"d": ["x"]}), "d"),
+            (json!({"e": {"x": 1}}), "e"),
+        ];
+        for (v, key) in cases {
+            let err = string_map(Some(&v), "headers").unwrap_err();
+            assert_eq!(err, format!("headers 的 {key} 必须是字符串"));
+        }
+    }
+}
