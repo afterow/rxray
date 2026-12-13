@@ -15650,3 +15650,32 @@ mod mask_type_of_gap_tests {
         assert_eq!(mask_type_of(&json!(["noise"])), "");
     }
 }
+
+#[cfg(test)]
+mod b64_url_raw_decode_gap_tests {
+    use super::*;
+
+    #[test]
+    fn b64u_roundtrip_and_url_safe_alphabet() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"hello",
+            &[0xff, 0xfb, 0x00],
+            b"the quick brown fox jumps",
+        ];
+        for raw in cases {
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+            assert_eq!(b64_url_raw_decode(&encoded), Some(raw.to_vec()));
+        }
+        // URL-safe 字母表：`_`/`-` 分别替代标准 base64 的 `/`/`+`。
+        assert_eq!(b64_url_raw_decode("_w"), Some(vec![0xff]));
+        assert_eq!(b64_url_raw_decode("-w"), Some(vec![0xfb]));
+    }
+
+    #[test]
+    fn b64u_invalid_inputs_return_none() {
+        for text in ["a+b", "a/b", "a", "!!!", "a b", "@@@@"] {
+            assert_eq!(b64_url_raw_decode(text), None, "{text:?}");
+        }
+    }
+}
