@@ -18864,3 +18864,150 @@ mod freedom_final_rule_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("ip"));
     }
 }
+
+#[cfg(test)]
+mod http_server_build_gap_tests {
+    use super::*;
+
+    const MARKER: &str = "xray.proxy.http.ServerConfig";
+
+    #[test]
+    fn bhs_non_object_treated_as_empty() {
+        for v in [json!("x"), json!(123), json!([]), Value::Null] {
+            let out = build_http_server(&v).unwrap();
+            assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+            assert!(!out.as_object().unwrap().contains_key("accounts"));
+            assert!(!out.as_object().unwrap().contains_key("allowTransparent"));
+            assert!(!out.as_object().unwrap().contains_key("userLevel"));
+        }
+    }
+
+    #[test]
+    fn bhs_empty_object_only_marker() {
+        let out = build_http_server(&json!({})).unwrap();
+        assert_eq!(out.as_object().unwrap().len(), 1);
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+    }
+
+    #[test]
+    fn bhs_legacy_timeout_stripped() {
+        let out = build_http_server(&json!({"timeout": 30})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("timeout"));
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+    }
+
+    #[test]
+    fn bhs_unknown_key_rejected() {
+        let err = build_http_server(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("http settings"), "{err}");
+    }
+
+    #[test]
+    fn bhs_accounts_from_accounts_field() {
+        let out = build_http_server(&json!({
+            "accounts": [{"user": "u1", "pass": "p1"}, {"user": "u2", "pass": "p2"}]
+        }))
+        .unwrap();
+        assert_eq!(out["accounts"]["u1"].as_str(), Some("p1"));
+        assert_eq!(out["accounts"]["u2"].as_str(), Some("p2"));
+    }
+
+    #[test]
+    fn bhs_users_fallback_when_no_accounts() {
+        let out = build_http_server(&json!({
+            "users": [{"user": "alice", "pass": "secret"}]
+        }))
+        .unwrap();
+        assert_eq!(out["accounts"]["alice"].as_str(), Some("secret"));
+    }
+
+    #[test]
+    fn bhs_accounts_precedence_over_users() {
+        let out = build_http_server(&json!({
+            "accounts": [{"user": "from_accounts", "pass": "a"}],
+            "users": [{"user": "from_users", "pass": "u"}]
+        }))
+        .unwrap();
+        assert_eq!(out["accounts"]["from_accounts"].as_str(), Some("a"));
+        assert!(!out["accounts"]
+            .as_object()
+            .unwrap()
+            .contains_key("from_users"));
+    }
+
+    #[test]
+    fn bhs_accounts_non_array_ignored_no_users_fallback() {
+        // accounts 键存在但非数组时，or_else 不会回退到 users。
+        let out = build_http_server(&json!({
+            "accounts": "not-an-array",
+            "users": [{"user": "u", "pass": "p"}]
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("accounts"));
+    }
+
+    #[test]
+    fn bhs_account_entry_missing_fields_default_empty() {
+        let out = build_http_server(&json!({
+            "accounts": [{"user": "u"}, {"pass": "p"}]
+        }))
+        .unwrap();
+        let accounts = out["accounts"].as_object().unwrap();
+        assert_eq!(accounts["u"].as_str(), Some(""));
+        assert_eq!(accounts[""].as_str(), Some("p"));
+    }
+
+    #[test]
+    fn bhs_account_non_object_element_defaults_empty_key() {
+        // 非对象元素的 user/pass 均取空串，映射到空键。
+        let out = build_http_server(&json!({"accounts": ["plain-string-element"]})).unwrap();
+        let accounts = out["accounts"].as_object().unwrap();
+        assert_eq!(accounts[""].as_str(), Some(""));
+    }
+
+    #[test]
+    fn bhs_empty_accounts_array_omitted() {
+        let out = build_http_server(&json!({"accounts": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("accounts"));
+    }
+
+    #[test]
+    fn bhs_allow_transparent_only_bool_true() {
+        let out = build_http_server(&json!({"allowTransparent": true})).unwrap();
+        assert_eq!(out["allowTransparent"].as_bool(), Some(true));
+        for bad in [json!(false), json!("true"), json!(1), Value::Null] {
+            let out = build_http_server(&json!({"allowTransparent": bad})).unwrap();
+            assert!(
+                !out.as_object().unwrap().contains_key("allowTransparent"),
+                "{bad} 不应写出 allowTransparent"
+            );
+        }
+    }
+
+    #[test]
+    fn bhs_user_level_positive_only() {
+        let out = build_http_server(&json!({"userLevel": 2})).unwrap();
+        assert_eq!(out["userLevel"].as_u64(), Some(2));
+        for bad in [json!(0), json!("2"), json!(-1), Value::Null] {
+            let out = build_http_server(&json!({"userLevel": bad})).unwrap();
+            assert!(
+                !out.as_object().unwrap().contains_key("userLevel"),
+                "{bad} 不应写出 userLevel"
+            );
+        }
+    }
+
+    #[test]
+    fn bhs_full_config() {
+        let out = build_http_server(&json!({
+            "accounts": [{"user": "admin", "pass": "pw"}],
+            "allowTransparent": true,
+            "userLevel": 3
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+        assert_eq!(out["accounts"]["admin"].as_str(), Some("pw"));
+        assert_eq!(out["allowTransparent"].as_bool(), Some(true));
+        assert_eq!(out["userLevel"].as_u64(), Some(3));
+    }
+}
