@@ -11528,3 +11528,88 @@ mod bandwidth_bps_gap_tests {
         assert!(bandwidth_bps(Some(&serde_json::json!(["1"]))).is_err());
     }
 }
+
+#[cfg(test)]
+mod dns_query_strategy_gap_tests {
+    use super::*;
+
+    #[test]
+    fn dqs_use_ip_aliases_and_case() {
+        for s in ["useip", "USEIP", "UseIp", "use_ip", "use-ip"] {
+            assert_eq!(
+                resolve_dns_query_strategy(s),
+                "USE_IP",
+                "别名 {s} 应映射 USE_IP"
+            );
+        }
+    }
+
+    #[test]
+    fn dqs_use_ip4_aliases() {
+        for s in [
+            "useip4",
+            "useipv4",
+            "use_ip4",
+            "use_ipv4",
+            "use_ip_v4",
+            "use-ip4",
+            "use-ipv4",
+            "use-ip-v4",
+        ] {
+            assert_eq!(
+                resolve_dns_query_strategy(s),
+                "USE_IP4",
+                "别名 {s} 应映射 USE_IP4"
+            );
+        }
+    }
+
+    #[test]
+    fn dqs_use_ip6_aliases() {
+        for s in [
+            "useip6",
+            "useipv6",
+            "use_ip6",
+            "use_ipv6",
+            "use_ip_v6",
+            "use-ip6",
+            "use-ipv6",
+            "use-ip-v6",
+        ] {
+            assert_eq!(
+                resolve_dns_query_strategy(s),
+                "USE_IP6",
+                "别名 {s} 应映射 USE_IP6"
+            );
+        }
+    }
+
+    #[test]
+    fn dqs_use_sys_aliases() {
+        for s in [
+            "usesys",
+            "usesystem",
+            "use_sys",
+            "use_system",
+            "use-sys",
+            "use-system",
+        ] {
+            assert_eq!(
+                resolve_dns_query_strategy(s),
+                "USE_SYS",
+                "别名 {s} 应映射 USE_SYS"
+            );
+        }
+    }
+
+    #[test]
+    fn dqs_unknown_falls_back_to_use_ip() {
+        for s in ["", "whatever", "useipx", "use-ip-extra", "USE_IP4X"] {
+            assert_eq!(
+                resolve_dns_query_strategy(s),
+                "USE_IP",
+                "未知值 {s} 应回退 USE_IP"
+            );
+        }
+    }
+}
