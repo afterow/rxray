@@ -12326,3 +12326,47 @@ mod read_varint_at_gap_tests {
         assert_eq!(read_varint_at(&buf2, 0).unwrap_err(), "varint overflow");
     }
 }
+
+#[cfg(test)]
+mod validate_custom_var_gap_tests {
+    use super::*;
+
+    #[test]
+    fn vcv_empty_name_allowed() {
+        // 空名表示不使用变量，直接放行。
+        assert_eq!(validate_custom_var(""), Ok(()));
+    }
+
+    #[test]
+    fn vcv_valid_identifiers() {
+        for name in ["a", "Z", "_", "abc123_", "A_b9", "_1", "x_2_y"] {
+            assert_eq!(
+                validate_custom_var(name),
+                Ok(()),
+                "合法变量名 {name:?} 应通过"
+            );
+        }
+    }
+
+    #[test]
+    fn vcv_bad_first_char_rejected() {
+        for name in ["1abc", "-abc", ".abc", " a", "中", "$x", "9"] {
+            assert_eq!(
+                validate_custom_var(name).unwrap_err(),
+                "invalid variable name",
+                "首字符非法 {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vcv_bad_subsequent_char_rejected() {
+        for name in ["a-b", "a b", "a.b", "a$b", "a中", "a@b", "a/b"] {
+            assert_eq!(
+                validate_custom_var(name).unwrap_err(),
+                "invalid variable name",
+                "后续字符非法 {name:?}"
+            );
+        }
+    }
+}
