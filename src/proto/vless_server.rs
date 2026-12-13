@@ -1616,3 +1616,93 @@ mod tests {
         assert_eq!(ip6_str(IpAddr::V6("::1".parse().unwrap())), "::1");
     }
 }
+
+#[cfg(test)]
+mod proxy_header_gap_tests {
+    use super::*;
+
+    #[test]
+    fn pgh_v2_ipv4_header_bytes() {
+        let peer: SocketAddr = "192.168.1.10:54321".parse().unwrap();
+        let local: SocketAddr = "10.0.0.1:443".parse().unwrap();
+        let h = proxy_v2_header(Some(peer), Some(local));
+        assert_eq!(h.len(), 28);
+        assert_eq!(&h[..12], b"\r\n\r\n\x00\r\nQUIT\n");
+        assert_eq!(&h[12..16], &[0x21, 0x11, 0x00, 0x0C]);
+        assert_eq!(&h[16..20], &[192, 168, 1, 10]);
+        assert_eq!(&h[20..24], &[10, 0, 0, 1]);
+        assert_eq!(&h[24..26], &54321u16.to_be_bytes());
+        assert_eq!(&h[26..28], &443u16.to_be_bytes());
+    }
+
+    #[test]
+    fn pgh_v2_ipv6_header_bytes() {
+        let peer: SocketAddr = "[2001:db8::1]:1234".parse().unwrap();
+        let local: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let h = proxy_v2_header(Some(peer), Some(local));
+        assert_eq!(h.len(), 52);
+        assert_eq!(&h[12..16], &[0x21, 0x21, 0x00, 0x24]);
+        assert_eq!(
+            &h[16..32],
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        );
+        assert_eq!(
+            &h[32..48],
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        );
+        assert_eq!(&h[48..50], &1234u16.to_be_bytes());
+        assert_eq!(&h[50..52], &443u16.to_be_bytes());
+    }
+
+    #[test]
+    fn pgh_v2_mixed_v4_v6_uses_ipv6_mapped_block() {
+        let peer: SocketAddr = "192.168.1.10:54321".parse().unwrap();
+        let local: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let h = proxy_v2_header(Some(peer), Some(local));
+        assert_eq!(h.len(), 52);
+        assert_eq!(&h[12..16], &[0x21, 0x21, 0x00, 0x24]);
+        // 源 V4 经 ip16 转 ::ffff:192.168.1.10。
+        assert_eq!(
+            &h[16..32],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 10]
+        );
+        assert_eq!(
+            &h[32..48],
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        );
+        assert_eq!(&h[48..50], &54321u16.to_be_bytes());
+        assert_eq!(&h[50..52], &443u16.to_be_bytes());
+    }
+
+    #[test]
+    fn pgh_v1_tcp6_text() {
+        let peer: SocketAddr = "[2001:db8::1]:1234".parse().unwrap();
+        let local: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let h = proxy_v1_header(Some(peer), Some(local));
+        assert_eq!(
+            String::from_utf8(h).unwrap(),
+            "PROXY TCP6 2001:db8::1 2001:db8::2 1234 443\r\n"
+        );
+    }
+
+    #[test]
+    fn pgh_v1_mixed_v4_v6_renders_mapped_source() {
+        let peer: SocketAddr = "192.168.1.10:54321".parse().unwrap();
+        let local: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let h = proxy_v1_header(Some(peer), Some(local));
+        assert_eq!(
+            String::from_utf8(h).unwrap(),
+            "PROXY TCP6 ::ffff:192.168.1.10 2001:db8::2 54321 443\r\n"
+        );
+    }
+
+    #[test]
+    fn pgh_fallback_prologue_xver2_with_addresses() {
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let h = fallback_prologue(2, Some(peer), Some(local)).unwrap();
+        assert_eq!(h.len(), 28);
+        assert_eq!(&h[..12], b"\r\n\r\n\x00\r\nQUIT\n");
+        assert_eq!(&h[12..16], &[0x21, 0x11, 0x00, 0x0C]);
+    }
+}
