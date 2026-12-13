@@ -11135,3 +11135,66 @@ mod query_escape_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod private_domain_gap_tests {
+    use super::*;
+
+    #[test]
+    fn pd_reserved_rules_match_exact_and_suffix() {
+        // 精确命中保留名（大小写不敏感）。
+        for d in [
+            "localhost",
+            "LOCALHOST",
+            "lan",
+            "localdomain",
+            "example",
+            "invalid",
+            "test",
+            "local",
+            "home.arpa",
+            "internal",
+        ] {
+            assert!(is_private_domain(d), "{d} 应判为私有域名");
+        }
+        // 后缀命中：<name>.<rule>。
+        for d in [
+            "foo.local",
+            "a.b.example",
+            "x.lan",
+            "host.localdomain",
+            "srv.home.arpa",
+            "a.b.c.internal",
+            "x.test",
+            "y.invalid",
+            "Foo.Local",
+        ] {
+            assert!(is_private_domain(d), "{d} 应判为私有域名");
+        }
+        // example.com 不等于 example，也不以 .example 结尾；含点公网域名在
+        // fallback 中因 `.` 不在单 label 允许字符集而返回 false。
+        assert!(!is_private_domain("example.com"));
+        assert!(!is_private_domain("www.google.com"));
+    }
+
+    #[test]
+    fn pd_single_label_hostname_fallback() {
+        // 合法单 label 主机名（连字符/数字、首字母、末位字母数字）视为本地私有。
+        for d in ["myhost", "my-host1", "a", "host-1", "notlocal", "ABC"] {
+            assert!(is_private_domain(d), "{d} 应在单 label fallback 中判为私有");
+        }
+        // 带点但非保留后缀的域名含 `.`，不在单 label 允许字符集内。
+        assert!(!is_private_domain("a.b"));
+        assert!(!is_private_domain("sub.example.org"));
+    }
+
+    #[test]
+    fn pd_invalid_labels_and_length() {
+        assert!(!is_private_domain(""));
+        assert!(!is_private_domain("1abc")); // 首字符非小写字母
+        assert!(!is_private_domain("abc-")); // 末字符为连字符
+        assert!(!is_private_domain("a_b")); // 下划线非法
+        let too_long = "a".repeat(64);
+        assert!(!is_private_domain(&too_long)); // 超过 63 字符
+    }
+}
