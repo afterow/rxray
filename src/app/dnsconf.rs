@@ -1304,3 +1304,89 @@ mod dnsconf_apply_strategy_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod dnsconf_endpoint_quote_gap_tests {
+    use super::*;
+
+    #[test]
+    fn proto_quote_empty_and_printable_ascii() {
+        assert_eq!(proto_quote(b""), "");
+        // 0x20..=0x7e 可打印 ASCII 原样（含空格、~、标点）。
+        assert_eq!(proto_quote(b"abc 123~"), "abc 123~");
+        assert_eq!(
+            proto_quote(b"!@#$%^&*()_+-=[]{};':,.<>/?"),
+            "!@#$%^&*()_+-=[]{};':,.<>/?"
+        );
+    }
+
+    #[test]
+    fn proto_quote_escapes_quote_and_backslash() {
+        assert_eq!(proto_quote(b"a\"b\\c"), r#"a\"b\\c"#);
+        assert_eq!(proto_quote(b"\""), r#"\""#);
+        assert_eq!(proto_quote(b"\\"), r#"\\"#);
+    }
+
+    #[test]
+    fn proto_quote_control_and_high_bytes_use_hex() {
+        assert_eq!(
+            proto_quote(&[0x00, 0x01, 0x1f, 0x7f, 0x80, 0xff]),
+            r"\x00\x01\x1f\x7f\x80\xff"
+        );
+        // 边界：0x1f 转义、0x20 原样、0x7e 原样、0x7f 转义。
+        assert_eq!(proto_quote(&[0x1f, 0x20, 0x7e, 0x7f]), r"\x1f ~\x7f");
+    }
+
+    #[test]
+    fn proto_quote_utf8_bytes_are_escaped_per_byte() {
+        // proto_quote 按字节处理（区别于按 char 的 go_quote），中文每个字节都 >0x7e。
+        assert_eq!(proto_quote("中文".as_bytes()), r"\xe4\xb8\xad\xe6\x96\x87");
+    }
+
+    #[test]
+    fn dns_endpoint_text_ipv4_with_and_without_port() {
+        assert_eq!(
+            dns_endpoint_text("1.1.1.1", None),
+            r#"network:UDP  address:{ip:"\x01\x01\x01\x01"}"#
+        );
+        assert_eq!(
+            dns_endpoint_text("1.1.1.1", Some(53)),
+            r#"network:UDP  address:{ip:"\x01\x01\x01\x01"}  port:53"#
+        );
+        // 端口 0 视为未设置，不追加。
+        assert_eq!(
+            dns_endpoint_text("1.1.1.1", Some(0)),
+            r#"network:UDP  address:{ip:"\x01\x01\x01\x01"}"#
+        );
+    }
+
+    #[test]
+    fn dns_endpoint_text_ipv6_and_brackets() {
+        let plain = dns_endpoint_text("2606:4700::1", None);
+        assert!(plain.starts_with("network:UDP  address:{ip:\""), "{plain}");
+        assert!(plain.ends_with("\"}"), "{plain}");
+        assert!(!plain.contains("domain:"), "{plain}");
+        // 方括号包裹的 IPv6 先去括号再解析。
+        let bracketed = dns_endpoint_text("[2606:4700::1]", Some(5353));
+        assert!(bracketed.contains("address:{ip:\""), "{bracketed}");
+        assert!(bracketed.ends_with("  port:5353"), "{bracketed}");
+        assert!(!bracketed.contains("domain:"), "{bracketed}");
+        // 方括号 IPv4 也走 ip 分支。
+        assert!(dns_endpoint_text("[1.1.1.1]", None).contains("address:{ip:\""));
+    }
+
+    #[test]
+    fn dns_endpoint_text_domain_passthrough() {
+        assert_eq!(
+            dns_endpoint_text("dns.example.com", None),
+            r#"network:UDP  address:{domain:"dns.example.com"}"#
+        );
+        assert_eq!(
+            dns_endpoint_text("dns.example.com", Some(5353)),
+            r#"network:UDP  address:{domain:"dns.example.com"}  port:5353"#
+        );
+        // 非 IP 且带方括号（如 [::1]:53）按域名原样保留（trim 只去首尾括号，中间冒号不影响）。
+        let weird = dns_endpoint_text("[::1]:53", None);
+        assert!(weird.contains(r#"address:{domain:"[::1]:53"}"#), "{weird}");
+    }
+}
