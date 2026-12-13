@@ -13859,3 +13859,35 @@ mod removed_feature_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod port_from_string_gap_tests {
+    use super::*;
+
+    #[test]
+    fn pfs_valid_ports() {
+        assert_eq!(port_from_string("0"), Ok(0));
+        assert_eq!(port_from_string("443"), Ok(443));
+        assert_eq!(port_from_string("65535"), Ok(65535));
+        // 前导零可被 u32 解析。
+        assert_eq!(port_from_string("00443"), Ok(443));
+    }
+
+    #[test]
+    fn pfs_out_of_range() {
+        let err = port_from_string("65536").unwrap_err();
+        assert_eq!(err, "invalid port range: 65536");
+        let err = port_from_string("99999").unwrap_err();
+        assert_eq!(err, "invalid port range: 99999");
+    }
+
+    #[test]
+    fn pfs_unparseable_echoes_original_text() {
+        for bad in ["abc", "-1", " 443", "99999999999999999999"] {
+            let err = port_from_string(bad).unwrap_err();
+            assert_eq!(err, format!("invalid port range: {bad}"));
+        }
+        // 空串 parse 失败，错误文案末尾保留空原文。
+        assert_eq!(port_from_string("").unwrap_err(), "invalid port range: ");
+    }
+}
