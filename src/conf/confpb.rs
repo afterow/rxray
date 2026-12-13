@@ -14582,3 +14582,148 @@ mod trojan_address_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod vless_facts_gap_tests {
+    use super::*;
+
+    #[test]
+    fn vf_top_level_full_fields() {
+        let s = json!({
+            "address": "1.2.3.4:443",
+            "encryption": "none",
+            "flow": "xtls-rprx-vision",
+            "reverse": true,
+            "testpre": 123
+        });
+        assert_eq!(
+            vless_facts(&s),
+            Some((
+                "1.2.3.4:443".to_string(),
+                "none".to_string(),
+                "xtls-rprx-vision".to_string(),
+                true,
+                123u32
+            ))
+        );
+    }
+
+    #[test]
+    fn vf_top_level_defaults_and_object_address() {
+        // 仅 address，其余字段缺省。
+        let s = json!({"address": "example.com"});
+        assert_eq!(
+            vless_facts(&s),
+            Some((
+                "example.com".to_string(),
+                String::new(),
+                String::new(),
+                false,
+                0u32
+            ))
+        );
+        // address 为对象时提取其 address 字段。
+        let s2 = json!({"address": {"address": "obj.example", "port": 443}});
+        assert_eq!(
+            vless_facts(&s2),
+            Some((
+                "obj.example".to_string(),
+                String::new(),
+                String::new(),
+                false,
+                0u32
+            ))
+        );
+    }
+
+    #[test]
+    fn vf_top_level_reverse_truthiness() {
+        // reverse=null 视为 false。
+        let s = json!({"address": "a", "reverse": null});
+        assert!(!vless_facts(&s).unwrap().3);
+        // 当前实现用 !is_null() 判定：任意非 null 值（含字符串、显式布尔 false）都视为 true，
+        // 不区分布尔真假，此处按现状固化。
+        let s2 = json!({"address": "a", "reverse": "yes"});
+        assert!(vless_facts(&s2).unwrap().3);
+        let s3 = json!({"address": "a", "reverse": false});
+        assert!(vless_facts(&s3).unwrap().3);
+    }
+
+    #[test]
+    fn vf_top_level_invalid_address_returns_none() {
+        assert_eq!(vless_facts(&json!({"address": 123})), None);
+        assert_eq!(vless_facts(&json!({"address": [1, 2]})), None);
+    }
+
+    #[test]
+    fn vf_vnext_nested_full_fields() {
+        let s = json!({
+            "vnext": [{
+                "address": "nested.example",
+                "users": [{
+                    "encryption": "auto",
+                    "flow": "xtls-rprx-vision",
+                    "reverse": true,
+                    "testpre": 7
+                }]
+            }]
+        });
+        assert_eq!(
+            vless_facts(&s),
+            Some((
+                "nested.example".to_string(),
+                "auto".to_string(),
+                "xtls-rprx-vision".to_string(),
+                true,
+                7u32
+            ))
+        );
+    }
+
+    #[test]
+    fn vf_vnext_user_defaults_and_null_address_fallback() {
+        // 首项有 address 但无 users，加密/流/反向/前缀均取默认。
+        let s = json!({"vnext": [{"address": "a.example"}]});
+        assert_eq!(
+            vless_facts(&s),
+            Some((
+                "a.example".to_string(),
+                String::new(),
+                String::new(),
+                false,
+                0u32
+            ))
+        );
+        // 顶层 address=null 时回退到 vnext。
+        let s2 = json!({"address": null, "vnext": [{"address": "fallback.example"}]});
+        assert_eq!(
+            vless_facts(&s2),
+            Some((
+                "fallback.example".to_string(),
+                String::new(),
+                String::new(),
+                false,
+                0u32
+            ))
+        );
+        // user.reverse 非 null 即 true（含字符串，固化 !is_null 行为）。
+        let s3 = json!({"vnext": [{"address": "a", "users": [{"reverse": "x"}]}]});
+        assert!(vless_facts(&s3).unwrap().3);
+    }
+
+    #[test]
+    fn vf_none_cases() {
+        for s in [
+            json!("not-object"),
+            json!([1, 2]),
+            json!({}),
+            json!({"address": null}),
+            json!({"vnext": "not-array"}),
+            json!({"vnext": []}),
+            json!({"vnext": [{"port": 443}]}),
+            json!({"vnext": [{"address": 123}]}),
+        ] {
+            assert_eq!(vless_facts(&s), None, "应无 facts: {s}");
+        }
+    }
+}
