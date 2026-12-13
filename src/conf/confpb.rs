@@ -14154,3 +14154,33 @@ mod mask_obj_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod range_value_gap_tests {
+    use super::*;
+
+    #[test]
+    fn rv_both_nonzero_writes_from_and_to() {
+        assert_eq!(range_value(3, 3), json!({"from": 3, "to": 3}));
+        assert_eq!(range_value(600, 900), json!({"from": 600, "to": 900}));
+    }
+
+    #[test]
+    fn rv_zero_side_omitted() {
+        // from 非零、to 为 0 → 只写 from。
+        assert_eq!(range_value(10, 0), json!({"from": 10}));
+        // from 为 0、to 非零 → 只写 to。
+        assert_eq!(range_value(0, 20), json!({"to": 20}));
+    }
+
+    #[test]
+    fn rv_both_zero_yields_empty_object() {
+        assert_eq!(range_value(0, 0), json!({}));
+    }
+
+    #[test]
+    fn rv_negative_values_are_written_verbatim() {
+        // 函数不校验正负或大小关系，非零即写入。
+        assert_eq!(range_value(-1, -2), json!({"from": -1, "to": -2}));
+    }
+}
