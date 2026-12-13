@@ -23513,3 +23513,184 @@ mod tls_cert_build_gap_tests {
         assert!(err.contains("failed to parse certificate"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod noise_mask_build_gap_tests {
+    use super::*;
+
+    const NOISE_MARKER: &str = "xray.transport.internet.finalmask.noise.Config";
+
+    // 被测函数收 &Map，测试用 Value 入口包一层。
+    fn noise_build(v: Value) -> Result<Value, String> {
+        let obj = v.as_object().ok_or("input must be object")?;
+        build_noise_mask(obj)
+    }
+
+    #[test]
+    fn nm_empty_defaults() {
+        let out = noise_build(json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(NOISE_MARKER));
+        for key in ["resetMin", "resetMax", "script", "items"] {
+            assert!(!out.as_object().unwrap().contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn nm_noise_item_not_object_errors() {
+        let err = noise_build(json!({"noise": ["x"]})).unwrap_err();
+        assert!(err.contains("conf.NoiseItem"), "{err}");
+    }
+
+    #[test]
+    fn nm_reset_range() {
+        let out = noise_build(json!({"reset": "10-20"})).unwrap();
+        assert_eq!(out["resetMin"].as_i64(), Some(10));
+        assert_eq!(out["resetMax"].as_i64(), Some(20));
+        let out = noise_build(json!({"reset": 5})).unwrap();
+        assert_eq!(out["resetMin"].as_i64(), Some(5));
+        assert_eq!(out["resetMax"].as_i64(), Some(5));
+        let out = noise_build(json!({"reset": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("resetMin"));
+    }
+
+    #[test]
+    fn nm_script_and_noise_conflict() {
+        let err = noise_build(json!({
+            "script": "x.lua",
+            "noise": [{"packet": "AB", "type": "str"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("can't be used together"), "{err}");
+    }
+
+    #[test]
+    fn nm_script_compile_errors() {
+        let err = noise_build(json!({"script": "base64:abc"})).unwrap_err();
+        assert!(err.contains("currently unavailable"), "{err}");
+        let err = noise_build(json!({"script": "x.txt"})).unwrap_err();
+        assert!(err.contains("Lua file extension must be .lua"), "{err}");
+        let err = noise_build(json!({"script": "/nonexistent/rxray-noise.lua"})).unwrap_err();
+        assert!(err.contains("file does not exist"), "{err}");
+    }
+
+    #[test]
+    fn nm_script_success_returns_early() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rxray_noise_{}.lua", std::process::id()));
+        std::fs::write(&path, b"-- noise script").unwrap();
+        let out = noise_build(json!({"script": path.to_string_lossy()})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(NOISE_MARKER));
+        assert_eq!(
+            out["script"].as_str(),
+            Some(path.to_string_lossy().as_ref())
+        );
+        // script 分支提前返回，不处理 noise items。
+        assert!(!out.as_object().unwrap().contains_key("items"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nm_plain_packet_item() {
+        let out = noise_build(json!({
+            "noise": [{"packet": "AB", "type": "str"}]
+        }))
+        .unwrap();
+        let item = &out["items"][0];
+        assert_eq!(item["packet"][0].as_u64(), Some(65));
+        assert_eq!(item["packet"][1].as_u64(), Some(66));
+        // 缺省 randRange 0..255，恒写 randRangeMax。
+        assert_eq!(item["randRangeMax"].as_i64(), Some(255));
+        assert!(!item.as_object().unwrap().contains_key("randRangeMin"));
+        assert!(!item.as_object().unwrap().contains_key("randMin"));
+    }
+
+    #[test]
+    fn nm_rand_fields_without_packet() {
+        // packet 与 rand.To>0 互斥，故 rand 项不带 packet。
+        let out = noise_build(json!({
+            "noise": [{"rand": "3-5", "randRange": "10-20"}]
+        }))
+        .unwrap();
+        let item = &out["items"][0];
+        assert_eq!(item["randMin"].as_i64(), Some(3));
+        assert_eq!(item["randMax"].as_i64(), Some(5));
+        assert_eq!(item["randRangeMin"].as_i64(), Some(10));
+        assert_eq!(item["randRangeMax"].as_i64(), Some(20));
+        assert!(!item.as_object().unwrap().contains_key("packet"));
+    }
+
+    #[test]
+    fn nm_packet_with_rand_to_error() {
+        let err = noise_build(json!({
+            "noise": [{"packet": "AB", "type": "str", "rand": 5}]
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("len(item.Packet) > 0 && item.Rand.To > 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn nm_rand_range_bounds() {
+        let err = noise_build(json!({"noise": [{"randRange": -1}]})).unwrap_err();
+        assert!(err.contains("invalid randRange"), "{err}");
+        let err = noise_build(json!({"noise": [{"randRange": 256}]})).unwrap_err();
+        assert!(err.contains("invalid randRange"), "{err}");
+    }
+
+    #[test]
+    fn nm_delay_output() {
+        let out = noise_build(json!({
+            "noise": [{"packet": "AB", "type": "str", "delay": "10-20"}]
+        }))
+        .unwrap();
+        let item = &out["items"][0];
+        assert_eq!(item["delayMin"].as_i64(), Some(10));
+        assert_eq!(item["delayMax"].as_i64(), Some(20));
+    }
+
+    #[test]
+    fn nm_exp_segment() {
+        let out = noise_build(json!({
+            "noise": [{"type": "exp", "packet": "<c>", "delay": 5}]
+        }))
+        .unwrap();
+        let item = &out["items"][0];
+        assert_eq!(item["segments"][0]["kind"].as_str(), Some("COUNTER"));
+        assert_eq!(item["delayMin"].as_i64(), Some(5));
+        assert_eq!(item["delayMax"].as_i64(), Some(5));
+        // exp 分支不输出 packet/randRange。
+        assert!(!item.as_object().unwrap().contains_key("packet"));
+        assert!(!item.as_object().unwrap().contains_key("randRangeMax"));
+    }
+
+    #[test]
+    fn nm_exp_packet_must_be_string() {
+        let err = noise_build(json!({"noise": [{"type": "exp", "packet": 123}]})).unwrap_err();
+        assert!(err.contains("must be a string"), "{err}");
+    }
+
+    #[test]
+    fn nm_exp_invalid_expression() {
+        let err =
+            noise_build(json!({"noise": [{"type": "exp", "packet": "not-an-exp"}]})).unwrap_err();
+        // 无 <...> 片段时剩余 tail 非空，报 invalid noise exp near ...。
+        assert!(err.contains("invalid noise exp"), "{err}");
+    }
+
+    #[test]
+    fn nm_multiple_items_and_empty_array() {
+        let out = noise_build(json!({
+            "noise": [
+                {"packet": "AB", "type": "str"},
+                {"packet": "CD", "type": "str"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(out["items"].as_array().unwrap().len(), 2);
+        // 空数组不写 items。
+        let out = noise_build(json!({"noise": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("items"));
+    }
+}
