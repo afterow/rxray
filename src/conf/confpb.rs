@@ -13531,3 +13531,74 @@ mod tun_leak_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wfp_expand_gap_tests {
+    use super::*;
+
+    #[test]
+    fn wfp_plain_proto_passthrough_and_dedup() {
+        let out = expand_wfp_block_leak(&[
+            "tcp/443".to_string(),
+            "tcp/443".to_string(),
+            "udp/53".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(out, vec!["tcp/443".to_string(), "udp/53".to_string()]);
+    }
+
+    #[test]
+    fn wfp_lowercases_input() {
+        let out = expand_wfp_block_leak(&["TCP/443".to_string()]).unwrap();
+        assert_eq!(out, vec!["tcp/443".to_string()]);
+    }
+
+    #[test]
+    fn wfp_dns_expands_three_leaks() {
+        let out = expand_wfp_block_leak(&["dns".to_string()]).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "53".to_string(),
+                "853".to_string(),
+                "windnsclient".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn wfp_allexceptlan_keeps_self_and_expands_dns() {
+        let out = expand_wfp_block_leak(&["allexceptlan".to_string()]).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "allexceptlan".to_string(),
+                "53".to_string(),
+                "853".to_string(),
+                "windnsclient".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn wfp_dns_inherits_prefix() {
+        let out = expand_wfp_block_leak(&["192.168.1.0/24:dns".to_string()]).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "192.168.1.0/24:53".to_string(),
+                "192.168.1.0/24:853".to_string(),
+                "192.168.1.0/24:windnsclient".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn wfp_invalid_value_errors_with_original_text() {
+        let err = expand_wfp_block_leak(&["BadLeak".to_string()]).unwrap_err();
+        assert!(
+            err.contains("unknown autoSystemWfpBlockLeak value: BadLeak"),
+            "{err}"
+        );
+    }
+}
