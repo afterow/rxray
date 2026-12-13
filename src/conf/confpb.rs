@@ -15235,3 +15235,62 @@ mod chrome_user_agent_gap_tests {
         assert_ne!(chrome_user_agent(130), chrome_user_agent(152));
     }
 }
+
+#[cfg(test)]
+mod noise_segment_size_gap_tests {
+    use super::*;
+
+    #[test]
+    fn nss_empty_arg_needs_size_with_key_echo() {
+        assert_eq!(
+            noise_segment_size("r", "", "RANDOM").unwrap_err(),
+            "<r> in noise exp needs a size"
+        );
+        assert_eq!(
+            noise_segment_size("rc", "", "RANDOM_ASCII").unwrap_err(),
+            "<rc> in noise exp needs a size"
+        );
+    }
+
+    #[test]
+    fn nss_unparseable_range_string() {
+        assert_eq!(
+            noise_segment_size("r", "abc", "RANDOM").unwrap_err(),
+            "invalid range string: abc"
+        );
+    }
+
+    #[test]
+    fn nss_invalid_size_bounds() {
+        for arg in ["-5", "200-100", "100-70000"] {
+            assert_eq!(
+                noise_segment_size("r", arg, "RANDOM").unwrap_err(),
+                format!("invalid size in noise exp: {arg}")
+            );
+        }
+    }
+
+    #[test]
+    fn nss_valid_range_builds_map_with_zero_omission() {
+        // 单值复制为 (v,v)，min/max 都写入。
+        assert_eq!(
+            noise_segment_size("r", "100", "RANDOM"),
+            Ok(json!({"kind": "RANDOM", "minSize": 100, "maxSize": 100}))
+        );
+        // 正常范围。
+        assert_eq!(
+            noise_segment_size("r", "100-200", "RANDOM"),
+            Ok(json!({"kind": "RANDOM", "minSize": 100, "maxSize": 200}))
+        );
+        // 下限为 0 时省略 minSize。
+        assert_eq!(
+            noise_segment_size("r", "0-100", "RANDOM"),
+            Ok(json!({"kind": "RANDOM", "maxSize": 100}))
+        );
+        // 双 0 时仅保留 kind；kind 原样透传。
+        assert_eq!(
+            noise_segment_size("rd", "0", "RANDOM_DIGIT"),
+            Ok(json!({"kind": "RANDOM_DIGIT"}))
+        );
+    }
+}
