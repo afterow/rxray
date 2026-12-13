@@ -16566,3 +16566,68 @@ mod burst_observatory_build_gap_tests {
         assert_eq!(arr[1], json!("b"));
     }
 }
+
+#[cfg(test)]
+mod version_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn vb_empty_object_sets_fixed_core_version() {
+        let out = build_version(&json!({})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.app.version.Config")
+        );
+        assert_eq!(o["coreVersion"].as_str(), Some("26.11.9"));
+        assert!(!o.contains_key("minVersion"));
+        assert!(!o.contains_key("maxVersion"));
+    }
+
+    #[test]
+    fn vb_min_max_mapped_case_insensitive() {
+        let out = build_version(&json!({"min": "1.0.0", "max": "2.0.0"})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["minVersion"].as_str(), Some("1.0.0"));
+        assert_eq!(o["maxVersion"].as_str(), Some("2.0.0"));
+
+        let out2 = build_version(&json!({"MIN": "3.0.0", "MAX": "4.0.0"})).unwrap();
+        let o2 = out2.as_object().unwrap();
+        assert_eq!(o2["minVersion"].as_str(), Some("3.0.0"));
+        assert_eq!(o2["maxVersion"].as_str(), Some("4.0.0"));
+    }
+
+    #[test]
+    fn vb_empty_strings_omitted() {
+        let out = build_version(&json!({"min": "", "max": ""})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["coreVersion"].as_str(), Some("26.11.9"));
+        assert!(!o.contains_key("minVersion"));
+        assert!(!o.contains_key("maxVersion"));
+    }
+
+    #[test]
+    fn vb_non_string_min_ignored() {
+        // 数字 min 无法 as_str，静默跳过；max 正常映射，coreVersion 始终存在。
+        let out = build_version(&json!({"min": 123, "max": "2.0.0"})).unwrap();
+        let o = out.as_object().unwrap();
+        assert!(!o.contains_key("minVersion"));
+        assert_eq!(o["maxVersion"].as_str(), Some("2.0.0"));
+    }
+
+    #[test]
+    fn vb_non_object_errors() {
+        assert!(build_version(&json!([])).is_err());
+        assert!(build_version(&json!("x")).is_err());
+        assert!(build_version(&json!(123)).is_err());
+        assert!(build_version(&Value::Null).is_err());
+        let err = build_version(&json!([])).unwrap_err();
+        assert!(err.contains("version 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn vb_unknown_key_rejected() {
+        let err = build_version(&json!({"min": "1.0.0", "bogus": 1})).unwrap_err();
+        assert!(err.contains("version"), "{err}");
+    }
+}
