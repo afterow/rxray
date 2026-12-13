@@ -22802,3 +22802,160 @@ mod hysteria_settings_build_gap_tests {
         assert_eq!(out["masqUrlInsecure"].as_bool(), Some(true));
     }
 }
+
+#[cfg(test)]
+mod masque_settings_build_gap_tests {
+    use super::*;
+
+    const MSQ_MARKER: &str = "xray.transport.internet.masque.Config";
+
+    #[test]
+    fn msq_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_masque_settings(&v).unwrap_err();
+            assert!(err.contains("masqueSettings"), "{err}");
+        }
+    }
+
+    #[test]
+    fn msq_strict_unknown_key_errors() {
+        let err = build_masque_settings(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("masqueSettings"), "{err}");
+    }
+
+    #[test]
+    fn msq_default_path_and_xmux() {
+        let out = build_masque_settings(&json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MSQ_MARKER));
+        assert_eq!(out["path"].as_str(), Some("/.well-known/masque/ip/*/*/"));
+        // all_zero 时补默认 maxConnections 与 hMaxReusableSecs。
+        assert_eq!(out["xmux"]["maxConnections"]["to"].as_i64(), Some(1));
+        assert_eq!(out["xmux"]["hMaxReusableSecs"]["from"].as_i64(), Some(1800));
+        assert_eq!(out["xmux"]["hMaxReusableSecs"]["to"].as_i64(), Some(3000));
+        assert!(!out.as_object().unwrap().contains_key("host"));
+        assert!(!out.as_object().unwrap().contains_key("headers"));
+        assert!(!out.as_object().unwrap().contains_key("warp"));
+    }
+
+    #[test]
+    fn msq_path_variable_substitution() {
+        let out = build_masque_settings(&json!({"path": "/{target}"})).unwrap();
+        assert_eq!(out["path"].as_str(), Some("/*"));
+        let out = build_masque_settings(&json!({"path": "/{?target,ipproto}"})).unwrap();
+        assert_eq!(out["path"].as_str(), Some("/?target=*&ipproto=*"));
+        let out = build_masque_settings(&json!({"path": "/{&ipproto,target}"})).unwrap();
+        assert_eq!(out["path"].as_str(), Some("/&ipproto=*&target=*"));
+    }
+
+    #[test]
+    fn msq_path_invalid() {
+        // 不以 / 开头。
+        let err = build_masque_settings(&json!({"path": "foo"})).unwrap_err();
+        assert!(err.contains("invalid \"path\""), "{err}");
+        // 替换后仍含未支持的花括号变量。
+        let err = build_masque_settings(&json!({"path": "/{unknown}"})).unwrap_err();
+        assert!(err.contains("invalid \"path\""), "{err}");
+    }
+
+    #[test]
+    fn msq_host_validation() {
+        let err = build_masque_settings(&json!({"host": "bad/host"})).unwrap_err();
+        assert!(err.contains("invalid \"host\""), "{err}");
+        let out = build_masque_settings(&json!({"host": "example.com:443"})).unwrap();
+        assert_eq!(out["host"].as_str(), Some("example.com:443"));
+    }
+
+    #[test]
+    fn msq_headers_validation() {
+        // 合法头写出。
+        let out = build_masque_settings(&json!({"headers": {"X-Test": "1"}})).unwrap();
+        assert_eq!(out["headers"]["X-Test"].as_str(), Some("1"));
+        // 非法头名（含空格）。
+        let err = build_masque_settings(&json!({"headers": {"bad name": "1"}})).unwrap_err();
+        assert!(err.contains("invalid header"), "{err}");
+        // 非法头值（含换行）。
+        let err = build_masque_settings(&json!({"headers": {"X-Test": "a\nb"}})).unwrap_err();
+        assert!(err.contains("invalid header"), "{err}");
+        // host 与 capsule-protocol 禁止。
+        for forbidden in ["host", "Capsule-Protocol"] {
+            let err = build_masque_settings(&json!({"headers": {forbidden: "x"}})).unwrap_err();
+            assert!(err.contains("can't contain"), "{forbidden}: {err}");
+        }
+    }
+
+    #[test]
+    fn msq_authorization_conflict_with_userpass() {
+        let err = build_masque_settings(&json!({
+            "user": "u",
+            "headers": {"authorization": "Bearer x"}
+        }))
+        .unwrap_err();
+        assert!(err.contains("authorization"), "{err}");
+    }
+
+    #[test]
+    fn msq_user_pass_basic_auth() {
+        let out = build_masque_settings(&json!({"user": "u", "pass": "p"})).unwrap();
+        // base64("u:p") = dTpw
+        assert_eq!(out["headers"]["Authorization"].as_str(), Some("Basic dTpw"));
+    }
+
+    #[test]
+    fn msq_user_colon_invalid() {
+        let err = build_masque_settings(&json!({"user": "a:b"})).unwrap_err();
+        assert!(err.contains("invalid \"user\""), "{err}");
+    }
+
+    #[test]
+    fn msq_warp_conflict_userpass() {
+        let err = build_masque_settings(&json!({
+            "user": "u",
+            "warp": {}
+        }))
+        .unwrap_err();
+        assert!(err.contains("can't be used with \"warp\""), "{err}");
+    }
+
+    #[test]
+    fn msq_warp_non_object_and_strict() {
+        let err = build_masque_settings(&json!({"warp": "x"})).unwrap_err();
+        assert!(err.contains("warp 必须是对象"), "{err}");
+        let err = build_masque_settings(&json!({"warp": {"bogus": 1}})).unwrap_err();
+        assert!(err.contains("masqueSettings.warp"), "{err}");
+    }
+
+    #[test]
+    fn msq_warp_empty_key_error() {
+        // warp 空对象通过 strict_keys，但 privateKey 为空报错。
+        let err = build_masque_settings(&json!({"warp": {}})).unwrap_err();
+        assert!(err.contains("invalid \"privateKey\" in \"warp\""), "{err}");
+    }
+
+    #[test]
+    fn msq_xmux_mutex() {
+        let err = build_masque_settings(&json!({
+            "xmux": {"maxConnections": 10, "maxConcurrency": 5}
+        }))
+        .unwrap_err();
+        assert!(err.contains("cannot be specified together"), "{err}");
+    }
+
+    #[test]
+    fn msq_full_typed_output() {
+        let out = build_masque_settings(&json!({
+            "host": "example.com",
+            "path": "/{target}",
+            "user": "u",
+            "pass": "p",
+            "headers": {"X-Test": "1"},
+            "xmux": {"maxConcurrency": 8}
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MSQ_MARKER));
+        assert_eq!(out["host"].as_str(), Some("example.com"));
+        assert_eq!(out["path"].as_str(), Some("/*"));
+        assert_eq!(out["headers"]["Authorization"].as_str(), Some("Basic dTpw"));
+        assert_eq!(out["headers"]["X-Test"].as_str(), Some("1"));
+        assert!(out["xmux"]["maxConcurrency"].is_object());
+    }
+}
