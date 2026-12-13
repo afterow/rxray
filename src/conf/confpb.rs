@@ -20079,3 +20079,367 @@ mod sniffing_build_gap_tests {
         assert_eq!(out["metadataOnly"].as_bool(), Some(true));
     }
 }
+
+#[cfg(test)]
+mod sockopt_build_gap_tests {
+    use super::*;
+
+    const MARKER: &str = "xray.transport.internet.SocketConfig";
+
+    #[test]
+    fn bso_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_sockopt(&v).unwrap_err();
+            assert!(err.contains("sockopt 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bso_unknown_key_rejected() {
+        let err = build_sockopt(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("sockopt"), "{err}");
+    }
+
+    #[test]
+    fn bso_empty_object_defaults() {
+        let out = build_sockopt(&json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+        // 三个枚举字段恒写默认值。
+        assert_eq!(out["tproxy"].as_str(), Some("Off"));
+        assert_eq!(out["domainStrategy"].as_str(), Some("AS_IS"));
+        assert_eq!(out["addressPortStrategy"].as_str(), Some("None"));
+        // happyEyeballs 恒写，缺省 interleave=1、maxConcurrentTry=4。
+        assert_eq!(out["happyEyeballs"]["interleave"].as_u64(), Some(1));
+        assert_eq!(out["happyEyeballs"]["maxConcurrentTry"].as_u64(), Some(4));
+        assert!(!out["happyEyeballs"]
+            .as_object()
+            .unwrap()
+            .contains_key("prioritizeIpv6"));
+        assert!(!out["happyEyeballs"]
+            .as_object()
+            .unwrap()
+            .contains_key("tryDelayMs"));
+        // 其余可选字段缺省不写。
+        for key in [
+            "mark",
+            "tfo",
+            "acceptProxyProtocol",
+            "dialerProxy",
+            "customSockopt",
+        ] {
+            assert!(
+                !out.as_object().unwrap().contains_key(key),
+                "缺省不应写 {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn bso_mark_nonzero() {
+        let out = build_sockopt(&json!({"mark": 255})).unwrap();
+        assert_eq!(out["mark"].as_i64(), Some(255));
+        let out = build_sockopt(&json!({"mark": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("mark"));
+        let out = build_sockopt(&json!({"mark": "x"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("mark"));
+    }
+
+    #[test]
+    fn bso_tfo_bool() {
+        let out = build_sockopt(&json!({"tcpFastOpen": true})).unwrap();
+        assert_eq!(out["tfo"].as_i64(), Some(256));
+        let out = build_sockopt(&json!({"tcpFastOpen": false})).unwrap();
+        assert_eq!(out["tfo"].as_i64(), Some(-1));
+    }
+
+    #[test]
+    fn bso_tfo_number() {
+        let out = build_sockopt(&json!({"tcpFastOpen": 100})).unwrap();
+        assert_eq!(out["tfo"].as_i64(), Some(100));
+        // 超 i32 上限被截断到 i32::MAX。
+        let out = build_sockopt(&json!({"tcpFastOpen": 99_999_999_999.0})).unwrap();
+        assert_eq!(out["tfo"].as_i64(), Some(i32::MAX as i64));
+        // 负浮点保留。
+        let out = build_sockopt(&json!({"tcpFastOpen": -5.0})).unwrap();
+        assert_eq!(out["tfo"].as_i64(), Some(-5));
+        // 0 不写。
+        let out = build_sockopt(&json!({"tcpFastOpen": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("tfo"));
+    }
+
+    #[test]
+    fn bso_tfo_invalid_type() {
+        let err = build_sockopt(&json!({"tcpFastOpen": "yes"})).unwrap_err();
+        assert!(
+            err.contains("tcpFastOpen: only boolean and integer"),
+            "{err}"
+        );
+        let err = build_sockopt(&json!({"tcpFastOpen": [1]})).unwrap_err();
+        assert!(err.contains("tcpFastOpen"), "{err}");
+    }
+
+    #[test]
+    fn bso_tproxy_mapping() {
+        for (input, expected) in [
+            ("tproxy", "TProxy"),
+            ("TPROXY", "TProxy"),
+            ("redirect", "Redirect"),
+            ("other", "Off"),
+            ("", "Off"),
+        ] {
+            let out = build_sockopt(&json!({"tproxy": input})).unwrap();
+            assert_eq!(out["tproxy"].as_str(), Some(expected), "input={input}");
+        }
+    }
+
+    #[test]
+    fn bso_domain_strategy_mapping() {
+        for (input, expected) in [
+            ("", "AS_IS"),
+            ("asis", "AS_IS"),
+            ("useip", "USE_IP"),
+            ("useipv4", "USE_IP4"),
+            ("useipv6", "USE_IP6"),
+            ("useipv4v6", "USE_IP46"),
+            ("useipv6v4", "USE_IP64"),
+            ("forceip", "FORCE_IP"),
+            ("forceipv4", "FORCE_IP4"),
+            ("forceipv6", "FORCE_IP6"),
+            ("forceipv4v6", "FORCE_IP46"),
+            ("forceipv6v4", "FORCE_IP64"),
+        ] {
+            let out = build_sockopt(&json!({"domainStrategy": input})).unwrap();
+            assert_eq!(
+                out["domainStrategy"].as_str(),
+                Some(expected),
+                "input={input}"
+            );
+        }
+    }
+
+    #[test]
+    fn bso_domain_strategy_unknown() {
+        let err = build_sockopt(&json!({"domainStrategy": "bogus"})).unwrap_err();
+        assert!(err.contains("unsupported domain strategy: bogus"), "{err}");
+    }
+
+    #[test]
+    fn bso_accept_proxy_protocol() {
+        let out = build_sockopt(&json!({"acceptProxyProtocol": true})).unwrap();
+        assert_eq!(out["acceptProxyProtocol"].as_bool(), Some(true));
+        for bad in [json!(false), json!("true"), json!(1)] {
+            let out = build_sockopt(&json!({"acceptProxyProtocol": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("acceptProxyProtocol"));
+        }
+    }
+
+    #[test]
+    fn bso_string_fields() {
+        let out = build_sockopt(&json!({
+            "dialerProxy": "p",
+            "tcpCongestion": "bbr",
+            "interface": "eth0"
+        }))
+        .unwrap();
+        assert_eq!(out["dialerProxy"].as_str(), Some("p"));
+        assert_eq!(out["tcpCongestion"].as_str(), Some("bbr"));
+        assert_eq!(out["interface"].as_str(), Some("eth0"));
+        // 空串与非字符串省略。
+        let out = build_sockopt(&json!({"dialerProxy": "", "tcpCongestion": 123})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("dialerProxy"));
+        assert!(!out.as_object().unwrap().contains_key("tcpCongestion"));
+    }
+
+    #[test]
+    fn bso_numeric_fields() {
+        let out = build_sockopt(&json!({
+            "tcpKeepAliveInterval": 30,
+            "tcpKeepAliveIdle": 60,
+            "tcpWindowClamp": 1024,
+            "tcpMaxSeg": 1400,
+            "tcpUserTimeout": 5000
+        }))
+        .unwrap();
+        assert_eq!(out["tcpKeepAliveInterval"].as_i64(), Some(30));
+        assert_eq!(out["tcpKeepAliveIdle"].as_i64(), Some(60));
+        assert_eq!(out["tcpWindowClamp"].as_i64(), Some(1024));
+        assert_eq!(out["tcpMaxSeg"].as_i64(), Some(1400));
+        assert_eq!(out["tcpUserTimeout"].as_i64(), Some(5000));
+        // 0 值省略。
+        let out = build_sockopt(&json!({"tcpMaxSeg": 0, "tcpKeepAliveIdle": "x"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("tcpMaxSeg"));
+        assert!(!out.as_object().unwrap().contains_key("tcpKeepAliveIdle"));
+    }
+
+    #[test]
+    fn bso_bool_fields() {
+        let out =
+            build_sockopt(&json!({"penetrate": true, "v6only": true, "tcpMptcp": true})).unwrap();
+        assert_eq!(out["penetrate"].as_bool(), Some(true));
+        assert_eq!(out["v6only"].as_bool(), Some(true));
+        assert_eq!(out["tcpMptcp"].as_bool(), Some(true));
+        let out = build_sockopt(&json!({"penetrate": false, "v6only": 1})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("penetrate"));
+        assert!(!out.as_object().unwrap().contains_key("v6only"));
+    }
+
+    #[test]
+    fn bso_address_port_strategy_mapping() {
+        for (input, expected) in [
+            ("", "None"),
+            ("none", "None"),
+            ("srvportonly", "SrvPortOnly"),
+            ("srvaddressonly", "SrvAddressOnly"),
+            ("srvportandaddress", "SrvPortAndAddress"),
+            ("txtportonly", "TxtPortOnly"),
+            ("txtaddressonly", "TxtAddressOnly"),
+            ("txtportandaddress", "TxtPortAndAddress"),
+        ] {
+            let out = build_sockopt(&json!({"addressPortStrategy": input})).unwrap();
+            assert_eq!(
+                out["addressPortStrategy"].as_str(),
+                Some(expected),
+                "input={input}"
+            );
+        }
+    }
+
+    #[test]
+    fn bso_address_port_strategy_unknown() {
+        let err = build_sockopt(&json!({"addressPortStrategy": "bogus"})).unwrap_err();
+        assert!(
+            err.contains("unsupported address and port strategy: bogus"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bso_custom_sockopt_valid() {
+        let out = build_sockopt(&json!({
+            "customSockopt": [{
+                "system": "linux",
+                "network": "tcp",
+                "level": "1",
+                "opt": "SO_REUSEADDR",
+                "value": "1",
+                "type": "int"
+            }]
+        }))
+        .unwrap();
+        let item = &out["customSockopt"][0];
+        assert_eq!(
+            item["_TypedMessage_"].as_str(),
+            Some("xray.transport.internet.CustomSockopt")
+        );
+        assert_eq!(item["system"].as_str(), Some("linux"));
+        assert_eq!(item["network"].as_str(), Some("tcp"));
+        assert_eq!(item["level"].as_str(), Some("1"));
+        assert_eq!(item["opt"].as_str(), Some("SO_REUSEADDR"));
+        assert_eq!(item["value"].as_str(), Some("1"));
+        assert_eq!(item["type"].as_str(), Some("int"));
+    }
+
+    #[test]
+    fn bso_custom_sockopt_invalid_and_empty() {
+        let err = build_sockopt(&json!({"customSockopt": ["str"]})).unwrap_err();
+        assert!(err.contains("customSockopt 元素必须是对象"), "{err}");
+        // 空数组不写；非数组（字符串）静默跳过。
+        let out = build_sockopt(&json!({"customSockopt": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("customSockopt"));
+        let out = build_sockopt(&json!({"customSockopt": "x"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("customSockopt"));
+    }
+
+    #[test]
+    fn bso_trusted_xff() {
+        let out = build_sockopt(&json!({"trustedXForwardedFor": "1.2.3.4"})).unwrap();
+        assert_eq!(out["trustedXForwardedFor"], json!(["1.2.3.4"]));
+        let out = build_sockopt(&json!({"trustedXForwardedFor": ["1.1.1.1", "10.0.0.1"]})).unwrap();
+        assert_eq!(out["trustedXForwardedFor"], json!(["1.1.1.1", "10.0.0.1"]));
+        let out = build_sockopt(&json!({"trustedXForwardedFor": []})).unwrap();
+        assert!(!out
+            .as_object()
+            .unwrap()
+            .contains_key("trustedXForwardedFor"));
+    }
+
+    #[test]
+    fn bso_happy_eyeballs_defaults() {
+        // 缺省与显式 null 都回落默认 interleave=1、maxConcurrentTry=4。
+        for input in [json!({}), json!({"happyEyeballs": null})] {
+            let out = build_sockopt(&input).unwrap();
+            let he = &out["happyEyeballs"];
+            assert_eq!(he["interleave"].as_u64(), Some(1));
+            assert_eq!(he["maxConcurrentTry"].as_u64(), Some(4));
+            assert!(!he.as_object().unwrap().contains_key("prioritizeIpv6"));
+            assert!(!he.as_object().unwrap().contains_key("tryDelayMs"));
+        }
+    }
+
+    #[test]
+    fn bso_happy_eyeballs_full() {
+        let out = build_sockopt(&json!({
+            "happyEyeballs": {
+                "prioritizeIPv6": true,
+                "interleave": 3,
+                "maxConcurrentTry": 8,
+                "tryDelayMs": 100
+            }
+        }))
+        .unwrap();
+        let he = &out["happyEyeballs"];
+        assert_eq!(he["prioritizeIpv6"].as_bool(), Some(true));
+        assert_eq!(he["interleave"].as_u64(), Some(3));
+        assert_eq!(he["maxConcurrentTry"].as_u64(), Some(8));
+        assert_eq!(he["tryDelayMs"].as_u64(), Some(100));
+        // 显式 0 值省略，he 为空对象。
+        let out =
+            build_sockopt(&json!({"happyEyeballs": {"interleave": 0, "maxConcurrentTry": 0}}))
+                .unwrap();
+        assert!(out["happyEyeballs"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bso_happy_eyeballs_errors() {
+        let err = build_sockopt(&json!({"happyEyeballs": [1]})).unwrap_err();
+        assert!(err.contains("happyEyeballs 必须是对象"), "{err}");
+        let err = build_sockopt(&json!({"happyEyeballs": {"bogus": 1}})).unwrap_err();
+        assert!(err.contains("sockopt.happyEyeballs"), "{err}");
+    }
+
+    #[test]
+    fn bso_full_config() {
+        let out = build_sockopt(&json!({
+            "mark": 255,
+            "tcpFastOpen": true,
+            "tproxy": "redirect",
+            "domainStrategy": "useipv4",
+            "acceptProxyProtocol": true,
+            "dialerProxy": "p",
+            "tcpKeepAliveInterval": 30,
+            "penetrate": true,
+            "addressPortStrategy": "srvportonly",
+            "customSockopt": [{"system": "linux", "opt": "SO_REUSEADDR"}],
+            "trustedXForwardedFor": ["1.1.1.1"],
+            "happyEyeballs": {"prioritizeIPv6": true, "interleave": 2}
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+        assert_eq!(out["mark"].as_i64(), Some(255));
+        assert_eq!(out["tfo"].as_i64(), Some(256));
+        assert_eq!(out["tproxy"].as_str(), Some("Redirect"));
+        assert_eq!(out["domainStrategy"].as_str(), Some("USE_IP4"));
+        assert_eq!(out["acceptProxyProtocol"].as_bool(), Some(true));
+        assert_eq!(out["dialerProxy"].as_str(), Some("p"));
+        assert_eq!(out["tcpKeepAliveInterval"].as_i64(), Some(30));
+        assert_eq!(out["penetrate"].as_bool(), Some(true));
+        assert_eq!(out["addressPortStrategy"].as_str(), Some("SrvPortOnly"));
+        assert_eq!(
+            out["customSockopt"][0]["opt"].as_str(),
+            Some("SO_REUSEADDR")
+        );
+        assert_eq!(out["trustedXForwardedFor"], json!(["1.1.1.1"]));
+        assert_eq!(out["happyEyeballs"]["prioritizeIpv6"].as_bool(), Some(true));
+        assert_eq!(out["happyEyeballs"]["interleave"].as_u64(), Some(2));
+    }
+}
