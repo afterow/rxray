@@ -3151,3 +3151,66 @@ mod config_spec_accessors_gap_tests {
         assert_eq!(pt.text(), "1000-2000");
     }
 }
+
+#[cfg(test)]
+mod duration_field_gap_tests {
+    use super::*;
+
+    fn map_of(pairs: &[(&str, serde_json::Value)]) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        for (k, v) in pairs {
+            m.insert((*k).to_string(), v.clone());
+        }
+        m
+    }
+
+    #[test]
+    fn df_ignores_non_target_and_accepts_valid() {
+        // 空对象与非目标键都不校验。
+        assert_eq!(duration_field(&serde_json::Map::new()), None);
+        let other = map_of(&[("other", serde_json::json!("10s"))]);
+        assert_eq!(duration_field(&other), None);
+        // 三个目标键的合法 duration 字符串均放行。
+        for key in ["probeInterval", "interval", "timeout"] {
+            let m = map_of(&[(key, serde_json::json!("10s"))]);
+            assert_eq!(duration_field(&m), None, "{key} 合法 duration 应放行");
+        }
+        let multi = map_of(&[
+            ("probeInterval", serde_json::json!("1m")),
+            ("interval", serde_json::json!("500ms")),
+            ("timeout", serde_json::json!("2s")),
+        ]);
+        assert_eq!(duration_field(&multi), None);
+    }
+
+    #[test]
+    fn df_invalid_string_and_non_string_reported() {
+        // 非法 duration 字符串返回 parse_duration 的错误文案。
+        let bad = map_of(&[("probeInterval", serde_json::json!("not-a-duration"))]);
+        let e = duration_field(&bad).expect("非法 duration 应报错");
+        assert!(e.contains("invalid duration"), "{e}");
+        // 非字符串值走 `invalid duration: <value>` 前缀。
+        let num = map_of(&[("interval", serde_json::json!(123))]);
+        let e = duration_field(&num).expect("数字应报错");
+        assert!(e.starts_with("invalid duration: "), "{e}");
+        assert!(e.contains("123"), "{e}");
+        let boolean = map_of(&[("timeout", serde_json::json!(true))]);
+        let e = duration_field(&boolean).expect("布尔应报错");
+        assert!(e.contains("true"), "{e}");
+        let null = map_of(&[("probeInterval", serde_json::Value::Null)]);
+        let e = duration_field(&null).expect("null 应报错");
+        assert!(e.contains("<nil>"), "{e}");
+    }
+
+    #[test]
+    fn df_valid_key_does_not_mask_later_error() {
+        // 合法键先被跳过，后续非法键仍返回错误。
+        let m = map_of(&[
+            ("interval", serde_json::json!("10s")),
+            ("timeout", serde_json::json!(123)),
+        ]);
+        let e = duration_field(&m).expect("后续非字符串应报错");
+        assert!(e.starts_with("invalid duration: "), "{e}");
+        assert!(e.contains("123"), "{e}");
+    }
+}
