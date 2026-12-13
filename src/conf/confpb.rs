@@ -21902,3 +21902,186 @@ mod least_load_settings_build_gap_tests {
         assert!(out["_TypedMessage_"].is_null());
     }
 }
+
+#[cfg(test)]
+mod balancer_build_gap_tests {
+    use super::*;
+
+    const LEASTLOAD_MARKER: &str = "xray.app.router.StrategyLeastLoadConfig";
+
+    fn base() -> Value {
+        json!({"tag": "b1", "selector": ["proxy"]})
+    }
+
+    #[test]
+    fn bb_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_balancer(&v).unwrap_err();
+            assert!(err.contains("balancer 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bb_tag_required() {
+        for bad in [
+            json!({"selector": ["a"]}),
+            json!({"tag": "", "selector": ["a"]}),
+            json!({"tag": 1, "selector": ["a"]}),
+        ] {
+            let err = build_balancer(&bad).unwrap_err();
+            assert!(err.contains("empty balancer tag"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bb_selector_required() {
+        for bad in [
+            json!({"tag": "b"}),
+            json!({"tag": "b", "selector": []}),
+            json!({"tag": "b", "selector": "  "}),
+        ] {
+            let err = build_balancer(&bad).unwrap_err();
+            assert!(err.contains("empty selector list"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bb_minimal_default_random() {
+        let out = build_balancer(&base()).unwrap();
+        assert_eq!(out["tag"].as_str(), Some("b1"));
+        assert_eq!(out["outboundSelector"], json!(["proxy"]));
+        assert_eq!(out["strategy"].as_str(), Some("random"));
+        assert!(!out.as_object().unwrap().contains_key("strategySettings"));
+        assert!(!out.as_object().unwrap().contains_key("fallbackTag"));
+        // 顶层为纯对象，无 typed marker。
+        assert!(out["_TypedMessage_"].is_null());
+    }
+
+    #[test]
+    fn bb_selector_string_comma_split() {
+        let out = build_balancer(&json!({"tag": "b", "selector": "a, b ,c"})).unwrap();
+        assert_eq!(out["outboundSelector"], json!(["a", "b", "c"]));
+    }
+
+    #[test]
+    fn bb_strategy_default_random_when_invalid_shape() {
+        for strategy in [
+            Value::Null,
+            json!("random"),
+            json!({}),
+            json!({"type": ""}),
+            json!({"type": 1}),
+        ] {
+            let mut v = base();
+            v["strategy"] = strategy;
+            let out = build_balancer(&v).unwrap();
+            assert_eq!(out["strategy"].as_str(), Some("random"));
+        }
+    }
+
+    #[test]
+    fn bb_strategy_mapping_and_case() {
+        for (input, expected) in [
+            ("random", "random"),
+            ("leastload", "leastload"),
+            ("leastping", "leastping"),
+            ("roundrobin", "roundrobin"),
+            ("RoundRobin", "roundrobin"),
+            ("LEASTLOAD", "leastload"),
+        ] {
+            let mut v = base();
+            v["strategy"] = json!({"type": input});
+            let out = build_balancer(&v).unwrap();
+            assert_eq!(out["strategy"].as_str(), Some(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn bb_unknown_strategy_error() {
+        let mut v = base();
+        v["strategy"] = json!({"type": "bogus"});
+        let err = build_balancer(&v).unwrap_err();
+        assert!(err.contains("unknown balancing strategy: bogus"), "{err}");
+        let mut v = base();
+        v["strategy"] = json!({"type": "Foo"});
+        let err = build_balancer(&v).unwrap_err();
+        assert!(err.contains("unknown balancing strategy: foo"), "{err}");
+    }
+
+    #[test]
+    fn bb_leastload_with_settings() {
+        let mut v = base();
+        v["strategy"] = json!({
+            "type": "leastload",
+            "settings": {"expected": 10, "tolerance": 0.5}
+        });
+        let out = build_balancer(&v).unwrap();
+        assert_eq!(out["strategy"].as_str(), Some("leastload"));
+        let ss = &out["strategySettings"];
+        assert_eq!(ss["_TypedMessage_"].as_str(), Some(LEASTLOAD_MARKER));
+        assert_eq!(ss["expected"].as_i64(), Some(10));
+        assert_eq!(ss["tolerance"].as_f64(), Some(0.5));
+    }
+
+    #[test]
+    fn bb_leastload_empty_settings() {
+        // 无 settings 键 / settings=null 均得到空策略配置 typed。
+        for strategy in [
+            json!({"type": "leastload"}),
+            json!({"type": "leastload", "settings": null}),
+        ] {
+            let mut v = base();
+            v["strategy"] = strategy;
+            let out = build_balancer(&v).unwrap();
+            let ss = &out["strategySettings"];
+            assert_eq!(ss["_TypedMessage_"].as_str(), Some(LEASTLOAD_MARKER));
+            assert_eq!(ss.as_object().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn bb_non_leastload_omits_settings() {
+        // 非 leastload 策略即使带 settings 也不写 strategySettings。
+        let mut v = base();
+        v["strategy"] = json!({"type": "roundrobin", "settings": {"expected": 10}});
+        let out = build_balancer(&v).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("strategySettings"));
+    }
+
+    #[test]
+    fn bb_fallback_tag() {
+        let mut v = base();
+        v["fallbackTag"] = json!("fb");
+        let out = build_balancer(&v).unwrap();
+        assert_eq!(out["fallbackTag"].as_str(), Some("fb"));
+        for bad in [json!(""), json!(1), Value::Null] {
+            let mut v = base();
+            v["fallbackTag"] = bad.clone();
+            let out = build_balancer(&v).unwrap();
+            assert!(
+                !out.as_object().unwrap().contains_key("fallbackTag"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn bb_full_config() {
+        let mut v = base();
+        v["strategy"] = json!({
+            "type": "leastload",
+            "settings": {"expected": 5, "baselines": ["1s"]}
+        });
+        v["fallbackTag"] = json!("fb");
+        let out = build_balancer(&v).unwrap();
+        assert_eq!(out["tag"].as_str(), Some("b1"));
+        assert_eq!(out["outboundSelector"], json!(["proxy"]));
+        assert_eq!(out["strategy"].as_str(), Some("leastload"));
+        assert_eq!(
+            out["strategySettings"]["_TypedMessage_"].as_str(),
+            Some(LEASTLOAD_MARKER)
+        );
+        assert_eq!(out["strategySettings"]["expected"].as_i64(), Some(5));
+        assert_eq!(out["fallbackTag"].as_str(), Some("fb"));
+    }
+}
