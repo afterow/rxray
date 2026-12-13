@@ -1290,4 +1290,111 @@ mod tests {
             "{err2}"
         );
     }
+
+    fn xd_out(protocol: &str, mux: Option<config::MuxSettings>) -> config::Outbound {
+        config::Outbound {
+            protocol: protocol.to_string(),
+            mux,
+            ..Default::default()
+        }
+    }
+
+    fn xd_st(vnext: Option<Vec<config::VNext>>, encryption: Option<&str>) -> config::OutSettings {
+        config::OutSettings {
+            vnext,
+            encryption: encryption.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn xd_mux(enabled: bool, concurrency: Option<i32>) -> config::MuxSettings {
+        config::MuxSettings {
+            enabled,
+            concurrency,
+            ..Default::default()
+        }
+    }
+
+    fn xd_vnext(enc: Option<&str>) -> config::VNext {
+        config::VNext {
+            address: None,
+            port: 0,
+            users: vec![config::User {
+                encryption: enc.map(str::to_string),
+                ..Default::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn xdrive_transport_non_vless_rejected() {
+        let o = xd_out("vmess", Some(xd_mux(true, Some(8))));
+        let st = xd_st(Some(vec![xd_vnext(Some("enc"))]), None);
+        let err = check_xdrive_transport_out(&o, &st).unwrap_err();
+        assert!(err.contains("only be used by VLESS"), "{err}");
+    }
+
+    #[test]
+    fn xdrive_transport_missing_encryption_rejected() {
+        let o = xd_out("vless", Some(xd_mux(true, Some(8))));
+        // 无 vnext、无 st.encryption → enc 为空。
+        let st = xd_st(None, None);
+        let err = check_xdrive_transport_out(&o, &st).unwrap_err();
+        assert!(err.contains("needs VLESS \"encryption\""), "{err}");
+    }
+
+    #[test]
+    fn xdrive_transport_none_encryption_rejected() {
+        let o = xd_out("vless", Some(xd_mux(true, Some(8))));
+        let st = xd_st(Some(vec![xd_vnext(Some("none"))]), None);
+        let err = check_xdrive_transport_out(&o, &st).unwrap_err();
+        assert!(err.contains("needs VLESS \"encryption\""), "{err}");
+    }
+
+    #[test]
+    fn xdrive_transport_encryption_fallback_and_precedence() {
+        let o = xd_out("vless", Some(xd_mux(true, Some(8))));
+        // user encryption 为 None/空串时回退 st.encryption。
+        let st_fallback = xd_st(Some(vec![xd_vnext(None)]), Some("mlkem-good"));
+        assert!(check_xdrive_transport_out(&o, &st_fallback).is_ok());
+        let st_empty = xd_st(Some(vec![xd_vnext(Some(""))]), Some("mlkem-good"));
+        assert!(check_xdrive_transport_out(&o, &st_empty).is_ok());
+        // user 显式 "none" 优先于 st 的合法值，仍被拒。
+        let st_precedence = xd_st(Some(vec![xd_vnext(Some("none"))]), Some("mlkem-good"));
+        let err = check_xdrive_transport_out(&o, &st_precedence).unwrap_err();
+        assert!(err.contains("needs VLESS \"encryption\""), "{err}");
+    }
+
+    #[test]
+    fn xdrive_transport_mux_required_and_enabled() {
+        let st = xd_st(Some(vec![xd_vnext(Some("enc"))]), None);
+        let no_mux = xd_out("vless", None);
+        let err = check_xdrive_transport_out(&no_mux, &st).unwrap_err();
+        assert!(err.contains("needs \"mux\" enabled"), "{err}");
+        let disabled = xd_out("vless", Some(xd_mux(false, Some(8))));
+        let err2 = check_xdrive_transport_out(&disabled, &st).unwrap_err();
+        assert!(err2.contains("needs \"mux\" enabled"), "{err2}");
+    }
+
+    #[test]
+    fn xdrive_transport_mux_concurrency_rules() {
+        let st = xd_st(Some(vec![xd_vnext(Some("enc"))]), None);
+        for bad in [Some(0), Some(-1)] {
+            let o = xd_out("vless", Some(xd_mux(true, bad)));
+            let err = check_xdrive_transport_out(&o, &st).unwrap_err();
+            assert!(err.contains("needs \"mux\" enabled"), "{bad:?} -> {err}");
+        }
+        // concurrency 缺省（None）视为通过；正数通过。
+        let absent = xd_out("vless", Some(xd_mux(true, None)));
+        assert!(check_xdrive_transport_out(&absent, &st).is_ok());
+        let positive = xd_out("vless", Some(xd_mux(true, Some(8))));
+        assert!(check_xdrive_transport_out(&positive, &st).is_ok());
+    }
+
+    #[test]
+    fn xdrive_transport_happy_path() {
+        let o = xd_out("vless", Some(xd_mux(true, Some(8))));
+        let st = xd_st(Some(vec![xd_vnext(Some("mlkem768x25519plus.abc"))]), None);
+        assert!(check_xdrive_transport_out(&o, &st).is_ok());
+    }
 }
