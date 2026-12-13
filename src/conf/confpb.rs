@@ -12178,3 +12178,89 @@ mod ip_bytes_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod dns_policy_key_gap_tests {
+    use super::*;
+
+    fn key(
+        client_ip: Option<&str>,
+        skip: bool,
+        qs: &str,
+        tag: &str,
+        domains: &[&str],
+        expected: &[&str],
+        expect: &[&str],
+        unexpected: &[&str],
+    ) -> String {
+        let owned = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        dns_policy_key(
+            client_ip,
+            skip,
+            qs,
+            tag,
+            &owned(domains),
+            &owned(expected),
+            &owned(expect),
+            &owned(unexpected),
+        )
+    }
+
+    #[test]
+    fn dpk_all_empty_default() {
+        assert_eq!(
+            key(None, false, "", "", &[], &[], &[], &[]),
+            "client=none|skip=0|qs=|tag=|domains=[]|expected=[]|expect=[]|unexpected=[]|"
+        );
+    }
+
+    #[test]
+    fn dpk_client_skip_qs_tag_normalized() {
+        assert_eq!(
+            key(Some("1.2.3.4"), true, "  USE_IP ", " MyTag ", &[], &[], &[], &[]),
+            "client=1.2.3.4|skip=1|qs=use_ip|tag=mytag|domains=[]|expected=[]|expect=[]|unexpected=[]|"
+        );
+    }
+
+    #[test]
+    fn dpk_lists_trim_lowercase_and_sort() {
+        assert_eq!(
+            key(
+                None,
+                false,
+                "",
+                "",
+                &["Z.Example.COM", " a.example.com ", "b.com"],
+                &["B", "a"],
+                &["X"],
+                &["y"]
+            ),
+            "client=none|skip=0|qs=|tag=|\
+             domains=a.example.com,b.com,z.example.com|\
+             expected=a,b|expect=x|unexpected=y|"
+        );
+    }
+
+    #[test]
+    fn dpk_mixed_empty_and_nonempty_lists() {
+        // domains 非空，其余三个列表为空。
+        assert_eq!(
+            key(None, false, "", "", &["foo.com"], &[], &[], &[]),
+            "client=none|skip=0|qs=|tag=|domains=foo.com|expected=[]|expect=[]|unexpected=[]|"
+        );
+        // 仅 unexpected 非空。
+        assert_eq!(
+            key(None, false, "", "", &[], &[], &[], &["blocked.test"]),
+            "client=none|skip=0|qs=|tag=|domains=[]|expected=[]|expect=[]|unexpected=blocked.test|"
+        );
+    }
+
+    #[test]
+    fn dpk_client_ip_preserved_verbatim() {
+        // client_ip 不做 trim/小写，原样拼接。
+        assert_eq!(
+            key(Some("2001:DB8::1"), false, "", "", &[], &[], &[], &[]),
+            "client=2001:DB8::1|skip=0|qs=|tag=|domains=[]|expected=[]|expect=[]|unexpected=[]|"
+        );
+    }
+}
