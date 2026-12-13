@@ -1534,3 +1534,68 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod pem_wrap_gap_tests {
+    use super::*;
+
+    #[test]
+    fn pw_empty_and_short_der_layout() {
+        // 空 DER：只有 BEGIN/END 两行，无 base64 体。
+        assert_eq!(
+            pem_wrap("TEST", b""),
+            "-----BEGIN TEST-----\n-----END TEST-----\n"
+        );
+        // 5 字节 "hello" 的标准 base64 为 aGVsbG8=，单行体。
+        assert_eq!(
+            pem_wrap("TEST", b"hello"),
+            "-----BEGIN TEST-----\naGVsbG8=\n-----END TEST-----\n"
+        );
+    }
+
+    #[test]
+    fn pw_wraps_long_base64_at_64_columns() {
+        let der = vec![0xABu8; 100];
+        let out = pem_wrap("TEST", &der);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "-----BEGIN TEST-----");
+        assert_eq!(*lines.last().unwrap(), "-----END TEST-----");
+        let body_lines = &lines[1..lines.len() - 1];
+        // 100 字节 → 136 个 base64 字符，折成 64+64+8 三行。
+        assert_eq!(body_lines.len(), 3);
+        assert_eq!(body_lines[0].len(), 64);
+        assert_eq!(body_lines[1].len(), 64);
+        assert_eq!(body_lines[2].len(), 8);
+        let body = body_lines.concat();
+        assert_eq!(body, base64::engine::general_purpose::STANDARD.encode(&der));
+    }
+
+    #[test]
+    fn pw_exact_64_char_boundary() {
+        // 48 字节 → 64 个 base64 字符，恰好一行。
+        let out48 = pem_wrap("T", &[0u8; 48]);
+        let l48: Vec<&str> = out48.lines().collect();
+        assert_eq!(l48.len(), 3);
+        assert_eq!(l48[1].len(), 64);
+        // 49 字节 → 68 字符，折成 64+4 两行。
+        let out49 = pem_wrap("T", &[0u8; 49]);
+        let l49: Vec<&str> = out49.lines().collect();
+        assert_eq!(l49.len(), 4);
+        assert_eq!(l49[1].len(), 64);
+        assert_eq!(l49[2].len(), 4);
+    }
+
+    #[test]
+    fn pw_roundtrip_all_byte_values() {
+        let der: Vec<u8> = (0u8..=255).collect();
+        let out = pem_wrap("CERTIFICATE", &der);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "-----BEGIN CERTIFICATE-----");
+        assert_eq!(*lines.last().unwrap(), "-----END CERTIFICATE-----");
+        let body = lines[1..lines.len() - 1].concat();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .unwrap();
+        assert_eq!(decoded, der);
+    }
+}
