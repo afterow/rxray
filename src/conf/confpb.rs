@@ -21201,3 +21201,116 @@ mod ws_settings_build_gap_tests {
         assert!(err.contains("customCtx"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod httpupgrade_settings_build_gap_tests {
+    use super::*;
+
+    const HU_MARKER: &str = "xray.transport.internet.httpupgrade.Config";
+
+    #[test]
+    fn bhu_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_httpupgrade_settings(&v).unwrap_err();
+            assert!(err.contains("httpupgradeSettings 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bhu_unknown_key_rejected() {
+        let err = build_httpupgrade_settings(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("httpupgradeSettings"), "{err}");
+    }
+
+    #[test]
+    fn bhu_empty_object_only_marker() {
+        let out = build_httpupgrade_settings(&json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(HU_MARKER));
+        assert_eq!(out.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bhu_path_and_ed() {
+        let out = build_httpupgrade_settings(&json!({"path": "/up"})).unwrap();
+        assert_eq!(out["path"].as_str(), Some("/up"));
+        // ed 参数被提取并从 path 移除。
+        let out = build_httpupgrade_settings(&json!({"path": "/up?ed=2048"})).unwrap();
+        assert_eq!(out["ed"].as_u64(), Some(2048));
+        assert_eq!(out["path"].as_str(), Some("/up"));
+        let out = build_httpupgrade_settings(&json!({"path": "/up?ed=2048&x=1"})).unwrap();
+        assert_eq!(out["ed"].as_u64(), Some(2048));
+        assert_eq!(out["path"].as_str(), Some("/up?x=1"));
+        // 非字符串 path 静默按空串处理。
+        let out = build_httpupgrade_settings(&json!({"path": 123})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("path"));
+    }
+
+    #[test]
+    fn bhu_host() {
+        let out = build_httpupgrade_settings(&json!({"host": "example.com"})).unwrap();
+        assert_eq!(out["host"].as_str(), Some("example.com"));
+        // 空串与非字符串 host 均不写出（不报错）。
+        for bad in [json!(""), json!(123), Value::Null] {
+            let out = build_httpupgrade_settings(&json!({"host": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("host"));
+        }
+    }
+
+    #[test]
+    fn bhu_headers_mapping() {
+        let out = build_httpupgrade_settings(&json!({"headers": {"X-Token": "abc"}})).unwrap();
+        assert_eq!(out["header"]["X-Token"].as_str(), Some("abc"));
+    }
+
+    #[test]
+    fn bhu_headers_invalid() {
+        let err = build_httpupgrade_settings(&json!({"headers": [1]})).unwrap_err();
+        assert!(
+            err.contains("httpupgradeSettings.headers 必须是对象"),
+            "{err}"
+        );
+        let err = build_httpupgrade_settings(&json!({"headers": {"X": 1}})).unwrap_err();
+        assert!(
+            err.contains("httpupgradeSettings.headers 的 X 必须是字符串"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bhu_headers_host_rejected() {
+        // 与 ws 不同：httpupgrade 禁止在 headers 内放 host（大小写不敏感），直接报错。
+        let err =
+            build_httpupgrade_settings(&json!({"headers": {"Host": "h.example"}})).unwrap_err();
+        assert!(err.contains("can't contain"), "{err}");
+        assert!(err.contains("host"), "{err}");
+        let err =
+            build_httpupgrade_settings(&json!({"headers": {"HOST": "h.example"}})).unwrap_err();
+        assert!(err.contains("can't contain"), "{err}");
+    }
+
+    #[test]
+    fn bhu_accept_proxy_protocol() {
+        let out = build_httpupgrade_settings(&json!({"acceptProxyProtocol": true})).unwrap();
+        assert_eq!(out["acceptProxyProtocol"].as_bool(), Some(true));
+        for bad in [json!(false), json!(1), Value::Null] {
+            let out = build_httpupgrade_settings(&json!({"acceptProxyProtocol": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("acceptProxyProtocol"));
+        }
+    }
+
+    #[test]
+    fn bhu_full_config() {
+        let out = build_httpupgrade_settings(&json!({
+            "path": "/up",
+            "host": "example.com",
+            "headers": {"X-Token": "abc"},
+            "acceptProxyProtocol": true
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(HU_MARKER));
+        assert_eq!(out["path"].as_str(), Some("/up"));
+        assert_eq!(out["host"].as_str(), Some("example.com"));
+        assert_eq!(out["header"]["X-Token"].as_str(), Some("abc"));
+        assert_eq!(out["acceptProxyProtocol"].as_bool(), Some(true));
+    }
+}
