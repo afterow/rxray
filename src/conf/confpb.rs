@@ -15462,3 +15462,76 @@ mod geo_site_rule_gap_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod geo_ip_rule_gap_tests {
+    use super::*;
+
+    fn geoip_entry_bytes(code: &str) -> Vec<u8> {
+        let cb = code.as_bytes();
+        let body_len = 2 + cb.len();
+        let mut out = vec![0x0a, body_len as u8, 0x0a, cb.len() as u8];
+        out.extend_from_slice(cb);
+        out
+    }
+
+    #[test]
+    fn gir_syntax_and_empty_fields_rejected_before_file_check() {
+        assert_eq!(
+            geo_ip_rule("geoip.dat", false).unwrap_err(),
+            "illegal ip rule: geoip.dat: syntax error"
+        );
+        assert_eq!(
+            geo_ip_rule(":cn", false).unwrap_err(),
+            "illegal ip rule: :cn: empty file"
+        );
+        assert_eq!(
+            geo_ip_rule("geoip.dat:", false).unwrap_err(),
+            "illegal ip rule: geoip.dat:: empty code"
+        );
+    }
+
+    #[test]
+    fn gir_reverse_flag_and_bang_code_preserved() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("rxray_gir_gap_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let cn_file = root.join("geoip_cn.dat");
+        std::fs::write(&cn_file, geoip_entry_bytes("CN")).unwrap();
+        let cn_text = cn_file.to_string_lossy().to_string();
+
+        // 非反向：无 reverseMatch 字段。
+        assert_eq!(
+            geo_ip_rule(&format!("{cn_text}:cn"), false).unwrap(),
+            json!({"Value": {"Geoip": {"file": cn_text, "code": "CN"}}})
+        );
+        // 反向：写入 reverseMatch=true。
+        assert_eq!(
+            geo_ip_rule(&format!("{cn_text}:cn"), true).unwrap(),
+            json!({"Value": {"Geoip": {"file": cn_text, "code": "CN", "reverseMatch": true}}})
+        );
+
+        // code 尾部 `!` 不被剥离，大写后整体作为 code 参与校验与输出。
+        let bang_file = root.join("geoip_bang.dat");
+        std::fs::write(&bang_file, geoip_entry_bytes("CN!")).unwrap();
+        let bang_text = bang_file.to_string_lossy().to_string();
+        assert_eq!(
+            geo_ip_rule(&format!("{bang_text}:cn!"), false).unwrap(),
+            json!({"Value": {"Geoip": {"file": bang_text, "code": "CN!"}}})
+        );
+
+        // 文件存在但无目标 code：透传 EOF 错误。
+        let us_file = root.join("geoip_us.dat");
+        std::fs::write(&us_file, geoip_entry_bytes("US")).unwrap();
+        let us_text = us_file.to_string_lossy().to_string();
+        let err = geo_ip_rule(&format!("{us_text}:zz"), false).unwrap_err();
+        assert!(err.contains("EOF"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
