@@ -15093,3 +15093,73 @@ mod parse_uuid_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod warp_addresses_gap_tests {
+    use super::*;
+
+    fn addrs(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn wa_empty_list_errors() {
+        let err = warp_addresses(&[]).unwrap_err();
+        assert!(err.contains("is not set"), "{err}");
+    }
+
+    #[test]
+    fn wa_ipv4_default_and_explicit_prefix() {
+        assert_eq!(
+            warp_addresses(&addrs(&["1.2.3.4"])),
+            Ok(vec![json!("1.2.3.4/32")])
+        );
+        assert_eq!(
+            warp_addresses(&addrs(&["1.2.3.4/24"])),
+            Ok(vec![json!("1.2.3.4/24")])
+        );
+    }
+
+    #[test]
+    fn wa_ipv6_default_and_prefix() {
+        assert_eq!(warp_addresses(&addrs(&["::1"])), Ok(vec![json!("::1/128")]));
+        assert_eq!(
+            warp_addresses(&addrs(&["2001:db8::1/64"])),
+            Ok(vec![json!("2001:db8::1/64")])
+        );
+    }
+
+    #[test]
+    fn wa_one_v4_and_one_v6_allowed_in_either_order() {
+        assert_eq!(
+            warp_addresses(&addrs(&["1.2.3.4/24", "::1/64"])),
+            Ok(vec![json!("1.2.3.4/24"), json!("::1/64")])
+        );
+        assert_eq!(
+            warp_addresses(&addrs(&["::1/64", "1.2.3.4/24"])),
+            Ok(vec![json!("::1/64"), json!("1.2.3.4/24")])
+        );
+    }
+
+    #[test]
+    fn wa_duplicate_family_rejected() {
+        let err4 = warp_addresses(&addrs(&["1.1.1.1", "2.2.2.2"])).unwrap_err();
+        assert!(err4.contains("at most one IPv4 and one IPv6"), "{err4}");
+        let err6 = warp_addresses(&addrs(&["::1", "::2"])).unwrap_err();
+        assert!(err6.contains("at most one IPv4 and one IPv6"), "{err6}");
+    }
+
+    #[test]
+    fn wa_invalid_ip_and_prefix() {
+        for text in [
+            "not-an-ip",
+            "1.2.3.4/abc",
+            "1.2.3.4/33",
+            "::1/129",
+            "1.2.3.4/-1",
+        ] {
+            let err = warp_addresses(&addrs(&[text])).unwrap_err();
+            assert_eq!(err, format!("invalid \"address\" in \"warp\": {text}"));
+        }
+    }
+}
