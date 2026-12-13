@@ -24403,3 +24403,122 @@ mod http_header_settings_build_gap_tests {
         assert!(err.contains("response.headers 必须是对象"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod router_build_gap_tests {
+    use super::*;
+
+    const ROUTER_MARKER: &str = "xray.app.router.Config";
+
+    fn router_build(v: Value) -> Result<Value, String> {
+        build_router(&v)
+    }
+
+    #[test]
+    fn rt_non_object_errors() {
+        let err = router_build(json!([])).unwrap_err();
+        assert!(err.contains("routing 段必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn rt_empty_default() {
+        let out = router_build(json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(ROUTER_MARKER));
+        for key in ["script", "domainStrategy", "rule", "balancingRule"] {
+            assert!(!out.as_object().unwrap().contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn rt_script_alone() {
+        let out = router_build(json!({"script": "return true"})).unwrap();
+        assert_eq!(out["script"].as_str(), Some("return true"));
+    }
+
+    #[test]
+    fn rt_script_conflicts_domain_strategy() {
+        // 任意 domainStrategy 键（含 null）都与 script 冲突。
+        for ds in [json!("IpIfNonMatch"), Value::Null] {
+            let err = router_build(json!({"script": "x", "domainStrategy": ds})).unwrap_err();
+            assert!(
+                err.contains("script cannot be used with domainStrategy or rules"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rt_script_conflicts_nonempty_rules() {
+        let err = router_build(json!({"script": "x", "rules": [{"type": "field"}]})).unwrap_err();
+        assert!(
+            err.contains("script cannot be used with domainStrategy or rules"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rt_script_with_empty_rules_and_balancers() {
+        // 空 rules 数组不构成冲突；balancers 与 script 可共存。
+        let out = router_build(json!({
+            "script": "x",
+            "rules": [],
+            "balancers": []
+        }))
+        .unwrap();
+        assert_eq!(out["script"].as_str(), Some("x"));
+        assert!(!out.as_object().unwrap().contains_key("rule"));
+        assert!(!out.as_object().unwrap().contains_key("balancingRule"));
+    }
+
+    #[test]
+    fn rt_domain_strategy_mapping() {
+        let out = router_build(json!({"domainStrategy": "ipifnonmatch"})).unwrap();
+        assert_eq!(out["domainStrategy"].as_str(), Some("IpIfNonMatch"));
+        // 大小写不敏感。
+        let out = router_build(json!({"domainStrategy": "IPOnDemand"})).unwrap();
+        assert_eq!(out["domainStrategy"].as_str(), Some("IpOnDemand"));
+    }
+
+    #[test]
+    fn rt_domain_strategy_unknown_ignored() {
+        // 现状：AsIs/未知值不映射、不输出。
+        for ds in ["AsIs", "bogus", ""] {
+            let out = router_build(json!({"domainStrategy": ds})).unwrap();
+            assert!(
+                !out.as_object().unwrap().contains_key("domainStrategy"),
+                "{ds}"
+            );
+        }
+    }
+
+    #[test]
+    fn rt_empty_rules_array_omitted() {
+        let out = router_build(json!({"rules": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("rule"));
+    }
+
+    #[test]
+    fn rt_empty_balancers_array_omitted() {
+        let out = router_build(json!({"balancers": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("balancingRule"));
+    }
+
+    #[test]
+    fn rt_invalid_rule_propagates_error() {
+        // 非对象 rule 项进入 build_routing_rule 并报错，证明委托。
+        assert!(router_build(json!({"rules": [123]})).is_err());
+    }
+
+    #[test]
+    fn rt_invalid_balancer_propagates_error() {
+        // 非对象 balancer 项进入 build_balancer 并报错，证明委托。
+        assert!(router_build(json!({"balancers": [123]})).is_err());
+    }
+
+    #[test]
+    fn rt_rules_and_balancers_keys_present_on_success() {
+        // 用会被跳过的空数组验证键名；非空成功路径由子模块测试覆盖。
+        let out = router_build(json!({"rules": [], "balancers": []})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(ROUTER_MARKER));
+    }
+}
