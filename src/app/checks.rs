@@ -863,4 +863,90 @@ mod tests {
         assert_eq!(json_kind_name(&json!([1, 2])), "array");
         assert_eq!(json_kind_name(&json!({"a": 1})), "object");
     }
+
+    fn kcp_ss(kcp: Option<config::KcpSettings>) -> config::StreamSettings {
+        config::StreamSettings {
+            kcp_settings: kcp,
+            ..Default::default()
+        }
+    }
+
+    fn kcp_cfg(
+        mtu: Option<u32>,
+        tti: Option<u32>,
+        cwnd: Option<u32>,
+        window: Option<u32>,
+    ) -> config::KcpSettings {
+        config::KcpSettings {
+            mtu,
+            tti,
+            cwnd_multiplier: cwnd,
+            max_sending_window: window,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn check_kcp_none_settings_ok() {
+        assert!(check_kcp_build(&kcp_ss(None)).is_ok());
+    }
+
+    #[test]
+    fn check_kcp_defaults_valid() {
+        // 全缺省：mtu=1350、tti=50、cwnd=1、window=2MiB，均合法。
+        assert!(check_kcp_build(&kcp_ss(Some(config::KcpSettings::default()))).is_ok());
+    }
+
+    #[test]
+    fn check_kcp_mtu_min_boundary() {
+        let err = check_kcp_build(&kcp_ss(Some(kcp_cfg(Some(20), None, None, None)))).unwrap_err();
+        assert!(err.contains("MTU must be at least 21"), "{err}");
+        // 边界 21 合法。
+        assert!(check_kcp_build(&kcp_ss(Some(kcp_cfg(Some(21), None, None, None)))).is_ok());
+    }
+
+    #[test]
+    fn check_kcp_tti_range() {
+        for bad in [9u32, 1001] {
+            let err =
+                check_kcp_build(&kcp_ss(Some(kcp_cfg(None, Some(bad), None, None)))).unwrap_err();
+            assert!(err.contains("TTI must be between 10 and 1000"), "{err}");
+        }
+        assert!(check_kcp_build(&kcp_ss(Some(kcp_cfg(None, Some(10), None, None)))).is_ok());
+        assert!(check_kcp_build(&kcp_ss(Some(kcp_cfg(None, Some(1000), None, None)))).is_ok());
+    }
+
+    #[test]
+    fn check_kcp_cwnd_min_one() {
+        let err = check_kcp_build(&kcp_ss(Some(kcp_cfg(None, None, Some(0), None)))).unwrap_err();
+        assert!(err.contains("CwndMultiplier must be at least 1"), "{err}");
+        assert!(check_kcp_build(&kcp_ss(Some(kcp_cfg(None, None, Some(1), None)))).is_ok());
+    }
+
+    #[test]
+    fn check_kcp_window_requires_at_least_mtu() {
+        // window=100 < mtu=1350，整数除法为 0，报错并回显 mtu。
+        let err = check_kcp_build(&kcp_ss(Some(kcp_cfg(None, None, None, Some(100))))).unwrap_err();
+        assert!(
+            err.contains("MaxSendingWindow must be at least 1350"),
+            "{err}"
+        );
+        // window=mtu=1350 时商为 1，合法。
+        assert!(check_kcp_build(&kcp_ss(Some(kcp_cfg(None, None, None, Some(1350))))).is_ok());
+    }
+
+    #[test]
+    fn check_kcp_all_custom_valid() {
+        let cfg = kcp_cfg(Some(1400), Some(100), Some(2), Some(140_000));
+        assert!(check_kcp_build(&kcp_ss(Some(cfg))).is_ok());
+    }
+
+    #[test]
+    fn check_kcp_error_prefix_aligned() {
+        let err = check_kcp_build(&kcp_ss(Some(kcp_cfg(Some(10), None, None, None)))).unwrap_err();
+        assert!(
+            err.starts_with("infra/conf: Failed to build mKCP config. > "),
+            "{err}"
+        );
+    }
 }
