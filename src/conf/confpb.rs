@@ -12264,3 +12264,65 @@ mod dns_policy_key_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod read_varint_at_gap_tests {
+    use super::*;
+
+    #[test]
+    fn rv_single_byte_values() {
+        assert_eq!(read_varint_at(&[0x00], 0), Ok((0, 1)));
+        assert_eq!(read_varint_at(&[0x01], 0), Ok((1, 1)));
+        assert_eq!(read_varint_at(&[0x7f], 0), Ok((127, 1)));
+    }
+
+    #[test]
+    fn rv_multi_byte_leb128() {
+        // 128 = 0x80 续 + 0x01。
+        assert_eq!(read_varint_at(&[0x80, 0x01], 0), Ok((128, 2)));
+        // 255 = 0xff 续 + 0x01。
+        assert_eq!(read_varint_at(&[0xff, 0x01], 0), Ok((255, 2)));
+        // 300 = 0xac 续 + 0x02。
+        assert_eq!(read_varint_at(&[0xac, 0x02], 0), Ok((300, 2)));
+    }
+
+    #[test]
+    fn rv_start_offset_and_returned_index() {
+        // 从 i=1 开始读 0x05，返回新下标 2。
+        assert_eq!(read_varint_at(&[0xaa, 0x05, 0x00], 1), Ok((5, 2)));
+        // 起始下标恰好等于长度 → EOF。
+        assert_eq!(read_varint_at(&[0x01], 1).unwrap_err(), "unexpected EOF");
+        // 起始下标越界 → EOF。
+        assert_eq!(read_varint_at(&[0x01], 5).unwrap_err(), "unexpected EOF");
+    }
+
+    #[test]
+    fn rv_truncated_continuation_errors() {
+        // 续位为 1 但后面没有字节。
+        assert_eq!(read_varint_at(&[0x80], 0).unwrap_err(), "unexpected EOF");
+        assert_eq!(
+            read_varint_at(&[0x80, 0x80], 0).unwrap_err(),
+            "unexpected EOF"
+        );
+    }
+
+    #[test]
+    fn rv_max_u64_encodes_and_decodes() {
+        // u64::MAX 的 10 字节 varint：前 9 字节 0xff，末字节 0x01。
+        let mut buf = vec![0xffu8; 9];
+        buf.push(0x01);
+        assert_eq!(read_varint_at(&buf, 0), Ok((u64::MAX, 10)));
+    }
+
+    #[test]
+    fn rv_overflow_on_tenth_byte() {
+        // 第 10 字节（shift=63）低 7 位 > 1 → overflow。
+        let mut buf = vec![0x80u8; 9];
+        buf.push(0x02);
+        assert_eq!(read_varint_at(&buf, 0).unwrap_err(), "varint overflow");
+        // 第 10 字节带续位（0x80）同样在 shift=63 被拒。
+        let mut buf2 = vec![0x80u8; 9];
+        buf2.push(0x80);
+        assert_eq!(read_varint_at(&buf2, 0).unwrap_err(), "varint overflow");
+    }
+}
