@@ -839,4 +839,68 @@ mod tests {
         ];
         assert_eq!(lan_within(&dup).len(), 1);
     }
+
+    fn mk_leak(name: &str, prefix: Option<Prefix>, low: u16, high: u16) -> Leak {
+        Leak {
+            prefix,
+            name: name.to_string(),
+            low,
+            high,
+        }
+    }
+
+    #[test]
+    fn remote_returns_empty_when_any_zero_prefix() {
+        assert!(remote(&[]).is_empty());
+        let p1 = Prefix::parse("10.0.0.0/24").unwrap();
+        let p2 = Prefix::parse("192.168.1.0/24").unwrap();
+        let v = remote(&[p1, p2]);
+        assert_eq!(v, vec![Cond::RemoteAddr(p1), Cond::RemoteAddr(p2)]);
+        // 任一 bits=0（默认路由）即整体不挂地址条件。
+        let zero = Prefix::parse("0.0.0.0/0").unwrap();
+        assert!(remote(&[p1, zero, p2]).is_empty());
+    }
+
+    #[test]
+    fn to_ports_maps_zero_single_and_range() {
+        let none = mk_leak("", None, 0, 0);
+        assert!(to_ports(&none).is_empty());
+        let single = mk_leak("tcp", None, 853, 853);
+        assert_eq!(to_ports(&single), vec![Cond::RemotePort(853)]);
+        let range = mk_leak("tcp", None, 1000, 2000);
+        assert_eq!(to_ports(&range), vec![Cond::RemotePortRange(1000, 2000)]);
+        let full = mk_leak("tcp", None, 1, 65535);
+        assert_eq!(to_ports(&full), vec![Cond::RemotePortRange(1, 65535)]);
+    }
+
+    #[test]
+    fn prefixes_named_filters_name_and_family() {
+        let v4 = Prefix::parse("10.0.0.0/24").unwrap();
+        let v6 = Prefix::parse("2001:db8::/64").unwrap();
+        let block = vec![
+            mk_leak("tcp", Some(v4), 1, 65535),
+            mk_leak("tcp", Some(v6), 1, 65535),
+            mk_leak("udp", Some(v4), 53, 53),
+            mk_leak("tcp", None, 0, 0),
+        ];
+        let tcp_v4 = prefixes_named(&block, "tcp", false);
+        // v4 显式前缀 + 无 CIDR 的 all（v4 族）；v6 被族过滤，udp 被 name 过滤。
+        assert_eq!(tcp_v4.len(), 2);
+        assert!(tcp_v4.contains(&v4));
+        assert!(tcp_v4.iter().any(|p| p.bits == 0));
+        let tcp_v6 = prefixes_named(&block, "tcp", true);
+        assert_eq!(tcp_v6.len(), 2);
+        assert!(tcp_v6.contains(&v6));
+        assert!(tcp_v6.iter().any(|p| p.bits == 0));
+        assert!(prefixes_named(&block, "icmp", false).is_empty());
+    }
+
+    #[test]
+    fn has_name_detects_presence() {
+        let block = vec![mk_leak("tcp", None, 0, 0), mk_leak("udp", None, 0, 0)];
+        assert!(has_name(&block, "tcp"));
+        assert!(has_name(&block, "udp"));
+        assert!(!has_name(&block, "icmp"));
+        assert!(!has_name(&[], "tcp"));
+    }
 }
