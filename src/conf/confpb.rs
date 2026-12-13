@@ -14036,3 +14036,31 @@ mod nameserver_field_list_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod port_value_gap_tests {
+    use super::*;
+
+    #[test]
+    fn pv_string_and_number_passthrough() {
+        assert_eq!(port_value(&json!("443")).unwrap(), json!("443"));
+        assert_eq!(port_value(&json!(443)).unwrap(), json!(443));
+        // 函数不校验数值范围/类型，0、负数、浮点均原样返回。
+        assert_eq!(port_value(&json!(0)).unwrap(), json!(0));
+        assert_eq!(port_value(&json!(-1)).unwrap(), json!(-1));
+        assert_eq!(port_value(&json!(443.5)).unwrap(), json!(443.5));
+    }
+
+    #[test]
+    fn pv_rejects_compound_types_with_serialized_input() {
+        assert_eq!(port_value(&json!(true)).unwrap_err(), "invalid port: true");
+        assert_eq!(port_value(&json!(null)).unwrap_err(), "invalid port: null");
+        assert_eq!(
+            port_value(&json!(["443"])).unwrap_err(),
+            "invalid port: [\"443\"]"
+        );
+        let err = port_value(&json!({"port": 443})).unwrap_err();
+        assert!(err.starts_with("invalid port:"), "{err}");
+        assert!(err.contains("\"port\":443"), "{err}");
+    }
+}
