@@ -20739,3 +20739,144 @@ mod dns_outbound_build_gap_tests {
         assert_eq!(out["userLevel"].as_u64(), Some(2));
     }
 }
+
+#[cfg(test)]
+mod dns_outbound_rule_build_gap_tests {
+    use super::*;
+
+    const RULE_MARKER: &str = "xray.proxy.dns.DNSRuleConfig";
+
+    #[test]
+    fn bdor_non_object_errors() {
+        for v in [json!("x"), json!([]), json!(123), Value::Null] {
+            let err = build_dns_outbound_rule(&v).unwrap_err();
+            assert!(err.contains("dns rules 元素必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bdor_unknown_key_rejected() {
+        let err = build_dns_outbound_rule(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("dns rules"), "{err}");
+    }
+
+    #[test]
+    fn bdor_action_mapping() {
+        let out = build_dns_outbound_rule(&json!({"action": "direct"})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(RULE_MARKER));
+        // Direct 是默认动作，dns_rule_of 不写 action 键。
+        assert!(!out.as_object().unwrap().contains_key("action"));
+        for (input, expected) in [
+            ("drop", "Drop"),
+            ("return", "Return"),
+            ("hijack", "Hijack"),
+            ("DROP", "Drop"),
+            ("HiJaCk", "Hijack"),
+        ] {
+            let out = build_dns_outbound_rule(&json!({"action": input})).unwrap();
+            assert_eq!(out["action"].as_str(), Some(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn bdor_action_missing_and_unknown() {
+        let err = build_dns_outbound_rule(&json!({})).unwrap_err();
+        assert!(err.contains("unknown action: "), "{err}");
+        let err = build_dns_outbound_rule(&json!({"action": "foo"})).unwrap_err();
+        assert!(err.contains("unknown action: foo"), "{err}");
+        // 非字符串 action 归一为空串后报 unknown。
+        let err = build_dns_outbound_rule(&json!({"action": 1})).unwrap_err();
+        assert!(err.contains("unknown action: "), "{err}");
+    }
+
+    #[test]
+    fn bdor_qtype_number_and_string() {
+        let out = build_dns_outbound_rule(&json!({"action": "drop", "qType": 1})).unwrap();
+        assert_eq!(out["qType"], json!([1]));
+        let out = build_dns_outbound_rule(&json!({"action": "drop", "qType": "1,2"})).unwrap();
+        assert_eq!(out["qType"], json!([1, 2]));
+    }
+
+    #[test]
+    fn bdor_qtype_range_expanded() {
+        let out = build_dns_outbound_rule(&json!({"action": "drop", "qType": "1-3"})).unwrap();
+        assert_eq!(out["qType"], json!([1, 2, 3]));
+        let out = build_dns_outbound_rule(&json!({"action": "drop", "qType": "1,2-3"})).unwrap();
+        assert_eq!(out["qType"], json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn bdor_qtype_array_rejected() {
+        let err = build_dns_outbound_rule(&json!({"action": "drop", "qType": [1]})).unwrap_err();
+        assert!(err.contains("invalid port"), "{err}");
+    }
+
+    #[test]
+    fn bdor_qtype_invalid_string() {
+        let err = build_dns_outbound_rule(&json!({"action": "drop", "qType": "abc"})).unwrap_err();
+        assert!(err.contains("invalid port"), "{err}");
+    }
+
+    #[test]
+    fn bdor_qtype_null_skipped() {
+        let out = build_dns_outbound_rule(&json!({"action": "drop", "qType": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("qType"));
+    }
+
+    #[test]
+    fn bdor_rcode_valid_and_default() {
+        let out = build_dns_outbound_rule(&json!({"action": "drop"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("rCode"));
+        let out = build_dns_outbound_rule(&json!({"action": "drop", "rCode": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("rCode"));
+        let out = build_dns_outbound_rule(&json!({"action": "drop", "rCode": 65535})).unwrap();
+        assert_eq!(out["rCode"].as_u64(), Some(65535));
+    }
+
+    #[test]
+    fn bdor_rcode_out_of_range() {
+        let err = build_dns_outbound_rule(&json!({"action": "drop", "rCode": 65536})).unwrap_err();
+        assert!(err.contains("rCode out of range: 65536"), "{err}");
+    }
+
+    #[test]
+    fn bdor_rcode_non_numeric_defaults_zero() {
+        // 负数/字符串 as_u64 为 None，按缺省 0 处理，不报错也不写 rCode。
+        for bad in [json!(-1), json!("5")] {
+            let out = build_dns_outbound_rule(&json!({"action": "drop", "rCode": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("rCode"));
+        }
+    }
+
+    #[test]
+    fn bdor_domain_inserted() {
+        let out =
+            build_dns_outbound_rule(&json!({"action": "drop", "domain": ["example.com"]})).unwrap();
+        let domain = out["domain"].as_array().expect("domain 应为数组");
+        assert!(!domain.is_empty());
+    }
+
+    #[test]
+    fn bdor_domain_empty_and_null_omitted() {
+        let out = build_dns_outbound_rule(&json!({"action": "drop", "domain": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("domain"));
+        let out = build_dns_outbound_rule(&json!({"action": "drop", "domain": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("domain"));
+    }
+
+    #[test]
+    fn bdor_full_rule() {
+        let out = build_dns_outbound_rule(&json!({
+            "action": "hijack",
+            "qType": "1,2-3",
+            "rCode": 3,
+            "domain": ["example.com"]
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(RULE_MARKER));
+        assert_eq!(out["action"].as_str(), Some("Hijack"));
+        assert_eq!(out["qType"], json!([1, 2, 3]));
+        assert_eq!(out["rCode"].as_u64(), Some(3));
+        assert!(out["domain"].as_array().is_some_and(|d| !d.is_empty()));
+    }
+}
