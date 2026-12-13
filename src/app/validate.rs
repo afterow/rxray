@@ -3342,3 +3342,214 @@ mod validate_mask_chain_gap_tests {
         assert_eq!((cfg.max_split_min, cfg.max_split_max), (0, 10));
     }
 }
+
+#[cfg(test)]
+mod balancer_strategy_gap_tests {
+    use super::*;
+    use crate::conf::config::BalancerStrategy;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn empty_strategy_settings_accepts_null_and_object() {
+        assert!(validate_empty_strategy_settings(None).is_ok());
+        assert!(validate_empty_strategy_settings(Some(&Value::Null)).is_ok());
+        assert!(validate_empty_strategy_settings(Some(&json!({}))).is_ok());
+        // 对象里的未知字段被忽略。
+        assert!(validate_empty_strategy_settings(Some(&json!({"unknown": 1}))).is_ok());
+    }
+
+    #[test]
+    fn empty_strategy_settings_rejects_non_object() {
+        for (v, kind) in [
+            (json!("x"), "string"),
+            (json!([1]), "array"),
+            (json!(1), "number"),
+            (json!(true), "bool"),
+        ] {
+            let err = validate_empty_strategy_settings(Some(&v)).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "cannot unmarshal {kind} into Go value of type conf.strategyEmptyConfig"
+                )),
+                "{v} -> {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn least_load_none_null_and_empty_object_ok() {
+        assert!(validate_least_load_settings(None).is_ok());
+        assert!(validate_least_load_settings(Some(&Value::Null)).is_ok());
+        assert!(validate_least_load_settings(Some(&json!({}))).is_ok());
+    }
+
+    #[test]
+    fn least_load_rejects_non_object() {
+        let err = validate_least_load_settings(Some(&json!([]))).unwrap_err();
+        assert!(
+            err.contains(
+                "cannot unmarshal array into Go value of type conf.strategyLeastLoadConfig"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn least_load_costs_type_errors() {
+        // costs 非数组。
+        let err = validate_least_load_settings(Some(&json!({"costs": "x"}))).unwrap_err();
+        assert!(
+            err.contains("strategyLeastLoadConfig.costs of type []*router.StrategyWeight"),
+            "{err}"
+        );
+        assert!(err.contains("cannot unmarshal string"), "{err}");
+        // 数组元素非对象。
+        let err = validate_least_load_settings(Some(&json!({"costs": [1]}))).unwrap_err();
+        assert!(
+            err.contains("costs.0 of type router.StrategyWeight"),
+            "{err}"
+        );
+        assert!(err.contains("cannot unmarshal number"), "{err}");
+        // 单个 weight 字段类型错误。
+        for (v, field, ty, kind) in [
+            (
+                json!({"costs": [{"regexp": "yes"}]}),
+                "costs.0.regexp",
+                "bool",
+                "string",
+            ),
+            (
+                json!({"costs": [{"match": 123}]}),
+                "costs.0.match",
+                "string",
+                "number",
+            ),
+            (
+                json!({"costs": [{"value": "x"}]}),
+                "costs.0.value",
+                "float32",
+                "string",
+            ),
+        ] {
+            let err = validate_least_load_settings(Some(&v)).unwrap_err();
+            assert!(err.contains(field), "{field} -> {err}");
+            assert!(err.contains(&format!("of type {ty}")), "{field} -> {err}");
+            assert!(
+                err.contains(&format!("cannot unmarshal {kind}")),
+                "{field} -> {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn least_load_costs_valid_and_unknown_fields() {
+        let ok = json!({"costs": [
+            {"regexp": true, "match": "^a", "value": 1.5},
+            {"unknown": 1, "match": "b"}
+        ]});
+        assert!(validate_least_load_settings(Some(&ok)).is_ok());
+    }
+
+    #[test]
+    fn least_load_baselines_and_max_rtt() {
+        // baselines 非数组。
+        let err = validate_least_load_settings(Some(&json!({"baselines": "1s"}))).unwrap_err();
+        assert!(
+            err.contains("baselines of type []duration.Duration"),
+            "{err}"
+        );
+        // baselines 元素非字符串 duration。
+        let err = validate_least_load_settings(Some(&json!({"baselines": [123]}))).unwrap_err();
+        assert!(err.contains("failed to parse to strategy config"), "{err}");
+        // 合法 baselines。
+        assert!(validate_least_load_settings(Some(&json!({"baselines": ["1s", "500ms"]}))).is_ok());
+        // maxRTT 非字符串。
+        let err = validate_least_load_settings(Some(&json!({"maxRTT": 123}))).unwrap_err();
+        assert!(err.contains("invalid duration"), "{err}");
+        // maxRTT 合法。
+        assert!(validate_least_load_settings(Some(&json!({"maxRTT": "2s"}))).is_ok());
+    }
+
+    #[test]
+    fn least_load_expected_int32_range() {
+        for n in [0, 100, i32::MAX as i64, i32::MIN as i64] {
+            let v = json!({"expected": n});
+            assert!(
+                validate_least_load_settings(Some(&v)).is_ok(),
+                "expected={n}"
+            );
+        }
+        for n in [i32::MAX as i64 + 1, i32::MIN as i64 - 1] {
+            let v = json!({"expected": n});
+            let err = validate_least_load_settings(Some(&v)).unwrap_err();
+            assert!(err.contains("expected of type int32"), "{n} -> {err}");
+        }
+        let err = validate_least_load_settings(Some(&json!({"expected": "100"}))).unwrap_err();
+        assert!(err.contains("expected of type int32"), "{err}");
+        assert!(err.contains("string"), "{err}");
+    }
+
+    #[test]
+    fn least_load_tolerance_and_unknown_top_level() {
+        let err = validate_least_load_settings(Some(&json!({"tolerance": "0.5"}))).unwrap_err();
+        assert!(err.contains("tolerance of type float64"), "{err}");
+        assert!(err.contains("cannot unmarshal string"), "{err}");
+        assert!(validate_least_load_settings(Some(&json!({"tolerance": 0.5}))).is_ok());
+        // 未知顶层字段忽略。
+        assert!(validate_least_load_settings(Some(&json!({"unknown": 123}))).is_ok());
+        // 完整合法组合。
+        let full = json!({
+            "costs": [{"regexp": true, "match": "a", "value": 1.0}],
+            "baselines": ["1s"],
+            "maxRTT": "2s",
+            "expected": 100,
+            "tolerance": 0.5
+        });
+        assert!(validate_least_load_settings(Some(&full)).is_ok());
+    }
+
+    fn balancer_strategy(kind: Option<&str>, settings: Option<Value>) -> BalancerStrategy {
+        BalancerStrategy {
+            kind: kind.map(str::to_string),
+            settings,
+        }
+    }
+
+    #[test]
+    fn balancer_strategy_dispatch() {
+        // 空 / random / leastping / roundrobin 及大小写归一。
+        for k in [
+            None,
+            Some(""),
+            Some("random"),
+            Some("leastping"),
+            Some("roundrobin"),
+            Some("RANDOM"),
+            Some("LeastPing"),
+        ] {
+            assert!(
+                validate_balancer_strategy(&balancer_strategy(k, None)).is_ok(),
+                "kind={k:?}"
+            );
+        }
+        // leastload 合法与非法 settings 透传。
+        assert!(validate_balancer_strategy(&balancer_strategy(
+            Some("leastload"),
+            Some(json!({"expected": 1}))
+        ))
+        .is_ok());
+        let err = validate_balancer_strategy(&balancer_strategy(
+            Some("leastload"),
+            Some(json!({"expected": 99999999999i64})),
+        ))
+        .unwrap_err();
+        assert!(err.contains("expected of type int32"), "{err}");
+        // 未知策略报错。
+        let err = validate_balancer_strategy(&balancer_strategy(Some("bogus"), None)).unwrap_err();
+        assert!(err.contains("unknown balancing strategy: bogus"), "{err}");
+        assert!(
+            err.starts_with("infra/conf: failed to build routing configuration > "),
+            "{err}"
+        );
+    }
+}
