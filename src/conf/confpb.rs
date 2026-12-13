@@ -15725,3 +15725,57 @@ mod warp_key_der_gap_tests {
         assert_eq!(warp_key_der(bad_pem).unwrap_err(), "neither PEM nor base64");
     }
 }
+
+#[cfg(test)]
+mod der_encoding_gap_tests {
+    use super::*;
+    use num_bigint::BigUint;
+
+    #[test]
+    fn der_len_short_and_long_form() {
+        // 短形式（< 0x80）单字节。
+        assert_eq!(der_len(0), vec![0x00]);
+        assert_eq!(der_len(127), vec![0x7f]);
+        // 长形式：首字节 0x80|字节数，后接大端长度。
+        assert_eq!(der_len(128), vec![0x81, 0x80]);
+        assert_eq!(der_len(255), vec![0x81, 0xff]);
+        assert_eq!(der_len(256), vec![0x82, 0x01, 0x00]);
+        assert_eq!(der_len(1000), vec![0x82, 0x03, 0xe8]);
+    }
+
+    #[test]
+    fn der_tlv_wraps_tag_length_and_body() {
+        assert_eq!(
+            der_tlv(0x02, &[1, 2, 3]),
+            vec![0x02, 0x03, 0x01, 0x02, 0x03]
+        );
+        assert_eq!(der_tlv(0x04, &[]), vec![0x04, 0x00]);
+        // 长 body 触发长形式长度编码。
+        let body = vec![0xAA; 200];
+        let tlv = der_tlv(0x04, &body);
+        assert_eq!(&tlv[..3], &[0x04, 0x81, 0xC8]);
+        assert_eq!(tlv[3..], body[..]);
+    }
+
+    #[test]
+    fn der_int_adds_zero_prefix_for_high_bit() {
+        // 0 编码为单字节 0x00。
+        assert_eq!(der_int(&BigUint::from(0u32)), vec![0x02, 0x01, 0x00]);
+        // 127 最高位为 0，无需前导 0。
+        assert_eq!(der_int(&BigUint::from(127u32)), vec![0x02, 0x01, 0x7f]);
+        // 128 首字节 0x80 置高位，需前导 0x00 表示正数。
+        assert_eq!(
+            der_int(&BigUint::from(128u32)),
+            vec![0x02, 0x02, 0x00, 0x80]
+        );
+        assert_eq!(
+            der_int(&BigUint::from(255u32)),
+            vec![0x02, 0x02, 0x00, 0xff]
+        );
+        // 256 的大端为 0x01 0x00，首字节无高位。
+        assert_eq!(
+            der_int(&BigUint::from(256u32)),
+            vec![0x02, 0x02, 0x01, 0x00]
+        );
+    }
+}
