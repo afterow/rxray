@@ -12006,3 +12006,109 @@ mod noise_exp_gap_tests {
         assert_eq!(err4, "invalid hex in noise exp: zz");
     }
 }
+
+#[cfg(test)]
+mod port_list_ranges_gap_tests {
+    use super::*;
+
+    #[test]
+    fn plr_string_single_and_csv() {
+        assert_eq!(port_list_ranges(&json!("80")).unwrap(), vec![(80, 80)]);
+        assert_eq!(
+            port_list_ranges(&json!("80, 443 ,8080")).unwrap(),
+            vec![(80, 80), (443, 443), (8080, 8080)]
+        );
+        // 空段（连续逗号、首尾逗号）被跳过。
+        assert_eq!(
+            port_list_ranges(&json!("80,,443,")).unwrap(),
+            vec![(80, 80), (443, 443)]
+        );
+        assert_eq!(
+            port_list_ranges(&json!("  ")).unwrap(),
+            Vec::<(u32, u32)>::new()
+        );
+    }
+
+    #[test]
+    fn plr_string_ranges() {
+        assert_eq!(
+            port_list_ranges(&json!("1000-2000")).unwrap(),
+            vec![(1000, 2000)]
+        );
+        assert_eq!(
+            port_list_ranges(&json!("80, 9000-9002")).unwrap(),
+            vec![(80, 80), (9000, 9002)]
+        );
+        // 段内空白先 trim，区间两端分别解析（不校验 from<=to，按当前实现固化）。
+        assert_eq!(
+            port_list_ranges(&json!(" 100-20 ")).unwrap(),
+            vec![(100, 20)]
+        );
+    }
+
+    #[test]
+    fn plr_number_value() {
+        assert_eq!(port_list_ranges(&json!(443)).unwrap(), vec![(443, 443)]);
+        assert_eq!(port_list_ranges(&json!(0)).unwrap(), vec![(0, 0)]);
+        // 负数 Number 无法 as_u64，走 invalid port 文案。
+        let err = port_list_ranges(&json!(-1)).unwrap_err();
+        assert_eq!(err, "invalid port: -1");
+        // 超过 u32::MAX 的无符号数被拒。
+        let err2 = port_list_ranges(&json!(u64::MAX)).unwrap_err();
+        assert_eq!(err2, format!("invalid port: {}", u64::MAX));
+    }
+
+    #[test]
+    fn plr_other_types_rejected() {
+        assert_eq!(
+            port_list_ranges(&json!(true)).unwrap_err(),
+            "invalid port: true"
+        );
+        assert_eq!(
+            port_list_ranges(&json!(null)).unwrap_err(),
+            "invalid port: null"
+        );
+        assert_eq!(
+            port_list_ranges(&json!([1])).unwrap_err(),
+            "invalid port: [1]"
+        );
+        assert_eq!(
+            port_list_ranges(&json!({"a": 1})).unwrap_err(),
+            "invalid port: {\"a\":1}"
+        );
+    }
+
+    #[test]
+    fn plr_error_propagation() {
+        // 单端口超 65535：外层包装 invalid port。
+        let err = port_list_ranges(&json!("70000")).unwrap_err();
+        assert_eq!(err, "invalid port: 70000 > invalid port range: 70000");
+        // 区间首段非数字。
+        let err2 = port_list_ranges(&json!("abc-def")).unwrap_err();
+        assert_eq!(
+            err2,
+            "invalid port range: abc-def > invalid port range: abc"
+        );
+        // 区间末段超 65535。
+        let err3 = port_list_ranges(&json!("1-70000")).unwrap_err();
+        assert_eq!(
+            err3,
+            "invalid port range: 1-70000 > invalid port range: 70000"
+        );
+    }
+
+    #[test]
+    fn plr_env_prefix_resolved() {
+        const KEY: &str = "RXRAY_TEST_PORT_LIST_ENV_GAP";
+        std::env::set_var(KEY, "3000-3001");
+        let result = port_list_ranges(&json!(format!("env:{KEY}")));
+        std::env::remove_var(KEY);
+        assert_eq!(result.unwrap(), vec![(3000, 3001)]);
+
+        // 未设置的 env 解析为空串，首段 parse 失败并经区间包装报错。
+        let missing = "RXRAY_TEST_PORT_LIST_ENV_MISSING_GAP";
+        assert!(std::env::var(missing).is_err());
+        let err = port_list_ranges(&json!(format!("env:{missing}"))).unwrap_err();
+        assert!(err.starts_with("invalid port range: env:"), "实际: {err}");
+    }
+}
