@@ -23874,3 +23874,134 @@ mod custom_header_udp_build_gap_tests {
             .contains_key("delayMin"));
     }
 }
+
+#[cfg(test)]
+mod mask_dispatch_build_gap_tests {
+    use super::*;
+
+    const FILTER_MARKER: &str = "xray.transport.internet.finalmask.filter.Config";
+    const TCP_HC_MARKER: &str = "xray.transport.internet.finalmask.header.custom.TCPConfig";
+    const UDP_HC_MARKER: &str = "xray.transport.internet.finalmask.header.custom.UDPConfig";
+    const NOISE_MARKER: &str = "xray.transport.internet.finalmask.noise.Config";
+    const FRAGMENT_MARKER: &str = "xray.transport.internet.finalmask.fragment.Config";
+    const SUDOKU_MARKER: &str = "xray.transport.internet.finalmask.sudoku.Config";
+
+    #[test]
+    fn md_non_object_raw_errors() {
+        let err = build_mask(&json!([1]), true).unwrap_err();
+        assert!(err.contains("conf.Mask"), "{err}");
+    }
+
+    #[test]
+    fn md_settings_non_object_errors() {
+        let err = build_mask(&json!({"type": "filter", "settings": "x"}), true).unwrap_err();
+        assert!(err.contains("type struct"), "{err}");
+    }
+
+    #[test]
+    fn md_missing_type_unknown() {
+        let err = build_mask(&json!({}), true).unwrap_err();
+        assert!(err.contains("unknown config id"), "{err}");
+    }
+
+    #[test]
+    fn md_unknown_type_both_tcp_modes() {
+        for tcp in [true, false] {
+            let err = build_mask(&json!({"type": "bogus"}), tcp).unwrap_err();
+            assert!(err.contains("unknown config id: bogus"), "{err}");
+        }
+    }
+
+    #[test]
+    fn md_filter_routed_both_modes() {
+        for tcp in [true, false] {
+            let out = build_mask(&json!({"type": "filter", "settings": {}}), tcp).unwrap();
+            assert_eq!(out["_TypedMessage_"].as_str(), Some(FILTER_MARKER));
+        }
+    }
+
+    #[test]
+    fn md_filter_null_settings_treated_empty() {
+        let out = build_mask(&json!({"type": "filter", "settings": null}), true).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(FILTER_MARKER));
+    }
+
+    #[test]
+    fn md_filter_type_case_insensitive() {
+        let out = build_mask(&json!({"type": "FILTER", "settings": {}}), true).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(FILTER_MARKER));
+    }
+
+    #[test]
+    fn md_header_custom_tcp_routed() {
+        let out = build_mask(
+            &json!({"type": "header-custom", "settings": {"clients": [[{"packet": "AB", "type": "str"}]]}}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(TCP_HC_MARKER));
+    }
+
+    #[test]
+    fn md_header_custom_udp_routed() {
+        let out = build_mask(&json!({"type": "header-custom", "settings": {}}), false).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(UDP_HC_MARKER));
+    }
+
+    #[test]
+    fn md_header_custom_tcp_error_propagated() {
+        let err = build_mask(
+            &json!({"type": "header-custom", "settings": {"clients": "x"}}),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("[][]conf.TCPItem"), "{err}");
+    }
+
+    #[test]
+    fn md_header_custom_udp_error_propagated() {
+        let err = build_mask(
+            &json!({"type": "header-custom", "settings": {"client": "x"}}),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("[]conf.UDPItem"), "{err}");
+    }
+
+    #[test]
+    fn md_noise_udp_routed() {
+        let out = build_mask(&json!({"type": "noise", "settings": {}}), false).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(NOISE_MARKER));
+    }
+
+    #[test]
+    fn md_noise_tcp_unsupported_fallback() {
+        // noise 仅 UDP 臂，tcp=true 落兜底 unknown。
+        let err = build_mask(&json!({"type": "noise", "settings": {}}), true).unwrap_err();
+        assert!(err.contains("unknown config id: noise"), "{err}");
+    }
+
+    #[test]
+    fn md_fragment_tcp_routed() {
+        let out = build_mask(
+            &json!({"type": "fragment", "settings": {"lengths": ["10-20"], "delays": ["5-10"], "maxSplit": "3-5"}}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(FRAGMENT_MARKER));
+    }
+
+    #[test]
+    fn md_fragment_udp_unsupported_fallback() {
+        let err = build_mask(&json!({"type": "fragment", "settings": {}}), false).unwrap_err();
+        assert!(err.contains("unknown config id: fragment"), "{err}");
+    }
+
+    #[test]
+    fn md_sudoku_routed_both_modes() {
+        for tcp in [true, false] {
+            let out = build_mask(&json!({"type": "sudoku", "settings": {}}), tcp).unwrap();
+            assert_eq!(out["_TypedMessage_"].as_str(), Some(SUDOKU_MARKER));
+        }
+    }
+}
