@@ -11348,3 +11348,39 @@ mod int32_range_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod path_unescape_gap_tests {
+    use super::*;
+
+    #[test]
+    fn pu_plain_and_percent_encoded() {
+        assert_eq!(path_unescape("/path/to"), Ok("/path/to".to_string()));
+        assert_eq!(path_unescape(""), Ok("".to_string()));
+        assert_eq!(path_unescape("%2F"), Ok("/".to_string()));
+        assert_eq!(path_unescape("%40"), Ok("@".to_string()));
+        assert_eq!(path_unescape("%3F"), Ok("?".to_string()));
+        assert_eq!(path_unescape("a%20b"), Ok("a b".to_string()));
+        assert_eq!(path_unescape("%2F%2F"), Ok("//".to_string()));
+        // hex 大小写均可。
+        assert_eq!(path_unescape("%2f"), Ok("/".to_string()));
+    }
+
+    #[test]
+    fn pu_invalid_escape_returns_error() {
+        for bad in ["%", "%2", "%2G", "%GG", "abc%"] {
+            assert_eq!(
+                path_unescape(bad).unwrap_err(),
+                "invalid URL escape",
+                "输入 {bad} 应报错"
+            );
+        }
+    }
+
+    #[test]
+    fn pu_high_byte_maps_to_latin1_char() {
+        // 当前实现把解码字节直接 `as char`，0xE4 映射为 U+00E4（Latin-1），
+        // 而非按 UTF-8 解码；固化该行为。
+        assert_eq!(path_unescape("%E4"), Ok("\u{00e4}".to_string()));
+    }
+}
