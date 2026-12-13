@@ -11384,3 +11384,26 @@ mod path_unescape_gap_tests {
         assert_eq!(path_unescape("%E4"), Ok("\u{00e4}".to_string()));
     }
 }
+
+#[cfg(test)]
+mod xdns_domain_len_gap_tests {
+    use super::*;
+
+    #[test]
+    fn xdl_valid_wire_length() {
+        // 线格式长度 = 每个 label 的 1 字节长度前缀 + label 字节，再加结尾 0 字节。
+        assert_eq!(xdns_domain_len("example"), Ok(9)); // 1 + (1+7)
+        assert_eq!(xdns_domain_len("a.b"), Ok(5)); // 1 + 2 + 2
+        assert_eq!(xdns_domain_len("a.b.c"), Ok(7)); // 1 + 3*2
+        assert_eq!(xdns_domain_len(&"a".repeat(63)), Ok(65)); // 单 label 上限 63
+    }
+
+    #[test]
+    fn xdl_rejects_bad_labels_and_overall_length() {
+        assert!(xdns_domain_len("").is_err()); // 空 label
+        assert!(xdns_domain_len("a..b").is_err()); // 连续点产生空 label
+        assert!(xdns_domain_len("a.b.").is_err()); // 尾点产生空 label
+        assert!(xdns_domain_len(&"a".repeat(64)).is_err()); // label 超 63
+        assert!(xdns_domain_len(&"a".repeat(255)).is_err()); // 含尾点整体超 255
+    }
+}
