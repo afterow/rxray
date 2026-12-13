@@ -391,3 +391,94 @@ mod tests {
         assert!(f.rejects("10.30.1.1".parse().unwrap()));
     }
 }
+
+#[cfg(test)]
+mod parse_list_gap_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse_ok(v: serde_json::Value, field: &str) -> Vec<IpRule> {
+        parse_list(Some(&v), field).expect("parse_list 不应报错")
+    }
+
+    #[test]
+    fn pl_none_and_null_return_empty() {
+        assert!(parse_list(None, "f").unwrap().is_empty());
+        assert!(parse_list(Some(&json!(null)), "f").unwrap().is_empty());
+    }
+
+    #[test]
+    fn pl_non_array_rejected_with_go_type_text() {
+        let err = parse_list(Some(&json!("x")), "blockedSourceIPs").unwrap_err();
+        assert!(err.contains("invalid \"blockedSourceIPs\""), "{err}");
+        assert!(
+            err.contains("cannot unmarshal value into Go value of type []string"),
+            "{err}"
+        );
+
+        let err = parse_list(Some(&json!({"a": 1})), "allowedSourceIPs").unwrap_err();
+        assert!(err.contains("invalid \"allowedSourceIPs\""), "{err}");
+        assert!(err.contains("[]string"), "{err}");
+    }
+
+    #[test]
+    fn pl_array_non_string_element_rejected() {
+        let err = parse_list(Some(&json!([123])), "f").unwrap_err();
+        assert!(
+            err.contains("cannot unmarshal value into Go value of type string"),
+            "{err}"
+        );
+        let err = parse_list(Some(&json!([null])), "f").unwrap_err();
+        assert!(
+            err.contains("cannot unmarshal value into Go value of type string"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn pl_plain_cidrs_parsed_in_order() {
+        let rules = parse_ok(json!(["127.0.0.1", "10.0.0.0/8", "::1/128"]), "f");
+        assert_eq!(rules.len(), 3);
+        assert!(!rules[0].reverse);
+        assert!(!rules[1].reverse);
+        assert!(!rules[2].reverse);
+    }
+
+    #[test]
+    fn pl_bang_prefix_toggles_reverse_evenly() {
+        // 单个 ! 翻转。
+        let one = parse_ok(json!(["!127.0.0.1"]), "f");
+        assert!(one[0].reverse);
+        // 两个 ! 叠翻回 false。
+        let two = parse_ok(json!(["!!127.0.0.1"]), "f");
+        assert!(!two[0].reverse);
+        // 三个 ! 再翻成 true。
+        let three = parse_ok(json!(["!!!127.0.0.1"]), "f");
+        assert!(three[0].reverse);
+    }
+
+    #[test]
+    fn pl_ext_prefix_without_colon_rejected() {
+        // ext: / ext-ip: 后必须是 file:code，缺冒号在触达 geodata 前早退。
+        let err = parse_list(Some(&json!(["ext:geoip"])), "f").unwrap_err();
+        assert!(err.contains("illegal ip rule: ext:geoip"), "{err}");
+        let err = parse_list(Some(&json!(["ext-ip:cn"])), "f").unwrap_err();
+        assert!(err.contains("illegal ip rule: ext-ip:cn"), "{err}");
+    }
+
+    #[test]
+    fn pl_invalid_plain_rule_wrapped_with_official_text() {
+        let err = parse_list(Some(&json!(["not-an-ip"])), "blockedSourceIPs").unwrap_err();
+        assert_eq!(
+            err,
+            "invalid \"blockedSourceIPs\" > common/geodata: illegal ip rule: not-an-ip > common/geodata: unsupported address family"
+        );
+    }
+
+    #[test]
+    fn pl_invalid_cidr_prefix_rejected() {
+        // 前缀超范围（IPv4 /33）在 IpRule::parse 报 illegal ip rule，再被 parse_list 包装。
+        let err = parse_list(Some(&json!(["1.2.3.4/33"])), "f").unwrap_err();
+        assert!(err.contains("illegal ip rule: 1.2.3.4/33"), "{err}");
+    }
+}
