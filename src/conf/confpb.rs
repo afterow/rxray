@@ -18594,3 +18594,112 @@ mod dns_hosts_build_gap_tests {
         assert!(!out[0].as_object().unwrap().contains_key("ip"));
     }
 }
+
+#[cfg(test)]
+mod user_message_build_gap_tests {
+    use super::*;
+    use serde_json::Map;
+
+    fn obj_of(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn account() -> Value {
+        json!({"id": "abc", "cipher": "none"})
+    }
+
+    #[test]
+    fn bum_empty_obj_only_account() {
+        let out = build_user_message(&Map::new(), account());
+        let m = out.as_object().unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m["account"]["id"].as_str(), Some("abc"));
+    }
+
+    #[test]
+    fn bum_level_positive_passthrough() {
+        let out = build_user_message(&obj_of(json!({"level": 3})), account());
+        assert_eq!(out["level"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn bum_level_zero_omitted() {
+        let out = build_user_message(&obj_of(json!({"level": 0})), account());
+        assert!(!out.as_object().unwrap().contains_key("level"));
+    }
+
+    #[test]
+    fn bum_level_non_numeric_omitted() {
+        for bad in [
+            json!("2"),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            Value::Null,
+            json!([]),
+        ] {
+            let out = build_user_message(&obj_of(json!({"level": bad})), account());
+            assert!(
+                !out.as_object().unwrap().contains_key("level"),
+                "非数值 level {bad} 应被忽略"
+            );
+        }
+    }
+
+    #[test]
+    fn bum_email_nonempty_passthrough() {
+        let out = build_user_message(&obj_of(json!({"email": "a@b.c"})), account());
+        assert_eq!(out["email"].as_str(), Some("a@b.c"));
+    }
+
+    #[test]
+    fn bum_email_empty_omitted() {
+        let out = build_user_message(&obj_of(json!({"email": ""})), account());
+        assert!(!out.as_object().unwrap().contains_key("email"));
+    }
+
+    #[test]
+    fn bum_email_non_string_omitted() {
+        for bad in [json!(123), Value::Null, json!([]), json!({})] {
+            let out = build_user_message(&obj_of(json!({"email": bad})), account());
+            assert!(
+                !out.as_object().unwrap().contains_key("email"),
+                "非字符串 email {bad} 应被忽略"
+            );
+        }
+    }
+
+    #[test]
+    fn bum_account_always_inserted_even_null() {
+        let out = build_user_message(&Map::new(), Value::Null);
+        let m = out.as_object().unwrap();
+        assert!(m.contains_key("account"));
+        assert!(m["account"].is_null());
+    }
+
+    #[test]
+    fn bum_level_and_email_together() {
+        let out = build_user_message(&obj_of(json!({"level": 5, "email": "u@x"})), account());
+        let m = out.as_object().unwrap();
+        assert_eq!(m["level"].as_u64(), Some(5));
+        assert_eq!(m["email"].as_str(), Some("u@x"));
+        assert_eq!(m["account"]["cipher"].as_str(), Some("none"));
+    }
+
+    #[test]
+    fn bum_unknown_keys_ignored() {
+        let out = build_user_message(
+            &obj_of(json!({
+                "level": 2,
+                "email": "e@x",
+                "id": "x",
+                "password": "p",
+                "extra": 1
+            })),
+            account(),
+        );
+        let mut keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, vec!["account", "email", "level"]);
+    }
+}
