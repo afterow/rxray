@@ -3818,4 +3818,150 @@ mod outbound_detour_extract_gap_tests {
             assert!(freedom_range_string(s).is_err(), "区间串 {s} 应报错");
         }
     }
+
+    // ---------- check_inbound_filter ----------
+
+    fn cif_filter_stream(net: Option<&str>, alpn: &[&str]) -> config::StreamSettings {
+        let tls = if alpn.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::from_value::<config::TlsSettings>(serde_json::json!({
+                    "alpn": alpn
+                }))
+                .expect("TlsSettings 反序列化"),
+            )
+        };
+        config::StreamSettings {
+            network: net.map(str::to_string),
+            finalmask: Some(config::FinalMaskSettings {
+                tcp: vec![config::MaskEntry {
+                    kind: "filter".to_string(),
+                    settings: None,
+                }],
+                udp: vec![],
+                ..Default::default()
+            }),
+            tls_settings: tls,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cif_no_filter_or_non_filter_kind_is_ok() {
+        // 完全没有 finalmask。
+        assert!(
+            check_inbound_filter("vless", "t", &config::StreamSettings::default(), "p").is_ok()
+        );
+        // 有 finalmask 但链上没有 filter 类型。
+        let ss = config::StreamSettings {
+            finalmask: Some(config::FinalMaskSettings {
+                tcp: vec![config::MaskEntry {
+                    kind: "sudoku".to_string(),
+                    settings: None,
+                }],
+                udp: vec![],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(check_inbound_filter("vless", "t", &ss, "p").is_ok());
+    }
+
+    #[test]
+    fn cif_hysteria_and_tun_bypass_even_with_filter() {
+        let ss = cif_filter_stream(Some("udp"), &[]);
+        // 协议层 hysteria 放行（UDP 传输，filter 按来源地址丢连接）。
+        assert!(check_inbound_filter("hysteria", "t", &ss, "p").is_ok());
+        // 网络层 hysteria 放行。
+        assert!(
+            check_inbound_filter("vless", "t", &cif_filter_stream(Some("hysteria"), &[]), "p")
+                .is_ok()
+        );
+        // tun 协议 / 网络放行（L3 监听没有 TCP accept 层）。
+        assert!(check_inbound_filter("tun", "t", &ss, "p").is_ok());
+        assert!(
+            check_inbound_filter("vless", "t", &cif_filter_stream(Some("tun"), &[]), "p").is_ok()
+        );
+    }
+
+    #[test]
+    fn cif_supported_tcp_family_is_ok() {
+        for net in [
+            "tcp",
+            "raw",
+            "ws",
+            "httpupgrade",
+            "grpc",
+            "h2",
+            "http",
+            "xhttp",
+            "masque",
+        ] {
+            let ss = cif_filter_stream(Some(net), &[]);
+            assert!(
+                check_inbound_filter("vless", "t", &ss, "p").is_ok(),
+                "net={net} 应放行"
+            );
+        }
+        // splithttp 归一为 xhttp，无 h3 时放行。
+        assert!(check_inbound_filter(
+            "vless",
+            "t",
+            &cif_filter_stream(Some("splithttp"), &[]),
+            "p"
+        )
+        .is_ok());
+        // 白名单协议 + tcp。
+        for proto in [
+            "vless",
+            "vmess",
+            "trojan",
+            "shadowsocks",
+            "socks",
+            "http",
+            "mixed",
+            "dokodemo-door",
+            "tunnel",
+            "masque",
+        ] {
+            let ss = cif_filter_stream(Some("tcp"), &[]);
+            assert!(
+                check_inbound_filter(proto, "t", &ss, "p").is_ok(),
+                "proto={proto} 应放行"
+            );
+        }
+    }
+
+    #[test]
+    fn cif_unsupported_protocol_or_network_rejected() {
+        // 协议不在白名单。
+        let ss = cif_filter_stream(Some("tcp"), &[]);
+        let err = check_inbound_filter("wireguard", "in-tag", &ss, "inbound[in-tag]").unwrap_err();
+        assert!(err.starts_with("inbound[in-tag] >"), "{err}");
+        assert!(
+            err.contains("finalmask filter is not implemented for inbound in-tag"),
+            "{err}"
+        );
+        // 合法协议但非 TCP 族网络。
+        let ss = cif_filter_stream(Some("udp"), &[]);
+        let err = check_inbound_filter("vless", "t", &ss, "p").unwrap_err();
+        assert!(
+            err.contains("finalmask filter is not implemented for inbound t"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cif_xhttp_h3_rejected_including_splithttp_alias() {
+        // xhttp + h3 ALPN → 拒绝（h3 走 QUIC，无 TCP accept 层）。
+        let ss = cif_filter_stream(Some("xhttp"), &["h3"]);
+        assert!(check_inbound_filter("vless", "t", &ss, "p").is_err());
+        // splithttp 归一 xhttp 后同样识别 h3。
+        let ss = cif_filter_stream(Some("splithttp"), &["h3"]);
+        assert!(check_inbound_filter("vless", "t", &ss, "p").is_err());
+        // xhttp 但 ALPN 非 h3（如 h2）→ 放行。
+        let ss = cif_filter_stream(Some("xhttp"), &["h2"]);
+        assert!(check_inbound_filter("vless", "t", &ss, "p").is_ok());
+    }
 }
