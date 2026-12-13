@@ -11849,3 +11849,62 @@ mod strict_keys_gap_tests {
         assert_eq!(strict_keys(&o, &["a"], "ctx"), Ok(()));
     }
 }
+
+#[cfg(test)]
+mod client_version_gap_tests {
+    use super::*;
+
+    #[test]
+    fn cv_three_segments_to_bytes() {
+        assert_eq!(
+            parse_client_version("1.2.3", "minClientVer").unwrap(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(parse_client_version("0.0.0", "x").unwrap(), vec![0, 0, 0]);
+        assert_eq!(
+            parse_client_version("255.255.255", "x").unwrap(),
+            vec![255, 255, 255]
+        );
+        // 前导零按十进制解析。
+        assert_eq!(
+            parse_client_version("01.02.03", "x").unwrap(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn cv_short_version_zero_padded() {
+        // 不足三段时尾部补 0（固定 3 字节）。
+        assert_eq!(parse_client_version("1.2", "x").unwrap(), vec![1, 2, 0]);
+        assert_eq!(parse_client_version("1", "x").unwrap(), vec![1, 0, 0]);
+    }
+
+    #[test]
+    fn cv_four_segments_rejected_before_parse() {
+        let err = parse_client_version("1.2.3.4", "maxClientVer").unwrap_err();
+        assert_eq!(err, "invalid \"maxClientVer\": 1.2.3.4");
+        // 第四段即使非法也优先报段数超限。
+        let err2 = parse_client_version("1.2.3.abc", "x").unwrap_err();
+        assert_eq!(err2, "invalid \"x\": 1.2.3.abc");
+    }
+
+    #[test]
+    fn cv_segment_out_of_range() {
+        let err = parse_client_version("1.2.256", "minClientVer").unwrap_err();
+        assert_eq!(err, "\"minClientVer[2]\" should be less than 256");
+        // 超大整数解析失败走同一文案。
+        let err2 = parse_client_version("1.2.99999999999999999999", "x").unwrap_err();
+        assert_eq!(err2, "\"x[2]\" should be less than 256");
+    }
+
+    #[test]
+    fn cv_non_numeric_and_negative_rejected() {
+        let err = parse_client_version("1.x.3", "minClientVer").unwrap_err();
+        assert_eq!(err, "\"minClientVer[1]\" should be less than 256");
+        let err2 = parse_client_version("-1.2.3", "x").unwrap_err();
+        assert_eq!(err2, "\"x[0]\" should be less than 256");
+        // 空串首段解析失败。
+        let err3 = parse_client_version("", "x").unwrap_err();
+        assert_eq!(err3, "\"x[0]\" should be less than 256");
+    }
+}
