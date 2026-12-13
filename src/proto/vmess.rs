@@ -214,6 +214,54 @@ mod kdf {
         write(&h, key);
         sum(&h)
     }
+
+    #[cfg(test)]
+    mod pads_gap_tests {
+        use super::*;
+
+        #[test]
+        fn pads_short_key_xor_and_zero_padding() {
+            let (ipad, opad) = pads(b"key");
+            assert_eq!(ipad.len(), 64);
+            assert_eq!(opad.len(), 64);
+            // "key" = 6b 65 79；分别异或 0x36 / 0x5c。
+            assert_eq!(&ipad[..3], &[0x5d, 0x53, 0x4f]);
+            assert_eq!(&opad[..3], &[0x37, 0x39, 0x25]);
+            // 补零区：0 XOR 0x36 = 0x36，0 XOR 0x5c = 0x5c。
+            assert!(ipad[3..].iter().all(|&b| b == 0x36));
+            assert!(opad[3..].iter().all(|&b| b == 0x5c));
+            // ipad/opad 对应字节异或恒为 0x6a（0x36 ^ 0x5c）。
+            for (i, o) in ipad.iter().zip(opad.iter()) {
+                assert_eq!(i ^ o, 0x6a);
+            }
+        }
+
+        #[test]
+        fn pads_exact_64_bytes_skips_hash() {
+            let key = [0xAAu8; 64];
+            let (ipad, opad) = pads(&key);
+            assert_eq!(ipad.len(), 64);
+            assert_eq!(opad.len(), 64);
+            assert!(ipad.iter().all(|&b| b == 0xAA ^ 0x36));
+            assert!(opad.iter().all(|&b| b == 0xAA ^ 0x5c));
+        }
+
+        #[test]
+        fn pads_long_key_hashes_then_pads() {
+            let key = [0x11u8; 100]; // 超过 64 字节：先 SHA256（32B）再补零到 64。
+            let (ipad, opad) = pads(&key);
+            assert_eq!(ipad.len(), 64);
+            assert_eq!(opad.len(), 64);
+            let digest = Sha256::digest(key);
+            for i in 0..32 {
+                assert_eq!(ipad[i], digest[i] ^ 0x36);
+                assert_eq!(opad[i], digest[i] ^ 0x5c);
+            }
+            // 摘要之后的补零区。
+            assert!(ipad[32..].iter().all(|&b| b == 0x36));
+            assert!(opad[32..].iter().all(|&b| b == 0x5c));
+        }
+    }
 }
 
 pub fn kdf(key: &[u8], path: &[&[u8]]) -> [u8; 32] {
