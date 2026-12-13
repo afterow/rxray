@@ -19773,3 +19773,157 @@ mod geodata_build_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod dokodemo_build_gap_tests {
+    use super::*;
+
+    const MARKER: &str = "xray.proxy.dokodemo.Config";
+
+    #[test]
+    fn bdk_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_dokodemo(&v).unwrap_err();
+            assert!(err.contains("dokodemo-door settings 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bdk_unknown_key_rejected() {
+        let err = build_dokodemo(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("dokodemo-door settings"), "{err}");
+    }
+
+    #[test]
+    fn bdk_empty_defaults_tcp() {
+        let out = build_dokodemo(&json!({})).unwrap();
+        // 官方 NetworkList.Build 在 nil 时返回 [TCP]。
+        assert_eq!(out["allowedNetworks"], json!(["TCP"]));
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+        assert!(!out.as_object().unwrap().contains_key("rewriteAddress"));
+        assert!(!out.as_object().unwrap().contains_key("rewritePort"));
+        assert!(!out.as_object().unwrap().contains_key("portMap"));
+    }
+
+    #[test]
+    fn bdk_allowed_network_explicit() {
+        let out = build_dokodemo(&json!({"allowedNetwork": "udp"})).unwrap();
+        assert_eq!(out["allowedNetworks"], json!(["UDP"]));
+        let out = build_dokodemo(&json!({"allowedNetwork": ["tcp", "udp"]})).unwrap();
+        assert_eq!(out["allowedNetworks"], json!(["TCP", "UDP"]));
+    }
+
+    #[test]
+    fn bdk_network_overrides_allowed_network() {
+        let out = build_dokodemo(&json!({"allowedNetwork": "udp", "network": "tcp"})).unwrap();
+        assert_eq!(out["allowedNetworks"], json!(["TCP"]));
+    }
+
+    #[test]
+    fn bdk_network_null_overrides_to_default_tcp() {
+        // network 键存在（即使为 null）也覆盖 allowedNetwork，随后 Null 回落默认 TCP。
+        let out = build_dokodemo(&json!({"allowedNetwork": "udp", "network": null})).unwrap();
+        assert_eq!(out["allowedNetworks"], json!(["TCP"]));
+    }
+
+    #[test]
+    fn bdk_empty_network_array_omits() {
+        // 空数组经 build_networks 得到空列表，与缺省（默认 TCP）不同，直接省略。
+        let out = build_dokodemo(&json!({"network": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("allowedNetworks"));
+    }
+
+    #[test]
+    fn bdk_address_and_rewrite() {
+        let out = build_dokodemo(&json!({"address": "1.2.3.4"})).unwrap();
+        assert_eq!(out["rewriteAddress"].as_str(), Some("1.2.3.4"));
+        let out = build_dokodemo(&json!({"address": "a.com", "rewriteAddress": "b.com"})).unwrap();
+        assert_eq!(out["rewriteAddress"].as_str(), Some("b.com"));
+        let out = build_dokodemo(&json!({"rewriteAddress": "10.0.0.1"})).unwrap();
+        assert_eq!(out["rewriteAddress"].as_str(), Some("10.0.0.1"));
+    }
+
+    #[test]
+    fn bdk_port_and_rewrite_port() {
+        let out = build_dokodemo(&json!({"port": 8080})).unwrap();
+        assert_eq!(out["rewritePort"].as_u64(), Some(8080));
+        // port=0 时回退 rewritePort。
+        let out = build_dokodemo(&json!({"port": 0, "rewritePort": 9090})).unwrap();
+        assert_eq!(out["rewritePort"].as_u64(), Some(9090));
+        // port 非零时优先，不被 rewritePort 覆盖。
+        let out = build_dokodemo(&json!({"port": 8080, "rewritePort": 9090})).unwrap();
+        assert_eq!(out["rewritePort"].as_u64(), Some(8080));
+        // port 非数值归一为 0，回退 rewritePort。
+        let out = build_dokodemo(&json!({"port": "80", "rewritePort": 9090})).unwrap();
+        assert_eq!(out["rewritePort"].as_u64(), Some(9090));
+        let out = build_dokodemo(&json!({})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("rewritePort"));
+    }
+
+    #[test]
+    fn bdk_port_map_valid() {
+        let out = build_dokodemo(&json!({
+            "portMap": {"80": "1.2.3.4:80", "443": "example.com:443"}
+        }))
+        .unwrap();
+        assert_eq!(out["portMap"]["80"].as_str(), Some("1.2.3.4:80"));
+        assert_eq!(out["portMap"]["443"].as_str(), Some("example.com:443"));
+    }
+
+    #[test]
+    fn bdk_port_map_invalid_value() {
+        let err = build_dokodemo(&json!({"portMap": {"80": "no-port"}})).unwrap_err();
+        assert!(err.contains("invalid portMap: no-port"), "{err}");
+        // 非字符串值在 string_map 阶段即被拒绝（不会进入 split_host_port 校验）。
+        let err = build_dokodemo(&json!({"portMap": {"80": 123}})).unwrap_err();
+        assert!(err.contains("必须是字符串"), "{err}");
+    }
+
+    #[test]
+    fn bdk_port_map_empty_and_null() {
+        let out = build_dokodemo(&json!({"portMap": {}})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("portMap"));
+        let out = build_dokodemo(&json!({"portMap": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("portMap"));
+    }
+
+    #[test]
+    fn bdk_follow_redirect_only_bool_true() {
+        let out = build_dokodemo(&json!({"followRedirect": true})).unwrap();
+        assert_eq!(out["followRedirect"].as_bool(), Some(true));
+        for bad in [json!(false), json!("true"), json!(1), Value::Null] {
+            let out = build_dokodemo(&json!({"followRedirect": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("followRedirect"));
+        }
+    }
+
+    #[test]
+    fn bdk_user_level_nonzero() {
+        let out = build_dokodemo(&json!({"userLevel": 2})).unwrap();
+        assert_eq!(out["userLevel"].as_u64(), Some(2));
+        for bad in [json!(0), json!("2"), Value::Null] {
+            let out = build_dokodemo(&json!({"userLevel": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("userLevel"));
+        }
+    }
+
+    #[test]
+    fn bdk_full_config() {
+        let out = build_dokodemo(&json!({
+            "allowedNetwork": "tcp",
+            "address": "1.2.3.4",
+            "port": 8080,
+            "portMap": {"80": "1.2.3.4:80"},
+            "followRedirect": true,
+            "userLevel": 2
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+        assert_eq!(out["allowedNetworks"], json!(["TCP"]));
+        assert_eq!(out["rewriteAddress"].as_str(), Some("1.2.3.4"));
+        assert_eq!(out["rewritePort"].as_u64(), Some(8080));
+        assert_eq!(out["portMap"]["80"].as_str(), Some("1.2.3.4:80"));
+        assert_eq!(out["followRedirect"].as_bool(), Some(true));
+        assert_eq!(out["userLevel"].as_u64(), Some(2));
+    }
+}
