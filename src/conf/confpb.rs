@@ -11299,3 +11299,52 @@ mod normalize_uuid_gap_tests {
         assert!(err.contains("bad-uuid"), "错误文案应回显原始输入: {err}");
     }
 }
+
+#[cfg(test)]
+mod int32_range_gap_tests {
+    use super::*;
+
+    #[test]
+    fn ir_number_variants() {
+        assert_eq!(int32_range(&serde_json::json!(100)), Ok((100, 100)));
+        assert_eq!(int32_range(&serde_json::json!(-5)), Ok((-5, -5)));
+        // 浮点 Number 无法 as_i64，按当前实现回退为 0。
+        assert_eq!(int32_range(&serde_json::json!(1.5)), Ok((0, 0)));
+    }
+
+    #[test]
+    fn ir_string_single_and_range() {
+        assert_eq!(int32_range(&serde_json::json!("200")), Ok((200, 200)));
+        assert_eq!(int32_range(&serde_json::json!(" 300 ")), Ok((300, 300)));
+        assert_eq!(int32_range(&serde_json::json!("100-200")), Ok((100, 200)));
+        // 区间两侧允许空白。
+        assert_eq!(
+            int32_range(&serde_json::json!(" 100 - 200 ")),
+            Ok((100, 200))
+        );
+    }
+
+    #[test]
+    fn ir_invalid_strings() {
+        for bad in ["abc", "100-x", "x-200", "1-2-3"] {
+            let err = int32_range(&serde_json::json!(bad)).unwrap_err();
+            assert_eq!(
+                err,
+                format!("invalid range: {bad}"),
+                "输入 {bad} 应回显原文"
+            );
+        }
+    }
+
+    #[test]
+    fn ir_non_number_types_rejected() {
+        for v in [
+            serde_json::json!(true),
+            serde_json::json!(null),
+            serde_json::json!([1, 2]),
+            serde_json::json!({"a": 1}),
+        ] {
+            assert_eq!(int32_range(&v).unwrap_err(), "invalid range");
+        }
+    }
+}
