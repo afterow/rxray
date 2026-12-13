@@ -14064,3 +14064,57 @@ mod port_value_gap_tests {
         assert!(err.contains("\"port\":443"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod dns_rule_of_gap_tests {
+    use super::*;
+
+    #[test]
+    fn dro_direct_default_has_only_typed_message() {
+        let v = dns_rule_of("Direct", Vec::new(), 0);
+        assert_eq!(
+            v,
+            json!({
+                "_TypedMessage_": "xray.proxy.dns.DNSRuleConfig"
+            })
+        );
+    }
+
+    #[test]
+    fn dro_non_direct_action_and_qtype_rcode_present() {
+        let v = dns_rule_of("Drop", vec![1, 28], 3);
+        assert_eq!(
+            v,
+            json!({
+                "_TypedMessage_": "xray.proxy.dns.DNSRuleConfig",
+                "action": "Drop",
+                "qType": [1, 28],
+                "rCode": 3
+            })
+        );
+    }
+
+    #[test]
+    fn dro_direct_omits_action_but_keeps_qtype_rcode() {
+        let v = dns_rule_of("Direct", vec![5], 0);
+        let obj = v.as_object().unwrap();
+        assert!(!obj.contains_key("action"));
+        assert_eq!(obj.get("qType"), Some(&json!([5])));
+        assert!(!obj.contains_key("rCode"));
+    }
+
+    #[test]
+    fn dro_action_passed_through_verbatim() {
+        // 函数本身不归一化 action（归一化在 build_dns_outbound_rule），原样写入。
+        let v = dns_rule_of("drop", Vec::new(), 0);
+        assert_eq!(v.get("action"), Some(&json!("drop")));
+    }
+
+    #[test]
+    fn dro_zero_rcode_omitted_but_nonzero_kept() {
+        let v0 = dns_rule_of("Return", Vec::new(), 0);
+        assert!(!v0.as_object().unwrap().contains_key("rCode"));
+        let v1 = dns_rule_of("Return", Vec::new(), 1);
+        assert_eq!(v1.get("rCode"), Some(&json!(1)));
+    }
+}
