@@ -14184,3 +14184,38 @@ mod range_value_gap_tests {
         assert_eq!(range_value(-1, -2), json!({"from": -1, "to": -2}));
     }
 }
+
+#[cfg(test)]
+mod build_second_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bs_positive_value_writes_value_and_type() {
+        assert_eq!(
+            build_second(30),
+            json!({
+                "_TypedMessage_": "xray.app.policy.Second",
+                "value": 30
+            })
+        );
+        assert_eq!(
+            build_second(u32::MAX),
+            json!({
+                "_TypedMessage_": "xray.app.policy.Second",
+                "value": u32::MAX
+            })
+        );
+    }
+
+    #[test]
+    fn bs_zero_omits_value_field() {
+        let v = build_second(0);
+        assert_eq!(
+            v,
+            json!({
+                "_TypedMessage_": "xray.app.policy.Second"
+            })
+        );
+        assert!(!v.as_object().unwrap().contains_key("value"));
+    }
+}
