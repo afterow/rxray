@@ -14219,3 +14219,54 @@ mod build_second_gap_tests {
         assert!(!v.as_object().unwrap().contains_key("value"));
     }
 }
+
+#[cfg(test)]
+mod parse_string_port_gap_tests {
+    use super::*;
+
+    #[test]
+    fn psp_single_port_duplicates_both_sides() {
+        assert_eq!(parse_string_port("443"), Ok((443, 443)));
+        assert_eq!(parse_string_port("0"), Ok((0, 0)));
+    }
+
+    #[test]
+    fn psp_range_keeps_from_to() {
+        assert_eq!(parse_string_port("1000-2000"), Ok((1000, 2000)));
+        // 前导零按十进制解析。
+        assert_eq!(parse_string_port("0080-0090"), Ok((80, 90)));
+    }
+
+    #[test]
+    fn psp_invalid_ports_propagate_error() {
+        assert!(parse_string_port("99999").is_err());
+        assert!(parse_string_port("1-abc").is_err());
+        assert!(parse_string_port(" 443").is_err());
+        assert!(parse_string_port("").is_err());
+    }
+
+    #[test]
+    fn psp_env_prefix_resolves_value() {
+        const KEY: &str = "RXRAY_TEST_PSP_GAP";
+        std::env::set_var(KEY, "8080");
+        assert_eq!(
+            parse_string_port("env:RXRAY_TEST_PSP_GAP"),
+            Ok((8080, 8080))
+        );
+        // 环境变量值本身可以是端口段。
+        std::env::set_var(KEY, "1000-2000");
+        assert_eq!(
+            parse_string_port("env:RXRAY_TEST_PSP_GAP"),
+            Ok((1000, 2000))
+        );
+        std::env::remove_var(KEY);
+    }
+
+    #[test]
+    fn psp_missing_env_falls_back_to_empty_and_errors() {
+        // 未设置的 env 变量按空串处理，随后端口解析失败。
+        assert!(parse_string_port("env:RXRAY_TEST_PSP_MISSING_GAP").is_err());
+        // 前缀大小写敏感：ENV: 不被识别为 env 前缀，按字面解析失败。
+        assert!(parse_string_port("ENV:443").is_err());
+    }
+}
