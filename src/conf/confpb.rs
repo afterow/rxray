@@ -18387,3 +18387,125 @@ mod loopback_build_gap_tests {
         assert!(err.contains("sniffing 必须是对象"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod policy_level_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bpl_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_policy_level(&v).unwrap_err();
+            assert!(err.contains("policy level 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bpl_unknown_key_rejected() {
+        let err = build_policy_level(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn bpl_empty_writes_empty_timeout_and_stats() {
+        let out = build_policy_level(&json!({})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["_TypedMessage_"].as_str(), Some("xray.app.policy.Policy"));
+        // timeout/stats 无论是否有字段都写出空 message。
+        assert_eq!(
+            o["timeout"]["_TypedMessage_"].as_str(),
+            Some("xray.app.policy.Policy.Timeout")
+        );
+        assert_eq!(
+            o["stats"]["_TypedMessage_"].as_str(),
+            Some("xray.app.policy.Policy.Stats")
+        );
+        assert!(!o["timeout"].as_object().unwrap().contains_key("handshake"));
+        assert!(!o["stats"].as_object().unwrap().contains_key("userUplink"));
+        // bufferSize 缺省则不写 buffer。
+        assert!(!o.contains_key("buffer"));
+    }
+
+    #[test]
+    fn bpl_timeout_fields_mapped_with_renames() {
+        let out = build_policy_level(&json!({
+            "handshake": 10,
+            "connIdle": 20,
+            "uplinkOnly": 30,
+            "downlinkOnly": 40
+        }))
+        .unwrap();
+        let t = &out["timeout"];
+        assert_eq!(t["handshake"]["value"].as_u64(), Some(10));
+        assert_eq!(t["connectionIdle"]["value"].as_u64(), Some(20));
+        assert_eq!(t["uplinkOnly"]["value"].as_u64(), Some(30));
+        assert_eq!(t["downlinkOnly"]["value"].as_u64(), Some(40));
+    }
+
+    #[test]
+    fn bpl_timeout_zero_still_writes_second_message() {
+        // opt_u32(0)=Some(0)，仍插入 build_second(0)（仅 marker，无 value）。
+        let out = build_policy_level(&json!({"handshake": 0})).unwrap();
+        let hs = &out["timeout"]["handshake"];
+        assert_eq!(
+            hs["_TypedMessage_"].as_str(),
+            Some("xray.app.policy.Second")
+        );
+        assert!(!hs.as_object().unwrap().contains_key("value"));
+    }
+
+    #[test]
+    fn bpl_stats_bool_only_true() {
+        let out = build_policy_level(&json!({
+            "statsUserUplink": true,
+            "statsUserDownlink": false,
+            "statsUserOnline": "yes"
+        }))
+        .unwrap();
+        let s = &out["stats"];
+        assert_eq!(s["userUplink"].as_bool(), Some(true));
+        assert!(!s.as_object().unwrap().contains_key("userDownlink"));
+        assert!(!s.as_object().unwrap().contains_key("userOnline"));
+    }
+
+    #[test]
+    fn bpl_buffer_positive_multiplied_by_1024() {
+        let out = build_policy_level(&json!({"bufferSize": 2})).unwrap();
+        let b = &out["buffer"];
+        assert_eq!(
+            b["_TypedMessage_"].as_str(),
+            Some("xray.app.policy.Policy.Buffer")
+        );
+        assert_eq!(b["connection"].as_i64(), Some(2048));
+    }
+
+    #[test]
+    fn bpl_buffer_zero_writes_empty_message_without_connection() {
+        let out = build_policy_level(&json!({"bufferSize": 0})).unwrap();
+        let b = &out["buffer"];
+        assert_eq!(
+            b["_TypedMessage_"].as_str(),
+            Some("xray.app.policy.Policy.Buffer")
+        );
+        assert!(!b.as_object().unwrap().contains_key("connection"));
+    }
+
+    #[test]
+    fn bpl_buffer_negative_maps_to_minus_one() {
+        let out = build_policy_level(&json!({"bufferSize": -1})).unwrap();
+        assert_eq!(out["buffer"]["connection"].as_i64(), Some(-1));
+    }
+
+    #[test]
+    fn bpl_buffer_large_saturates_i32() {
+        // 100_000_000 * 1024 溢出 i32，saturating_mul 饱和到 i32::MAX。
+        let out = build_policy_level(&json!({"bufferSize": 100_000_000})).unwrap();
+        assert_eq!(out["buffer"]["connection"].as_i64(), Some(i32::MAX as i64));
+    }
+
+    #[test]
+    fn bpl_buffer_non_integer_ignored() {
+        let out = build_policy_level(&json!({"bufferSize": "1024"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("buffer"));
+    }
+}
