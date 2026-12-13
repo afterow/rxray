@@ -13265,3 +13265,57 @@ mod string_list_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod s3_valid_endpoint_gap_tests {
+    use super::*;
+
+    const ERR: &str = "S3 endpoint must be an http(s) URL without credentials, query or fragment";
+
+    #[test]
+    fn s3_valid_host_and_port_stripped() {
+        assert_eq!(
+            s3_valid_endpoint("https://s3.example.com"),
+            Ok(("s3.example.com".to_string(), false))
+        );
+        assert_eq!(
+            s3_valid_endpoint("http://localhost:9000"),
+            Ok(("localhost".to_string(), false))
+        );
+        assert_eq!(
+            s3_valid_endpoint("https://s3.example.com:443/path"),
+            Ok(("s3.example.com".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn s3_valid_ipv4_and_ipv6() {
+        assert_eq!(
+            s3_valid_endpoint("https://1.2.3.4:9000"),
+            Ok(("1.2.3.4".to_string(), true))
+        );
+        assert_eq!(
+            s3_valid_endpoint("http://[::1]:9000"),
+            Ok(("::1".to_string(), true))
+        );
+        assert_eq!(
+            s3_valid_endpoint("https://[2001:db8::1]"),
+            Ok(("2001:db8::1".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn s3_invalid_scheme_and_shape() {
+        for url in [
+            "ftp://s3.example.com",
+            "s3.example.com",
+            "https://s3.example.com?x=1",
+            "https://s3.example.com#frag",
+            "https://user:pass@s3.example.com",
+            "https://",
+            "https:///path",
+        ] {
+            assert_eq!(s3_valid_endpoint(url).unwrap_err(), ERR, "{url} 应被拒绝");
+        }
+    }
+}
