@@ -15294,3 +15294,96 @@ mod noise_segment_size_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod asset_path_gap_tests {
+    use super::*;
+
+    const LOWER_ASSET_ENV: &str = "xray.location.asset";
+    const UPPER_ASSET_ENV: &str = "XRAY_LOCATION_ASSET";
+
+    // 固定环境变量为全局态，用锁串行化本模块测试，避免并行线程互相污染。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvRestore {
+        lower: Option<String>,
+        upper: Option<String>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.lower {
+                Some(v) => std::env::set_var(LOWER_ASSET_ENV, v),
+                None => std::env::remove_var(LOWER_ASSET_ENV),
+            }
+            match &self.upper {
+                Some(v) => std::env::set_var(UPPER_ASSET_ENV, v),
+                None => std::env::remove_var(UPPER_ASSET_ENV),
+            }
+        }
+    }
+
+    #[test]
+    fn ap_env_priority_existing_file_and_exe_fallback() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _restore = EnvRestore {
+            lower: std::env::var(LOWER_ASSET_ENV).ok(),
+            upper: std::env::var(UPPER_ASSET_ENV).ok(),
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("rxray_ap_gap_{}_{}", std::process::id(), nanos));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let dir_c = root.join("c");
+        let dir_d = root.join("d");
+        for d in [&dir_a, &dir_b, &dir_c, &dir_d] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        const FILE: &str = "geoip_gap.dat";
+        std::fs::write(dir_a.join(FILE), b"a").unwrap();
+        std::fs::write(dir_b.join(FILE), b"b").unwrap();
+        std::fs::write(dir_c.join(FILE), b"c").unwrap();
+        let missing = format!("missing_{nanos}.dat");
+
+        // 1) 小写 env 指向目录且文件存在：直接命中。
+        std::env::set_var(LOWER_ASSET_ENV, &dir_a);
+        std::env::remove_var(UPPER_ASSET_ENV);
+        assert_eq!(asset_path(FILE), dir_a.join(FILE));
+
+        // 2) 小写优先于大写（两者都有同名文件）。
+        std::env::set_var(LOWER_ASSET_ENV, &dir_a);
+        std::env::set_var(UPPER_ASSET_ENV, &dir_b);
+        assert_eq!(asset_path(FILE), dir_a.join(FILE));
+
+        // 3) 小写缺失时回退大写。
+        std::env::remove_var(LOWER_ASSET_ENV);
+        std::env::set_var(UPPER_ASSET_ENV, &dir_c);
+        assert_eq!(asset_path(FILE), dir_c.join(FILE));
+
+        // 4) env 目录存在但目标文件不存在，系统目录也无此独特文件：返回默认拼接路径。
+        std::env::set_var(LOWER_ASSET_ENV, &dir_d);
+        std::env::remove_var(UPPER_ASSET_ENV);
+        let def = asset_path(&missing);
+        assert_eq!(def, dir_d.join(&missing));
+        assert!(!def.exists());
+
+        // 5) 两个 env 均未设置：回退到当前可执行文件所在目录拼接。
+        std::env::remove_var(LOWER_ASSET_ENV);
+        std::env::remove_var(UPPER_ASSET_ENV);
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let fallback = asset_path(&missing);
+        assert_eq!(fallback, exe_dir.join(&missing));
+        assert_eq!(fallback.file_name().unwrap().to_str().unwrap(), missing);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
