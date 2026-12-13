@@ -14523,3 +14523,62 @@ mod valid_header_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod trojan_address_gap_tests {
+    use super::*;
+
+    #[test]
+    fn ta_top_level_address_string_and_object() {
+        assert_eq!(
+            trojan_address(&json!({"address": "1.2.3.4:443"})),
+            Some("1.2.3.4:443".to_string())
+        );
+        assert_eq!(
+            trojan_address(&json!({"address": {"address": "example.com", "port": 443}})),
+            Some("example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn ta_falls_back_to_first_server() {
+        // 顶层 address 为 null 时回退 servers 数组首项。
+        assert_eq!(
+            trojan_address(&json!({
+                "address": null,
+                "servers": [{"address": "srv.example.com"}]
+            })),
+            Some("srv.example.com".to_string())
+        );
+        // 无顶层 address 时取 servers 首项，忽略后续项。
+        assert_eq!(
+            trojan_address(&json!({
+                "servers": [{"address": "a.example"}, {"address": "b.example"}]
+            })),
+            Some("a.example".to_string())
+        );
+        // 首项 address 为对象时提取其 address 字段。
+        assert_eq!(
+            trojan_address(&json!({"servers": [{"address": {"address": "obj.example"}}]})),
+            Some("obj.example".to_string())
+        );
+    }
+
+    #[test]
+    fn ta_returns_none_when_no_usable_address() {
+        for settings in [
+            json!("not-an-object"),
+            json!([1, 2]),
+            json!({}),
+            json!({"address": null}),
+            json!({"address": 123}),
+            json!({"address": [1, 2]}),
+            json!({"servers": "not-an-array"}),
+            json!({"servers": []}),
+            json!({"servers": [{"port": 443}]}),
+            json!({"address": null, "servers": []}),
+        ] {
+            assert_eq!(trojan_address(&settings), None, "应无地址: {settings}");
+        }
+    }
+}
