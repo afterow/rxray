@@ -1586,3 +1586,185 @@ mod dns_server_from_address_gap_tests {
             .is_none());
     }
 }
+
+#[cfg(test)]
+mod dns_server_entry_gap_tests {
+    use super::*;
+    use crate::net::dns::ServerKind;
+
+    fn entry_ok(v: serde_json::Value) -> crate::net::dns::DnsServer {
+        dns_server_entry(&v)
+            .expect("entry 不应返回 Err")
+            .expect("应解析出 server")
+    }
+
+    #[test]
+    fn dse_string_form_dispatches_to_address() {
+        let s = entry_ok(serde_json::json!("1.1.1.1"));
+        assert_eq!(s.kind, ServerKind::Udp);
+        assert_eq!(
+            s.addr.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))
+        );
+        assert_eq!(s.addr.port(), 53);
+    }
+
+    #[test]
+    fn dse_non_object_scalar_returns_none() {
+        for v in [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(123),
+            serde_json::json!(["x"]),
+        ] {
+            assert!(
+                dns_server_entry(&v).unwrap().is_none(),
+                "标量 {v} 应返回 None"
+            );
+        }
+    }
+
+    #[test]
+    fn dse_object_without_address_returns_none() {
+        // address 缺失时官方 nil 解引用 panic，rxray 保持「忽略这一条」。
+        let v = serde_json::json!({"port": 53, "tag": "t", "domains": ["example.com"]});
+        assert!(dns_server_entry(&v).unwrap().is_none());
+    }
+
+    #[test]
+    fn dse_object_address_non_string_returns_none() {
+        for v in [
+            serde_json::json!({"address": 123}),
+            serde_json::json!({"address": null}),
+            serde_json::json!({"address": ["x"]}),
+        ] {
+            assert!(
+                dns_server_entry(&v).unwrap().is_none(),
+                "非法 address {v} 应返回 None"
+            );
+        }
+    }
+
+    #[test]
+    fn dse_full_object_maps_all_fields() {
+        let s = entry_ok(serde_json::json!({
+            "address": "1.1.1.1",
+            "port": 5353,
+            "domains": ["example.com"],
+            "skipFallback": true,
+            "queryStrategy": "useipv4",
+            "timeoutMs": 1500,
+            "finalQuery": true,
+            "clientIp": "10.0.0.1",
+            "disableCache": true,
+            "serveStale": true,
+            "serveExpiredTTL": 60,
+            "tag": "my-tag",
+            "expectedIPs": ["1.1.1.1", "*"],
+            "unexpectedIPs": ["9.9.9.9"]
+        }));
+        assert_eq!(s.kind, ServerKind::Udp);
+        assert_eq!(s.addr.port(), 5353);
+        assert!(s.skip_fallback);
+        assert!(s.final_query);
+        assert_eq!(s.strategy.as_deref(), Some("useipv4"));
+        assert_eq!(s.timeout.as_millis(), 1500);
+        assert_eq!(
+            s.client_ip,
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)))
+        );
+        assert_eq!(s.disable_cache, Some(true));
+        assert_eq!(s.serve_stale, Some(true));
+        assert_eq!(s.serve_expired_ttl, Some(60));
+        assert_eq!(s.tag, "my-tag");
+        assert_eq!(s.domains.len(), 1);
+        assert!(s.expected.is_some());
+        assert!(s.act_prior, "expectedIPs 中的 * 应摘为 actPrior");
+        assert!(s.unexpected.is_some());
+        assert!(!s.act_unprior);
+    }
+
+    #[test]
+    fn dse_timeout_zero_and_missing_keep_default_4000() {
+        let missing = entry_ok(serde_json::json!({"address": "1.1.1.1"}));
+        assert_eq!(missing.timeout.as_millis(), 4000);
+
+        let zero = entry_ok(serde_json::json!({"address": "1.1.1.1", "timeoutMs": 0}));
+        assert_eq!(
+            zero.timeout.as_millis(),
+            4000,
+            "timeoutMs=0 应按缺省 4000ms"
+        );
+    }
+
+    #[test]
+    fn dse_port_zero_and_over_u16_ignored() {
+        let zero = entry_ok(serde_json::json!({"address": "1.1.1.1", "port": 0}));
+        assert_eq!(zero.addr.port(), 53, "port=0 被过滤后走缺省 53");
+
+        let overflow = entry_ok(serde_json::json!({"address": "1.1.1.1", "port": 70000}));
+        assert_eq!(
+            overflow.addr.port(),
+            53,
+            "超 u16 的 port 转换失败后走缺省 53"
+        );
+    }
+
+    #[test]
+    fn dse_expected_ips_fallback_to_expect_ips_alias() {
+        let aliased = entry_ok(serde_json::json!({
+            "address": "1.1.1.1",
+            "expectedIPs": [],
+            "expectIPs": ["1.1.1.1"]
+        }));
+        assert!(
+            aliased.expected.is_some(),
+            "expectedIPs 为空时应回退 expectIPs"
+        );
+
+        let absent = entry_ok(serde_json::json!({"address": "1.1.1.1"}));
+        assert!(absent.expected.is_none());
+    }
+
+    #[test]
+    fn dse_client_ip_invalid_becomes_none() {
+        let s = entry_ok(serde_json::json!({"address": "1.1.1.1", "clientIp": "not-an-ip"}));
+        assert!(s.client_ip.is_none());
+    }
+
+    #[test]
+    fn dse_optional_fields_default_when_absent() {
+        let s = entry_ok(serde_json::json!({"address": "1.1.1.1"}));
+        assert_eq!(s.disable_cache, None);
+        assert_eq!(s.serve_stale, None);
+        assert_eq!(s.strategy, None);
+        assert_eq!(s.tag, "");
+        assert!(!s.skip_fallback);
+        assert!(!s.final_query);
+        assert!(!s.act_prior);
+        assert!(!s.act_unprior);
+        assert!(s.expected.is_none());
+        assert!(s.unexpected.is_none());
+        assert!(s.domains.is_empty());
+    }
+
+    #[test]
+    fn dse_unexpected_star_sets_act_unprior() {
+        let s = entry_ok(serde_json::json!({
+            "address": "1.1.1.1",
+            "unexpectedIPs": ["9.9.9.9", "*"]
+        }));
+        assert!(s.unexpected.is_some());
+        assert!(s.act_unprior, "unexpectedIPs 中的 * 应摘为 actUnprior");
+    }
+
+    #[test]
+    fn dse_address_url_error_propagates() {
+        let err =
+            dns_server_entry(&serde_json::json!({"address": "dns.example.com:53"})).unwrap_err();
+        assert!(
+            err.contains("first path segment in URL cannot contain colon"),
+            "{err}"
+        );
+    }
+}
