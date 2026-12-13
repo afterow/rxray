@@ -13826,3 +13826,36 @@ mod addr_address_text_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod removed_feature_gap_tests {
+    use super::*;
+
+    #[test]
+    fn rf_without_migration() {
+        let msg = removed_feature("oldFeature", "");
+        assert_eq!(
+            msg,
+            "The feature oldFeature has been removed. Please update your config(s) according to release note and documentation."
+        );
+    }
+
+    #[test]
+    fn rf_with_migration() {
+        let msg = removed_feature("oldFeature", "newFeature");
+        assert_eq!(
+            msg,
+            "The feature oldFeature has been removed and migrated to newFeature. Please update your config(s) according to release note and documentation."
+        );
+    }
+
+    #[test]
+    fn rf_empty_feature_name_keeps_template() {
+        // feature 为空时仍按模板拼接（"feature" 与 "has" 间保留两个空格）。
+        let msg = removed_feature("", "");
+        assert_eq!(
+            msg,
+            "The feature  has been removed. Please update your config(s) according to release note and documentation."
+        );
+    }
+}
