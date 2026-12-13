@@ -788,3 +788,60 @@ mod tests {
         assert!(p.3.is_empty());
     }
 }
+
+#[cfg(test)]
+mod split_host_port_gap_tests {
+    use super::*;
+
+    #[test]
+    fn shp_explicit_port_and_default_priority() {
+        assert_eq!(
+            split_host_port("example.com:8080", 0).unwrap(),
+            ("example.com".to_string(), 8080)
+        );
+        // 显式端口优先于默认端口。
+        assert_eq!(
+            split_host_port("example.com:80", 443).unwrap(),
+            ("example.com".to_string(), 80)
+        );
+        // 显式 0 端口合法，不被默认值覆盖。
+        assert_eq!(
+            split_host_port("example.com:0", 443).unwrap(),
+            ("example.com".to_string(), 0)
+        );
+        // IPv6 字面量按最后一个冒号拆分（host 保留方括号）。
+        assert_eq!(
+            split_host_port("[::1]:80", 0).unwrap(),
+            ("[::1]".to_string(), 80)
+        );
+    }
+
+    #[test]
+    fn shp_default_port_when_absent() {
+        assert_eq!(
+            split_host_port("example.com", 443).unwrap(),
+            ("example.com".to_string(), 443)
+        );
+        assert_eq!(split_host_port("", 80).unwrap(), (String::new(), 80));
+    }
+
+    #[test]
+    fn shp_missing_or_invalid_port_errors() {
+        let err = split_host_port("example.com", 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "http: missing port");
+        // 非数字端口且无默认 → 报错。
+        assert!(split_host_port("example.com:abc", 0).is_err());
+        // 超 u16 范围且无默认 → 报错。
+        assert!(split_host_port("example.com:99999", 0).is_err());
+    }
+
+    #[test]
+    fn shp_invalid_port_falls_back_to_default() {
+        // 端口解析失败时回退到默认端口（当前实现行为）。
+        assert_eq!(
+            split_host_port("example.com:abc", 443).unwrap(),
+            ("example.com".to_string(), 443)
+        );
+    }
+}
