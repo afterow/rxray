@@ -23200,3 +23200,178 @@ mod xdrive_settings_build_gap_tests {
         assert!(err.contains("xdriveSettings.s3"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod custom_header_tcp_build_gap_tests {
+    use super::*;
+
+    // 被测函数收 &Map，测试用 Value 入口包一层。
+    fn tcp_build(v: Value) -> Result<Value, String> {
+        let obj = v.as_object().ok_or("input must be object")?;
+        build_custom_header_tcp(obj)
+    }
+
+    const TCP_CONFIG_MARKER: &str = "xray.transport.internet.finalmask.header.custom.TCPConfig";
+    const TCP_SEQ_MARKER: &str = "xray.transport.internet.finalmask.header.custom.TCPSequence";
+
+    #[test]
+    fn cth_non_object_item_errors() {
+        let err = tcp_build(json!({"clients": [["x"]]})).unwrap_err();
+        assert!(err.contains("type struct"), "{err}");
+    }
+
+    #[test]
+    fn cth_group_not_array_errors() {
+        let err = tcp_build(json!({"clients": "x"})).unwrap_err();
+        assert!(err.contains("[][]conf.TCPItem"), "{err}");
+    }
+
+    #[test]
+    fn cth_sequence_not_array_errors() {
+        let err = tcp_build(json!({"clients": ["x"]})).unwrap_err();
+        assert!(err.contains("[]conf.TCPItem"), "{err}");
+    }
+
+    #[test]
+    fn cth_empty_defaults() {
+        let out = tcp_build(json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(TCP_CONFIG_MARKER));
+        for key in ["clients", "servers", "errors"] {
+            assert!(!out.as_object().unwrap().contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn cth_clients_packet_sequence() {
+        let out = tcp_build(json!({
+            "clients": [[{"packet": "AB", "type": "str"}]]
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(TCP_CONFIG_MARKER));
+        let seq = &out["clients"][0];
+        assert_eq!(seq["_TypedMessage_"].as_str(), Some(TCP_SEQ_MARKER));
+        let item = &seq["sequence"][0];
+        assert_eq!(item["packet"][0].as_u64(), Some(65));
+        assert_eq!(item["packet"][1].as_u64(), Some(66));
+        // 缺省 randRange 0..255，恒写 randMax=255。
+        assert_eq!(item["randMax"].as_i64(), Some(255));
+        assert!(!item.as_object().unwrap().contains_key("randMin"));
+    }
+
+    #[test]
+    fn cth_delay_output() {
+        let out = tcp_build(json!({
+            "clients": [[{"delay": 10, "packet": "AB", "type": "str"}]]
+        }))
+        .unwrap();
+        let item = &out["clients"][0]["sequence"][0];
+        assert_eq!(item["delayMin"].as_i64(), Some(10));
+        assert_eq!(item["delayMax"].as_i64(), Some(10));
+    }
+
+    #[test]
+    fn cth_rand_range_bounds() {
+        // 下界为负。
+        let err = tcp_build(json!({
+            "clients": [[{"randRange": -1, "packet": "AB", "type": "str"}]]
+        }))
+        .unwrap_err();
+        assert!(err.contains("invalid randRange"), "{err}");
+        // 上界超过 255。
+        let err = tcp_build(json!({
+            "clients": [[{"randRange": 256, "packet": "AB", "type": "str"}]]
+        }))
+        .unwrap_err();
+        assert!(err.contains("invalid randRange"), "{err}");
+        // 合法区间。
+        let out = tcp_build(json!({
+            "clients": [[{"randRange": "10-20", "packet": "AB", "type": "str"}]]
+        }))
+        .unwrap();
+        let item = &out["clients"][0]["sequence"][0];
+        assert_eq!(item["randMin"].as_i64(), Some(10));
+        assert_eq!(item["randMax"].as_i64(), Some(20));
+    }
+
+    #[test]
+    fn cth_capture_save() {
+        let out = tcp_build(json!({
+            "clients": [[{"capture": "cap1", "packet": "AB", "type": "str"}]]
+        }))
+        .unwrap();
+        let item = &out["clients"][0]["sequence"][0];
+        assert_eq!(item["save"].as_str(), Some("cap1"));
+    }
+
+    #[test]
+    fn cth_reuse_var() {
+        // reuse 单独作为 kind（与 packet 互斥）。
+        let out = tcp_build(json!({
+            "servers": [[{"reuse": "v1"}]]
+        }))
+        .unwrap();
+        let item = &out["servers"][0]["sequence"][0];
+        assert_eq!(item["var"].as_str(), Some("v1"));
+        assert!(!item.as_object().unwrap().contains_key("packet"));
+    }
+
+    #[test]
+    fn cth_transform_expr() {
+        let out = tcp_build(json!({
+            "clients": [[{"transform": {"op": "xor", "args": [{"u64": 1}]}}]]
+        }))
+        .unwrap();
+        let expr = &out["clients"][0]["sequence"][0]["expr"];
+        assert_eq!(
+            expr["_TypedMessage_"].as_str(),
+            Some("xray.transport.internet.finalmask.header.custom.Expr")
+        );
+        assert_eq!(expr["op"].as_str(), Some("xor"));
+    }
+
+    #[test]
+    fn cth_multiple_kinds_error() {
+        let err = tcp_build(json!({
+            "clients": [[{"packet": "AB", "type": "str", "rand": 3}]]
+        }))
+        .unwrap_err();
+        assert!(err.contains("exactly one item kind"), "{err}");
+    }
+
+    #[test]
+    fn cth_capture_without_kind_error() {
+        let err = tcp_build(json!({
+            "clients": [[{"capture": "cap1"}]]
+        }))
+        .unwrap_err();
+        assert!(err.contains("exactly one item kind"), "{err}");
+    }
+
+    #[test]
+    fn cth_type_without_packet_error() {
+        let err = tcp_build(json!({
+            "clients": [[{"type": "hex"}]]
+        }))
+        .unwrap_err();
+        assert!(err.contains("unexpected end of JSON input"), "{err}");
+    }
+
+    #[test]
+    fn cth_three_groups_and_empty_sequence() {
+        let out = tcp_build(json!({
+            "clients": [[{"packet": "AB", "type": "str"}]],
+            "servers": [[{"reuse": "s1"}]],
+            "errors": [[]]
+        }))
+        .unwrap();
+        assert_eq!(
+            out["clients"][0]["sequence"][0]["packet"][0].as_u64(),
+            Some(65)
+        );
+        assert_eq!(out["servers"][0]["sequence"][0]["var"].as_str(), Some("s1"));
+        // 空 sequence 仍输出 TCPSequence，但不含 sequence 键。
+        let err_seq = &out["errors"][0];
+        assert_eq!(err_seq["_TypedMessage_"].as_str(), Some(TCP_SEQ_MARKER));
+        assert!(!err_seq.as_object().unwrap().contains_key("sequence"));
+    }
+}
