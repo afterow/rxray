@@ -18509,3 +18509,88 @@ mod policy_level_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("buffer"));
     }
 }
+
+#[cfg(test)]
+mod dns_hosts_build_gap_tests {
+    use super::*;
+
+    fn domain_custom(item: &Value) -> &Value {
+        &item["domain"]["Value"]["Custom"]
+    }
+
+    #[test]
+    fn bdh_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_dns_hosts(&v).unwrap_err();
+            assert!(err.contains("invalid DNS hosts"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bdh_empty_object_returns_empty() {
+        assert!(build_dns_hosts(&json!({})).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bdh_string_ip_mapping() {
+        let out = build_dns_hosts(&json!({"example.com": "1.2.3.4"})).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(domain_custom(&out[0])["type"].as_str(), Some("Full"));
+        assert_eq!(
+            domain_custom(&out[0])["value"].as_str(),
+            Some("example.com")
+        );
+        assert_eq!(out[0]["ip"], json!([[1, 2, 3, 4]]));
+    }
+
+    #[test]
+    fn bdh_array_multiple_ips() {
+        let out = build_dns_hosts(&json!({"a.com": ["1.1.1.1", "8.8.8.8"]})).unwrap();
+        assert_eq!(out[0]["ip"], json!([[1, 1, 1, 1], [8, 8, 8, 8]]));
+    }
+
+    #[test]
+    fn bdh_domain_value_becomes_proxied() {
+        let out = build_dns_hosts(&json!({"foo.com": "bar.example.net"})).unwrap();
+        assert_eq!(out[0]["proxiedDomain"].as_str(), Some("bar.example.net"));
+        assert!(!out[0].as_object().unwrap().contains_key("ip"));
+        assert_eq!(domain_custom(&out[0])["value"].as_str(), Some("foo.com"));
+    }
+
+    #[test]
+    fn bdh_keys_sorted() {
+        let out = build_dns_hosts(&json!({
+            "z.com": "1.1.1.1",
+            "a.com": "2.2.2.2",
+            "m.com": "3.3.3.3"
+        }))
+        .unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(domain_custom(&out[0])["value"].as_str(), Some("a.com"));
+        assert_eq!(domain_custom(&out[1])["value"].as_str(), Some("m.com"));
+        assert_eq!(domain_custom(&out[2])["value"].as_str(), Some("z.com"));
+    }
+
+    #[test]
+    fn bdh_null_value_empty_mapping() {
+        let out = build_dns_hosts(&json!({"empty.com": null})).unwrap();
+        assert_eq!(out.len(), 1);
+        // host_mapping(Null) 为空对象，仅注入 domain。
+        assert_eq!(out[0].as_object().unwrap().len(), 1);
+        assert_eq!(domain_custom(&out[0])["value"].as_str(), Some("empty.com"));
+    }
+
+    #[test]
+    fn bdh_invalid_value_propagates() {
+        let err = build_dns_hosts(&json!({"bad.com": {"x": 1}})).unwrap_err();
+        assert!(err.contains("invalid address"), "{err}");
+    }
+
+    #[test]
+    fn bdh_mixed_ip_and_domain_breaks_at_first_domain() {
+        // 遇到第一个非 IP 即 break，已收集的 IP 被丢弃，只保留 proxiedDomain。
+        let out = build_dns_hosts(&json!({"mix.com": ["1.1.1.1", "host.example"]})).unwrap();
+        assert_eq!(out[0]["proxiedDomain"].as_str(), Some("host.example"));
+        assert!(!out[0].as_object().unwrap().contains_key("ip"));
+    }
+}
