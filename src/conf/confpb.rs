@@ -16203,3 +16203,42 @@ mod strip_legacy_gap_tests {
         assert!(out.is_empty());
     }
 }
+
+#[cfg(test)]
+mod bytes_b64_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bv_empty_and_bytes_to_number_array() {
+        let empty = bytes_value(&[]);
+        assert_eq!(empty.as_array().unwrap().len(), 0);
+
+        let v = bytes_value(&[0u8, 1, 2, 255]);
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0].as_u64(), Some(0));
+        assert_eq!(arr[1].as_u64(), Some(1));
+        assert_eq!(arr[2].as_u64(), Some(2));
+        assert_eq!(arr[3].as_u64(), Some(255));
+    }
+
+    #[test]
+    fn br_url_safe_decode_padding_trim_and_roundtrip() {
+        // "Hello" 的 URL-safe no-pad 编码；末尾 '=' 会被 trim 后再按 no-pad 解码。
+        assert_eq!(b64_url_raw("SGVsbG8"), Some(b"Hello".to_vec()));
+        assert_eq!(b64_url_raw("SGVsbG8="), Some(b"Hello".to_vec()));
+        // URL-safe 字母表 '-'/'_' 对应标准 '+'/'/'，[0xfb,0xff] 编码为 "-_8"。
+        assert_eq!(b64_url_raw("-_8"), Some(vec![0xfb, 0xff]));
+        assert_eq!(b64_url_raw(""), Some(Vec::new()));
+
+        let data = vec![0u8, 1, 2, 127, 128, 255];
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&data);
+        assert_eq!(b64_url_raw(&enc), Some(data));
+    }
+
+    #[test]
+    fn br_invalid_inputs_return_none() {
+        assert_eq!(b64_url_raw("abc!"), None); // 非法字符
+        assert_eq!(b64_url_raw("A"), None); // 长度 1 无法构成合法 base64 分组
+    }
+}
