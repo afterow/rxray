@@ -17542,3 +17542,197 @@ mod typed_getci_gap_tests {
         assert_eq!(get_ci(&Map::new(), ""), None);
     }
 }
+
+#[cfg(test)]
+mod dns_server_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bds_string_input_endpoint_only() {
+        let (ns, _key) = build_dns_server(&json!("8.8.8.8")).unwrap();
+        let ep = &ns["address"];
+        assert_eq!(
+            ep["_TypedMessage_"].as_str(),
+            Some("xray.common.net.Endpoint")
+        );
+        assert_eq!(ep["network"].as_str(), Some("UDP"));
+        assert_eq!(ep["address"].as_str(), Some("8.8.8.8"));
+        assert!(!ep.as_object().unwrap().contains_key("port"));
+        assert!(!ns.as_object().unwrap().contains_key("id"));
+    }
+
+    #[test]
+    fn bds_object_minimal_address() {
+        let (ns, _key) = build_dns_server(&json!({"address": "1.1.1.1"})).unwrap();
+        let ep = &ns["address"];
+        assert_eq!(ep["network"], json!("UDP"));
+        assert_eq!(ep["address"], json!("1.1.1.1"));
+    }
+
+    #[test]
+    fn bds_address_required() {
+        let err = build_dns_server(&json!({})).unwrap_err();
+        assert!(err.contains("nameserver address is not specified"), "{err}");
+        let err = build_dns_server(&json!({"address": 123})).unwrap_err();
+        assert!(err.contains("nameserver address is not specified"), "{err}");
+    }
+
+    #[test]
+    fn bds_invalid_top_level_type() {
+        for v in [json!(123), json!(true), json!([]), Value::Null] {
+            let err = build_dns_server(&v).unwrap_err();
+            assert!(err.contains("failed to parse name server"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bds_unknown_key_rejected() {
+        let err = build_dns_server(&json!({"address": "1.1.1.1", "bogus": 1})).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn bds_port_and_id() {
+        let (ns, _) =
+            build_dns_server(&json!({"address": "1.1.1.1", "port": 53, "id": "dns-id"})).unwrap();
+        assert_eq!(ns["address"]["port"].as_u64(), Some(53));
+        assert_eq!(ns["id"].as_str(), Some("dns-id"));
+
+        let (ns0, _) = build_dns_server(&json!({"address": "1.1.1.1", "port": 0})).unwrap();
+        assert!(!ns0["address"].as_object().unwrap().contains_key("port"));
+    }
+
+    #[test]
+    fn bds_client_ip() {
+        let (ns, _) =
+            build_dns_server(&json!({"address": "1.1.1.1", "clientIp": "10.0.0.1"})).unwrap();
+        assert_eq!(ns["clientIp"], json!([10, 0, 0, 1]));
+
+        assert!(build_dns_server(&json!({"address": "1.1.1.1", "clientIp": "not-ip"})).is_err());
+    }
+
+    #[test]
+    fn bds_skip_fallback_bool() {
+        let (yes, _) =
+            build_dns_server(&json!({"address": "1.1.1.1", "skipFallback": true})).unwrap();
+        assert_eq!(yes["skipFallback"].as_bool(), Some(true));
+
+        let (no, _) =
+            build_dns_server(&json!({"address": "1.1.1.1", "skipFallback": false})).unwrap();
+        assert!(!no.as_object().unwrap().contains_key("skipFallback"));
+    }
+
+    #[test]
+    fn bds_domains_substr_default() {
+        let (ns, _) = build_dns_server(
+            &json!({"address": "1.1.1.1", "domains": ["example.com", "test.local"]}),
+        )
+        .unwrap();
+        let d = ns["domain"].as_array().unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!(
+            d[0]["Value"]["Custom"]["value"].as_str(),
+            Some("example.com")
+        );
+        // 默认 Substr 类型省略 type 字段。
+        assert!(!d[0]["Value"]["Custom"]
+            .as_object()
+            .unwrap()
+            .contains_key("type"));
+    }
+
+    #[test]
+    fn bds_expected_ips_and_act_prior() {
+        let (ns, _) = build_dns_server(&json!({
+            "address": "1.1.1.1",
+            "expectedIPs": ["*", "1.2.3.4"]
+        }))
+        .unwrap();
+        assert_eq!(ns["actPrior"].as_bool(), Some(true));
+        let exp = ns["expectedIp"].as_array().unwrap();
+        assert_eq!(exp.len(), 1);
+        assert_eq!(exp[0]["Value"]["Custom"]["cidr"]["ip"], json!([1, 2, 3, 4]));
+
+        // expectedIPs 为空时回退到 expectIPs。
+        let (ns2, _) = build_dns_server(&json!({
+            "address": "1.1.1.1",
+            "expectedIPs": [],
+            "expectIPs": ["8.8.8.8"]
+        }))
+        .unwrap();
+        let exp2 = ns2["expectedIp"].as_array().unwrap();
+        assert_eq!(exp2.len(), 1);
+        assert_eq!(
+            exp2[0]["Value"]["Custom"]["cidr"]["ip"],
+            json!([8, 8, 8, 8])
+        );
+    }
+
+    #[test]
+    fn bds_unexpected_ips_and_act_unprior() {
+        let (ns, _) = build_dns_server(&json!({
+            "address": "1.1.1.1",
+            "unexpectedIPs": ["*", "9.9.9.9"]
+        }))
+        .unwrap();
+        assert_eq!(ns["actUnprior"].as_bool(), Some(true));
+        let unexp = ns["unexpectedIp"].as_array().unwrap();
+        assert_eq!(unexp.len(), 1);
+        assert_eq!(
+            unexp[0]["Value"]["Custom"]["cidr"]["ip"],
+            json!([9, 9, 9, 9])
+        );
+    }
+
+    #[test]
+    fn bds_query_strategy_only_non_default_inserted() {
+        let (ns, _) =
+            build_dns_server(&json!({"address": "1.1.1.1", "queryStrategy": "useIPv4"})).unwrap();
+        assert_eq!(ns["queryStrategy"].as_str(), Some("USE_IP4"));
+
+        for q in ["", "useip", "USE_IP", "unknown"] {
+            let (n, _) =
+                build_dns_server(&json!({"address": "1.1.1.1", "queryStrategy": q})).unwrap();
+            assert!(
+                !n.as_object().unwrap().contains_key("queryStrategy"),
+                "q={q} 应省略"
+            );
+        }
+    }
+
+    #[test]
+    fn bds_tag_timeout_and_toggles() {
+        let (ns, _) = build_dns_server(&json!({
+            "address": "1.1.1.1",
+            "tag": "dns-tag",
+            "timeoutMs": 1500,
+            "disableCache": true,
+            "serveStale": true,
+            "finalQuery": true,
+            "serveExpiredTTL": 3600
+        }))
+        .unwrap();
+        assert_eq!(ns["tag"].as_str(), Some("dns-tag"));
+        assert_eq!(ns["timeoutMs"].as_u64(), Some(1500));
+        assert_eq!(ns["disableCache"].as_bool(), Some(true));
+        assert_eq!(ns["serveStale"].as_bool(), Some(true));
+        assert_eq!(ns["finalQuery"].as_bool(), Some(true));
+        assert_eq!(ns["serveExpiredTTL"].as_u64(), Some(3600));
+
+        let (ns0, _) = build_dns_server(&json!({
+            "address": "1.1.1.1",
+            "timeoutMs": 0,
+            "serveExpiredTTL": 0,
+            "disableCache": false,
+            "serveStale": false,
+            "finalQuery": false
+        }))
+        .unwrap();
+        let o = ns0.as_object().unwrap();
+        assert!(!o.contains_key("timeoutMs"));
+        assert!(!o.contains_key("serveExpiredTTL"));
+        assert!(!o.contains_key("disableCache"));
+        assert!(!o.contains_key("serveStale"));
+        assert!(!o.contains_key("finalQuery"));
+    }
+}
