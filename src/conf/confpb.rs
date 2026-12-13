@@ -21034,3 +21034,170 @@ mod legacy_dns_rules_build_gap_tests {
         assert_eq!(rules[2]["action"].as_str(), Some("Drop"));
     }
 }
+
+#[cfg(test)]
+mod ws_settings_build_gap_tests {
+    use super::*;
+
+    const WS_MARKER: &str = "xray.transport.internet.websocket.Config";
+    const CTX: &str = "wsSettings";
+
+    #[test]
+    fn bws_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_ws_settings(&v, CTX).unwrap_err();
+            assert!(err.contains("wsSettings 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bws_unknown_key_rejected() {
+        let err = build_ws_settings(&json!({"bogus": 1}), CTX).unwrap_err();
+        assert!(err.contains("wsSettings"), "{err}");
+    }
+
+    #[test]
+    fn bws_empty_object_only_marker() {
+        let out = build_ws_settings(&json!({}), CTX).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(WS_MARKER));
+        assert_eq!(out.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bws_path_and_host() {
+        let out = build_ws_settings(&json!({"path": "/ws"}), CTX).unwrap();
+        assert_eq!(out["path"].as_str(), Some("/ws"));
+        let out = build_ws_settings(&json!({"host": "example.com"}), CTX).unwrap();
+        assert_eq!(out["host"].as_str(), Some("example.com"));
+        // 非字符串 path/host 静默按空串处理，不写出。
+        let out = build_ws_settings(&json!({"path": 123, "host": false}), CTX).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("path"));
+        assert!(!out.as_object().unwrap().contains_key("host"));
+    }
+
+    #[test]
+    fn bws_headers_mapping() {
+        let out =
+            build_ws_settings(&json!({"headers": {"X-Test": "v", "X-Other": "2"}}), CTX).unwrap();
+        let header = &out["header"];
+        assert_eq!(header["X-Test"].as_str(), Some("v"));
+        assert_eq!(header["X-Other"].as_str(), Some("2"));
+    }
+
+    #[test]
+    fn bws_headers_invalid() {
+        let err = build_ws_settings(&json!({"headers": [1]}), CTX).unwrap_err();
+        assert!(err.contains("wsSettings.headers 必须是对象"), "{err}");
+        let err = build_ws_settings(&json!({"headers": {"X": 1}}), CTX).unwrap_err();
+        assert!(
+            err.contains("wsSettings.headers 的 X 必须是字符串"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bws_header_host_fallback() {
+        // 无独立 host 时，headers 内 host（大小写不敏感）提升为 host。
+        let out = build_ws_settings(&json!({"headers": {"Host": "h.example"}}), CTX).unwrap();
+        assert_eq!(out["host"].as_str(), Some("h.example"));
+        // 仅含 host 一个 header，移除后 headers 为空，不写 header 键。
+        assert!(!out.as_object().unwrap().contains_key("header"));
+
+        // 与其他 header 共存时，host 被移除、其余保留。
+        let out = build_ws_settings(
+            &json!({"headers": {"Host": "h.example", "X-Token": "t"}}),
+            CTX,
+        )
+        .unwrap();
+        assert_eq!(out["host"].as_str(), Some("h.example"));
+        assert_eq!(out["header"]["X-Token"].as_str(), Some("t"));
+        assert!(!out["header"].as_object().unwrap().contains_key("Host"));
+
+        // 大小写不敏感。
+        let out = build_ws_settings(&json!({"headers": {"HOST": "h2.example"}}), CTX).unwrap();
+        assert_eq!(out["host"].as_str(), Some("h2.example"));
+    }
+
+    #[test]
+    fn bws_header_host_not_override() {
+        // 独立 host 非空时不被 header host 覆盖；header 内 host 仍被移除。
+        let out = build_ws_settings(
+            &json!({"host": "main.example", "headers": {"Host": "h.example"}}),
+            CTX,
+        )
+        .unwrap();
+        assert_eq!(out["host"].as_str(), Some("main.example"));
+        // 仅 host 一个 header，移除后为空，不写 header 键。
+        assert!(!out.as_object().unwrap().contains_key("header"));
+
+        // 与其他 header 共存时其余保留。
+        let out = build_ws_settings(
+            &json!({"host": "main.example", "headers": {"Host": "h.example", "X-Token": "t"}}),
+            CTX,
+        )
+        .unwrap();
+        assert_eq!(out["host"].as_str(), Some("main.example"));
+        assert_eq!(out["header"]["X-Token"].as_str(), Some("t"));
+        assert!(!out["header"].as_object().unwrap().contains_key("Host"));
+    }
+
+    #[test]
+    fn bws_accept_proxy_protocol() {
+        let out = build_ws_settings(&json!({"acceptProxyProtocol": true}), CTX).unwrap();
+        assert_eq!(out["acceptProxyProtocol"].as_bool(), Some(true));
+        for bad in [json!(false), json!(1), Value::Null] {
+            let out = build_ws_settings(&json!({"acceptProxyProtocol": bad}), CTX).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("acceptProxyProtocol"));
+        }
+    }
+
+    #[test]
+    fn bws_heartbeat_period() {
+        let out = build_ws_settings(&json!({"heartbeatPeriod": 30}), CTX).unwrap();
+        assert_eq!(out["heartbeatPeriod"].as_u64(), Some(30));
+        for bad in [json!(0), json!("30"), Value::Null] {
+            let out = build_ws_settings(&json!({"heartbeatPeriod": bad}), CTX).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("heartbeatPeriod"));
+        }
+    }
+
+    #[test]
+    fn bws_ed_extracted() {
+        let out = build_ws_settings(&json!({"path": "/ws?ed=2048"}), CTX).unwrap();
+        assert_eq!(out["ed"].as_u64(), Some(2048));
+        assert_eq!(out["path"].as_str(), Some("/ws"));
+        // 移除 ed 后保留其余 query 并重新编码。
+        let out = build_ws_settings(&json!({"path": "/ws?ed=2048&x=1"}), CTX).unwrap();
+        assert_eq!(out["ed"].as_u64(), Some(2048));
+        assert_eq!(out["path"].as_str(), Some("/ws?x=1"));
+    }
+
+    #[test]
+    fn bws_full_config() {
+        let out = build_ws_settings(
+            &json!({
+                "path": "/ws",
+                "host": "example.com",
+                "headers": {"X-Token": "abc"},
+                "acceptProxyProtocol": true,
+                "heartbeatPeriod": 15
+            }),
+            CTX,
+        )
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(WS_MARKER));
+        assert_eq!(out["path"].as_str(), Some("/ws"));
+        assert_eq!(out["host"].as_str(), Some("example.com"));
+        assert_eq!(out["header"]["X-Token"].as_str(), Some("abc"));
+        assert_eq!(out["acceptProxyProtocol"].as_bool(), Some(true));
+        assert_eq!(out["heartbeatPeriod"].as_u64(), Some(15));
+    }
+
+    #[test]
+    fn bws_ctx_prefix() {
+        let err = build_ws_settings(&json!([]), "customCtx").unwrap_err();
+        assert!(err.contains("customCtx 必须是对象"), "{err}");
+        let err = build_ws_settings(&json!({"bogus": 1}), "customCtx").unwrap_err();
+        assert!(err.contains("customCtx"), "{err}");
+    }
+}
