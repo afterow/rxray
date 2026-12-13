@@ -20601,3 +20601,141 @@ mod policy_build_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod dns_outbound_build_gap_tests {
+    use super::*;
+
+    const CONFIG_MARKER: &str = "xray.proxy.dns.Config";
+    const ENDPOINT_MARKER: &str = "xray.common.net.Endpoint";
+
+    #[test]
+    fn bdo_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123)] {
+            let err = build_dns_outbound(&v).unwrap_err();
+            assert!(err.contains("dns settings 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bdo_empty_and_null() {
+        for v in [json!({}), Value::Null] {
+            let out = build_dns_outbound(&v).unwrap();
+            assert_eq!(out["_TypedMessage_"].as_str(), Some(CONFIG_MARKER));
+            let ep = &out["rewriteServer"];
+            assert_eq!(ep["_TypedMessage_"].as_str(), Some(ENDPOINT_MARKER));
+            assert!(!ep.as_object().unwrap().contains_key("network"));
+            assert!(!ep.as_object().unwrap().contains_key("port"));
+            assert!(!ep.as_object().unwrap().contains_key("address"));
+        }
+    }
+
+    #[test]
+    fn bdo_network_mapping() {
+        let out = build_dns_outbound(&json!({"rewriteNetwork": "tcp"})).unwrap();
+        assert_eq!(out["rewriteServer"]["network"].as_str(), Some("TCP"));
+        let out = build_dns_outbound(&json!({"network": "udp"})).unwrap();
+        assert_eq!(out["rewriteServer"]["network"].as_str(), Some("UDP"));
+        let out = build_dns_outbound(&json!({"rewriteNetwork": "unix"})).unwrap();
+        assert_eq!(out["rewriteServer"]["network"].as_str(), Some("UNIX"));
+        let out = build_dns_outbound(&json!({"rewriteNetwork": "TCP"})).unwrap();
+        assert_eq!(out["rewriteServer"]["network"].as_str(), Some("TCP"));
+        // 未知网络归一 Unknown，不写出 network 键。
+        let out = build_dns_outbound(&json!({"rewriteNetwork": "bogus"})).unwrap();
+        assert!(!out["rewriteServer"]
+            .as_object()
+            .unwrap()
+            .contains_key("network"));
+    }
+
+    #[test]
+    fn bdo_network_override() {
+        // network 键只要非空就覆盖 rewriteNetwork。
+        let out = build_dns_outbound(&json!({"rewriteNetwork": "tcp", "network": "udp"})).unwrap();
+        assert_eq!(out["rewriteServer"]["network"].as_str(), Some("UDP"));
+    }
+
+    #[test]
+    fn bdo_address_fallback() {
+        let out = build_dns_outbound(&json!({"rewriteAddress": "1.2.3.4"})).unwrap();
+        assert_eq!(out["rewriteServer"]["address"].as_str(), Some("1.2.3.4"));
+        let out = build_dns_outbound(&json!({"address": "10.0.0.1"})).unwrap();
+        assert_eq!(out["rewriteServer"]["address"].as_str(), Some("10.0.0.1"));
+        // rewriteAddress 优先于 address。
+        let out = build_dns_outbound(&json!({"rewriteAddress": "1.2.3.4", "address": "10.0.0.1"}))
+            .unwrap();
+        assert_eq!(out["rewriteServer"]["address"].as_str(), Some("1.2.3.4"));
+        // 非字符串地址不写。
+        let out = build_dns_outbound(&json!({"address": 123})).unwrap();
+        assert!(!out["rewriteServer"]
+            .as_object()
+            .unwrap()
+            .contains_key("address"));
+    }
+
+    #[test]
+    fn bdo_port_fallback() {
+        let out = build_dns_outbound(&json!({"rewritePort": 53})).unwrap();
+        assert_eq!(out["rewriteServer"]["port"].as_u64(), Some(53));
+        let out = build_dns_outbound(&json!({"port": 53})).unwrap();
+        assert_eq!(out["rewriteServer"]["port"].as_u64(), Some(53));
+        // rewritePort 优先。
+        let out = build_dns_outbound(&json!({"rewritePort": 53, "port": 5353})).unwrap();
+        assert_eq!(out["rewriteServer"]["port"].as_u64(), Some(53));
+        // rewritePort=0 被过滤，回退 port。
+        let out = build_dns_outbound(&json!({"rewritePort": 0, "port": 5353})).unwrap();
+        assert_eq!(out["rewriteServer"]["port"].as_u64(), Some(5353));
+        // 均缺省/为 0 时不写。
+        let out = build_dns_outbound(&json!({"port": 0})).unwrap();
+        assert!(!out["rewriteServer"]
+            .as_object()
+            .unwrap()
+            .contains_key("port"));
+    }
+
+    #[test]
+    fn bdo_user_level() {
+        let out = build_dns_outbound(&json!({"userLevel": 2})).unwrap();
+        assert_eq!(out["userLevel"].as_u64(), Some(2));
+        for bad in [json!(0), json!("2"), Value::Null] {
+            let out = build_dns_outbound(&json!({"userLevel": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("userLevel"));
+        }
+    }
+
+    #[test]
+    fn bdo_rules_empty_and_non_array() {
+        let out = build_dns_outbound(&json!({"rules": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("rule"));
+        // 非数组 rules 经 and_then(as_array) 为 None，静默跳过。
+        let out = build_dns_outbound(&json!({"rules": "x"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("rule"));
+    }
+
+    #[test]
+    fn bdo_legacy_rules_mix_error() {
+        // legacy 键（nonIPQuery/blockTypes）与 rules 不能混用，报错先于规则构建。
+        let err = build_dns_outbound(&json!({"nonIPQuery": "drop", "rules": []})).unwrap_err();
+        assert!(err.contains("cannot be mixed with rules"), "{err}");
+        let err = build_dns_outbound(&json!({"blockTypes": ["A"], "rules": []})).unwrap_err();
+        assert!(err.contains("cannot be mixed with rules"), "{err}");
+    }
+
+    #[test]
+    fn bdo_full_endpoint() {
+        let out = build_dns_outbound(&json!({
+            "rewriteNetwork": "tcp",
+            "rewriteAddress": "1.1.1.1",
+            "rewritePort": 53,
+            "userLevel": 2
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(CONFIG_MARKER));
+        let ep = &out["rewriteServer"];
+        assert_eq!(ep["_TypedMessage_"].as_str(), Some(ENDPOINT_MARKER));
+        assert_eq!(ep["network"].as_str(), Some("TCP"));
+        assert_eq!(ep["address"].as_str(), Some("1.1.1.1"));
+        assert_eq!(ep["port"].as_u64(), Some(53));
+        assert_eq!(out["userLevel"].as_u64(), Some(2));
+    }
+}
