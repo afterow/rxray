@@ -11458,3 +11458,73 @@ mod count_ports_gap_tests {
         assert_eq!(count_ports(Some(&serde_json::json!({"a": 1}))), 0);
     }
 }
+
+#[cfg(test)]
+mod bandwidth_bps_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bb_none_null_and_empty() {
+        assert_eq!(bandwidth_bps(None), Ok(0));
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!(null))), Ok(0));
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!(""))), Ok(0));
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("   "))), Ok(0));
+    }
+
+    #[test]
+    fn bb_binary_units_divided_by_eight() {
+        // 单位按 1024 进制，最终统一 /8（bit/s → byte/s）。
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("8"))), Ok(1));
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("100"))), Ok(12)); // 100/8 整数截断
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("8bps"))), Ok(1));
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("1kbps"))), Ok(128));
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("1kb"))), Ok(128));
+        assert_eq!(
+            bandwidth_bps(Some(&serde_json::json!("1mbps"))),
+            Ok(131_072)
+        );
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("1m"))), Ok(131_072));
+        assert_eq!(
+            bandwidth_bps(Some(&serde_json::json!("1gbps"))),
+            Ok(134_217_728)
+        );
+        assert_eq!(
+            bandwidth_bps(Some(&serde_json::json!("1g"))),
+            Ok(134_217_728)
+        );
+        assert_eq!(
+            bandwidth_bps(Some(&serde_json::json!("1tbps"))),
+            Ok(137_438_953_472)
+        );
+    }
+
+    #[test]
+    fn bb_decimal_whitespace_and_case() {
+        assert_eq!(
+            bandwidth_bps(Some(&serde_json::json!("1.5mbps"))),
+            Ok(196_608)
+        );
+        assert_eq!(
+            bandwidth_bps(Some(&serde_json::json!(" 100 Mbps "))),
+            Ok(13_107_200)
+        );
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("100 bps"))), Ok(12));
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("0mbps"))), Ok(0));
+    }
+
+    #[test]
+    fn bb_invalid_unit_number_and_type() {
+        assert_eq!(
+            bandwidth_bps(Some(&serde_json::json!("100xbps"))).unwrap_err(),
+            "unsupported unit: xbps"
+        );
+        assert!(bandwidth_bps(Some(&serde_json::json!("abc"))).is_err());
+        let type_err = bandwidth_bps(Some(&serde_json::json!(100))).unwrap_err();
+        assert_eq!(
+            type_err,
+            "json: cannot unmarshal value into Go value of type conf.Bandwidth"
+        );
+        assert!(bandwidth_bps(Some(&serde_json::json!(true))).is_err());
+        assert!(bandwidth_bps(Some(&serde_json::json!(["1"]))).is_err());
+    }
+}
