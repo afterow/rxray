@@ -1097,4 +1097,45 @@ mod browser_dialer_encoding_gap_tests {
         assert_eq!(header_value(head, "X-Foo"), Some("bar".to_string()));
         assert_eq!(header_value(head, "GarbageLine"), None);
     }
+
+    #[test]
+    fn bde_json_str_escapes_special_chars() {
+        assert_eq!(json_str(""), "\"\"");
+        assert_eq!(json_str("GET"), "\"GET\"");
+        assert_eq!(json_str("a\"b"), r#""a\"b""#);
+        assert_eq!(json_str("a\\b"), r#""a\\b""#);
+        assert_eq!(json_str("a\nb"), r#""a\nb""#);
+        assert_eq!(json_str("a\rb"), r#""a\rb""#);
+        assert_eq!(json_str("a\tb"), r#""a\tb""#);
+        assert_eq!(json_str("a\x01b"), r#""a\u0001b""#);
+        // 非 ASCII 原样保留，不做 \u 转义。
+        assert_eq!(json_str("中"), "\"中\"");
+    }
+
+    #[test]
+    fn bde_task_json_basic_and_stream_flag() {
+        let task = task_json("GET", "https://example.com", "{}", false);
+        assert_eq!(
+            task,
+            r#"{"method":"GET","url":"https://example.com","extra":{},"streamResponse":false}"#
+        );
+        let task = task_json("WS", "wss://example.com/ws", "{\"a\":1}", true);
+        assert_eq!(
+            task,
+            r#"{"method":"WS","url":"wss://example.com/ws","extra":{"a":1},"streamResponse":true}"#
+        );
+    }
+
+    #[test]
+    fn bde_task_json_escapes_method_url_and_keeps_extra_raw() {
+        let url = "https://x/?q=\"a\"&b=\\";
+        let task = task_json("GET", url, "not-json", false);
+        // url 经 json_str 转义后嵌入（用同一转义函数构造期望片段，避免手写反斜杠）。
+        let expected_url = json_str(url);
+        assert!(task.contains(&format!("\"url\":{expected_url}")), "{task}");
+        // extra 为调用方提供的 JSON 片段，原样嵌入、不做转义。
+        assert!(task.contains("\"extra\":not-json"), "{task}");
+        assert!(task.starts_with("{\"method\":\"GET\""));
+        assert!(task.ends_with("\"streamResponse\":false}"));
+    }
 }
