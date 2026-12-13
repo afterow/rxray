@@ -13319,3 +13319,42 @@ mod s3_valid_endpoint_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wireguard_key_gap_tests {
+    use super::*;
+
+    #[test]
+    fn wgk_empty_rejected() {
+        let err = parse_wireguard_key("").unwrap_err();
+        assert!(err.contains("key must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn wgk_hex64_normalized_to_lowercase() {
+        // 64 位 hex 直接规范化为小写。
+        assert_eq!(parse_wireguard_key(&"a".repeat(64)), Ok("a".repeat(64)));
+        assert_eq!(parse_wireguard_key(&"A".repeat(64)), Ok("a".repeat(64)));
+    }
+
+    #[test]
+    fn wgk_base64_decoded_to_hex() {
+        // URL-safe no-pad 编码的 32 字节。
+        let url_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x01u8; 32]);
+        assert_eq!(parse_wireguard_key(&url_b64), Ok("01".repeat(32)));
+
+        // 标准编码（含 '/' 与末尾 '=' padding），自动走 standard 引擎并去 padding。
+        let std_b64 = base64::engine::general_purpose::STANDARD.encode([0xffu8; 32]);
+        assert!(std_b64.contains('/') || std_b64.contains('+'));
+        assert_eq!(parse_wireguard_key(&std_b64), Ok("ff".repeat(32)));
+
+        // 当前实现不强制解码后恰好 32 字节：合法短 base64 也转 hex。
+        assert_eq!(parse_wireguard_key("AA"), Ok("00".to_string()));
+    }
+
+    #[test]
+    fn wgk_invalid_base64_rejected() {
+        let err = parse_wireguard_key("!!!notbase64!!!").unwrap_err();
+        assert!(err.contains("failed to deserialize key"), "{err}");
+    }
+}
