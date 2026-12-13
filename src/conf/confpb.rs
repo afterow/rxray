@@ -24522,3 +24522,205 @@ mod router_build_gap_tests {
         assert_eq!(out["_TypedMessage_"].as_str(), Some(ROUTER_MARKER));
     }
 }
+
+#[cfg(test)]
+mod routing_rule_build_gap_tests {
+    use super::*;
+
+    fn rr_build(v: Value) -> Result<Value, String> {
+        build_routing_rule(&v)
+    }
+
+    #[test]
+    fn rr_non_object_errors() {
+        let err = rr_build(json!([])).unwrap_err();
+        assert!(err.contains("routing rule 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn rr_missing_tag_errors() {
+        let err = rr_build(json!({"domain": "example.com"})).unwrap_err();
+        assert!(err.contains("neither outboundTag nor balancerTag"), "{err}");
+    }
+
+    #[test]
+    fn rr_outbound_tag_target() {
+        let out = rr_build(json!({"outboundTag": "proxy"})).unwrap();
+        assert_eq!(out["TargetTag"]["Tag"].as_str(), Some("proxy"));
+        assert!(!out["TargetTag"]
+            .as_object()
+            .unwrap()
+            .contains_key("balancingTag"));
+    }
+
+    #[test]
+    fn rr_outbound_priority_over_balancer() {
+        let out = rr_build(json!({"outboundTag": "a", "balancerTag": "b"})).unwrap();
+        assert_eq!(out["TargetTag"]["Tag"].as_str(), Some("a"));
+        assert!(!out["TargetTag"]
+            .as_object()
+            .unwrap()
+            .contains_key("balancingTag"));
+    }
+
+    #[test]
+    fn rr_balancer_tag_target() {
+        let out = rr_build(json!({"balancerTag": "lb"})).unwrap();
+        assert_eq!(out["TargetTag"]["balancingTag"].as_str(), Some("lb"));
+        assert!(!out["TargetTag"].as_object().unwrap().contains_key("Tag"));
+    }
+
+    #[test]
+    fn rr_rule_tag() {
+        let out = rr_build(json!({"outboundTag": "p", "ruleTag": "r1"})).unwrap();
+        assert_eq!(out["ruleTag"].as_str(), Some("r1"));
+        let out = rr_build(json!({"outboundTag": "p", "ruleTag": ""})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("ruleTag"));
+    }
+
+    #[test]
+    fn rr_domain_and_domains() {
+        // 仅 domain。
+        let out = rr_build(json!({"outboundTag": "p", "domain": "example.com"})).unwrap();
+        assert!(out["domain"].is_array() && !out["domain"].as_array().unwrap().is_empty());
+        // 仅 domains。
+        let out = rr_build(json!({"outboundTag": "p", "domains": ["a.com", "b.com"]})).unwrap();
+        assert!(out["domain"].is_array() && !out["domain"].as_array().unwrap().is_empty());
+        // 两者同给不报错（domains 后写覆盖）。
+        let out =
+            rr_build(json!({"outboundTag": "p", "domain": "a.com", "domains": ["b.com"]})).unwrap();
+        assert!(out["domain"].is_array());
+    }
+
+    #[test]
+    fn rr_ip_mapping() {
+        let out = rr_build(json!({"outboundTag": "p", "ip": "1.2.3.4"})).unwrap();
+        assert!(out["ip"].is_array() && !out["ip"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rr_port_string_and_number() {
+        let out = rr_build(json!({"outboundTag": "p", "port": "80"})).unwrap();
+        assert_eq!(out["portList"].as_str(), Some("80"));
+        let out = rr_build(json!({"outboundTag": "p", "port": 443})).unwrap();
+        assert_eq!(out["portList"].as_u64(), Some(443));
+    }
+
+    #[test]
+    fn rr_port_invalid_array() {
+        let err = rr_build(json!({"outboundTag": "p", "port": [80]})).unwrap_err();
+        assert!(err.contains("invalid port"), "{err}");
+    }
+
+    #[test]
+    fn rr_network_mapping() {
+        let out = rr_build(json!({"outboundTag": "p", "network": "tcp"})).unwrap();
+        assert_eq!(out["networks"][0].as_str(), Some("TCP"));
+        let out = rr_build(json!({"outboundTag": "p", "network": "udp"})).unwrap();
+        assert_eq!(out["networks"][0].as_str(), Some("UDP"));
+        let out = rr_build(json!({"outboundTag": "p", "network": "unix"})).unwrap();
+        assert_eq!(out["networks"][0].as_str(), Some("UNIX"));
+        let out = rr_build(json!({"outboundTag": "p", "network": "weird"})).unwrap();
+        assert_eq!(out["networks"][0].as_str(), Some("Unknown"));
+        let out = rr_build(json!({"outboundTag": "p", "network": ["tcp", "udp"]})).unwrap();
+        assert_eq!(out["networks"][0].as_str(), Some("TCP"));
+        assert_eq!(out["networks"][1].as_str(), Some("UDP"));
+    }
+
+    #[test]
+    fn rr_source_ip_fallback_to_source() {
+        // sourceIP 优先。
+        let out = rr_build(json!({"outboundTag": "p", "sourceIP": "10.0.0.1"})).unwrap();
+        assert!(out["sourceIp"].is_array());
+        // 缺省 sourceIP 时回退 source。
+        let out = rr_build(json!({"outboundTag": "p", "source": "10.0.0.2"})).unwrap();
+        assert!(out["sourceIp"].is_array());
+    }
+
+    #[test]
+    fn rr_source_port() {
+        let out = rr_build(json!({"outboundTag": "p", "sourcePort": "1234"})).unwrap();
+        assert_eq!(out["sourcePortList"].as_str(), Some("1234"));
+    }
+
+    #[test]
+    fn rr_local_ip_and_port() {
+        let out =
+            rr_build(json!({"outboundTag": "p", "localIP": "127.0.0.1", "localPort": "8080"}))
+                .unwrap();
+        assert!(out["localIp"].is_array());
+        assert_eq!(out["localPortList"].as_str(), Some("8080"));
+    }
+
+    #[test]
+    fn rr_user_email() {
+        let out = rr_build(json!({"outboundTag": "p", "user": ["a@x.com", "b@x.com"]})).unwrap();
+        assert_eq!(out["userEmail"][0].as_str(), Some("a@x.com"));
+        assert_eq!(out["userEmail"][1].as_str(), Some("b@x.com"));
+        // 字符串按逗号分割。
+        let out = rr_build(json!({"outboundTag": "p", "user": "a@x.com,b@x.com"})).unwrap();
+        assert_eq!(out["userEmail"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rr_vless_route_port() {
+        let out = rr_build(json!({"outboundTag": "p", "vlessRoute": "443"})).unwrap();
+        assert_eq!(out["vlessRouteList"].as_str(), Some("443"));
+    }
+
+    #[test]
+    fn rr_inbound_tag_and_protocol() {
+        let out = rr_build(json!({
+            "outboundTag": "p",
+            "inboundTag": ["in1"],
+            "protocol": ["tcp", "udp"]
+        }))
+        .unwrap();
+        assert_eq!(out["inboundTag"][0].as_str(), Some("in1"));
+        assert_eq!(out["protocol"][0].as_str(), Some("tcp"));
+        assert_eq!(out["protocol"][1].as_str(), Some("udp"));
+    }
+
+    #[test]
+    fn rr_attrs_passthrough_and_ignore_non_object() {
+        let out = rr_build(json!({"outboundTag": "p", "attrs": {"k": "v", "n": 1}})).unwrap();
+        assert_eq!(out["attributes"]["k"].as_str(), Some("v"));
+        assert_eq!(out["attributes"]["n"].as_u64(), Some(1));
+        // 非对象 attrs 被忽略。
+        let out = rr_build(json!({"outboundTag": "p", "attrs": "x"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("attributes"));
+    }
+
+    #[test]
+    fn rr_process_and_local_os() {
+        let out = rr_build(json!({"outboundTag": "p", "process": ["curl"], "localOS": ["linux"]}))
+            .unwrap();
+        assert_eq!(out["process"][0].as_str(), Some("curl"));
+        assert_eq!(out["localOs"][0].as_str(), Some("linux"));
+    }
+
+    #[test]
+    fn rr_webhook_present_empty_url_omitted_and_bad_object() {
+        let out = rr_build(json!({
+            "outboundTag": "p",
+            "webhook": {"url": "http://h", "deduplication": 3, "headers": {"X": "y"}}
+        }))
+        .unwrap();
+        assert_eq!(out["webhook"]["url"].as_str(), Some("http://h"));
+        assert_eq!(out["webhook"]["deduplication"].as_u64(), Some(3));
+        assert_eq!(out["webhook"]["headers"]["X"].as_str(), Some("y"));
+        // 空 url 整条丢弃（Ok(None)）。
+        let out = rr_build(json!({"outboundTag": "p", "webhook": {"url": ""}})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("webhook"));
+        // 非对象报错。
+        let err = rr_build(json!({"outboundTag": "p", "webhook": "x"})).unwrap_err();
+        assert!(err.contains("webhook 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn rr_returns_plain_object_without_typed() {
+        let out = rr_build(json!({"outboundTag": "p"})).unwrap();
+        assert!(out.is_object());
+        assert!(!out.as_object().unwrap().contains_key("_TypedMessage_"));
+    }
+}
