@@ -18211,3 +18211,120 @@ mod mux_build_gap_tests {
         assert_eq!(out["xudpProxyUDP443"].as_str(), Some("allow"));
     }
 }
+
+#[cfg(test)]
+mod blackhole_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bbh_empty_object_no_response() {
+        let out = build_blackhole(&json!({})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.proxy.blackhole.Config")
+        );
+        assert!(!o.contains_key("response"));
+    }
+
+    #[test]
+    fn bbh_non_object_treated_as_empty() {
+        // 与多数 build_* 不同：非对象输入经 unwrap_or_default 当空 Map，静默成功。
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let out = build_blackhole(&v).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("response"), "v={v}");
+        }
+    }
+
+    #[test]
+    fn bbh_unknown_top_key_rejected() {
+        let err = build_blackhole(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn bbh_response_none_default_and_case_insensitive() {
+        let empty = build_blackhole(&json!({"response": {}})).unwrap();
+        assert_eq!(empty["response"]["type"].as_str(), Some("none"));
+
+        let none = build_blackhole(&json!({"response": {"type": "none"}})).unwrap();
+        assert_eq!(none["response"]["type"].as_str(), Some("none"));
+
+        let upper = build_blackhole(&json!({"response": {"type": "NONE"}})).unwrap();
+        assert_eq!(upper["response"]["type"].as_str(), Some("none"));
+    }
+
+    #[test]
+    fn bbh_response_http_case_insensitive() {
+        let out = build_blackhole(&json!({"response": {"type": "http"}})).unwrap();
+        assert_eq!(out["response"]["type"].as_str(), Some("http"));
+
+        let upper = build_blackhole(&json!({"response": {"type": "HTTP"}})).unwrap();
+        assert_eq!(upper["response"]["type"].as_str(), Some("http"));
+    }
+
+    #[test]
+    fn bbh_response_unknown_type_errors() {
+        let err = build_blackhole(&json!({"response": {"type": "bogus"}})).unwrap_err();
+        assert!(err.contains("unknown blackhole response: bogus"), "{err}");
+    }
+
+    #[test]
+    fn bbh_response_custom_decodes_base64() {
+        // "hello" 的标准 base64。
+        let out = build_blackhole(&json!({
+            "response": {"type": "custom", "customResponseData": "aGVsbG8="}
+        }))
+        .unwrap();
+        assert_eq!(out["response"]["type"].as_str(), Some("custom"));
+        let data = out["response"]["customResponseData"].as_array().unwrap();
+        assert_eq!(
+            data,
+            &vec![json!(104), json!(101), json!(108), json!(108), json!(111)]
+        );
+    }
+
+    #[test]
+    fn bbh_response_custom_empty_data_omitted() {
+        let out =
+            build_blackhole(&json!({"response": {"type": "custom", "customResponseData": ""}}))
+                .unwrap();
+        assert_eq!(out["response"]["type"].as_str(), Some("custom"));
+        assert!(!out["response"]
+            .as_object()
+            .unwrap()
+            .contains_key("customResponseData"));
+
+        // 缺省 customResponseData 同样按空串处理。
+        let missing = build_blackhole(&json!({"response": {"type": "custom"}})).unwrap();
+        assert!(!missing["response"]
+            .as_object()
+            .unwrap()
+            .contains_key("customResponseData"));
+    }
+
+    #[test]
+    fn bbh_response_custom_invalid_base64_errors() {
+        let err = build_blackhole(&json!({
+            "response": {"type": "custom", "customResponseData": "!!!not-base64!!!"}
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("failed to decode custom response data"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bbh_response_unknown_inner_key_rejected() {
+        let err = build_blackhole(&json!({"response": {"type": "http", "bogus": 1}})).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn bbh_response_non_object_skipped() {
+        // response 为字符串等非对象时 as_object 返回 None，整体跳过不报错。
+        let out = build_blackhole(&json!({"response": "http"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("response"));
+    }
+}
