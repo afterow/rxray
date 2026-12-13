@@ -614,4 +614,63 @@ mod tests {
         assert!(matches!(r, Poll::Ready(Ok(25))));
         assert_eq!(s.inner, data);
     }
+
+    fn mask_entry(kind: &str, settings: Option<serde_json::Value>) -> crate::config::MaskEntry {
+        crate::config::MaskEntry {
+            kind: kind.to_string(),
+            settings,
+        }
+    }
+
+    #[test]
+    fn fmc_no_fragment_returns_none() {
+        assert!(from_mask_chain(&[]).is_none());
+        let chain = [
+            mask_entry("tcp", Some(json!({}))),
+            mask_entry("quic", Some(json!({}))),
+            mask_entry("Fragment", Some(json!({"length": "5-10"}))),
+        ];
+        // kind 精确匹配，大写 Fragment 不算。
+        assert!(from_mask_chain(&chain).is_none());
+    }
+
+    #[test]
+    fn fmc_invalid_fragment_settings_returns_none() {
+        // 空 settings 触发 length 末项 min=0 校验错误，被 .ok() 吞为 None。
+        let chain = [mask_entry("fragment", Some(json!({})))];
+        assert!(from_mask_chain(&chain).is_none());
+        // settings 非对象同样失败。
+        let chain2 = [mask_entry("fragment", Some(json!("not-an-object")))];
+        assert!(from_mask_chain(&chain2).is_none());
+        // settings 为 None 也走空对象，校验失败。
+        let chain3 = [mask_entry("fragment", None)];
+        assert!(from_mask_chain(&chain3).is_none());
+    }
+
+    #[test]
+    fn fmc_valid_fragment_returns_config() {
+        let chain = [mask_entry("fragment", Some(json!({"length": "5-10"})))];
+        let cfg = from_mask_chain(&chain).expect("合法 fragment 应返回配置");
+        assert_eq!(cfg.packets_from, 0);
+        assert_eq!(cfg.lengths, vec![(5, 10)]);
+    }
+
+    #[test]
+    fn fmc_takes_first_fragment_and_does_not_fallback() {
+        // 第一个 fragment 合法：取它（即使后面还有一个）。
+        let chain = [
+            mask_entry("tcp", None),
+            mask_entry("fragment", Some(json!({"length": "5-10"}))),
+            mask_entry("fragment", Some(json!({"length": "20-30"}))),
+        ];
+        let cfg = from_mask_chain(&chain).unwrap();
+        assert_eq!(cfg.lengths, vec![(5, 10)]);
+
+        // 第一个 fragment 非法时直接 None，不会回退到后续合法 fragment。
+        let chain2 = [
+            mask_entry("fragment", Some(json!({}))),
+            mask_entry("fragment", Some(json!({"length": "20-30"}))),
+        ];
+        assert!(from_mask_chain(&chain2).is_none());
+    }
 }
