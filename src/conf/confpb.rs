@@ -13987,3 +13987,52 @@ mod http_header_message_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod nameserver_field_list_gap_tests {
+    use super::*;
+
+    fn obj(json: Value) -> Map<String, Value> {
+        json.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn nsl_array_strings_collected() {
+        let o = obj(json!({"domains": ["a.com", "b.com"]}));
+        assert_eq!(
+            nameserver_field_list(&o, "domains"),
+            vec!["a.com".to_string(), "b.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn nsl_filters_non_string_items() {
+        let o = obj(json!({"expectedIPs": ["1.1.1.1", 1, true, "8.8.8.8", null]}));
+        assert_eq!(
+            nameserver_field_list(&o, "expectedIPs"),
+            vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]
+        );
+    }
+
+    #[test]
+    fn nsl_missing_or_non_array_returns_empty() {
+        let o = obj(json!({"other": ["a"]}));
+        assert!(nameserver_field_list(&o, "domains").is_empty());
+        // 字符串值（非数组）不做切分，直接空。
+        let o = obj(json!({"domains": "a.com,b.com"}));
+        assert!(nameserver_field_list(&o, "domains").is_empty());
+        let o = obj(json!({"domains": null}));
+        assert!(nameserver_field_list(&o, "domains").is_empty());
+        let o = obj(json!({"domains": []}));
+        assert!(nameserver_field_list(&o, "domains").is_empty());
+    }
+
+    #[test]
+    fn nsl_case_insensitive_key_lookup() {
+        let o = obj(json!({"ExpectedIPs": ["1.1.1.1"]}));
+        assert_eq!(
+            nameserver_field_list(&o, "expectedips"),
+            vec!["1.1.1.1".to_string()]
+        );
+    }
+}
