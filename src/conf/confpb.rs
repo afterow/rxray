@@ -15020,3 +15020,76 @@ mod uint_list_gap_tests {
         assert_eq!(uint_list(Some(&json!([]))), Vec::<u64>::new());
     }
 }
+
+#[cfg(test)]
+mod parse_uuid_gap_tests {
+    use super::*;
+
+    const EXPECTED: [u8; 16] = [
+        0x12, 0x3e, 0x45, 0x67, 0xe8, 0x9b, 0x12, 0xd3, 0xa4, 0x56, 0x42, 0x66, 0x14, 0x17, 0x40,
+        0x00,
+    ];
+
+    #[test]
+    fn pu_standard_and_compact() {
+        assert_eq!(
+            parse_uuid("123e4567-e89b-12d3-a456-426614174000"),
+            Ok(EXPECTED.to_vec())
+        );
+        assert_eq!(
+            parse_uuid("123e4567e89b12d3a456426614174000"),
+            Ok(EXPECTED.to_vec())
+        );
+    }
+
+    #[test]
+    fn pu_urn_prefix_braces_and_uppercase() {
+        assert_eq!(
+            parse_uuid("urn:uuid:123e4567-e89b-12d3-a456-426614174000"),
+            Ok(EXPECTED.to_vec())
+        );
+        assert_eq!(
+            parse_uuid("{123e4567-e89b-12d3-a456-426614174000}"),
+            Ok(EXPECTED.to_vec())
+        );
+        assert_eq!(
+            parse_uuid("urn:uuid:{123e4567-e89b-12d3-a456-426614174000}"),
+            Ok(EXPECTED.to_vec())
+        );
+        // 大写 hex 同样可解析。
+        assert_eq!(
+            parse_uuid("123E4567-E89B-12D3-A456-426614174000"),
+            Ok(EXPECTED.to_vec())
+        );
+    }
+
+    #[test]
+    fn pu_unbalanced_braces_are_trimmed() {
+        // 花括号仅按前后缀裁剪，不要求配对。
+        assert_eq!(
+            parse_uuid("{123e4567-e89b-12d3-a456-426614174000"),
+            Ok(EXPECTED.to_vec())
+        );
+        assert_eq!(
+            parse_uuid("123e4567-e89b-12d3-a456-426614174000}"),
+            Ok(EXPECTED.to_vec())
+        );
+    }
+
+    #[test]
+    fn pu_invalid_format() {
+        for text in [
+            "",
+            "123e4567-e89b-12d3-a456-42661417400g",
+            "123e4567-e89b-12d3-a456-42661417400",
+            "1234567-89abc-1234-1234-123456789abc", // 横线位置错误
+            "URN:UUID:123e4567-e89b-12d3-a456-426614174000", // 前缀大小写敏感
+        ] {
+            assert_eq!(
+                parse_uuid(text).unwrap_err(),
+                "invalid UUID format",
+                "{text}"
+            );
+        }
+    }
+}
