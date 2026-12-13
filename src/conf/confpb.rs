@@ -21624,3 +21624,119 @@ mod kcp_settings_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("header"));
     }
 }
+
+#[cfg(test)]
+mod tcp_settings_build_gap_tests {
+    use super::*;
+
+    const TCP_MARKER: &str = "xray.transport.internet.tcp.Config";
+    const NOOP_MARKER: &str = "xray.transport.internet.headers.noop.ConnectionConfig";
+    const HTTP_HEADER_MARKER: &str = "xray.transport.internet.headers.http.Config";
+
+    #[test]
+    fn btcp_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_tcp_settings(&v).unwrap_err();
+            assert!(err.contains("tcpSettings 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn btcp_unknown_key_rejected() {
+        let err = build_tcp_settings(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("tcpSettings"), "{err}");
+    }
+
+    #[test]
+    fn btcp_empty_object_only_marker() {
+        let out = build_tcp_settings(&json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(TCP_MARKER));
+        assert_eq!(out.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn btcp_header_null_omitted() {
+        let out = build_tcp_settings(&json!({"header": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("headerSettings"));
+    }
+
+    #[test]
+    fn btcp_header_non_object_error() {
+        for bad in [json!([1]), json!("x"), json!(123)] {
+            let err = build_tcp_settings(&json!({"header": bad})).unwrap_err();
+            assert!(err.contains("tcpSettings.header 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn btcp_header_type_none() {
+        let out = build_tcp_settings(&json!({"header": {"type": "none"}})).unwrap();
+        let hs = &out["headerSettings"];
+        assert_eq!(hs["_TypedMessage_"].as_str(), Some(NOOP_MARKER));
+        // typed_empty 仅含 marker。
+        assert_eq!(hs.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn btcp_header_type_none_case_insensitive() {
+        let out = build_tcp_settings(&json!({"header": {"type": "NONE"}})).unwrap();
+        assert_eq!(
+            out["headerSettings"]["_TypedMessage_"].as_str(),
+            Some(NOOP_MARKER)
+        );
+    }
+
+    #[test]
+    fn btcp_none_ignores_extra_header_keys() {
+        // none 分支直接构造 noop，不校验 header 内其余键。
+        let out = build_tcp_settings(&json!({"header": {"type": "none", "bogus": 1}})).unwrap();
+        assert_eq!(
+            out["headerSettings"]["_TypedMessage_"].as_str(),
+            Some(NOOP_MARKER)
+        );
+    }
+
+    #[test]
+    fn btcp_header_unknown_and_missing_type() {
+        let err = build_tcp_settings(&json!({"header": {"type": "bogus"}})).unwrap_err();
+        assert!(err.contains("unknown TCP header type: bogus"), "{err}");
+        // 缺失 type 归一为空串，落入 unknown。
+        let err = build_tcp_settings(&json!({"header": {}})).unwrap_err();
+        assert!(err.contains("unknown TCP header type: "), "{err}");
+    }
+
+    #[test]
+    fn btcp_header_type_http_minimal() {
+        // 最小 http header 对象经 build_http_header_settings 成功，返回 http.Config。
+        let out = build_tcp_settings(&json!({"header": {"type": "http"}})).unwrap();
+        assert_eq!(
+            out["headerSettings"]["_TypedMessage_"].as_str(),
+            Some(HTTP_HEADER_MARKER)
+        );
+    }
+
+    #[test]
+    fn btcp_accept_proxy_protocol() {
+        let out = build_tcp_settings(&json!({"acceptProxyProtocol": true})).unwrap();
+        assert_eq!(out["acceptProxyProtocol"].as_bool(), Some(true));
+        for bad in [json!(false), json!(1), Value::Null] {
+            let out = build_tcp_settings(&json!({"acceptProxyProtocol": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("acceptProxyProtocol"));
+        }
+    }
+
+    #[test]
+    fn btcp_full_config() {
+        let out = build_tcp_settings(&json!({
+            "header": {"type": "none"},
+            "acceptProxyProtocol": true
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(TCP_MARKER));
+        assert_eq!(
+            out["headerSettings"]["_TypedMessage_"].as_str(),
+            Some(NOOP_MARKER)
+        );
+        assert_eq!(out["acceptProxyProtocol"].as_bool(), Some(true));
+    }
+}
