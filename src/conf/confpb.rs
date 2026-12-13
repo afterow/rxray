@@ -13940,3 +13940,50 @@ mod string_list_field_gap_tests {
         assert_eq!(string_list_field(&o, "subjectselector"), vec![json!("x")]);
     }
 }
+
+#[cfg(test)]
+mod http_header_message_gap_tests {
+    use super::*;
+
+    #[test]
+    fn hhm_single_value() {
+        let m = http_header_message("Host", &["example.com".to_string()]);
+        assert_eq!(
+            m,
+            json!({
+                "_TypedMessage_": "xray.transport.internet.headers.http.Header",
+                "name": "Host",
+                "value": ["example.com"]
+            })
+        );
+    }
+
+    #[test]
+    fn hhm_multiple_values_preserve_order() {
+        let m = http_header_message(
+            "Accept",
+            &["a".to_string(), "b".to_string(), "c".to_string()],
+        );
+        assert_eq!(
+            m,
+            json!({
+                "_TypedMessage_": "xray.transport.internet.headers.http.Header",
+                "name": "Accept",
+                "value": ["a", "b", "c"]
+            })
+        );
+    }
+
+    #[test]
+    fn hhm_empty_values_array() {
+        let m = http_header_message("X-Empty", &[]);
+        assert_eq!(
+            m,
+            json!({
+                "_TypedMessage_": "xray.transport.internet.headers.http.Header",
+                "name": "X-Empty",
+                "value": []
+            })
+        );
+    }
+}
