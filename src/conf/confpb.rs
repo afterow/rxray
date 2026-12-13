@@ -15618,3 +15618,35 @@ mod build_domain_rule_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mask_type_of_gap_tests {
+    use super::*;
+
+    #[test]
+    fn mto_reads_string_type_preserving_case() {
+        assert_eq!(mask_type_of(&json!({"type": "noise"})), "noise");
+        // 不做大小写归一，原样返回。
+        assert_eq!(mask_type_of(&json!({"type": "Noise"})), "Noise");
+        assert_eq!(mask_type_of(&json!({"type": "http"})), "http");
+    }
+
+    #[test]
+    fn mto_missing_or_non_string_type_returns_empty() {
+        assert_eq!(mask_type_of(&json!({})), "");
+        assert_eq!(mask_type_of(&json!({"other": "noise"})), "");
+        assert_eq!(mask_type_of(&json!({"type": 123})), "");
+        assert_eq!(mask_type_of(&json!({"type": null})), "");
+        assert_eq!(mask_type_of(&json!({"type": ["noise"]})), "");
+        assert_eq!(mask_type_of(&json!({"type": {"x": 1}})), "");
+    }
+
+    #[test]
+    fn mto_non_object_input_returns_empty() {
+        assert_eq!(mask_type_of(&json!("noise")), "");
+        assert_eq!(mask_type_of(&json!(123)), "");
+        assert_eq!(mask_type_of(&json!(true)), "");
+        assert_eq!(mask_type_of(&json!(null)), "");
+        assert_eq!(mask_type_of(&json!(["noise"])), "");
+    }
+}
