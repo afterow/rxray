@@ -17906,3 +17906,118 @@ mod socks_server_build_gap_tests {
         assert!(!non_num.as_object().unwrap().contains_key("userLevel"));
     }
 }
+
+#[cfg(test)]
+mod xmux_settings_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bxs_none_and_empty_apply_defaults() {
+        for raw in [None, Some(&json!({}))] {
+            let out = build_xmux_settings(raw).unwrap();
+            let r = out.as_object().unwrap();
+            assert_eq!(r["maxConnections"], json!({"from": 3, "to": 3}));
+            assert_eq!(r["hMaxRequestTimes"], json!({"from": 600, "to": 900}));
+            assert_eq!(r["hMaxReusableSecs"], json!({"from": 1800, "to": 3000}));
+            // 未给默认值的两个范围保持空对象。
+            assert_eq!(r["maxConcurrency"], json!({}));
+            assert_eq!(r["cMaxReuseTimes"], json!({}));
+            assert!(!r.contains_key("hKeepAlivePeriod"));
+        }
+    }
+
+    #[test]
+    fn bxs_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_xmux_settings(Some(&v)).unwrap_err();
+            assert!(err.contains("xhttpSettings.xmux 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bxs_unknown_key_rejected() {
+        let err = build_xmux_settings(Some(&json!({"bogus": 1}))).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn bxs_explicit_number_disables_defaults() {
+        let out = build_xmux_settings(Some(&json!({"maxConnections": 10}))).unwrap();
+        let r = out.as_object().unwrap();
+        assert_eq!(r["maxConnections"], json!({"from": 10, "to": 10}));
+        assert_eq!(r["hMaxRequestTimes"], json!({}));
+        assert_eq!(r["hMaxReusableSecs"], json!({}));
+    }
+
+    #[test]
+    fn bxs_string_range_normalized_min_max() {
+        let out = build_xmux_settings(Some(&json!({"cMaxReuseTimes": "9-3"}))).unwrap();
+        assert_eq!(out["cMaxReuseTimes"], json!({"from": 3, "to": 9}));
+        // 有非零范围即不应用默认。
+        assert_eq!(out["maxConnections"], json!({}));
+    }
+
+    #[test]
+    fn bxs_max_connections_and_concurrency_mutex() {
+        let err = build_xmux_settings(Some(&json!({"maxConnections": 5, "maxConcurrency": 3})))
+            .unwrap_err();
+        assert!(err.contains("cannot be specified together"), "{err}");
+
+        let err2 = build_xmux_settings(Some(
+            &json!({"maxConnections": "1-5", "maxConcurrency": "2-4"}),
+        ))
+        .unwrap_err();
+        assert!(err2.contains("cannot be specified together"), "{err2}");
+
+        assert!(build_xmux_settings(Some(&json!({"maxConnections": 5}))).is_ok());
+        assert!(build_xmux_settings(Some(&json!({"maxConcurrency": 3}))).is_ok());
+    }
+
+    #[test]
+    fn bxs_hkeepalive_period_rules() {
+        // 非零整数：标量插入，且因 all_zero=false 不应用默认。
+        let out = build_xmux_settings(Some(&json!({"hKeepAlivePeriod": 60}))).unwrap();
+        assert_eq!(out["hKeepAlivePeriod"], json!(60));
+        assert_eq!(out["maxConnections"], json!({}));
+
+        // 零值：应用默认，不插 hKeepAlivePeriod。
+        let zero = build_xmux_settings(Some(&json!({"hKeepAlivePeriod": 0}))).unwrap();
+        assert!(!zero.as_object().unwrap().contains_key("hKeepAlivePeriod"));
+        assert_eq!(zero["maxConnections"], json!({"from": 3, "to": 3}));
+
+        // 字符串不被 as_i64 接受，静默忽略并走默认。
+        let s = build_xmux_settings(Some(&json!({"hKeepAlivePeriod": "60"}))).unwrap();
+        assert!(!s.as_object().unwrap().contains_key("hKeepAlivePeriod"));
+        assert_eq!(s["maxConnections"], json!({"from": 3, "to": 3}));
+    }
+
+    #[test]
+    fn bxs_zero_ranges_still_apply_defaults() {
+        let out = build_xmux_settings(Some(&json!({
+            "maxConcurrency": 0,
+            "maxConnections": "0-0",
+            "cMaxReuseTimes": "",
+            "hMaxRequestTimes": 0,
+            "hMaxReusableSecs": 0
+        })))
+        .unwrap();
+        assert_eq!(out["maxConnections"], json!({"from": 3, "to": 3}));
+        assert_eq!(out["hMaxRequestTimes"], json!({"from": 600, "to": 900}));
+        assert_eq!(out["hMaxReusableSecs"], json!({"from": 1800, "to": 3000}));
+    }
+
+    #[test]
+    fn bxs_any_nonzero_range_disables_all_defaults() {
+        let out = build_xmux_settings(Some(&json!({"hMaxRequestTimes": 100}))).unwrap();
+        let r = out.as_object().unwrap();
+        assert_eq!(r["hMaxRequestTimes"], json!({"from": 100, "to": 100}));
+        assert_eq!(r["maxConnections"], json!({}));
+        assert_eq!(r["hMaxReusableSecs"], json!({}));
+    }
+
+    #[test]
+    fn bxs_invalid_range_propagates() {
+        let err = build_xmux_settings(Some(&json!({"maxConcurrency": "abc"}))).unwrap_err();
+        assert!(err.contains("maxConcurrency"), "{err}");
+    }
+}
