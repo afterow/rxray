@@ -13696,3 +13696,31 @@ mod abstract_socket_pad_gap_tests {
         assert!(out.chars().skip(1).all(|c| c == '\0'));
     }
 }
+
+#[cfg(test)]
+mod resolve_env_address_gap_tests {
+    use super::*;
+
+    #[test]
+    fn rea_plain_text_passthrough() {
+        assert_eq!(resolve_env_address("1.2.3.4"), "1.2.3.4");
+        assert_eq!(resolve_env_address("example.com:443"), "example.com:443");
+        assert_eq!(resolve_env_address(""), "");
+        // 前缀大小写敏感：大写 ENV: 不被识别，原样返回。
+        assert_eq!(resolve_env_address("ENV:X"), "ENV:X");
+    }
+
+    #[test]
+    fn rea_env_prefix_resolves_and_missing() {
+        const KEY: &str = "RXRAY_TEST_ENV_ADDR_GAP";
+        std::env::set_var(KEY, "203.0.113.7");
+        assert_eq!(resolve_env_address(&format!("env:{KEY}")), "203.0.113.7");
+        // 前缀后不 trim：带前导空格的变量名查不到 → 空串。
+        assert_eq!(resolve_env_address(&format!("env: {KEY}")), "");
+        std::env::remove_var(KEY);
+        // 未设置的变量 → 空串。
+        assert_eq!(resolve_env_address("env:RXRAY_TEST_ENV_MISSING_GAP"), "");
+        // 空变量名 → 空串。
+        assert_eq!(resolve_env_address("env:"), "");
+    }
+}
