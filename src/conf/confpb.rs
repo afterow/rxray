@@ -14867,3 +14867,41 @@ mod parse_cidr_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod cut_reverse_gap_tests {
+    use super::*;
+
+    #[test]
+    fn cr_no_prefix_passthrough() {
+        assert_eq!(cut_reverse("geo:cn"), ("geo:cn".to_string(), false));
+        assert_eq!(cut_reverse(""), (String::new(), false));
+    }
+
+    #[test]
+    fn cr_single_bang_marks_reverse() {
+        assert_eq!(cut_reverse("!geo:cn"), ("geo:cn".to_string(), true));
+    }
+
+    #[test]
+    fn cr_multiple_leading_bangs_parity() {
+        assert_eq!(cut_reverse("!!geo"), ("geo".to_string(), false));
+        assert_eq!(cut_reverse("!!!geo"), ("geo".to_string(), true));
+        assert_eq!(cut_reverse("!!!!geo"), ("geo".to_string(), false));
+    }
+
+    #[test]
+    fn cr_only_bangs() {
+        assert_eq!(cut_reverse("!"), (String::new(), true));
+        assert_eq!(cut_reverse("!!"), (String::new(), false));
+        assert_eq!(cut_reverse("!!!"), (String::new(), true));
+    }
+
+    #[test]
+    fn cr_internal_bang_not_stripped() {
+        // 非前导的 ! 原样保留。
+        assert_eq!(cut_reverse("a!b"), ("a!b".to_string(), false));
+        // 仅剥离前导连续 !，文本内部的 ! 保留。
+        assert_eq!(cut_reverse("!a!b"), ("a!b".to_string(), true));
+    }
+}
