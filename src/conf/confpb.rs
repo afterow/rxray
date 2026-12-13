@@ -11198,3 +11198,34 @@ mod private_domain_gap_tests {
         assert!(!is_private_domain(&too_long)); // 超过 63 字符
     }
 }
+
+#[cfg(test)]
+mod hex_fixed_gap_tests {
+    use super::*;
+
+    #[test]
+    fn hf_full_length_decodes_bytes() {
+        assert_eq!(hex_fixed("deadbeef", 4), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(hex_fixed("DEADBEEF", 4), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+    }
+
+    #[test]
+    fn hf_short_input_zero_pads_tail() {
+        // 短 hex 解码后左对齐拷贝，尾部补零到目标长度。
+        assert_eq!(hex_fixed("ab", 4), Some(vec![0xab, 0x00, 0x00, 0x00]));
+        assert_eq!(hex_fixed("", 4), Some(vec![0u8; 4]));
+    }
+
+    #[test]
+    fn hf_rejects_odd_too_long_and_bad_hex() {
+        assert_eq!(hex_fixed("abc", 4), None); // 奇数长度
+        assert_eq!(hex_fixed("deadbeef00", 4), None); // 超过 len*2
+        assert_eq!(hex_fixed("zz", 2), None); // 非 hex 字符
+        assert_eq!(hex_fixed("ab", 0), None); // 目标长度为 0 但有输入
+    }
+
+    #[test]
+    fn hf_zero_len_empty_input() {
+        assert_eq!(hex_fixed("", 0), Some(vec![]));
+    }
+}
