@@ -16145,3 +16145,61 @@ mod metrics_build_gap_tests {
         assert_eq!(out.as_object().unwrap()["tag"].as_str(), Some("Metrics"));
     }
 }
+
+#[cfg(test)]
+mod strip_legacy_gap_tests {
+    use super::*;
+
+    fn map_of(pairs: &[(&str, Value)]) -> Map<String, Value> {
+        let mut m = Map::new();
+        for (k, v) in pairs {
+            m.insert((*k).to_string(), v.clone());
+        }
+        m
+    }
+
+    #[test]
+    fn sl_removes_listed_keys_and_keeps_others() {
+        let obj = map_of(&[
+            ("clients", json!(1)),
+            ("authType", json!("x")),
+            ("auth", json!("keep")),
+        ]);
+        let out = strip_legacy(obj, &["clients", "authType"]);
+        assert!(!out.contains_key("clients"));
+        assert!(!out.contains_key("authType"));
+        assert_eq!(out.get("auth"), Some(&json!("keep")));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn sl_missing_legacy_key_is_harmless() {
+        let obj = map_of(&[("a", json!(1)), ("b", json!(2))]);
+        let out = strip_legacy(obj, &["missing"]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.get("a"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn sl_matching_is_case_sensitive() {
+        // 精确键匹配："Clients" 不会被 "clients" 移除。
+        let obj = map_of(&[("Clients", json!(1))]);
+        let out = strip_legacy(obj, &["clients"]);
+        assert!(out.contains_key("Clients"));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn sl_empty_legacy_list_returns_all() {
+        let obj = map_of(&[("x", json!(1))]);
+        let out = strip_legacy(obj, &[]);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn sl_all_keys_removed_yields_empty_map() {
+        let obj = map_of(&[("a", json!(1)), ("b", json!(2))]);
+        let out = strip_legacy(obj, &["a", "b"]);
+        assert!(out.is_empty());
+    }
+}
