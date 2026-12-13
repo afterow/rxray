@@ -13215,3 +13215,53 @@ mod strict_string_array_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod string_list_gap_tests {
+    use super::*;
+
+    #[test]
+    fn sl_none_null_and_non_string_scalar() {
+        assert_eq!(string_list(None), Vec::<String>::new());
+        assert_eq!(string_list(Some(&Value::Null)), Vec::<String>::new());
+        for v in [json!(123), json!(true), json!({"a": 1})] {
+            assert_eq!(string_list(Some(&v)), Vec::<String>::new(), "{v} 应返回空");
+        }
+    }
+
+    #[test]
+    fn sl_string_split_trim_and_drop_empty() {
+        assert_eq!(
+            string_list(Some(&json!("a,b,c"))),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        assert_eq!(
+            string_list(Some(&json!(" a , b ,c "))),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        // 空项与首尾逗号被过滤。
+        assert_eq!(
+            string_list(Some(&json!("a,, b, ,"))),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(string_list(Some(&json!(""))), Vec::<String>::new());
+        assert_eq!(
+            string_list(Some(&json!("no-comma"))),
+            vec!["no-comma".to_string()]
+        );
+    }
+
+    #[test]
+    fn sl_array_filters_non_strings() {
+        assert_eq!(
+            string_list(Some(&json!(["a", "b"]))),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(string_list(Some(&json!([]))), Vec::<String>::new());
+        // 数组中的数字/布尔/null/对象被跳过，仅保留字符串。
+        assert_eq!(
+            string_list(Some(&json!(["a", 1, true, null, "b", {"x": 1}]))),
+            vec!["a".to_string(), "b".to_string()]
+        );
+    }
+}
