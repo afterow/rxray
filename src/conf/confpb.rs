@@ -24005,3 +24005,207 @@ mod mask_dispatch_build_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tls_config_build_gap_tests {
+    use super::*;
+
+    const TLS_MARKER: &str = "xray.transport.internet.tls.Config";
+
+    fn tls_build(v: Value) -> Result<Value, String> {
+        build_tls_config(&v)
+    }
+
+    #[test]
+    fn tlc_non_object_errors() {
+        let err = tls_build(json!([])).unwrap_err();
+        assert!(err.contains("tlsSettings 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn tlc_strict_unknown_key_errors() {
+        let err = tls_build(json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("tlsSettings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn tlc_allow_insecure_rejected() {
+        let err = tls_build(json!({"allowInsecure": true})).unwrap_err();
+        assert!(err.contains("allowInsecure 已被上游移除"), "{err}");
+    }
+
+    #[test]
+    fn tlc_empty_default() {
+        let out = tls_build(json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(TLS_MARKER));
+        assert_eq!(out.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tlc_server_name() {
+        let out = tls_build(json!({"serverName": "example.com"})).unwrap();
+        assert_eq!(out["serverName"].as_str(), Some("example.com"));
+        // 空串不写。
+        let out = tls_build(json!({"serverName": ""})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("serverName"));
+    }
+
+    #[test]
+    fn tlc_alpn_string_split_and_array() {
+        let out = tls_build(json!({"alpn": "h2,http/1.1"})).unwrap();
+        assert_eq!(out["nextProtocol"][0].as_str(), Some("h2"));
+        assert_eq!(out["nextProtocol"][1].as_str(), Some("http/1.1"));
+        let out = tls_build(json!({"alpn": ["h3", "h2"]})).unwrap();
+        assert_eq!(out["nextProtocol"][0].as_str(), Some("h3"));
+    }
+
+    #[test]
+    fn tlc_curve_preferences() {
+        let out = tls_build(json!({"curvePreferences": ["P-256", "X25519"]})).unwrap();
+        assert_eq!(out["curvePreferences"][0].as_str(), Some("P-256"));
+        assert_eq!(out["curvePreferences"][1].as_str(), Some("X25519"));
+    }
+
+    #[test]
+    fn tlc_bool_flags_mapped() {
+        let out = tls_build(json!({
+            "enableSessionResumption": true,
+            "disableSystemRoot": true,
+            "rejectUnknownSni": true,
+            "useSystemCA": true
+        }))
+        .unwrap();
+        assert_eq!(out["enableSessionResumption"].as_bool(), Some(true));
+        assert_eq!(out["disableSystemRoot"].as_bool(), Some(true));
+        assert_eq!(out["rejectUnknownSni"].as_bool(), Some(true));
+        // useSystemCA 输出键为 useSystemCa（小写 a）。
+        assert_eq!(out["useSystemCa"].as_bool(), Some(true));
+        assert!(!out.as_object().unwrap().contains_key("useSystemCA"));
+        // 显式 false 不写。
+        let out = tls_build(json!({"enableSessionResumption": false})).unwrap();
+        assert!(!out
+            .as_object()
+            .unwrap()
+            .contains_key("enableSessionResumption"));
+    }
+
+    #[test]
+    fn tlc_text_fields_passthrough() {
+        let out = tls_build(json!({
+            "minVersion": "1.3",
+            "maxVersion": "1.3",
+            "cipherSuites": "TLS_AES_128_GCM_SHA256",
+            "masterKeyLog": "/tmp/keys.log",
+            "echConfigList": "config"
+        }))
+        .unwrap();
+        assert_eq!(out["minVersion"].as_str(), Some("1.3"));
+        assert_eq!(out["maxVersion"].as_str(), Some("1.3"));
+        assert_eq!(out["cipherSuites"].as_str(), Some("TLS_AES_128_GCM_SHA256"));
+        assert_eq!(out["masterKeyLog"].as_str(), Some("/tmp/keys.log"));
+        assert_eq!(out["echConfigList"].as_str(), Some("config"));
+        // 空串不写。
+        let out = tls_build(json!({"minVersion": ""})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("minVersion"));
+    }
+
+    #[test]
+    fn tlc_fingerprint_known_and_case() {
+        let out = tls_build(json!({"fingerprint": "chrome"})).unwrap();
+        assert_eq!(out["fingerprint"].as_str(), Some("chrome"));
+        // 大写经 lower 归一化。
+        let out = tls_build(json!({"fingerprint": "CHROME"})).unwrap();
+        assert_eq!(out["fingerprint"].as_str(), Some("chrome"));
+    }
+
+    #[test]
+    fn tlc_fingerprint_unsafe_allowed() {
+        let out = tls_build(json!({"fingerprint": "unsafe"})).unwrap();
+        assert_eq!(out["fingerprint"].as_str(), Some("unsafe"));
+    }
+
+    #[test]
+    fn tlc_fingerprint_unknown_error() {
+        let err = tls_build(json!({"fingerprint": "bogusfp"})).unwrap_err();
+        assert!(err.contains("unknown \"fingerprint\": bogusfp"), "{err}");
+    }
+
+    #[test]
+    fn tlc_pinned_sha256_valid() {
+        let hex64 = "00".repeat(32);
+        let out = tls_build(json!({"pinnedPeerCertSha256": hex64})).unwrap();
+        let pin = &out["pinnedPeerCertSha256"][0];
+        assert_eq!(pin.as_array().unwrap().len(), 32);
+        assert_eq!(pin[0].as_u64(), Some(0));
+        // 带冒号分隔也可（仍须恰好 32 字节）。
+        let colon_hex = (0..32).map(|_| "AA").collect::<Vec<_>>().join(":");
+        let out = tls_build(json!({"pinnedPeerCertSha256": colon_hex})).unwrap();
+        let pin = &out["pinnedPeerCertSha256"][0];
+        assert_eq!(pin.as_array().unwrap().len(), 32);
+        assert_eq!(pin[0].as_u64(), Some(170));
+    }
+
+    #[test]
+    fn tlc_pinned_sha256_bad_hex() {
+        let err = tls_build(json!({"pinnedPeerCertSha256": "zz"})).unwrap_err();
+        assert!(err.contains("pinnedPeerCertSha256 解析失败"), "{err}");
+    }
+
+    #[test]
+    fn tlc_pinned_sha256_wrong_length() {
+        let err = tls_build(json!({"pinnedPeerCertSha256": "00"})).unwrap_err();
+        assert!(
+            err.contains("incorrect pinnedPeerCertSha256 length"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn tlc_pinned_sha256_empty_items_skipped() {
+        let out = tls_build(json!({"pinnedPeerCertSha256": ", ,"})).unwrap();
+        assert!(!out
+            .as_object()
+            .unwrap()
+            .contains_key("pinnedPeerCertSha256"));
+    }
+
+    #[test]
+    fn tlc_verify_peer_cert_by_name() {
+        let out = tls_build(json!({"verifyPeerCertByName": ["a.com", "b.com"]})).unwrap();
+        assert_eq!(out["verifyPeerCertByName"][0].as_str(), Some("a.com"));
+        assert_eq!(out["verifyPeerCertByName"][1].as_str(), Some("b.com"));
+    }
+
+    #[test]
+    fn tlc_ech_server_keys_b64() {
+        let out = tls_build(json!({"echServerKeys": "AAAA"})).unwrap();
+        assert_eq!(out["echServerKeys"].as_array().unwrap().len(), 3);
+        assert_eq!(out["echServerKeys"][0].as_u64(), Some(0));
+        let err = tls_build(json!({"echServerKeys": "@@@"})).unwrap_err();
+        assert!(err.contains("invalid ECH Config"), "{err}");
+    }
+
+    #[test]
+    fn tlc_certificates_delegated() {
+        let out = tls_build(json!({
+            "certificates": [{"certificate": ["c"], "key": ["k"]}]
+        }))
+        .unwrap();
+        let cert = &out["certificate"][0];
+        assert_eq!(cert["certificate"][0].as_u64(), Some(99));
+        assert_eq!(cert["key"][0].as_u64(), Some(107));
+        // 非数组报错。
+        let err = tls_build(json!({"certificates": "x"})).unwrap_err();
+        assert!(err.contains("certificates 必须是数组"), "{err}");
+    }
+
+    #[test]
+    fn tlc_ech_sockopt_delegated_and_null_skipped() {
+        // 非对象 echSockopt 经 build_sockopt 报错并包装。
+        let err = tls_build(json!({"echSockopt": "x"})).unwrap_err();
+        assert!(err.contains("Failed to build ech sockopt"), "{err}");
+        // null 被过滤，不进入构建。
+        let out = tls_build(json!({"echSockopt": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("echSocketSettings"));
+    }
+}
