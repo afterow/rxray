@@ -16081,3 +16081,67 @@ mod mr_prime_gap_tests {
         assert!(!mr_probably_prime(&composite, 20));
     }
 }
+
+#[cfg(test)]
+mod metrics_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn mb_tag_only_uses_given_tag_and_no_listen() {
+        let out = build_metrics(&json!({"tag": "my-metrics"})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.app.metrics.Config")
+        );
+        assert_eq!(o["tag"].as_str(), Some("my-metrics"));
+        assert!(!o.contains_key("listen"));
+    }
+
+    #[test]
+    fn mb_listen_only_defaults_tag_to_metrics() {
+        let out = build_metrics(&json!({"listen": "127.0.0.1:1111"})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["tag"].as_str(), Some("Metrics"));
+        assert_eq!(o["listen"].as_str(), Some("127.0.0.1:1111"));
+    }
+
+    #[test]
+    fn mb_tag_and_listen_both_present_case_insensitive() {
+        let out = build_metrics(&json!({"TAG": "t", "LISTEN": "0.0.0.0:2222"})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["tag"].as_str(), Some("t"));
+        assert_eq!(o["listen"].as_str(), Some("0.0.0.0:2222"));
+    }
+
+    #[test]
+    fn mb_missing_tag_and_listen_errors() {
+        let err = build_metrics(&json!({})).unwrap_err();
+        assert!(err.contains("tag or listen"), "{err}");
+        assert!(build_metrics(&json!({"tag": "", "listen": ""})).is_err());
+    }
+
+    #[test]
+    fn mb_non_object_errors() {
+        assert!(build_metrics(&json!([])).is_err());
+        assert!(build_metrics(&json!("x")).is_err());
+        assert!(build_metrics(&json!(123)).is_err());
+        assert!(build_metrics(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn mb_unknown_key_rejected_but_null_skipped() {
+        let err = build_metrics(&json!({"tag": "t", "bogus": 1})).unwrap_err();
+        assert!(err.contains("metrics"), "{err}");
+        // null 未知键被 strict_keys 跳过，不报错。
+        let ok = build_metrics(&json!({"tag": "t", "bogus": null})).unwrap();
+        assert_eq!(ok.as_object().unwrap()["tag"].as_str(), Some("t"));
+    }
+
+    #[test]
+    fn mb_non_string_tag_falls_back_to_default() {
+        // tag 为数字时 as_str 为 None，按空串处理；有 listen 即通过，tag 用默认值。
+        let out = build_metrics(&json!({"tag": 123, "listen": "a:1"})).unwrap();
+        assert_eq!(out.as_object().unwrap()["tag"].as_str(), Some("Metrics"));
+    }
+}
