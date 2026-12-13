@@ -3553,3 +3553,269 @@ mod balancer_strategy_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod outbound_detour_extract_gap_tests {
+    use super::*;
+    use crate::conf::config::{self, AddressValue, TrojanServer, VNext};
+
+    // ---------- validate_out_detour ----------
+
+    #[test]
+    fn oed_detour_empty_outbound_ok() {
+        let o = config::Outbound::default();
+        assert!(validate_out_detour(&o).is_ok());
+    }
+
+    #[test]
+    fn oed_detour_proxy_settings_removed_with_tag_prefix() {
+        let o = config::Outbound {
+            tag: Some("my-tag".to_string()),
+            proxy_settings: Some(serde_json::json!({})),
+            ..Default::default()
+        };
+        let err = validate_out_detour(&o).unwrap_err();
+        assert!(
+            err.contains("failed to build outbound config with tag my-tag"),
+            "{err}"
+        );
+        assert!(err.contains("proxySettings"), "{err}");
+        assert!(err.contains("removed and migrated"), "{err}");
+    }
+
+    #[test]
+    fn oed_detour_target_strategy_known_values_ok() {
+        for v in [
+            "asis",
+            "UseIP",
+            "useipv4",
+            "FORCEIPV6",
+            "useipv4v6",
+            "forceipv6v4",
+            "useipv6v4",
+        ] {
+            let o = config::Outbound {
+                target_strategy: Some(v.to_string()),
+                ..Default::default()
+            };
+            assert!(validate_out_detour(&o).is_ok(), "策略 {v} 应合法");
+        }
+    }
+
+    #[test]
+    fn oed_detour_target_strategy_unknown_rejected() {
+        let o = config::Outbound {
+            tag: Some("t".to_string()),
+            target_strategy: Some("bogus".to_string()),
+            ..Default::default()
+        };
+        let err = validate_out_detour(&o).unwrap_err();
+        assert!(
+            err.contains("unsupported target domain strategy: bogus"),
+            "{err}"
+        );
+        assert!(
+            err.starts_with("infra/conf: failed to build outbound config with tag t > "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn oed_detour_send_through_ip_special_and_cidr_ok() {
+        for v in [
+            "1.2.3.4",
+            "::1",
+            "2001:db8::1",
+            "origin",
+            "srcip",
+            "10.0.0.0/8",
+            "2001:db8::/32",
+            "garbage/24",
+        ] {
+            let o = config::Outbound {
+                send_through: Some(v.to_string()),
+                ..Default::default()
+            };
+            assert!(validate_out_detour(&o).is_ok(), "sendThrough {v} 应放行");
+        }
+    }
+
+    #[test]
+    fn oed_detour_send_through_bad_domain_rejected() {
+        let o = config::Outbound {
+            send_through: Some("example.com".to_string()),
+            ..Default::default()
+        };
+        let err = validate_out_detour(&o).unwrap_err();
+        assert!(err.contains("unable to send through: example.com"), "{err}");
+    }
+
+    // ---------- out_servers ----------
+
+    #[test]
+    fn oed_out_servers_flat_address_overrides_and_maps_fields() {
+        let st = config::OutSettings {
+            address: Some(AddressValue::One("1.2.3.4".to_string())),
+            port: Some(443),
+            password: Some("pw".to_string()),
+            pass: Some("p".to_string()),
+            method: Some("aes-256-gcm".to_string()),
+            user: Some("u".to_string()),
+            flow: Some("xtls".to_string()),
+            ..Default::default()
+        };
+        let v = out_servers(&st);
+        assert_eq!(v.len(), 1);
+        let s = &v[0];
+        assert_eq!(s.address.as_deref(), Some("1.2.3.4"));
+        assert_eq!(s.port, Some(443));
+        assert_eq!(s.password.as_deref(), Some("pw"), "password 优先于 pass");
+        assert_eq!(s.method.as_deref(), Some("aes-256-gcm"));
+        assert_eq!(s.flow.as_deref(), Some("xtls"));
+        assert_eq!(s.users.len(), 1, "扁平 user 非空时塞一个 users 元素");
+        assert_eq!(s.users[0].pass.as_deref(), Some("p"));
+    }
+
+    #[test]
+    fn oed_out_servers_flat_password_falls_back_to_pass() {
+        let st = config::OutSettings {
+            address: Some(AddressValue::One("1.2.3.4".to_string())),
+            password: None,
+            pass: Some("legacy".to_string()),
+            ..Default::default()
+        };
+        let v = out_servers(&st);
+        assert_eq!(v[0].password.as_deref(), Some("legacy"));
+    }
+
+    #[test]
+    fn oed_out_servers_flat_without_user_has_empty_users() {
+        let st = config::OutSettings {
+            address: Some(AddressValue::One("1.2.3.4".to_string())),
+            user: None,
+            ..Default::default()
+        };
+        assert!(out_servers(&st)[0].users.is_empty());
+    }
+
+    #[test]
+    fn oed_out_servers_clones_servers_when_no_address() {
+        let st = config::OutSettings {
+            address: None,
+            servers: Some(vec![
+                TrojanServer {
+                    address: Some("a".to_string()),
+                    port: Some(1),
+                    password: Some("p1".to_string()),
+                    method: None,
+                    users: vec![],
+                    flow: None,
+                },
+                TrojanServer {
+                    address: Some("b".to_string()),
+                    port: Some(2),
+                    password: None,
+                    method: Some("m".to_string()),
+                    users: vec![],
+                    flow: None,
+                },
+            ]),
+            ..Default::default()
+        };
+        let v = out_servers(&st);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].address.as_deref(), Some("a"));
+        assert_eq!(v[1].method.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn oed_out_servers_empty_when_no_address_no_servers() {
+        assert!(out_servers(&config::OutSettings::default()).is_empty());
+    }
+
+    // ---------- out_vnexts ----------
+
+    #[test]
+    fn oed_out_vnexts_flat_address_builds_single_vnext() {
+        let st = config::OutSettings {
+            address: Some(AddressValue::One("v.example.com".to_string())),
+            port: Some(10080),
+            id: Some("uuid-1".to_string()),
+            flow: Some("xtls-rprx-vision".to_string()),
+            encryption: Some("none".to_string()),
+            ..Default::default()
+        };
+        let v = out_vnexts(&st);
+        assert_eq!(v.len(), 1);
+        let n = &v[0];
+        assert_eq!(n.address.as_deref(), Some("v.example.com"));
+        assert_eq!(n.port, 10080);
+        assert_eq!(n.users.len(), 1);
+        assert_eq!(n.users[0].id, "uuid-1");
+        assert_eq!(n.users[0].flow, "xtls-rprx-vision");
+        assert_eq!(n.users[0].encryption.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn oed_out_vnexts_flat_port_defaults_zero() {
+        let st = config::OutSettings {
+            address: Some(AddressValue::One("v.example.com".to_string())),
+            port: None,
+            ..Default::default()
+        };
+        assert_eq!(out_vnexts(&st)[0].port, 0);
+    }
+
+    #[test]
+    fn oed_out_vnexts_flat_missing_id_flow_default_empty() {
+        let st = config::OutSettings {
+            address: Some(AddressValue::One("v.example.com".to_string())),
+            id: None,
+            flow: None,
+            ..Default::default()
+        };
+        let u = &out_vnexts(&st)[0].users[0];
+        assert_eq!(u.id, "");
+        assert_eq!(u.flow, "");
+    }
+
+    #[test]
+    fn oed_out_vnexts_clones_vnext_when_no_address() {
+        let st = config::OutSettings {
+            address: None,
+            vnext: Some(vec![VNext {
+                address: Some("h".to_string()),
+                port: 443,
+                users: vec![],
+            }]),
+            ..Default::default()
+        };
+        let v = out_vnexts(&st);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].address.as_deref(), Some("h"));
+        assert_eq!(v[0].port, 443);
+    }
+
+    #[test]
+    fn oed_out_vnexts_empty_when_no_address_no_vnext() {
+        assert!(out_vnexts(&config::OutSettings::default()).is_empty());
+    }
+
+    // ---------- freedom_range_string ----------
+
+    #[test]
+    fn oed_freedom_range_string_valid_forms() {
+        assert_eq!(freedom_range_string("114").unwrap(), (114, 114));
+        assert_eq!(freedom_range_string("0").unwrap(), (0, 0));
+        assert_eq!(freedom_range_string("").unwrap(), (0, 0));
+        assert_eq!(freedom_range_string("114-514").unwrap(), (114, 514));
+        assert_eq!(freedom_range_string("-1919--810").unwrap(), (-1919, -810));
+    }
+
+    #[test]
+    fn oed_freedom_range_string_invalid_forms() {
+        for s in ["abc", "1-a", "1-2-3", "-"] {
+            assert!(freedom_range_string(s).is_err(), "区间串 {s} 应报错");
+        }
+    }
+}
