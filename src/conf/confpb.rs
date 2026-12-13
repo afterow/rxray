@@ -19559,3 +19559,217 @@ mod freedom_noise_gap_tests {
         assert_eq!(out["applyTo"].as_str(), Some("ipv4"));
     }
 }
+
+#[cfg(test)]
+mod geodata_build_gap_tests {
+    use super::*;
+
+    const CONFIG_MARKER: &str = "xray.app.geodata.Config";
+    const ASSET_MARKER: &str = "xray.app.geodata.Asset";
+
+    #[test]
+    fn bg_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_geodata(&v).unwrap_err();
+            assert!(err.contains("geodata 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bg_unknown_key_rejected() {
+        let err = build_geodata(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("geodata"), "{err}");
+    }
+
+    #[test]
+    fn bg_empty_object_only_marker() {
+        let out = build_geodata(&json!({})).unwrap();
+        assert_eq!(out.as_object().unwrap().len(), 1);
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(CONFIG_MARKER));
+    }
+
+    #[test]
+    fn bg_cron_standard_and_keywords() {
+        let out = build_geodata(&json!({"cron": "0 0 * * *"})).unwrap();
+        assert_eq!(out["cron"].as_str(), Some("0 0 * * *"));
+        for keyword in [
+            "@daily",
+            "@hourly",
+            "@weekly",
+            "@monthly",
+            "@yearly",
+            "@annually",
+            "@midnight",
+        ] {
+            let out = build_geodata(&json!({"cron": keyword})).unwrap();
+            assert_eq!(out["cron"].as_str(), Some(keyword));
+        }
+    }
+
+    #[test]
+    fn bg_cron_every_duration() {
+        let out = build_geodata(&json!({"cron": "@every 1h"})).unwrap();
+        assert_eq!(out["cron"].as_str(), Some("@every 1h"));
+    }
+
+    #[test]
+    fn bg_cron_invalid() {
+        let err = build_geodata(&json!({"cron": 123})).unwrap_err();
+        assert!(err.contains("geodata.cron 必须是字符串"), "{err}");
+        for bad in ["", "0 0 * *", "@bogus", "@every bad"] {
+            let err = build_geodata(&json!({"cron": bad})).unwrap_err();
+            assert!(err.contains("invalid geodata cron"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn bg_cron_null_omitted() {
+        let out = build_geodata(&json!({"cron": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("cron"));
+    }
+
+    #[test]
+    fn bg_outbound_passthrough_and_empty() {
+        let out = build_geodata(&json!({"outbound": "direct"})).unwrap();
+        assert_eq!(out["outbound"].as_str(), Some("direct"));
+        let out = build_geodata(&json!({"outbound": ""})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("outbound"));
+        // 非字符串静默跳过，不报错。
+        let out = build_geodata(&json!({"outbound": 123})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("outbound"));
+    }
+
+    #[test]
+    fn bg_assets_valid_typed() {
+        let out = build_geodata(&json!({
+            "assets": [{"url": "https://example.com/geo.dat", "file": "geo.dat"}]
+        }))
+        .unwrap();
+        let asset = &out["assets"][0];
+        assert_eq!(asset["_TypedMessage_"].as_str(), Some(ASSET_MARKER));
+        assert_eq!(asset["url"].as_str(), Some("https://example.com/geo.dat"));
+        assert_eq!(asset["file"].as_str(), Some("geo.dat"));
+    }
+
+    #[test]
+    fn bg_assets_url_migration_xtls() {
+        let out = build_geodata(&json!({
+            "assets": [{"url": "https://github.com/xtls/xray-rules-dat/geoip.dat"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            out["assets"][0]["url"].as_str(),
+            Some("https://github.com/xtls/xray-rules-dat/geoip.dat.gz")
+        );
+        let out = build_geodata(&json!({
+            "assets": [{"url": "https://raw.githubusercontent.com/xtls/xray-rules-dat/geoip.dat"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            out["assets"][0]["url"].as_str(),
+            Some("https://raw.githubusercontent.com/xtls/xray-rules-dat/geoip.dat.gz")
+        );
+    }
+
+    #[test]
+    fn bg_assets_url_non_xtls_unchanged() {
+        let out = build_geodata(&json!({
+            "assets": [{"url": "https://example.com/geo.dat"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            out["assets"][0]["url"].as_str(),
+            Some("https://example.com/geo.dat")
+        );
+    }
+
+    #[test]
+    fn bg_assets_url_invalid_scheme() {
+        for bad in ["http://example.com/a.dat", ""] {
+            let err = build_geodata(&json!({"assets": [{"url": bad}]})).unwrap_err();
+            assert!(err.contains("invalid geodata asset url"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn bg_assets_not_array() {
+        let err = build_geodata(&json!({"assets": "x"})).unwrap_err();
+        assert!(err.contains("geodata.assets 必须是数组"), "{err}");
+    }
+
+    #[test]
+    fn bg_asset_non_object() {
+        let err = build_geodata(&json!({"assets": ["x"]})).unwrap_err();
+        assert!(err.contains("geodata asset 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn bg_asset_unknown_key_rejected() {
+        let err = build_geodata(&json!({
+            "assets": [{"url": "https://x.com/a.dat", "bogus": 1}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("geodata asset"), "{err}");
+    }
+
+    #[test]
+    fn bg_asset_file_empty_omitted() {
+        let out = build_geodata(&json!({
+            "assets": [{"url": "https://x.com/a.dat", "file": ""}]
+        }))
+        .unwrap();
+        assert!(!out["assets"][0].as_object().unwrap().contains_key("file"));
+    }
+
+    #[test]
+    fn bg_assets_empty_and_null_omitted() {
+        let out = build_geodata(&json!({"assets": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("assets"));
+        let out = build_geodata(&json!({"assets": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("assets"));
+    }
+
+    #[test]
+    fn bg_full_config() {
+        let out = build_geodata(&json!({
+            "cron": "0 0 * * *",
+            "outbound": "direct",
+            "assets": [
+                {"url": "https://github.com/xtls/xray-rules-dat/geoip.dat", "file": "geoip.dat"},
+                {"url": "https://example.com/geo.dat"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(CONFIG_MARKER));
+        assert_eq!(out["cron"].as_str(), Some("0 0 * * *"));
+        assert_eq!(out["outbound"].as_str(), Some("direct"));
+        let assets = out["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0]["_TypedMessage_"].as_str(), Some(ASSET_MARKER));
+        assert_eq!(
+            assets[0]["url"].as_str(),
+            Some("https://github.com/xtls/xray-rules-dat/geoip.dat.gz")
+        );
+        assert_eq!(assets[0]["file"].as_str(), Some("geoip.dat"));
+        assert_eq!(
+            assets[1]["url"].as_str(),
+            Some("https://example.com/geo.dat")
+        );
+    }
+
+    #[test]
+    fn bg_case_insensitive_keys() {
+        let out = build_geodata(&json!({
+            "Cron": "0 0 * * *",
+            "Outbound": "direct",
+            "Assets": [{"Url": "https://example.com/a.dat"}]
+        }))
+        .unwrap();
+        assert_eq!(out["cron"].as_str(), Some("0 0 * * *"));
+        assert_eq!(out["outbound"].as_str(), Some("direct"));
+        assert_eq!(
+            out["assets"][0]["url"].as_str(),
+            Some("https://example.com/a.dat")
+        );
+    }
+}
