@@ -19011,3 +19011,222 @@ mod http_server_build_gap_tests {
         assert_eq!(out["userLevel"].as_u64(), Some(3));
     }
 }
+
+#[cfg(test)]
+mod freedom_build_gap_tests {
+    use super::*;
+
+    const MARKER: &str = "xray.proxy.freedom.Config";
+
+    #[test]
+    fn bf_non_object_treated_as_empty() {
+        for v in [json!("x"), json!(123), json!([]), Value::Null] {
+            let out = build_freedom(&v).unwrap();
+            assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+            assert_eq!(out.as_object().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn bf_empty_object_only_marker() {
+        let out = build_freedom(&json!({})).unwrap();
+        assert_eq!(out.as_object().unwrap().len(), 1);
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+    }
+
+    #[test]
+    fn bf_unknown_key_rejected() {
+        let err = build_freedom(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("freedom settings"), "{err}");
+    }
+
+    #[test]
+    fn bf_legacy_singular_noise_removed_error() {
+        let err = build_freedom(&json!({"noise": {"x": 1}})).unwrap_err();
+        assert!(
+            err.contains("has been removed and migrated to noises"),
+            "{err}"
+        );
+        // noise=null 被视为未设置，放行。
+        let out = build_freedom(&json!({"noise": null})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+    }
+
+    #[test]
+    fn bf_strategy_mapping() {
+        for (input, expected) in [
+            ("", None),
+            ("asis", None),
+            ("useip", Some("USE_IP")),
+            ("useipv4", Some("USE_IP4")),
+            ("useipv6", Some("USE_IP6")),
+            ("useipv4v6", Some("USE_IP46")),
+            ("useipv6v4", Some("USE_IP64")),
+            ("forceip", Some("FORCE_IP")),
+            ("forceipv4", Some("FORCE_IP4")),
+            ("forceipv6", Some("FORCE_IP6")),
+            ("forceipv4v6", Some("FORCE_IP46")),
+            ("forceipv6v4", Some("FORCE_IP64")),
+        ] {
+            let out = build_freedom(&json!({"targetStrategy": input})).unwrap();
+            match expected {
+                Some(name) => {
+                    assert_eq!(out["domainStrategy"].as_str(), Some(name), "input={input}")
+                }
+                None => assert!(
+                    !out.as_object().unwrap().contains_key("domainStrategy"),
+                    "input={input} 不应写出策略"
+                ),
+            }
+        }
+        // 大小写不敏感。
+        let out = build_freedom(&json!({"targetStrategy": "UseIp"})).unwrap();
+        assert_eq!(out["domainStrategy"].as_str(), Some("USE_IP"));
+    }
+
+    #[test]
+    fn bf_unknown_strategy_errors() {
+        let err = build_freedom(&json!({"targetStrategy": "bogus"})).unwrap_err();
+        assert!(err.contains("unsupported domain strategy: bogus"), "{err}");
+    }
+
+    #[test]
+    fn bf_target_strategy_precedence_over_domain() {
+        let out = build_freedom(&json!({
+            "targetStrategy": "useip",
+            "domainStrategy": "forceip"
+        }))
+        .unwrap();
+        assert_eq!(out["domainStrategy"].as_str(), Some("USE_IP"));
+    }
+
+    #[test]
+    fn bf_target_empty_falls_back_to_domain() {
+        let out = build_freedom(&json!({
+            "targetStrategy": "",
+            "domainStrategy": "useipv6"
+        }))
+        .unwrap();
+        assert_eq!(out["domainStrategy"].as_str(), Some("USE_IP6"));
+    }
+
+    #[test]
+    fn bf_user_level_positive_only() {
+        let out = build_freedom(&json!({"userLevel": 2})).unwrap();
+        assert_eq!(out["userLevel"].as_u64(), Some(2));
+        for bad in [json!(0), json!("2"), json!(-1), Value::Null] {
+            let out = build_freedom(&json!({"userLevel": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("userLevel"));
+        }
+    }
+
+    #[test]
+    fn bf_proxy_protocol_range_1_to_2() {
+        assert_eq!(
+            build_freedom(&json!({"proxyProtocol": 1})).unwrap()["proxyProtocol"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            build_freedom(&json!({"proxyProtocol": 2})).unwrap()["proxyProtocol"].as_u64(),
+            Some(2)
+        );
+        for bad in [json!(0), json!(3), json!("1"), Value::Null] {
+            let out = build_freedom(&json!({"proxyProtocol": bad})).unwrap();
+            assert!(!out.as_object().unwrap().contains_key("proxyProtocol"));
+        }
+    }
+
+    #[test]
+    fn bf_redirect_valid_forms() {
+        let out = build_freedom(&json!({"redirect": "example.com:443"})).unwrap();
+        let server = &out["destinationOverride"]["server"];
+        assert_eq!(server["address"].as_str(), Some("example.com"));
+        assert_eq!(server["port"].as_u64(), Some(443));
+
+        // 空 host：不写 address，仅 port。
+        let out = build_freedom(&json!({"redirect": ":8080"})).unwrap();
+        let server = &out["destinationOverride"]["server"];
+        assert!(!server.as_object().unwrap().contains_key("address"));
+        assert_eq!(server["port"].as_u64(), Some(8080));
+
+        // 方括号 IPv6。
+        let out = build_freedom(&json!({"redirect": "[::1]:443"})).unwrap();
+        let server = &out["destinationOverride"]["server"];
+        assert_eq!(server["address"].as_str(), Some("::1"));
+        assert_eq!(server["port"].as_u64(), Some(443));
+    }
+
+    #[test]
+    fn bf_redirect_invalid() {
+        let err = build_freedom(&json!({"redirect": "no-port"})).unwrap_err();
+        assert!(err.contains("invalid redirect address"), "{err}");
+        let err = build_freedom(&json!({"redirect": "host:abc"})).unwrap_err();
+        assert!(err.contains("invalid redirect port"), "{err}");
+        let err = build_freedom(&json!({"redirect": "host:"})).unwrap_err();
+        assert!(err.contains("invalid redirect port"), "{err}");
+    }
+
+    #[test]
+    fn bf_redirect_empty_string_skipped() {
+        let out = build_freedom(&json!({"redirect": ""})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("destinationOverride"));
+    }
+
+    #[test]
+    fn bf_final_rules_array() {
+        let out = build_freedom(&json!({
+            "finalRules": [{"action": "block"}]
+        }))
+        .unwrap();
+        let rules = out["finalRules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["action"].as_str(), Some("Block"));
+        assert_eq!(rules[0]["logLevel"].as_str(), Some("Info"));
+    }
+
+    #[test]
+    fn bf_final_rules_non_array_or_empty_ignored() {
+        let out = build_freedom(&json!({"finalRules": "x"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("finalRules"));
+        let out = build_freedom(&json!({"finalRules": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("finalRules"));
+    }
+
+    #[test]
+    fn bf_fragment_null_and_noises_ignored() {
+        let out = build_freedom(&json!({"fragment": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("fragment"));
+        let out = build_freedom(&json!({"noises": "x"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("noises"));
+        let out = build_freedom(&json!({"noises": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("noises"));
+    }
+
+    #[test]
+    fn bf_ips_blocked_accepted_but_not_emitted() {
+        // 白名单放行 ipsBlocked，但当前 build_freedom 不映射该字段。
+        let out = build_freedom(&json!({"ipsBlocked": ["1.2.3.4"]})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("ipsBlocked"));
+    }
+
+    #[test]
+    fn bf_full_config() {
+        let out = build_freedom(&json!({
+            "targetStrategy": "useip",
+            "userLevel": 2,
+            "proxyProtocol": 1,
+            "redirect": "h.example:80",
+            "finalRules": [{"action": "allow"}]
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+        assert_eq!(out["domainStrategy"].as_str(), Some("USE_IP"));
+        assert_eq!(out["userLevel"].as_u64(), Some(2));
+        assert_eq!(out["proxyProtocol"].as_u64(), Some(1));
+        assert_eq!(
+            out["destinationOverride"]["server"]["port"].as_u64(),
+            Some(80)
+        );
+        assert_eq!(out["finalRules"].as_array().unwrap().len(), 1);
+    }
+}
