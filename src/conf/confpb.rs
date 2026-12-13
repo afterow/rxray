@@ -14983,3 +14983,40 @@ mod ss_network_gap_tests {
         assert_eq!(build_networks(Some(&json!([]))), Vec::<Value>::new());
     }
 }
+
+#[cfg(test)]
+mod uint_list_gap_tests {
+    use super::*;
+
+    #[test]
+    fn ul_none_and_non_array_yield_empty() {
+        assert_eq!(uint_list(None), Vec::<u64>::new());
+        for v in [
+            json!(null),
+            json!("1,2"),
+            json!(5),
+            json!(true),
+            json!({"a": 1}),
+        ] {
+            assert_eq!(uint_list(Some(&v)), Vec::<u64>::new(), "应空: {v}");
+        }
+    }
+
+    #[test]
+    fn ul_array_keeps_u64_in_order() {
+        assert_eq!(uint_list(Some(&json!([1, 2, 3]))), vec![1u64, 2, 3]);
+        // 字符串、浮点、负数、布尔、null 均被 as_u64 过滤，仅保留无符号整数。
+        let mixed = json!([1, "2", 3.5, -4, true, null, 5]);
+        assert_eq!(uint_list(Some(&mixed)), vec![1u64, 5]);
+        // 零与最大值保留。
+        assert_eq!(
+            uint_list(Some(&json!([0, 0, u64::MAX]))),
+            vec![0u64, 0, u64::MAX]
+        );
+    }
+
+    #[test]
+    fn ul_empty_array() {
+        assert_eq!(uint_list(Some(&json!([]))), Vec::<u64>::new());
+    }
+}
