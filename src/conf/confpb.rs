@@ -11707,3 +11707,74 @@ mod parse_range_opt_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod parse_duration_ns_gap_tests {
+    use super::*;
+
+    #[test]
+    fn pdn_number_variants() {
+        assert_eq!(parse_duration_ns(&serde_json::json!(100)), Ok(100));
+        assert_eq!(parse_duration_ns(&serde_json::json!(-5)), Ok(-5));
+        // 浮点 Number 无法 as_i64，按当前实现回退为 0。
+        assert_eq!(parse_duration_ns(&serde_json::json!(1.5)), Ok(0));
+    }
+
+    #[test]
+    fn pdn_string_units() {
+        assert_eq!(parse_duration_ns(&serde_json::json!("100ns")), Ok(100));
+        assert_eq!(parse_duration_ns(&serde_json::json!("100us")), Ok(100_000));
+        assert_eq!(
+            parse_duration_ns(&serde_json::json!("100ms")),
+            Ok(100_000_000)
+        );
+        assert_eq!(
+            parse_duration_ns(&serde_json::json!("100s")),
+            Ok(100_000_000_000)
+        );
+        assert_eq!(
+            parse_duration_ns(&serde_json::json!("100m")),
+            Ok(6_000_000_000_000)
+        );
+        assert_eq!(
+            parse_duration_ns(&serde_json::json!("100h")),
+            Ok(360_000_000_000_000)
+        );
+        // 无单位按纳秒；首尾空白被 trim。
+        assert_eq!(parse_duration_ns(&serde_json::json!("100")), Ok(100));
+        assert_eq!(
+            parse_duration_ns(&serde_json::json!(" 5ms ")),
+            Ok(5_000_000)
+        );
+    }
+
+    #[test]
+    fn pdn_decimal_and_suffix_order() {
+        assert_eq!(
+            parse_duration_ns(&serde_json::json!("1.5s")),
+            Ok(1_500_000_000)
+        );
+        assert_eq!(parse_duration_ns(&serde_json::json!("2ms")), Ok(2_000_000));
+        // ms 优先于 m/s 后缀匹配，"1ms" 不会被当成分钟或秒。
+        assert_eq!(parse_duration_ns(&serde_json::json!("1ms")), Ok(1_000_000));
+    }
+
+    #[test]
+    fn pdn_invalid() {
+        let err = parse_duration_ns(&serde_json::json!("abc")).unwrap_err();
+        assert!(err.contains("invalid duration"), "{err}");
+        assert!(err.contains("abc"), "错误应回显原文: {err}");
+        assert!(parse_duration_ns(&serde_json::json!("")).is_err());
+        // 单位大小写敏感，"MS" 不识别为 ms，数字解析失败。
+        assert!(parse_duration_ns(&serde_json::json!("100MS")).is_err());
+        // 非字符串/数字类型统一报固定文案。
+        for v in [
+            serde_json::json!(true),
+            serde_json::json!(null),
+            serde_json::json!([1, 2]),
+            serde_json::json!({"a": 1}),
+        ] {
+            assert_eq!(parse_duration_ns(&v).unwrap_err(), "invalid duration");
+        }
+    }
+}
