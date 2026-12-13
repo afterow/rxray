@@ -21444,3 +21444,183 @@ mod grpc_settings_build_gap_tests {
         assert_eq!(out["initialWindowsSize"].as_i64(), Some(65536));
     }
 }
+
+#[cfg(test)]
+mod kcp_settings_build_gap_tests {
+    use super::*;
+
+    const KCP_MARKER: &str = "xray.transport.internet.kcp.Config";
+
+    #[test]
+    fn bkcp_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_kcp_settings(&v).unwrap_err();
+            assert!(err.contains("kcpSettings 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bkcp_unknown_key_rejected() {
+        let err = build_kcp_settings(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("kcpSettings"), "{err}");
+    }
+
+    #[test]
+    fn bkcp_defaults() {
+        let out = build_kcp_settings(&json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(KCP_MARKER));
+        assert_eq!(out["mtu"].as_u64(), Some(1350));
+        assert_eq!(out["tti"].as_u64(), Some(50));
+        assert_eq!(out["uplinkCapacity"].as_u64(), Some(5));
+        assert_eq!(out["downlinkCapacity"].as_u64(), Some(20));
+        assert_eq!(out["cwndMultiplier"].as_u64(), Some(1));
+        assert_eq!(out["maxSendingWindow"].as_u64(), Some(2 * 1024 * 1024));
+    }
+
+    #[test]
+    fn bkcp_values_override() {
+        let out = build_kcp_settings(&json!({
+            "mtu": 1400,
+            "tti": 40,
+            "uplinkCapacity": 10,
+            "downlinkCapacity": 30,
+            "cwndMultiplier": 2,
+            "maxSendingWindow": 1048576
+        }))
+        .unwrap();
+        assert_eq!(out["mtu"].as_u64(), Some(1400));
+        assert_eq!(out["tti"].as_u64(), Some(40));
+        assert_eq!(out["uplinkCapacity"].as_u64(), Some(10));
+        assert_eq!(out["downlinkCapacity"].as_u64(), Some(30));
+        assert_eq!(out["cwndMultiplier"].as_u64(), Some(2));
+        assert_eq!(out["maxSendingWindow"].as_u64(), Some(1048576));
+    }
+
+    #[test]
+    fn bkcp_mtu_min() {
+        let err = build_kcp_settings(&json!({"mtu": 20})).unwrap_err();
+        assert!(err.contains("MTU must be at least 21"), "{err}");
+        // 边界 21 合法（其余默认值满足 window/mtu）。
+        let out = build_kcp_settings(&json!({"mtu": 21})).unwrap();
+        assert_eq!(out["mtu"].as_u64(), Some(21));
+    }
+
+    #[test]
+    fn bkcp_tti_range() {
+        let err = build_kcp_settings(&json!({"tti": 9})).unwrap_err();
+        assert!(err.contains("TTI must be between 10 and 1000"), "{err}");
+        let err = build_kcp_settings(&json!({"tti": 1001})).unwrap_err();
+        assert!(err.contains("TTI must be between 10 and 1000"), "{err}");
+        for tti in [10, 1000] {
+            let out = build_kcp_settings(&json!({"tti": tti})).unwrap();
+            assert_eq!(out["tti"].as_u64(), Some(tti));
+        }
+    }
+
+    #[test]
+    fn bkcp_cwnd_min() {
+        let err = build_kcp_settings(&json!({"cwndMultiplier": 0})).unwrap_err();
+        assert!(err.contains("CwndMultiplier must be at least 1"), "{err}");
+        let out = build_kcp_settings(&json!({"cwndMultiplier": 1})).unwrap();
+        assert_eq!(out["cwndMultiplier"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn bkcp_window_vs_mtu() {
+        // window < mtu 时整数商为 0，报错并提示当前 mtu。
+        let err = build_kcp_settings(&json!({"mtu": 100, "maxSendingWindow": 99})).unwrap_err();
+        assert!(
+            err.contains("MaxSendingWindow must be at least 100"),
+            "{err}"
+        );
+        // window == mtu 时商为 1，合法。
+        let out = build_kcp_settings(&json!({"mtu": 100, "maxSendingWindow": 100})).unwrap();
+        assert_eq!(out["maxSendingWindow"].as_u64(), Some(100));
+        // 只传 window=100，mtu 用默认 1350，商 0 报错。
+        let err = build_kcp_settings(&json!({"maxSendingWindow": 100})).unwrap_err();
+        assert!(
+            err.contains("MaxSendingWindow must be at least 1350"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bkcp_non_u64_values_keep_defaults() {
+        // 负数/浮点/字符串经 as_u64 为 None，不覆盖默认值，且不触发校验。
+        let out = build_kcp_settings(&json!({
+            "mtu": -1,
+            "tti": 50.5,
+            "uplinkCapacity": "3",
+            "downlinkCapacity": false,
+            "cwndMultiplier": 0.0,
+            "maxSendingWindow": null
+        }))
+        .unwrap();
+        assert_eq!(out["mtu"].as_u64(), Some(1350));
+        assert_eq!(out["tti"].as_u64(), Some(50));
+        assert_eq!(out["uplinkCapacity"].as_u64(), Some(5));
+        assert_eq!(out["downlinkCapacity"].as_u64(), Some(20));
+        assert_eq!(out["cwndMultiplier"].as_u64(), Some(1));
+        assert_eq!(out["maxSendingWindow"].as_u64(), Some(2 * 1024 * 1024));
+    }
+
+    #[test]
+    fn bkcp_ignored_keys() {
+        // header/seed/congestion 被接受但静默忽略，不进入输出。
+        let out = build_kcp_settings(&json!({
+            "header": {"type": "utp"},
+            "seed": 12345,
+            "congestion": true
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("header"));
+        assert!(!out.as_object().unwrap().contains_key("seed"));
+        assert!(!out.as_object().unwrap().contains_key("congestion"));
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(KCP_MARKER));
+    }
+
+    #[test]
+    fn bkcp_uplink_downlink_zero_allowed() {
+        // 上下行容量无下界校验，0 合法写出。
+        let out = build_kcp_settings(&json!({"uplinkCapacity": 0, "downlinkCapacity": 0})).unwrap();
+        assert_eq!(out["uplinkCapacity"].as_u64(), Some(0));
+        assert_eq!(out["downlinkCapacity"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn bkcp_validation_order_mtu_first() {
+        // 多个非法时按 mtu → tti → cwnd → window 顺序报最先的 mtu。
+        let err = build_kcp_settings(&json!({
+            "mtu": 10,
+            "tti": 5,
+            "cwndMultiplier": 0,
+            "maxSendingWindow": 1
+        }))
+        .unwrap_err();
+        assert!(err.contains("MTU must be at least 21"), "{err}");
+    }
+
+    #[test]
+    fn bkcp_full_config() {
+        let out = build_kcp_settings(&json!({
+            "mtu": 1400,
+            "tti": 40,
+            "uplinkCapacity": 10,
+            "downlinkCapacity": 30,
+            "cwndMultiplier": 2,
+            "maxSendingWindow": 1048576,
+            "header": {"type": "utp"},
+            "seed": 7,
+            "congestion": false
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(KCP_MARKER));
+        assert_eq!(out["mtu"].as_u64(), Some(1400));
+        assert_eq!(out["tti"].as_u64(), Some(40));
+        assert_eq!(out["uplinkCapacity"].as_u64(), Some(10));
+        assert_eq!(out["downlinkCapacity"].as_u64(), Some(30));
+        assert_eq!(out["cwndMultiplier"].as_u64(), Some(2));
+        assert_eq!(out["maxSendingWindow"].as_u64(), Some(1048576));
+        assert!(!out.as_object().unwrap().contains_key("header"));
+    }
+}
