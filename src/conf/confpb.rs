@@ -16320,3 +16320,35 @@ mod limit_fallback_gap_tests {
         assert!(out.as_object().unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+mod basic_helpers_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bh_lower_handles_none_null_non_string_and_case() {
+        assert_eq!(lower(None), "");
+        assert_eq!(lower(Some(&Value::Null)), "");
+        assert_eq!(lower(Some(&json!(123))), "");
+        assert_eq!(lower(Some(&json!(true))), "");
+        assert_eq!(lower(Some(&json!(""))), "");
+        assert_eq!(lower(Some(&json!("ABC"))), "abc");
+        assert_eq!(lower(Some(&json!("MiXeD-CaSe"))), "mixed-case");
+    }
+
+    #[test]
+    fn bh_typed_empty_sets_type_marker_and_no_fields() {
+        let v = typed_empty("xray.app.stats.Config");
+        let o = v.as_object().unwrap();
+        assert_eq!(o["_TypedMessage_"].as_str(), Some("xray.app.stats.Config"));
+        assert_eq!(o.len(), 1);
+    }
+
+    #[test]
+    fn bh_build_stats_is_empty_typed_stats() {
+        let v = build_stats();
+        let o = v.as_object().unwrap();
+        assert_eq!(o["_TypedMessage_"].as_str(), Some("xray.app.stats.Config"));
+        assert_eq!(o.len(), 1);
+    }
+}
