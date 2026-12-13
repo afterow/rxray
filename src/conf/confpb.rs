@@ -14454,3 +14454,72 @@ mod split_host_port_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod valid_header_gap_tests {
+    use super::*;
+
+    #[test]
+    fn vhn_accepts_token_chars() {
+        for name in [
+            "Content-Type",
+            "X-Custom_1",
+            "a",
+            "ABC123",
+            "!#$%&'*+-.^_`|~",
+        ] {
+            assert!(valid_header_name(name), "应接受: {name}");
+        }
+    }
+
+    #[test]
+    fn vhn_rejects_empty_and_separators() {
+        for name in [
+            "",
+            "Content Type",
+            "Content:Type",
+            "Content(Type)",
+            "Content,Type",
+            "Content/Type",
+            "Content=Type",
+            "X@Y",
+            "X[Y]",
+            "X\\Y",
+            "X{Y}",
+            "X;Y",
+            "X<Y>",
+            "X?Y",
+            "中文头",
+        ] {
+            assert!(!valid_header_name(name), "应拒绝: {name:?}");
+        }
+    }
+
+    #[test]
+    fn vhv_accepts_visible_and_tab() {
+        for v in [
+            "",
+            "text/plain",
+            "value with spaces",
+            "tab\there",
+            "中文值",
+            "a b 123 !@#$%",
+        ] {
+            assert!(valid_header_value(v), "应接受: {v:?}");
+        }
+    }
+
+    #[test]
+    fn vhv_rejects_crlf_and_other_controls() {
+        for v in [
+            "line1\rline2",
+            "line1\nline2",
+            "line1\r\nline2",
+            "bad\x00null",
+            "bad\x01ctrl",
+            "del\x7f",
+        ] {
+            assert!(!valid_header_value(v), "应拒绝: {v:?}");
+        }
+    }
+}
