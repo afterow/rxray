@@ -17460,3 +17460,85 @@ mod reality_config_gap_tests {
         assert!(pk.iter().all(|b| b.as_u64() == Some(0)));
     }
 }
+
+#[cfg(test)]
+mod typed_getci_gap_tests {
+    use super::*;
+
+    #[test]
+    fn td_injects_marker_and_keeps_fields() {
+        let mut fields = Map::new();
+        fields.insert("tag".into(), json!("api"));
+        let out = typed("xray.app.commander.Config", fields);
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.app.commander.Config")
+        );
+        assert_eq!(o["tag"].as_str(), Some("api"));
+        assert_eq!(o.len(), 2);
+    }
+
+    #[test]
+    fn td_overwrites_preexisting_marker() {
+        let mut fields = Map::new();
+        fields.insert("_TypedMessage_".into(), json!("old.Type"));
+        let out = typed("New.Type", fields);
+        assert_eq!(out["_TypedMessage_"].as_str(), Some("New.Type"));
+    }
+
+    #[test]
+    fn td_empty_fields_only_marker() {
+        let out = typed("Only.Marker", Map::new());
+        let o = out.as_object().unwrap();
+        assert_eq!(o.len(), 1);
+        assert_eq!(o["_TypedMessage_"].as_str(), Some("Only.Marker"));
+    }
+
+    #[test]
+    fn gc_exact_key_hit() {
+        let obj = json!({"foo": 1}).as_object().unwrap().clone();
+        assert_eq!(get_ci(&obj, "foo"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn gc_case_insensitive_fallback() {
+        let obj = json!({"FooBar": 2}).as_object().unwrap().clone();
+        assert_eq!(get_ci(&obj, "foobar"), Some(&json!(2)));
+        assert_eq!(get_ci(&obj, "FOOBAR"), Some(&json!(2)));
+        assert_eq!(get_ci(&obj, "fOoBaR"), Some(&json!(2)));
+    }
+
+    #[test]
+    fn gc_exact_match_takes_precedence() {
+        let obj = json!({"key": 1, "KEY": 2}).as_object().unwrap().clone();
+        // 精确键优先于大小写回退。
+        assert_eq!(get_ci(&obj, "key"), Some(&json!(1)));
+        assert_eq!(get_ci(&obj, "KEY"), Some(&json!(2)));
+    }
+
+    #[test]
+    fn gc_missing_returns_none() {
+        let empty = Map::new();
+        assert_eq!(get_ci(&empty, "a"), None);
+        let obj = json!({"a": 1}).as_object().unwrap().clone();
+        assert_eq!(get_ci(&obj, "b"), None);
+    }
+
+    #[test]
+    fn gc_returns_same_value_reference() {
+        let mut obj = Map::new();
+        let nested = json!({"x": [1, 2, 3]});
+        obj.insert("k".into(), nested.clone());
+        let got = get_ci(&obj, "K").unwrap();
+        assert_eq!(got, &nested);
+    }
+
+    #[test]
+    fn gc_empty_key() {
+        let mut obj = Map::new();
+        obj.insert(String::new(), json!("x"));
+        assert_eq!(get_ci(&obj, ""), Some(&json!("x")));
+        assert_eq!(get_ci(&Map::new(), ""), None);
+    }
+}
