@@ -15535,3 +15535,86 @@ mod geo_ip_rule_gap_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod build_domain_rule_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bdr_explicit_prefix_maps_to_custom_type() {
+        assert_eq!(
+            build_domain_rule("regexp:^a$", "Substr").unwrap(),
+            json!({"Value": {"Custom": {"value": "^a$", "type": "Regex"}}})
+        );
+        assert_eq!(
+            build_domain_rule("domain:example.com", "Substr").unwrap(),
+            json!({"Value": {"Custom": {"value": "example.com", "type": "Domain"}}})
+        );
+        assert_eq!(
+            build_domain_rule("full:www.example.com", "Substr").unwrap(),
+            json!({"Value": {"Custom": {"value": "www.example.com", "type": "Full"}}})
+        );
+        // keyword 映射为 Substr，而 Substr 是默认类型，省略 type 字段。
+        assert_eq!(
+            build_domain_rule("keyword:abc", "Substr").unwrap(),
+            json!({"Value": {"Custom": {"value": "abc"}}})
+        );
+    }
+
+    #[test]
+    fn bdr_bare_text_uses_default_type() {
+        assert_eq!(
+            build_domain_rule("example.com", "Full").unwrap(),
+            json!({"Value": {"Custom": {"value": "example.com", "type": "Full"}}})
+        );
+        assert_eq!(
+            build_domain_rule("example.com", "Domain").unwrap(),
+            json!({"Value": {"Custom": {"value": "example.com", "type": "Domain"}}})
+        );
+        // 默认类型为 Substr 时同样省略 type。
+        assert_eq!(
+            build_domain_rule("example.com", "Substr").unwrap(),
+            json!({"Value": {"Custom": {"value": "example.com"}}})
+        );
+    }
+
+    #[test]
+    fn bdr_empty_value_omitted() {
+        // regexp 空串：value 省略，type 保留。
+        assert_eq!(
+            build_domain_rule("regexp:", "Substr").unwrap(),
+            json!({"Value": {"Custom": {"type": "Regex"}}})
+        );
+        // keyword 空串：value 与 type 均省略（Substr）。
+        assert_eq!(
+            build_domain_rule("keyword:", "Substr").unwrap(),
+            json!({"Value": {"Custom": {}}})
+        );
+    }
+
+    #[test]
+    fn bdr_dotless_regex_and_dot_rejection() {
+        assert_eq!(
+            build_domain_rule("dotless:", "Substr").unwrap(),
+            json!({"Value": {"Custom": {"value": "^[^.]*$", "type": "Regex"}}})
+        );
+        assert_eq!(
+            build_domain_rule("dotless:abc", "Substr").unwrap(),
+            json!({"Value": {"Custom": {"value": "^[^.]*abc[^.]*$", "type": "Regex"}}})
+        );
+        let err = build_domain_rule("dotless:a.b", "Substr").unwrap_err();
+        assert_eq!(err, "routing 规则 dotless:a.b：dotless 子串不能含点");
+    }
+
+    #[test]
+    fn bdr_geosite_and_ext_delegate_to_geo_site_rule() {
+        // geosite: 空 code 转发后由 geo_site_rule 报 empty code。
+        let err = build_domain_rule("geosite:", "Substr").unwrap_err();
+        assert!(err.contains("empty code"), "{err}");
+        // ext 系列空 rest 转发后无冒号，报 syntax error。
+        for text in ["ext:", "ext-domain:", "ext-site:"] {
+            let err = build_domain_rule(text, "Substr").unwrap_err();
+            assert!(err.contains("syntax error"), "{text}: {err}");
+        }
+    }
+}
