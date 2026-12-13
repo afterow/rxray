@@ -15212,3 +15212,26 @@ mod chrome_major_version_gap_tests {
         assert_eq!(version, expected);
     }
 }
+
+#[cfg(test)]
+mod chrome_user_agent_gap_tests {
+    use super::*;
+
+    #[test]
+    fn cua_embeds_major_version_in_chrome_token() {
+        let ua = chrome_user_agent(144);
+        assert!(ua.starts_with(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+        ));
+        assert!(ua.contains("Chrome/144.0.0.0 Safari/537.36"), "{ua}");
+        assert!(ua.ends_with("Safari/537.36"));
+    }
+
+    #[test]
+    fn cua_version_changes_with_input() {
+        assert!(chrome_user_agent(130).contains("Chrome/130.0.0.0"));
+        assert!(chrome_user_agent(152).contains("Chrome/152.0.0.0"));
+        // 不同主版本产出不同 UA。
+        assert_ne!(chrome_user_agent(130), chrome_user_agent(152));
+    }
+}
