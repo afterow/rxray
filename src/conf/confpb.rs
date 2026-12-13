@@ -13648,3 +13648,51 @@ mod str_list_values_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod abstract_socket_pad_gap_tests {
+    use super::*;
+
+    #[test]
+    fn asp_empty_and_single_byte_pad_to_108_nuls() {
+        // 空串：body 为空，整缓冲 108 个 NUL。
+        let out = abstract_socket_pad("");
+        assert_eq!(out.len(), 108);
+        assert!(out.chars().all(|c| c == '\0'));
+
+        // 单字节输入跳过首字节后 body 为空，同样 108 个 NUL。
+        assert_eq!(abstract_socket_pad("A"), "\0".repeat(108));
+    }
+
+    #[test]
+    fn asp_skips_first_byte_and_pads_with_nuls() {
+        // "ABC" 跳过首字节 'A'，body="BC"，后补 106 个 NUL。
+        let out = abstract_socket_pad("ABC");
+        assert_eq!(out, format!("BC{}", "\0".repeat(106)));
+        assert_eq!(out.len(), 108);
+    }
+
+    #[test]
+    fn asp_truncates_long_body_to_108() {
+        // 120 个 'x'：跳过首字节后 119 个，截断前 108 个，无 NUL 填充。
+        assert_eq!(abstract_socket_pad(&"x".repeat(120)), "x".repeat(108));
+        // 恰好 109 字节：跳过首字节后正好 108，填满缓冲。
+        assert_eq!(abstract_socket_pad(&"y".repeat(109)), "y".repeat(108));
+    }
+
+    #[test]
+    fn asp_exact_108_input_leaves_one_nul() {
+        // 108 字节输入：跳过首字节后 107 字节，末位补 1 个 NUL。
+        let out = abstract_socket_pad(&"z".repeat(108));
+        assert_eq!(out, "z".repeat(107) + "\0");
+    }
+
+    #[test]
+    fn asp_invalid_utf8_after_skip_uses_replacement() {
+        // "é" 为两字节 0xC3 0xA9，跳过首字节后剩孤立 0xA9，lossy 替换为 U+FFFD。
+        let out = abstract_socket_pad("é");
+        assert!(out.starts_with('\u{FFFD}'));
+        assert_eq!(out.chars().count(), 108);
+        assert!(out.chars().skip(1).all(|c| c == '\0'));
+    }
+}
