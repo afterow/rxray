@@ -22637,3 +22637,168 @@ mod final_mask_build_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod hysteria_settings_build_gap_tests {
+    use super::*;
+
+    const HY_MARKER: &str = "xray.transport.internet.hysteria.Config";
+
+    #[test]
+    fn hys_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_hysteria_settings(&v).unwrap_err();
+            assert!(err.contains("hysteriaSettings"), "{err}");
+        }
+    }
+
+    #[test]
+    fn hys_strict_unknown_key_errors() {
+        let err = build_hysteria_settings(&json!({"version": 2, "bogus": 1})).unwrap_err();
+        assert!(err.contains("hysteriaSettings"), "{err}");
+    }
+
+    #[test]
+    fn hys_version_must_be_2() {
+        for bad in [0, 1, 3] {
+            let err = build_hysteria_settings(&json!({"version": bad})).unwrap_err();
+            assert_eq!(err, "version != 2");
+        }
+        // 缺省 version=0 同样报错。
+        let err = build_hysteria_settings(&json!({})).unwrap_err();
+        assert_eq!(err, "version != 2");
+    }
+
+    #[test]
+    fn hys_idle_timeout_range_and_default() {
+        // 缺省/0 → 60。
+        let out = build_hysteria_settings(&json!({"version": 2})).unwrap();
+        assert_eq!(out["udpIdleTimeout"].as_i64(), Some(60));
+        let out = build_hysteria_settings(&json!({"version": 2, "udpIdleTimeout": 0})).unwrap();
+        assert_eq!(out["udpIdleTimeout"].as_i64(), Some(60));
+        // 边界 2 / 600 合法。
+        for ok in [2, 600] {
+            let out =
+                build_hysteria_settings(&json!({"version": 2, "udpIdleTimeout": ok})).unwrap();
+            assert_eq!(out["udpIdleTimeout"].as_i64(), Some(ok));
+        }
+        // 越界报错。
+        for bad in [1, 601] {
+            let err =
+                build_hysteria_settings(&json!({"version": 2, "udpIdleTimeout": bad})).unwrap_err();
+            assert!(
+                err.contains("UdpIdleTimeout must be between 2 and 600"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn hys_auth_non_empty_written() {
+        let out = build_hysteria_settings(&json!({"version": 2, "auth": "secret"})).unwrap();
+        assert_eq!(out["auth"].as_str(), Some("secret"));
+        // 空串不写出。
+        let out = build_hysteria_settings(&json!({"version": 2, "auth": ""})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("auth"));
+    }
+
+    #[test]
+    fn hys_masquerade_fields_mapping() {
+        let out = build_hysteria_settings(&json!({
+            "version": 2,
+            "masquerade": {
+                "type": "file",
+                "dir": "/var/www",
+                "url": "https://example.com",
+                "content": "hello"
+            }
+        }))
+        .unwrap();
+        assert_eq!(out["masqType"].as_str(), Some("file"));
+        assert_eq!(out["masqFile"].as_str(), Some("/var/www"));
+        assert_eq!(out["masqUrl"].as_str(), Some("https://example.com"));
+        assert_eq!(out["masqString"].as_str(), Some("hello"));
+    }
+
+    #[test]
+    fn hys_masquerade_booleans() {
+        let out = build_hysteria_settings(&json!({
+            "version": 2,
+            "masquerade": {
+                "rewriteHost": true,
+                "xForwarded": true,
+                "insecure": true
+            }
+        }))
+        .unwrap();
+        assert_eq!(out["masqUrlRewriteHost"].as_bool(), Some(true));
+        assert_eq!(out["masqUrlXForwarded"].as_bool(), Some(true));
+        assert_eq!(out["masqUrlInsecure"].as_bool(), Some(true));
+        // false/缺省不写出。
+        let out = build_hysteria_settings(&json!({
+            "version": 2,
+            "masquerade": {"rewriteHost": false}
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("masqUrlRewriteHost"));
+    }
+
+    #[test]
+    fn hys_masquerade_headers_and_status() {
+        let out = build_hysteria_settings(&json!({
+            "version": 2,
+            "masquerade": {
+                "headers": {"Content-Type": "text/html", "X-Test": "1"},
+                "statusCode": 200
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            out["masqStringHeaders"]["Content-Type"].as_str(),
+            Some("text/html")
+        );
+        assert_eq!(out["masqStringHeaders"]["X-Test"].as_str(), Some("1"));
+        assert_eq!(out["masqStringStatusCode"].as_i64(), Some(200));
+        // statusCode=0 不写出。
+        let out = build_hysteria_settings(&json!({
+            "version": 2,
+            "masquerade": {"statusCode": 0}
+        }))
+        .unwrap();
+        assert!(!out
+            .as_object()
+            .unwrap()
+            .contains_key("masqStringStatusCode"));
+    }
+
+    #[test]
+    fn hys_masquerade_strict_keys_and_type() {
+        // 子对象未知键报错。
+        let err = build_hysteria_settings(&json!({
+            "version": 2,
+            "masquerade": {"bogus": 1}
+        }))
+        .unwrap_err();
+        assert!(err.contains("hysteriaSettings.masquerade"), "{err}");
+        // masquerade 非对象报错。
+        let err = build_hysteria_settings(&json!({"version": 2, "masquerade": "x"})).unwrap_err();
+        assert!(err.contains("masquerade 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn hys_full_typed_output() {
+        let out = build_hysteria_settings(&json!({
+            "version": 2,
+            "auth": "tok",
+            "udpIdleTimeout": 120,
+            "masquerade": {"type": "string", "content": "hi", "insecure": true}
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(HY_MARKER));
+        assert_eq!(out["auth"].as_str(), Some("tok"));
+        assert_eq!(out["udpIdleTimeout"].as_i64(), Some(120));
+        assert_eq!(out["masqType"].as_str(), Some("string"));
+        assert_eq!(out["masqString"].as_str(), Some("hi"));
+        assert_eq!(out["masqUrlInsecure"].as_bool(), Some(true));
+    }
+}
