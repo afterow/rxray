@@ -14270,3 +14270,100 @@ mod parse_string_port_gap_tests {
         assert!(parse_string_port("ENV:443").is_err());
     }
 }
+
+#[cfg(test)]
+mod parse_mlkem_gap_tests {
+    use super::*;
+    use base64::Engine;
+
+    fn b64(n: usize) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(vec![0u8; n])
+    }
+
+    fn build_text(xor: &str, time: &str, key: &str) -> String {
+        format!("mlkem768x25519plus.{xor}.{time}.abc.{key}")
+    }
+
+    #[test]
+    fn pm_inbound_single_time_and_32b_key() {
+        let key = b64(32);
+        let p = parse_mlkem(&build_text("native", "60s", &key), true).unwrap();
+        assert_eq!(p.xor_mode, 0);
+        assert_eq!(p.seconds, 0);
+        assert_eq!(p.seconds_from, 60);
+        assert_eq!(p.seconds_to, 0);
+        assert_eq!(p.padding, "abc");
+        assert_eq!(p.tail, key);
+    }
+
+    #[test]
+    fn pm_inbound_range_time_and_64b_key() {
+        let key = b64(64);
+        let p = parse_mlkem(&build_text("xorpub", "60-120s", &key), true).unwrap();
+        assert_eq!(p.xor_mode, 1);
+        assert_eq!(p.seconds_from, 60);
+        assert_eq!(p.seconds_to, 120);
+        assert_eq!(p.tail, key);
+    }
+
+    #[test]
+    fn pm_outbound_rtt_modes() {
+        let key = b64(32);
+        let p1 = parse_mlkem(&build_text("native", "1rtt", &key), false).unwrap();
+        assert_eq!(p1.xor_mode, 0);
+        assert_eq!(p1.seconds, 0);
+        let p0 = parse_mlkem(&build_text("random", "0rtt", &key), false).unwrap();
+        assert_eq!(p0.xor_mode, 2);
+        assert_eq!(p0.seconds, 1);
+        assert_eq!(p0.tail, key);
+    }
+
+    #[test]
+    fn pm_outbound_accepts_1184b_key() {
+        let key = b64(1184);
+        assert!(parse_mlkem(&build_text("native", "1rtt", &key), false).is_some());
+    }
+
+    #[test]
+    fn pm_rejects_bad_prefix_and_too_few_parts() {
+        let key = b64(32);
+        assert!(parse_mlkem(&format!("other.native.60s.abc.{key}"), true).is_none());
+        assert!(parse_mlkem("mlkem768x25519plus.native.60s", true).is_none());
+    }
+
+    #[test]
+    fn pm_rejects_unknown_xor_mode() {
+        let key = b64(32);
+        assert!(parse_mlkem(&build_text("foo", "60s", &key), true).is_none());
+    }
+
+    #[test]
+    fn pm_rejects_bad_time_field() {
+        let key = b64(32);
+        // inbound 时间必须是整数（可带 s 后缀与区间）。
+        assert!(parse_mlkem(&build_text("native", "abc", &key), true).is_none());
+        // outbound 时间只接受 1rtt/0rtt。
+        assert!(parse_mlkem(&build_text("native", "60s", &key), false).is_none());
+    }
+
+    #[test]
+    fn pm_rejects_wrong_key_length() {
+        let key16 = b64(16);
+        assert!(parse_mlkem(&build_text("native", "60s", &key16), true).is_none());
+        assert!(parse_mlkem(&build_text("native", "1rtt", &key16), false).is_none());
+    }
+
+    #[test]
+    fn pm_rejects_malformed_base64_segment() {
+        // 长度 >=20 但不是合法 URL-safe base64。
+        let text = "mlkem768x25519plus.native.60s.!!!!!!!!!!!!!!!!!!!!";
+        assert!(parse_mlkem(text, true).is_none());
+    }
+
+    #[test]
+    fn pm_all_short_segments_tail_shorter_than_padding() {
+        // 两个短段都计入 padding，但 tail 总长度小于 padding 累加值。
+        let text = "mlkem768x25519plus.native.60s.abc.def";
+        assert!(parse_mlkem(text, true).is_none());
+    }
+}
