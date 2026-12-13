@@ -12504,3 +12504,102 @@ mod extract_ed_from_path_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod private_ip_gap_tests {
+    use super::*;
+
+    fn ip(s: &str) -> std::net::IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn pip_v4_private_loopback_linklocal() {
+        for s in [
+            "10.0.0.1",
+            "10.255.255.255",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "127.255.255.255",
+            "169.254.1.1",
+            "169.254.255.255",
+        ] {
+            assert!(is_private_ip(&ip(s)), "{s} 应判为私有");
+        }
+    }
+
+    #[test]
+    fn pip_v4_public_and_boundary_outside() {
+        for s in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "11.0.0.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "192.169.0.1",
+        ] {
+            assert!(!is_private_ip(&ip(s)), "{s} 应判为公网");
+        }
+    }
+
+    #[test]
+    fn pip_v6_private_ula_loopback_linklocal() {
+        for s in [
+            "::1",
+            "fc00::1",
+            "fd00::1",
+            "fdff:ffff::1",
+            "fe80::1",
+            "febf::1",
+        ] {
+            assert!(is_private_ip(&ip(s)), "{s} 应判为私有");
+        }
+    }
+
+    #[test]
+    fn pip_v6_public_and_outside() {
+        // 2001:db8::/32 是文档保留地址，但本函数手写判定不将其视为私有（按当前实现固化）。
+        for s in ["2606:4700::1", "2001:db8::1", "fe00::1", "fec0::1"] {
+            assert!(!is_private_ip(&ip(s)), "{s} 应判为非私有");
+        }
+    }
+
+    #[test]
+    fn rts_private_addresses_do_not_require_tls() {
+        for s in [
+            "192.168.1.1",
+            "10.0.0.1",
+            "127.0.0.1",
+            "::1",
+            "fe80::1",
+            "localhost",
+            "foo.local",
+            "home.arpa",
+            "my-host",
+        ] {
+            assert!(!requires_transport_security(s), "{s} 不应要求 TLS");
+        }
+    }
+
+    #[test]
+    fn rts_public_addresses_require_tls() {
+        for s in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2001:db8::1",
+            "example.com",
+            "www.google.com",
+        ] {
+            assert!(requires_transport_security(s), "{s} 应要求 TLS");
+        }
+    }
+
+    #[test]
+    fn rts_trailing_dot_trimmed() {
+        assert!(requires_transport_security("8.8.8.8."));
+        assert!(!requires_transport_security("localhost."));
+    }
+}
