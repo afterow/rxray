@@ -13358,3 +13358,176 @@ mod wireguard_key_gap_tests {
         assert!(err.contains("failed to deserialize key"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod tun_leak_gap_tests {
+    use super::*;
+
+    fn assert_leak(l: &TunLeak, prefix: Option<&str>, name: &str, low: u16, high: u16) {
+        assert_eq!(l.prefix.as_deref(), prefix);
+        assert_eq!(l.name, name);
+        assert_eq!(l.low, low);
+        assert_eq!(l.high, high);
+    }
+
+    #[test]
+    fn tl_tcp_udp_basic_and_full_range() {
+        assert_leak(&parse_tun_leak("tcp").unwrap(), None, "tcp", 0, 0);
+        assert_leak(&parse_tun_leak("udp").unwrap(), None, "udp", 0, 0);
+        assert_leak(&parse_tun_leak("tcp/443").unwrap(), None, "tcp", 443, 443);
+        assert_leak(
+            &parse_tun_leak("udp/8000-9000").unwrap(),
+            None,
+            "udp",
+            8000,
+            9000,
+        );
+        // 全端口范围 1-65535 对 tcp/udp 不写入 low/high（保持 0）。
+        assert_leak(&parse_tun_leak("tcp/1-65535").unwrap(), None, "tcp", 0, 0);
+    }
+
+    #[test]
+    fn tl_special_names() {
+        for name in [
+            "dns",
+            "windnsclient",
+            "misconfigtun",
+            "all",
+            "allexceptlan",
+            "icmp",
+        ] {
+            assert_leak(&parse_tun_leak(name).unwrap(), None, name, 0, 0);
+            // 特殊名称不允许带端口。
+            assert!(
+                parse_tun_leak(&format!("{name}/53")).is_none(),
+                "{name}/53 应被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn tl_bare_ports_and_ranges() {
+        // 无协议名时，整段被当作端口文本，name 留空。
+        assert_leak(&parse_tun_leak("443").unwrap(), None, "", 443, 443);
+        assert_leak(&parse_tun_leak("8000-9000").unwrap(), None, "", 8000, 9000);
+        // name 为空时即便端口恰为 1-65535 也会写入。
+        assert_leak(&parse_tun_leak("1-65535").unwrap(), None, "", 1, 65535);
+    }
+
+    #[test]
+    fn tl_invalid_ports() {
+        for bad in [
+            "tcp/0",
+            "tcp/9000-8000",
+            "tcp/abc",
+            "tcp/70000",
+            "tcp/8000-abc",
+            "tcp/8000-70000",
+        ] {
+            assert!(parse_tun_leak(bad).is_none(), "{bad} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn tl_ipv4_prefix() {
+        assert_leak(
+            &parse_tun_leak("192.168.1.0/24:tcp/443").unwrap(),
+            Some("192.168.1.0/24"),
+            "tcp",
+            443,
+            443,
+        );
+        assert_leak(
+            &parse_tun_leak("10.0.0.0/8:udp/53").unwrap(),
+            Some("10.0.0.0/8"),
+            "udp",
+            53,
+            53,
+        );
+        for bad in [
+            "2001:db8::/32:tcp",
+            ":tcp",
+            "notanip:tcp",
+            "192.168.1.0/24:dns/53",
+        ] {
+            assert!(parse_tun_leak(bad).is_none(), "{bad} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn tl_ipv6_prefix() {
+        assert_leak(
+            &parse_tun_leak("[2001:db8::/32]:udp/53").unwrap(),
+            Some("2001:db8::/32"),
+            "udp",
+            53,
+            53,
+        );
+        assert_leak(
+            &parse_tun_leak("[::1]:tcp").unwrap(),
+            Some("::1"),
+            "tcp",
+            0,
+            0,
+        );
+        for bad in ["[192.168.1.0/24]:tcp", "[2001:db8::/32", "[notanip]:tcp"] {
+            assert!(parse_tun_leak(bad).is_none(), "{bad} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn tl_to_string() {
+        let leak = |prefix: Option<&str>, name: &str, low: u16, high: u16| TunLeak {
+            prefix: prefix.map(str::to_string),
+            name: name.to_string(),
+            low,
+            high,
+        };
+        assert_eq!(tun_leak_to_string(&leak(None, "tcp", 0, 0)), "tcp");
+        assert_eq!(tun_leak_to_string(&leak(None, "udp", 443, 443)), "udp/443");
+        assert_eq!(
+            tun_leak_to_string(&leak(None, "tcp", 8000, 9000)),
+            "tcp/8000-9000"
+        );
+        // name 为空时直接拼端口，不补 '/'。
+        assert_eq!(tun_leak_to_string(&leak(None, "", 443, 443)), "443");
+        // IPv4 前缀不含冒号，直接前缀:主体。
+        assert_eq!(
+            tun_leak_to_string(&leak(Some("192.168.1.0/24"), "tcp", 0, 0)),
+            "192.168.1.0/24:tcp"
+        );
+        assert_eq!(
+            tun_leak_to_string(&leak(Some("10.0.0.0/8"), "tcp", 8000, 9000)),
+            "10.0.0.0/8:tcp/8000-9000"
+        );
+        // IPv6 前缀含冒号，用方括号包裹。
+        assert_eq!(
+            tun_leak_to_string(&leak(Some("2001:db8::/32"), "udp", 53, 53)),
+            "[2001:db8::/32]:udp/53"
+        );
+        assert_eq!(
+            tun_leak_to_string(&leak(Some("::1"), "tcp", 0, 0)),
+            "[::1]:tcp"
+        );
+    }
+
+    #[test]
+    fn tl_roundtrip() {
+        for text in [
+            "tcp/8000-9000",
+            "udp/443",
+            "192.168.1.0/24:tcp/443",
+            "[2001:db8::/32]:udp/53",
+            "dns",
+            "443",
+        ] {
+            let first = parse_tun_leak(text).unwrap();
+            let rendered = tun_leak_to_string(&first);
+            let second = parse_tun_leak(&rendered).unwrap();
+            assert_eq!(second.prefix, first.prefix, "{text} 往返前缀不一致");
+            assert_eq!(second.name, first.name, "{text} 往返名称不一致");
+            assert_eq!(second.low, first.low, "{text} 往返 low 不一致");
+            assert_eq!(second.high, first.high, "{text} 往返 high 不一致");
+        }
+    }
+}
