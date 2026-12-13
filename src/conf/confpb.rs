@@ -13163,3 +13163,55 @@ mod port_ranges_gap_tests {
         assert!(port_ranges(Some(&json!("70000"))).is_err());
     }
 }
+
+#[cfg(test)]
+mod strict_string_array_gap_tests {
+    use super::*;
+
+    #[test]
+    fn ssa_none_null_and_empty() {
+        assert_eq!(strict_string_array(None), Ok(Vec::new()));
+        assert_eq!(strict_string_array(Some(&Value::Null)), Ok(Vec::new()));
+        assert_eq!(strict_string_array(Some(&json!([]))), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn ssa_string_array_collected() {
+        assert_eq!(
+            strict_string_array(Some(&json!(["a", "b", "c"]))),
+            Ok(vec!["a".to_string(), "b".to_string(), "c".to_string()])
+        );
+        // 空串元素保留。
+        assert_eq!(
+            strict_string_array(Some(&json!([""]))),
+            Ok(vec![String::new()])
+        );
+    }
+
+    #[test]
+    fn ssa_array_with_non_string_errors() {
+        for v in [
+            json!(["a", 1]),
+            json!([true]),
+            json!([null]),
+            json!([{"x": 1}]),
+        ] {
+            let err = strict_string_array(Some(&v)).unwrap_err();
+            assert!(
+                err.contains("cannot unmarshal non-string"),
+                "数组内非字符串应报 non-string 错误: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssa_non_array_rejected() {
+        for v in [json!("single"), json!(123), json!(true), json!({"a": 1})] {
+            let err = strict_string_array(Some(&v)).unwrap_err();
+            assert!(
+                err.contains("cannot unmarshal value into Go value of type []string"),
+                "非数组应报 []string 错误: {err}"
+            );
+        }
+    }
+}
