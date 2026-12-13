@@ -22959,3 +22959,244 @@ mod masque_settings_build_gap_tests {
         assert!(out["xmux"]["maxConcurrency"].is_object());
     }
 }
+
+#[cfg(test)]
+mod xdrive_settings_build_gap_tests {
+    use super::*;
+
+    const XDR_MARKER: &str = "xray.transport.internet.xdrive.Config";
+    const S3_MARKER: &str = "xray.transport.internet.xdrive.S3Config";
+
+    #[test]
+    fn xdr_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_xdrive_settings(&v, false).unwrap_err();
+            assert!(err.contains("xdriveSettings"), "{err}");
+        }
+    }
+
+    #[test]
+    fn xdr_strict_unknown_key_errors() {
+        let err =
+            build_xdrive_settings(&json!({"service": "local", "bogus": 1}), false).unwrap_err();
+        assert!(err.contains("xdriveSettings"), "{err}");
+    }
+
+    #[test]
+    fn xdr_local_defaults() {
+        let out = build_xdrive_settings(&json!({"service": "local"}), false).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(XDR_MARKER));
+        assert_eq!(out["service"].as_str(), Some("local"));
+        // local 且 all_zero：默认连接数 1，复用时长 1800..3000。
+        assert_eq!(out["xmux"]["maxConnections"]["to"].as_i64(), Some(1));
+        assert_eq!(out["xmux"]["hMaxReusableSecs"]["from"].as_i64(), Some(1800));
+        assert_eq!(out["xmux"]["hMaxReusableSecs"]["to"].as_i64(), Some(3000));
+        for key in ["secrets", "template", "s3", "segmentBytes", "concurrency"] {
+            assert!(!out.as_object().unwrap().contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn xdr_google_drive_rename_and_secrets() {
+        let out = build_xdrive_settings(
+            &json!({"service": "Google Drive", "secrets": ["a", "b", "c"]}),
+            false,
+        )
+        .unwrap();
+        // 输出层直接回写原始 service 值；归一化仅用于内部分发与 xmux 默认连接数。
+        assert_eq!(out["service"].as_str(), Some("Google Drive"));
+        assert_eq!(out["secrets"].as_array().unwrap().len(), 3);
+        // 密钥数量必须恰好 3。
+        for n in [0, 2, 4] {
+            let secrets: Vec<Value> = (0..n).map(|i| json!(format!("s{i}"))).collect();
+            let err = build_xdrive_settings(
+                &json!({"service": "google-drive", "secrets": secrets}),
+                false,
+            )
+            .unwrap_err();
+            assert!(err.contains("needs 3 secrets"), "n={n}: {err}");
+        }
+    }
+
+    #[test]
+    fn xdr_unknown_service_errors() {
+        let err = build_xdrive_settings(&json!({"service": "ftp"}), false).unwrap_err();
+        assert!(err.contains("unknown \"service\""), "{err}");
+    }
+
+    #[test]
+    fn xdr_template_requires_object() {
+        let err = build_xdrive_settings(&json!({"service": "template"}), false).unwrap_err();
+        assert!(err.contains("needs a \"template\" object"), "{err}");
+        let err = build_xdrive_settings(&json!({"service": "template", "template": null}), false)
+            .unwrap_err();
+        assert!(err.contains("needs a \"template\" object"), "{err}");
+        // 带对象时序列化为 JSON 字符串写出。
+        let out = build_xdrive_settings(
+            &json!({"service": "template", "template": {"foo": "bar"}}),
+            false,
+        )
+        .unwrap();
+        let tpl = out["template"].as_str().expect("template 应为字符串");
+        assert!(tpl.contains("\"foo\":\"bar\""), "{tpl}");
+    }
+
+    #[test]
+    fn xdr_s3_requires_object() {
+        let err = build_xdrive_settings(&json!({"service": "s3"}), false).unwrap_err();
+        assert!(err.contains("needs an \"s3\" object"), "{err}");
+        let err = build_xdrive_settings(&json!({"service": "s3", "s3": null}), false).unwrap_err();
+        assert!(err.contains("needs an \"s3\" object"), "{err}");
+    }
+
+    #[test]
+    fn xdr_numeric_fields_and_remote_folder() {
+        let out = build_xdrive_settings(
+            &json!({
+                "service": "local",
+                "remoteFolder": "docs/",
+                "segmentBytes": 1024,
+                "flushIntervalMs": 0,
+                "concurrency": 7
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(out["remoteFolder"].as_str(), Some("docs/"));
+        assert_eq!(out["segmentBytes"].as_u64(), Some(1024));
+        assert_eq!(out["concurrency"].as_u64(), Some(7));
+        assert!(!out.as_object().unwrap().contains_key("flushIntervalMs"));
+    }
+
+    #[test]
+    fn xdr_xmux_mutex() {
+        let err = build_xdrive_settings(
+            &json!({"service": "local", "xmux": {"maxConnections": 10, "maxConcurrency": 5}}),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot be specified together"), "{err}");
+    }
+
+    #[test]
+    fn xdr_google_drive_default_conn_by_h3() {
+        let secrets = json!(["a", "b", "c"]);
+        // 非 h3：google-drive 默认连接数 4。
+        let out = build_xdrive_settings(
+            &json!({"service": "google-drive", "secrets": secrets}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(out["xmux"]["maxConnections"]["to"].as_i64(), Some(4));
+        // h3：默认连接数 1。
+        let out = build_xdrive_settings(
+            &json!({"service": "google-drive", "secrets": secrets}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out["xmux"]["maxConnections"]["to"].as_i64(), Some(1));
+    }
+
+    fn valid_s3_input() -> Value {
+        json!({
+            "service": "s3",
+            "remoteFolder": "prefix/",
+            "secrets": ["AKIAEXAMPLE", "secretkey"],
+            "s3": {
+                "endpoint": "https://s3.example.com",
+                "region": "us-east-1",
+                "bucket": "my-bucket"
+            }
+        })
+    }
+
+    #[test]
+    fn xdr_s3_success_default_path_style() {
+        let out = build_xdrive_settings(&valid_s3_input(), false).unwrap();
+        let s3 = &out["s3"];
+        assert_eq!(s3["_TypedMessage_"].as_str(), Some(S3_MARKER));
+        assert_eq!(s3["endpoint"].as_str(), Some("https://s3.example.com"));
+        assert_eq!(s3["region"].as_str(), Some("us-east-1"));
+        assert_eq!(s3["bucket"].as_str(), Some("my-bucket"));
+        assert_eq!(s3["pathStyle"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn xdr_s3_endpoint_invalid() {
+        let mut input = valid_s3_input();
+        input["s3"]["endpoint"] = json!("not-a-url");
+        let err = build_xdrive_settings(&input, false).unwrap_err();
+        assert!(err.contains("S3 endpoint must be an http(s) URL"), "{err}");
+    }
+
+    #[test]
+    fn xdr_s3_region_invalid() {
+        let mut input = valid_s3_input();
+        input["s3"]["region"] = json!("us/east");
+        let err = build_xdrive_settings(&input, false).unwrap_err();
+        assert!(err.contains("invalid S3 signing region"), "{err}");
+    }
+
+    #[test]
+    fn xdr_s3_bucket_invalid() {
+        let mut input = valid_s3_input();
+        input["s3"]["bucket"] = json!("my/bucket");
+        let err = build_xdrive_settings(&input, false).unwrap_err();
+        assert!(err.contains("bucket name without path separators"), "{err}");
+    }
+
+    #[test]
+    fn xdr_s3_remote_folder_invalid() {
+        let mut input = valid_s3_input();
+        input["remoteFolder"] = json!("../etc");
+        let err = build_xdrive_settings(&input, false).unwrap_err();
+        assert!(
+            err.contains("S3 remoteFolder must be a nonempty relative prefix"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn xdr_s3_secrets_and_access_key() {
+        // 密钥数量不足。
+        let mut input = valid_s3_input();
+        input["secrets"] = json!(["onlyone"]);
+        let err = build_xdrive_settings(&input, false).unwrap_err();
+        assert!(err.contains("S3 needs AccessKeyID"), "{err}");
+        // AccessKeyID 含空格。
+        let mut input = valid_s3_input();
+        input["secrets"] = json!(["AKIA BAD", "secretkey"]);
+        let err = build_xdrive_settings(&input, false).unwrap_err();
+        assert!(err.contains("invalid S3 AccessKeyID"), "{err}");
+    }
+
+    #[test]
+    fn xdr_s3_virtual_hosted_path_style_false() {
+        // IP endpoint + pathStyle=false 拒绝。
+        let mut input = valid_s3_input();
+        input["s3"]["endpoint"] = json!("https://1.2.3.4");
+        input["s3"]["pathStyle"] = json!(false);
+        let err = build_xdrive_settings(&input, false).unwrap_err();
+        assert!(err.contains("requires a DNS endpoint"), "{err}");
+        // DNS endpoint 但 bucket 非 DNS 兼容（大写）。
+        let mut input = valid_s3_input();
+        input["s3"]["bucket"] = json!("MyBucket");
+        input["s3"]["pathStyle"] = json!(false);
+        let err = build_xdrive_settings(&input, false).unwrap_err();
+        assert!(err.contains("DNS-compatible bucket name"), "{err}");
+        // 合法 DNS bucket + pathStyle=false 成功。
+        let mut input = valid_s3_input();
+        input["s3"]["bucket"] = json!("my.bucket-1");
+        input["s3"]["pathStyle"] = json!(false);
+        let out = build_xdrive_settings(&input, false).unwrap();
+        assert_eq!(out["s3"]["pathStyle"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn xdr_s3_strict_keys() {
+        let mut input = valid_s3_input();
+        input["s3"]["bogus"] = json!(1);
+        let err = build_xdrive_settings(&input, false).unwrap_err();
+        assert!(err.contains("xdriveSettings.s3"), "{err}");
+    }
+}
