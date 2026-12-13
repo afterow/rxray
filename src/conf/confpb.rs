@@ -16242,3 +16242,81 @@ mod bytes_b64_gap_tests {
         assert_eq!(b64_url_raw("A"), None); // 长度 1 无法构成合法 base64 分组
     }
 }
+
+#[cfg(test)]
+mod limit_fallback_gap_tests {
+    use super::*;
+
+    #[test]
+    fn lf_none_returns_none() {
+        assert_eq!(build_limit_fallback(None).unwrap(), None);
+    }
+
+    #[test]
+    fn lf_empty_object_returns_some_empty_map() {
+        let out = build_limit_fallback(Some(&json!({}))).unwrap();
+        let v = out.expect("空对象也应返回 Some");
+        assert!(v.as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lf_maps_three_fields_and_omits_zero() {
+        let out = build_limit_fallback(Some(&json!({
+            "AfterBytes": 100,
+            "BytesPerSec": 200,
+            "BurstBytesPerSec": 0
+        })))
+        .unwrap()
+        .unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["afterBytes"].as_u64(), Some(100));
+        assert_eq!(o["bytesPerSec"].as_u64(), Some(200));
+        assert!(!o.contains_key("burstBytesPerSec")); // 0 被省略
+    }
+
+    #[test]
+    fn lf_case_insensitive_keys() {
+        let out = build_limit_fallback(Some(&json!({
+            "afterbytes": 10,
+            "BYTESPERSEC": 20,
+            "BurstBytesPerSec": 30
+        })))
+        .unwrap()
+        .unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["afterBytes"].as_u64(), Some(10));
+        assert_eq!(o["bytesPerSec"].as_u64(), Some(20));
+        assert_eq!(o["burstBytesPerSec"].as_u64(), Some(30));
+    }
+
+    #[test]
+    fn lf_non_object_errors() {
+        assert!(build_limit_fallback(Some(&json!([]))).is_err());
+        assert!(build_limit_fallback(Some(&json!("x"))).is_err());
+        assert!(build_limit_fallback(Some(&json!(123))).is_err());
+        assert!(build_limit_fallback(Some(&Value::Null)).is_err());
+        let err = build_limit_fallback(Some(&json!([]))).unwrap_err();
+        assert!(err.contains("limitFallback 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn lf_unknown_key_rejected_but_null_skipped() {
+        let err = build_limit_fallback(Some(&json!({"AfterBytes": 1, "bogus": 1}))).unwrap_err();
+        assert!(err.contains("limitFallback"), "{err}");
+        // null 未知键被 strict_keys 跳过。
+        let ok = build_limit_fallback(Some(&json!({"AfterBytes": 1, "bogus": null}))).unwrap();
+        assert!(ok.is_some());
+    }
+
+    #[test]
+    fn lf_non_numeric_field_is_ignored() {
+        // 字符串/浮点无法 as_u64，按缺失静默跳过，仍返回 Some(空对象)。
+        let out = build_limit_fallback(Some(&json!({
+            "AfterBytes": "100",
+            "BytesPerSec": 1.5
+        })))
+        .unwrap()
+        .unwrap();
+        assert!(out.as_object().unwrap().is_empty());
+    }
+}
