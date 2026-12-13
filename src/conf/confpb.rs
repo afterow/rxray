@@ -20880,3 +20880,157 @@ mod dns_outbound_rule_build_gap_tests {
         assert!(out["domain"].as_array().is_some_and(|d| !d.is_empty()));
     }
 }
+
+#[cfg(test)]
+mod legacy_dns_rules_build_gap_tests {
+    use super::*;
+
+    const RULE_MARKER: &str = "xray.proxy.dns.DNSRuleConfig";
+
+    fn run(obj: Value) -> Vec<Value> {
+        build_legacy_dns_rules(obj.as_object().unwrap()).unwrap()
+    }
+
+    fn run_err(obj: Value) -> String {
+        build_legacy_dns_rules(obj.as_object().unwrap()).unwrap_err()
+    }
+
+    #[test]
+    fn bldr_default_reject() {
+        let rules = run(json!({}));
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["_TypedMessage_"].as_str(), Some(RULE_MARKER));
+        assert_eq!(rules[0]["action"].as_str(), Some("Hijack"));
+        assert_eq!(rules[0]["qType"], json!([1, 28]));
+        assert!(!rules[0].as_object().unwrap().contains_key("rCode"));
+        assert_eq!(rules[1]["action"].as_str(), Some("Return"));
+        assert_eq!(rules[1]["rCode"].as_u64(), Some(5));
+        assert!(!rules[1].as_object().unwrap().contains_key("qType"));
+    }
+
+    #[test]
+    fn bldr_mode_drop() {
+        let rules = run(json!({"nonIPQuery": "drop"}));
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["action"].as_str(), Some("Hijack"));
+        assert_eq!(rules[1]["action"].as_str(), Some("Drop"));
+        // drop 末尾规则 rcode=0，不写 rCode。
+        assert!(!rules[1].as_object().unwrap().contains_key("rCode"));
+    }
+
+    #[test]
+    fn bldr_mode_skip() {
+        let rules = run(json!({"nonIPQuery": "skip"}));
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1]["_TypedMessage_"].as_str(), Some(RULE_MARKER));
+        // skip 末尾为 Direct，dns_rule_of 省略 action 键。
+        assert!(!rules[1].as_object().unwrap().contains_key("action"));
+        assert!(!rules[1].as_object().unwrap().contains_key("rCode"));
+    }
+
+    #[test]
+    fn bldr_mode_reject_and_empty_string() {
+        for mode in ["reject", ""] {
+            let rules = run(json!({"nonIPQuery": mode}));
+            assert_eq!(rules[1]["action"].as_str(), Some("Return"));
+            assert_eq!(rules[1]["rCode"].as_u64(), Some(5));
+        }
+    }
+
+    #[test]
+    fn bldr_unknown_mode_error() {
+        let err = run_err(json!({"nonIPQuery": "bogus"}));
+        assert!(err.contains("unknown nonIPQuery: bogus"), "{err}");
+    }
+
+    #[test]
+    fn bldr_non_string_mode_ignored() {
+        // 非字符串 nonIPQuery 经 as_str 为 None，保持默认 reject。
+        let rules = run(json!({"nonIPQuery": 123}));
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1]["action"].as_str(), Some("Return"));
+        assert_eq!(rules[1]["rCode"].as_u64(), Some(5));
+    }
+
+    #[test]
+    fn bldr_blocktypes_reject() {
+        let rules = run(json!({"nonIPQuery": "reject", "blockTypes": [1, 28]}));
+        assert_eq!(rules.len(), 3);
+        // 0：blockTypes 规则，reject → Return + rcode 5。
+        assert_eq!(rules[0]["action"].as_str(), Some("Return"));
+        assert_eq!(rules[0]["qType"], json!([1, 28]));
+        assert_eq!(rules[0]["rCode"].as_u64(), Some(5));
+        // 1：恒有的 Hijack。
+        assert_eq!(rules[1]["action"].as_str(), Some("Hijack"));
+        assert_eq!(rules[1]["qType"], json!([1, 28]));
+        // 2：末尾 reject 规则。
+        assert_eq!(rules[2]["action"].as_str(), Some("Return"));
+        assert_eq!(rules[2]["rCode"].as_u64(), Some(5));
+    }
+
+    #[test]
+    fn bldr_blocktypes_drop() {
+        let rules = run(json!({"nonIPQuery": "drop", "blockTypes": [1]}));
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0]["action"].as_str(), Some("Drop"));
+        assert_eq!(rules[0]["qType"], json!([1]));
+        assert!(!rules[0].as_object().unwrap().contains_key("rCode"));
+        assert_eq!(rules[1]["action"].as_str(), Some("Hijack"));
+        assert_eq!(rules[2]["action"].as_str(), Some("Drop"));
+        assert!(!rules[2].as_object().unwrap().contains_key("rCode"));
+    }
+
+    #[test]
+    fn bldr_blocktypes_skip() {
+        let rules = run(json!({"nonIPQuery": "skip", "blockTypes": [1]}));
+        assert_eq!(rules.len(), 3);
+        // 非 reject 模式 blockTypes 规则统一 Drop。
+        assert_eq!(rules[0]["action"].as_str(), Some("Drop"));
+        assert_eq!(rules[0]["qType"], json!([1]));
+        // 末尾 skip 规则为 Direct（省略 action）。
+        assert!(!rules[2].as_object().unwrap().contains_key("action"));
+    }
+
+    #[test]
+    fn bldr_blocktypes_empty_array() {
+        let rules = run(json!({"blockTypes": []}));
+        assert_eq!(rules.len(), 2);
+    }
+
+    #[test]
+    fn bldr_blocktypes_non_integer_error() {
+        let err = run_err(json!({"blockTypes": ["A"]}));
+        assert!(err.contains("legacy blockTypes 只能是整数"), "{err}");
+    }
+
+    #[test]
+    fn bldr_blocktypes_out_of_range() {
+        let err = run_err(json!({"blockTypes": [65536]}));
+        assert!(
+            err.contains("legacy blockTypes qType out of range: 65536"),
+            "{err}"
+        );
+        let err = run_err(json!({"blockTypes": [-1]}));
+        assert!(
+            err.contains("legacy blockTypes qType out of range: -1"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bldr_blocktypes_non_array_ignored() {
+        let rules = run(json!({"blockTypes": "x"}));
+        assert_eq!(rules.len(), 2);
+    }
+
+    #[test]
+    fn bldr_full_drop_with_types() {
+        let rules = run(json!({"nonIPQuery": "drop", "blockTypes": [1, 28, 65]}));
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0]["action"].as_str(), Some("Drop"));
+        assert_eq!(rules[0]["qType"], json!([1, 28, 65]));
+        assert_eq!(rules[1]["action"].as_str(), Some("Hijack"));
+        assert_eq!(rules[1]["qType"], json!([1, 28]));
+        assert_eq!(rules[2]["action"].as_str(), Some("Drop"));
+    }
+}
