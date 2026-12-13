@@ -3965,3 +3965,88 @@ mod outbound_detour_extract_gap_tests {
         assert!(check_inbound_filter("vless", "t", &ss, "p").is_ok());
     }
 }
+
+#[cfg(test)]
+mod check_stream_gap_tests {
+    use super::*;
+
+    fn cs_stream(network: Option<&str>, security: Option<&str>) -> config::StreamSettings {
+        config::StreamSettings {
+            network: network.map(str::to_string),
+            security: security.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cs_http_and_h2_transport_removed() {
+        for net in ["http", "h2"] {
+            let err = check_stream("in", "p", &cs_stream(Some(net), None)).unwrap_err();
+            assert!(err.starts_with("p >"), "{err}");
+            assert!(err.contains("HTTP transport"), "{net}: {err}");
+            assert!(err.contains("removed"), "{net}: {err}");
+        }
+    }
+
+    #[test]
+    fn cs_quic_transport_removed() {
+        let err = check_stream("in", "p", &cs_stream(Some("quic"), None)).unwrap_err();
+        assert!(err.contains("QUIC transport"), "{err}");
+        assert!(err.contains("removed"), "{err}");
+    }
+
+    #[test]
+    fn cs_xtls_removed_and_unknown_security() {
+        let err = check_stream("in", "p", &cs_stream(Some("tcp"), Some("xtls"))).unwrap_err();
+        assert!(err.contains("Legacy XTLS"), "{err}");
+        let err = check_stream("in", "p", &cs_stream(Some("tcp"), Some("bogus"))).unwrap_err();
+        assert!(err.contains("Unknown security \"bogus\""), "{err}");
+    }
+
+    #[test]
+    fn cs_reality_transport_and_empty_settings() {
+        // ws 不在 REALITY 支持列表（RAW/XHTTP/gRPC）。
+        let err = check_stream("in", "p", &cs_stream(Some("ws"), Some("reality"))).unwrap_err();
+        assert!(
+            err.contains("REALITY only supports RAW, XHTTP and gRPC"),
+            "{err}"
+        );
+        // tcp 支持但缺 realitySettings。
+        let err = check_stream("in", "p", &cs_stream(Some("tcp"), Some("reality"))).unwrap_err();
+        assert!(err.contains("Empty \"realitySettings\""), "{err}");
+    }
+
+    #[test]
+    fn cs_reality_transport_alias_normalization() {
+        // raw 归一 tcp、splithttp 归一 xhttp，均通过传输白名单，落到空 realitySettings。
+        for net in ["raw", "splithttp"] {
+            let err = check_stream("in", "p", &cs_stream(Some(net), Some("reality"))).unwrap_err();
+            assert!(err.contains("Empty \"realitySettings\""), "{net}: {err}");
+        }
+        // mkcp 归一 mkcp，不在白名单 → 传输错误。
+        let err = check_stream("in", "p", &cs_stream(Some("mkcp"), Some("reality"))).unwrap_err();
+        assert!(
+            err.contains("REALITY only supports RAW, XHTTP and gRPC"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cs_plain_security_passes_without_optional_blocks() {
+        for sec in [None, Some(""), Some("none"), Some("tls")] {
+            assert!(
+                check_stream("in", "p", &cs_stream(Some("tcp"), sec)).is_ok(),
+                "sec={sec:?}"
+            );
+        }
+        // 缺省 network 视为 tcp；security 缺省为空。
+        assert!(check_stream("in", "p", &cs_stream(None, None)).is_ok());
+    }
+
+    #[test]
+    fn cs_security_case_insensitive() {
+        // REALITY 大写也能命中分派（先过传输白名单，再落到空 settings）。
+        let err = check_stream("in", "p", &cs_stream(Some("tcp"), Some("REALITY"))).unwrap_err();
+        assert!(err.contains("Empty \"realitySettings\""), "{err}");
+    }
+}
