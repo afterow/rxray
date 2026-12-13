@@ -17736,3 +17736,173 @@ mod dns_server_build_gap_tests {
         assert!(!o.contains_key("finalQuery"));
     }
 }
+
+#[cfg(test)]
+mod socks_server_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn sss_empty_object_defaults_no_authtype() {
+        let out = socks_server_settings(&json!({})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.proxy.socks.ServerConfig")
+        );
+        assert!(!o.contains_key("authType"));
+        assert!(!o.contains_key("accounts"));
+        assert!(!o.contains_key("address"));
+        assert!(!o.contains_key("udpEnabled"));
+        assert!(!o.contains_key("userLevel"));
+    }
+
+    #[test]
+    fn sss_auth_password_case_insensitive() {
+        for auth in ["password", "PASSWORD", "Password"] {
+            let out = socks_server_settings(&json!({"auth": auth})).unwrap();
+            assert_eq!(out["authType"].as_str(), Some("PASSWORD"), "auth={auth}");
+        }
+    }
+
+    #[test]
+    fn sss_auth_other_values_fall_back_to_no_auth() {
+        for auth in ["", "none", "bogus", "PASSWORDX"] {
+            let out = socks_server_settings(&json!({"auth": auth})).unwrap();
+            assert!(
+                !out.as_object().unwrap().contains_key("authType"),
+                "auth={auth}"
+            );
+        }
+    }
+
+    #[test]
+    fn sss_legacy_keys_stripped_without_error() {
+        // clients/authType/udpEnabled 是旧写法，strip_legacy 静默移除，不触发 strict_keys。
+        let out = socks_server_settings(&json!({
+            "clients": [{"user": "a"}],
+            "authType": "PASSWORD",
+            "udpEnabled": true
+        }))
+        .unwrap();
+        let o = out.as_object().unwrap();
+        assert!(!o.contains_key("authType"));
+        assert!(!o.contains_key("udpEnabled"));
+        assert!(!o.contains_key("clients"));
+    }
+
+    #[test]
+    fn sss_formal_udp_field_maps_to_udp_enabled() {
+        let out = socks_server_settings(&json!({"udp": true})).unwrap();
+        assert_eq!(out["udpEnabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn sss_unknown_key_rejected() {
+        let err = socks_server_settings(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn sss_accounts_users_must_be_arrays() {
+        let cases = [
+            (json!({"accounts": {"user": "a"}}), "object", "accounts"),
+            (json!({"users": "x"}), "string", "users"),
+            (json!({"accounts": 123}), "number", "accounts"),
+            (json!({"users": true}), "bool", "users"),
+            (json!({"accounts": null}), "null", "accounts"),
+        ];
+        for (cfg, kind, key) in cases {
+            let err = socks_server_settings(&cfg).unwrap_err();
+            assert!(err.contains(kind), "{cfg}: {err}");
+            assert!(err.contains(key), "{cfg}: {err}");
+            assert!(err.contains("SocksServerConfig"), "{err}");
+        }
+    }
+
+    #[test]
+    fn sss_accounts_map_user_to_pass() {
+        let out = socks_server_settings(&json!({
+            "accounts": [
+                {"user": "alice", "pass": "p1"},
+                {"user": "bob", "pass": "p2"}
+            ]
+        }))
+        .unwrap();
+        let acc = out["accounts"].as_object().unwrap();
+        assert_eq!(acc["alice"].as_str(), Some("p1"));
+        assert_eq!(acc["bob"].as_str(), Some("p2"));
+    }
+
+    #[test]
+    fn sss_accounts_precedence_over_users() {
+        let out = socks_server_settings(&json!({
+            "accounts": [{"user": "a", "pass": "pa"}],
+            "users": [{"user": "b", "pass": "pb"}]
+        }))
+        .unwrap();
+        let acc = out["accounts"].as_object().unwrap();
+        assert_eq!(acc.len(), 1);
+        assert_eq!(acc["a"].as_str(), Some("pa"));
+        assert!(!acc.contains_key("b"));
+    }
+
+    #[test]
+    fn sss_users_fallback_when_no_accounts() {
+        let out = socks_server_settings(&json!({"users": [{"user": "u", "pass": "p"}]})).unwrap();
+        assert_eq!(out["accounts"]["u"].as_str(), Some("p"));
+    }
+
+    #[test]
+    fn sss_empty_accounts_array_omitted() {
+        let out = socks_server_settings(&json!({"accounts": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("accounts"));
+    }
+
+    #[test]
+    fn sss_account_entry_missing_fields_default_empty() {
+        // 缺 pass → 空串；缺 user → 空串键，map 仍非空而写出。
+        let out = socks_server_settings(&json!({
+            "accounts": [{"user": "only"}, {"pass": "x"}]
+        }))
+        .unwrap();
+        let acc = out["accounts"].as_object().unwrap();
+        assert_eq!(acc["only"].as_str(), Some(""));
+        assert_eq!(acc[""].as_str(), Some("x"));
+    }
+
+    #[test]
+    fn sss_ip_udp_user_level_mapping() {
+        let out = socks_server_settings(&json!({
+            "ip": "127.0.0.1",
+            "udp": true,
+            "userLevel": 3
+        }))
+        .unwrap();
+        assert_eq!(out["address"].as_str(), Some("127.0.0.1"));
+        assert_eq!(out["udpEnabled"].as_bool(), Some(true));
+        assert_eq!(out["userLevel"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn sss_zero_empty_and_non_numeric_omitted() {
+        let out = socks_server_settings(&json!({
+            "ip": "",
+            "udp": false,
+            "userLevel": 0,
+            "userLevel2": "ignored"
+        }))
+        .unwrap_err();
+        // userLevel2 是未知键会被 strict_keys 拒绝；改用合法输入单独验证。
+        assert!(out.contains("userLevel2"), "{out}");
+
+        let clean =
+            socks_server_settings(&json!({"ip": "", "udp": false, "userLevel": 0})).unwrap();
+        let o = clean.as_object().unwrap();
+        assert!(!o.contains_key("address"));
+        assert!(!o.contains_key("udpEnabled"));
+        assert!(!o.contains_key("userLevel"));
+
+        let non_num = socks_server_settings(&json!({"userLevel": "3"})).unwrap();
+        assert!(!non_num.as_object().unwrap().contains_key("userLevel"));
+    }
+}
