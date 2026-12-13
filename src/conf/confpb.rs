@@ -15779,3 +15779,52 @@ mod der_encoding_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod strategy_map_gap_tests {
+    use super::*;
+
+    const NAMES: [&str; 10] = [
+        "USE_IP",
+        "USE_IP4",
+        "USE_IP6",
+        "USE_IP46",
+        "USE_IP64",
+        "FORCE_IP",
+        "FORCE_IP4",
+        "FORCE_IP6",
+        "FORCE_IP46",
+        "FORCE_IP64",
+    ];
+
+    #[test]
+    fn sm_by_name_maps_all_known_and_unknown_to_zero() {
+        for (i, name) in NAMES.iter().enumerate() {
+            assert_eq!(strategy_by_name(name), (i + 1) as i64, "{name}");
+        }
+        // 大小写敏感：小写不匹配；空串与未知名称回退 0。
+        assert_eq!(strategy_by_name("useip"), 0);
+        assert_eq!(strategy_by_name(""), 0);
+        assert_eq!(strategy_by_name("USE_IPX"), 0);
+        assert_eq!(strategy_by_name("USE_IP4 "), 0);
+    }
+
+    #[test]
+    fn sm_name_of_maps_known_and_defaults_to_asis() {
+        for (i, name) in NAMES.iter().enumerate() {
+            assert_eq!(strategy_name_of((i + 1) as i64), *name);
+        }
+        // 0 与越界值统一回退 AS_IS。
+        assert_eq!(strategy_name_of(0), "AS_IS");
+        assert_eq!(strategy_name_of(11), "AS_IS");
+        assert_eq!(strategy_name_of(-1), "AS_IS");
+    }
+
+    #[test]
+    fn sm_name_and_number_are_inverse() {
+        for name in NAMES {
+            let num = strategy_by_name(name);
+            assert_eq!(strategy_name_of(num), name);
+        }
+    }
+}
