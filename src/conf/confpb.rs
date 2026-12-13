@@ -22417,3 +22417,113 @@ mod quic_params_build_gap_tests {
         assert_eq!(out["disableGSO"].as_bool(), Some(true));
     }
 }
+
+#[cfg(test)]
+mod transform_arg_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn cta_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_custom_transform_arg(&v).unwrap_err();
+            assert!(err.contains("CustomTransformArg"), "{err}");
+        }
+    }
+
+    #[test]
+    fn cta_no_value_errors() {
+        let err = build_custom_transform_arg(&json!({})).unwrap_err();
+        assert!(err.contains("exactly one value"), "{err}");
+    }
+
+    #[test]
+    fn cta_multiple_values_errors() {
+        // u64 与 reuse 同时设置，kinds=2。
+        let err = build_custom_transform_arg(&json!({"u64": 1, "reuse": "v"})).unwrap_err();
+        assert!(err.contains("exactly one value"), "{err}");
+        // bytes 与 metadata 同时设置。
+        let err = build_custom_transform_arg(&json!({"bytes": "AB", "metadata": "m"})).unwrap_err();
+        assert!(err.contains("exactly one value"), "{err}");
+    }
+
+    #[test]
+    fn cta_u64_branch() {
+        let out = build_custom_transform_arg(&json!({"u64": 42})).unwrap();
+        assert_eq!(out["Value"]["U64"].as_u64(), Some(42));
+    }
+
+    #[test]
+    fn cta_u64_non_number_errors() {
+        for bad in [json!("x"), json!(-1), json!(1.5)] {
+            let err = build_custom_transform_arg(&json!({"u64": bad})).unwrap_err();
+            assert!(err.contains("uint64"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn cta_reuse_branch() {
+        let out = build_custom_transform_arg(&json!({"reuse": "myVar"})).unwrap();
+        assert_eq!(out["Value"]["Var"].as_str(), Some("myVar"));
+        // 非法标识符（数字开头）报错。
+        let err = build_custom_transform_arg(&json!({"reuse": "1bad"})).unwrap_err();
+        assert!(err.contains("invalid variable name"), "{err}");
+    }
+
+    #[test]
+    fn cta_metadata_branch() {
+        let out = build_custom_transform_arg(&json!({"metadata": "any string"})).unwrap();
+        assert_eq!(out["Value"]["Metadata"].as_str(), Some("any string"));
+        // 空串不计入互斥字段，单独出现时报 exactly one。
+        let err = build_custom_transform_arg(&json!({"metadata": ""})).unwrap_err();
+        assert!(err.contains("exactly one value"), "{err}");
+    }
+
+    #[test]
+    fn cta_bytes_branch() {
+        // type=str 时按原始字节。
+        let out = build_custom_transform_arg(&json!({"bytes": "AB", "type": "str"})).unwrap();
+        assert_eq!(out["Value"]["Bytes"].as_array().unwrap().len(), 2);
+        // type=hex 解码。
+        let out = build_custom_transform_arg(&json!({"bytes": "4142", "type": "hex"})).unwrap();
+        assert_eq!(
+            out["Value"]["Bytes"].as_array().unwrap()[0].as_u64(),
+            Some(65)
+        );
+        // 未知 type 传播错误。
+        let err = build_custom_transform_arg(&json!({"bytes": "AB", "type": "bogus"})).unwrap_err();
+        assert!(err.contains("unknown type"), "{err}");
+    }
+
+    #[test]
+    fn cta_transform_branch_recursive() {
+        let out = build_custom_transform_arg(&json!({
+            "transform": {"op": "xor", "args": [{"u64": 1}]}
+        }))
+        .unwrap();
+        let expr = &out["Value"]["Expr"];
+        assert_eq!(
+            expr["_TypedMessage_"].as_str(),
+            Some("xray.transport.internet.finalmask.header.custom.Expr")
+        );
+        assert_eq!(expr["op"].as_str(), Some("xor"));
+        assert_eq!(expr["args"][0]["Value"]["U64"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn cta_transform_invalid_propagates() {
+        // transform 缺 op，递归构建报错。
+        let err =
+            build_custom_transform_arg(&json!({"transform": {"args": [{"u64": 1}]}})).unwrap_err();
+        assert!(err.contains("transform op is required"), "{err}");
+    }
+
+    #[test]
+    fn cta_explicit_null_ignored() {
+        // u64 显式 null 被视为未设置，reuse 唯一生效。
+        let out = build_custom_transform_arg(&json!({"u64": null, "reuse": "v"})).unwrap();
+        assert_eq!(out["Value"]["Var"].as_str(), Some("v"));
+        // 仅显式 null 的 bytes，等价于无字段。
+        let err = build_custom_transform_arg(&json!({"bytes": null})).unwrap_err();
+        assert!(err.contains("exactly one value"), "{err}");
+    }
+}
