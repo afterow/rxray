@@ -19389,3 +19389,173 @@ mod freedom_fragment_gap_tests {
         assert_eq!(out["maxSplitMax"].as_i64(), Some(4));
     }
 }
+
+#[cfg(test)]
+mod freedom_noise_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bfnoise_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_freedom_noise(&v).unwrap_err();
+            assert!(err.contains("noises 元素必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bfnoise_unknown_key_rejected() {
+        let err =
+            build_freedom_noise(&json!({"type": "str", "packet": "a", "bogus": 1})).unwrap_err();
+        assert!(err.contains("noises"), "{err}");
+    }
+
+    #[test]
+    fn bfnoise_unknown_type_errors() {
+        let err = build_freedom_noise(&json!({"type": "bogus", "packet": "x"})).unwrap_err();
+        assert!(err.contains("only rand/str/hex/base64"), "{err}");
+        // 缺省 type 归一为空串，同样落入未知分支。
+        let err = build_freedom_noise(&json!({"packet": "x"})).unwrap_err();
+        assert!(err.contains("only rand/str/hex/base64"), "{err}");
+    }
+
+    #[test]
+    fn bfnoise_rand_range_and_single() {
+        let out = build_freedom_noise(&json!({"type": "rand", "packet": "10-20"})).unwrap();
+        assert_eq!(out["lengthMin"].as_i64(), Some(10));
+        assert_eq!(out["lengthMax"].as_i64(), Some(20));
+        let out = build_freedom_noise(&json!({"type": "rand", "packet": "5"})).unwrap();
+        assert_eq!(out["lengthMin"].as_i64(), Some(5));
+        assert_eq!(out["lengthMax"].as_i64(), Some(5));
+    }
+
+    #[test]
+    fn bfnoise_rand_zero_rejected() {
+        for packet in ["0", "0-10"] {
+            let err = build_freedom_noise(&json!({"type": "rand", "packet": packet})).unwrap_err();
+            assert!(err.contains("cannot be 0"), "{packet}: {err}");
+        }
+    }
+
+    #[test]
+    fn bfnoise_rand_invalid_string() {
+        let err = build_freedom_noise(&json!({"type": "rand", "packet": "abc"})).unwrap_err();
+        assert!(err.contains("invalid value for rand Length"), "{err}");
+    }
+
+    #[test]
+    fn bfnoise_str_bytes() {
+        let out = build_freedom_noise(&json!({"type": "str", "packet": "ab"})).unwrap();
+        assert_eq!(out["packet"], json!([97, 98]));
+        // 空串仍写出空数组。
+        let out = build_freedom_noise(&json!({"type": "str", "packet": ""})).unwrap();
+        assert_eq!(out["packet"], json!([]));
+    }
+
+    #[test]
+    fn bfnoise_hex_decode() {
+        let out = build_freedom_noise(&json!({"type": "hex", "packet": "48656c6c6f"})).unwrap();
+        assert_eq!(out["packet"], json!([72, 101, 108, 108, 111]));
+    }
+
+    #[test]
+    fn bfnoise_hex_invalid() {
+        for packet in ["zz", "abc"] {
+            let err = build_freedom_noise(&json!({"type": "hex", "packet": packet})).unwrap_err();
+            assert!(err.contains("Invalid hex string"), "{packet}: {err}");
+        }
+    }
+
+    #[test]
+    fn bfnoise_base64_decode() {
+        // 标准填充串经去 = 后按 URL_SAFE_NO_PAD 解码。
+        let out = build_freedom_noise(&json!({"type": "base64", "packet": "SGVsbG8="})).unwrap();
+        assert_eq!(out["packet"], json!([72, 101, 108, 108, 111]));
+    }
+
+    #[test]
+    fn bfnoise_base64_url_chars_cleanup() {
+        // 标准 base64 的 '/' 替换为 URL 安全 '_'，'+' 替换为 '-'。
+        let out = build_freedom_noise(&json!({"type": "base64", "packet": "////"})).unwrap();
+        assert_eq!(out["packet"], json!([255, 255, 255]));
+        let out = build_freedom_noise(&json!({"type": "base64", "packet": "++++"})).unwrap();
+        assert_eq!(out["packet"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn bfnoise_base64_invalid() {
+        let err = build_freedom_noise(&json!({"type": "base64", "packet": "!!!"})).unwrap_err();
+        assert!(err.contains("Invalid base64 string"), "{err}");
+    }
+
+    #[test]
+    fn bfnoise_delay_range_zero_and_null() {
+        let out = build_freedom_noise(&json!({
+            "type": "str", "packet": "a", "delay": "10-30"
+        }))
+        .unwrap();
+        assert_eq!(out["delayMin"].as_i64(), Some(10));
+        assert_eq!(out["delayMax"].as_i64(), Some(30));
+
+        // delay=0 不写且不报错。
+        let out = build_freedom_noise(&json!({"type": "str", "packet": "a", "delay": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("delayMin"));
+        assert!(!out.as_object().unwrap().contains_key("delayMax"));
+
+        // delay=null 跳过。
+        let out =
+            build_freedom_noise(&json!({"type": "str", "packet": "a", "delay": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("delayMin"));
+    }
+
+    #[test]
+    fn bfnoise_delay_invalid_propagates() {
+        let err = build_freedom_noise(&json!({
+            "type": "str", "packet": "a", "delay": "abc"
+        }))
+        .unwrap_err();
+        assert!(err.contains("invalid range"), "{err}");
+    }
+
+    #[test]
+    fn bfnoise_apply_to_mapping() {
+        for (input, expected) in [
+            ("", "ip"),
+            ("ip", "ip"),
+            ("all", "ip"),
+            ("IP", "ip"),
+            ("ipv4", "ipv4"),
+            ("IPv6", "ipv6"),
+        ] {
+            let out = build_freedom_noise(&json!({
+                "type": "str", "packet": "a", "applyTo": input
+            }))
+            .unwrap();
+            assert_eq!(out["applyTo"].as_str(), Some(expected), "input={input}");
+        }
+    }
+
+    #[test]
+    fn bfnoise_apply_to_invalid() {
+        let err = build_freedom_noise(&json!({
+            "type": "str", "packet": "a", "applyTo": "bogus"
+        }))
+        .unwrap_err();
+        assert!(err.contains("Invalid applyTo"), "{err}");
+    }
+
+    #[test]
+    fn bfnoise_full_config() {
+        let out = build_freedom_noise(&json!({
+            "type": "rand",
+            "packet": "10-20",
+            "delay": "5-8",
+            "applyTo": "ipv4"
+        }))
+        .unwrap();
+        assert_eq!(out["lengthMin"].as_i64(), Some(10));
+        assert_eq!(out["lengthMax"].as_i64(), Some(20));
+        assert_eq!(out["delayMin"].as_i64(), Some(5));
+        assert_eq!(out["delayMax"].as_i64(), Some(8));
+        assert_eq!(out["applyTo"].as_str(), Some("ipv4"));
+    }
+}
