@@ -13095,3 +13095,71 @@ mod byte_slice_gap_tests {
         assert!(go_byte_slice(&json!(123)).is_err());
     }
 }
+
+#[cfg(test)]
+mod port_ranges_gap_tests {
+    use super::*;
+
+    #[test]
+    fn pit_valid_and_invalid() {
+        assert_eq!(parse_int_port_text("80"), Ok((80, 80)));
+        assert_eq!(parse_int_port_text("0"), Ok((0, 0)));
+        assert_eq!(parse_int_port_text("65535"), Ok((65535, 65535)));
+        assert!(parse_int_port_text("65536").is_err());
+        assert!(parse_int_port_text("abc").is_err());
+        assert!(parse_int_port_text("-1").is_err());
+    }
+
+    #[test]
+    fn pe_expands_ranges() {
+        assert_eq!(ports_expanded(&[(80, 82)]), vec![80u32, 81, 82]);
+        assert_eq!(
+            ports_expanded(&[(80, 80), (443, 444)]),
+            vec![80u32, 443, 444]
+        );
+        assert_eq!(ports_expanded(&[]), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn pe_reversed_range_emits_single_from() {
+        // 当前实现不交换逆序段：from>to 时只输出 from 一个端口。
+        assert_eq!(ports_expanded(&[(90, 80)]), vec![90u32]);
+    }
+
+    #[test]
+    fn pr_none_null_and_string_list() {
+        assert_eq!(port_ranges(None), Ok(Vec::new()));
+        assert_eq!(port_ranges(Some(&Value::Null)), Ok(Vec::new()));
+        assert_eq!(
+            port_ranges(Some(&json!("80, 443, 8080"))),
+            Ok(vec![(80u32, 80), (443, 443), (8080, 8080)])
+        );
+        // 空项与首尾逗号跳过。
+        assert_eq!(
+            port_ranges(Some(&json!("80,, 443,"))),
+            Ok(vec![(80u32, 80), (443, 443)])
+        );
+        // 含 '-' 的项走区间解析。
+        assert_eq!(port_ranges(Some(&json!("80-82"))), Ok(vec![(80u32, 82)]));
+        // 单端口与区间混合。
+        assert_eq!(
+            port_ranges(Some(&json!("80, 90-92, 443"))),
+            Ok(vec![(80u32, 80), (90, 92), (443, 443)])
+        );
+    }
+
+    #[test]
+    fn pr_number_and_invalid_inputs() {
+        assert_eq!(port_ranges(Some(&json!(8080))), Ok(vec![(8080u32, 8080)]));
+        // 数字 0 不产生端口段。
+        assert_eq!(port_ranges(Some(&json!(0))), Ok(Vec::new()));
+        assert!(port_ranges(Some(&json!(-1))).is_err());
+        assert!(port_ranges(Some(&json!(4294967296u64))).is_err());
+        assert!(port_ranges(Some(&json!(true))).is_err());
+        assert!(port_ranges(Some(&json!([80]))).is_err());
+        assert!(port_ranges(Some(&json!({"a": 1}))).is_err());
+        // 字符串内非法端口传播错误。
+        assert!(port_ranges(Some(&json!("abc"))).is_err());
+        assert!(port_ranges(Some(&json!("70000"))).is_err());
+    }
+}
