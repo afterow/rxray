@@ -22527,3 +22527,113 @@ mod transform_arg_build_gap_tests {
         assert!(err.contains("exactly one value"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod final_mask_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bfm_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_final_mask(&v).unwrap_err();
+            assert!(err.contains("FinalMask"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bfm_empty_defaults() {
+        let (tcps, udps, quic) = build_final_mask(&json!({})).unwrap();
+        assert!(tcps.is_empty());
+        assert!(udps.is_empty());
+        assert!(quic.is_none());
+    }
+
+    #[test]
+    fn bfm_empty_arrays() {
+        let (tcps, udps, quic) =
+            build_final_mask(&json!({"tcp": [], "udp": [], "quicParams": null})).unwrap();
+        assert!(tcps.is_empty());
+        assert!(udps.is_empty());
+        assert!(quic.is_none());
+    }
+
+    #[test]
+    fn bfm_tcp_unknown_type_wraps_error() {
+        let err = build_final_mask(&json!({
+            "tcp": [{"type": "bogus"}]
+        }))
+        .unwrap_err();
+        // 外层包装带 mask 类型，内层为 unknown config id。
+        assert!(
+            err.contains("failed to build mask with type bogus"),
+            "{err}"
+        );
+        assert!(err.contains("unknown config id"), "{err}");
+    }
+
+    #[test]
+    fn bfm_udp_unknown_type_wraps_error() {
+        let err = build_final_mask(&json!({
+            "udp": [{"type": "bogus-udp"}]
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("failed to build mask with type bogus-udp"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bfm_tcp_non_array_ignored() {
+        // tcp 不是数组时按缺省忽略（as_array 为 None）。
+        let (tcps, _, _) = build_final_mask(&json!({"tcp": "x"})).unwrap();
+        assert!(tcps.is_empty());
+    }
+
+    #[test]
+    fn bfm_quic_params_passthrough() {
+        let (tcps, udps, quic) = build_final_mask(&json!({
+            "quicParams": {"bbrProfile": "aggressive", "maxIdleTimeout": 30}
+        }))
+        .unwrap();
+        assert!(tcps.is_empty());
+        assert!(udps.is_empty());
+        let quic = quic.expect("quicParams 应被解析");
+        assert_eq!(
+            quic["_TypedMessage_"].as_str(),
+            Some("xray.transport.internet.QuicParams")
+        );
+        assert_eq!(quic["bbrProfile"].as_str(), Some("aggressive"));
+        assert_eq!(quic["maxIdleTimeout"].as_i64(), Some(30));
+    }
+
+    #[test]
+    fn bfm_quic_params_error_propagates() {
+        // 非法 bbrProfile 经 build_quic_params 报错并向上传播。
+        let err = build_final_mask(&json!({"quicParams": {"bbrProfile": "nope"}})).unwrap_err();
+        assert!(err.contains("unknown bbr profile"), "{err}");
+    }
+
+    #[test]
+    fn bfm_tcp_and_udp_collected_separately() {
+        // 用 filter 类型走通 tcp 成功路径（settings 为空对象）。
+        let (tcps, udps, quic) = build_final_mask(&json!({
+            "tcp": [{"type": "filter", "settings": {}}],
+            "udp": [],
+            "quicParams": {}
+        }))
+        .unwrap();
+        assert_eq!(tcps.len(), 1);
+        assert!(udps.is_empty());
+        assert!(quic.is_some());
+        // tcp filter 产物为 typed filter mask。
+        assert!(
+            tcps[0]["_TypedMessage_"]
+                .as_str()
+                .unwrap_or("")
+                .contains("filter"),
+            "{:?}",
+            tcps[0]
+        );
+    }
+}
