@@ -18328,3 +18328,62 @@ mod blackhole_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("response"));
     }
 }
+
+#[cfg(test)]
+mod loopback_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn blp_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_loopback(&v).unwrap_err();
+            assert!(err.contains("loopback settings 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn blp_unknown_key_rejected() {
+        let err = build_loopback(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn blp_empty_object() {
+        let out = build_loopback(&json!({})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.proxy.loopback.Config")
+        );
+        assert!(!o.contains_key("inboundTag"));
+        assert!(!o.contains_key("sniffing"));
+    }
+
+    #[test]
+    fn blp_inbound_tag_nonempty_and_empty() {
+        let tagged = build_loopback(&json!({"inboundTag": "tag-1"})).unwrap();
+        assert_eq!(tagged["inboundTag"].as_str(), Some("tag-1"));
+
+        let empty = build_loopback(&json!({"inboundTag": ""})).unwrap();
+        assert!(!empty.as_object().unwrap().contains_key("inboundTag"));
+    }
+
+    #[test]
+    fn blp_sniffing_null_skipped() {
+        let out = build_loopback(&json!({"sniffing": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("sniffing"));
+    }
+
+    #[test]
+    fn blp_sniffing_object_built() {
+        let out = build_loopback(&json!({"sniffing": {"enabled": true}})).unwrap();
+        assert_eq!(out["sniffing"]["enabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn blp_sniffing_error_wrapped() {
+        let err = build_loopback(&json!({"sniffing": "bad"})).unwrap_err();
+        assert!(err.contains("failed to build sniffing config"), "{err}");
+        assert!(err.contains("sniffing 必须是对象"), "{err}");
+    }
+}
