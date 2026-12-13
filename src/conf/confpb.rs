@@ -12736,3 +12736,60 @@ mod cipher_method_gap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod parse_range_string_gap_tests {
+    use super::*;
+
+    #[test]
+    fn prs_single_integer_duplicated() {
+        for (text, v) in [("5", 5i64), ("0", 0), ("123", 123), ("-1", -1), ("+5", 5)] {
+            assert_eq!(
+                parse_range_string(text),
+                Some((v, v)),
+                "{text:?} 单值应复制为 (v,v)"
+            );
+        }
+    }
+
+    #[test]
+    fn prs_positive_range() {
+        assert_eq!(parse_range_string("1-2"), Some((1, 2)));
+        assert_eq!(parse_range_string("10-20"), Some((10, 20)));
+        assert_eq!(parse_range_string("0-100"), Some((0, 100)));
+    }
+
+    #[test]
+    fn prs_empty_string_zero_zero() {
+        assert_eq!(parse_range_string(""), Some((0, 0)));
+    }
+
+    #[test]
+    fn prs_invalid_returns_none() {
+        for text in [
+            "abc",
+            "1-",
+            "-1-",
+            "1-2-3",
+            "1-2-3-4",
+            " 5",
+            "5 ",
+            "999999999999999999999",
+            "1_000",
+        ] {
+            assert_eq!(parse_range_string(text), None, "{text:?} 应解析失败");
+        }
+    }
+
+    #[test]
+    fn prs_negative_compound_range_unsupported() {
+        // 当前实现对带第二个 '-' 的负数复合区间返回 None；纯负数单值已在整数分支处理。
+        for text in ["-1-2", "-5-10", "-100--50", "-5--10"] {
+            assert_eq!(
+                parse_range_string(text),
+                None,
+                "{text:?} 负数复合区间当前不支持"
+            );
+        }
+    }
+}
