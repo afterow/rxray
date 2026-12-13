@@ -13724,3 +13724,65 @@ mod resolve_env_address_gap_tests {
         assert_eq!(resolve_env_address("env:"), "");
     }
 }
+
+#[cfg(test)]
+mod host_mapping_gap_tests {
+    use super::*;
+
+    #[test]
+    fn hm_single_and_multiple_ipv4() {
+        let m = host_mapping(&json!("1.2.3.4")).unwrap();
+        assert_eq!(m, json!({"ip": [[1, 2, 3, 4]]}));
+
+        let m = host_mapping(&json!(["1.2.3.4", "5.6.7.8"])).unwrap();
+        assert_eq!(m, json!({"ip": [[1, 2, 3, 4], [5, 6, 7, 8]]}));
+    }
+
+    #[test]
+    fn hm_ipv6_bytes() {
+        let m = host_mapping(&json!("2001:db8::1")).unwrap();
+        let ip = m.get("ip").unwrap().as_array().unwrap();
+        let bytes = ip[0].as_array().unwrap();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(bytes[0], json!(0x20));
+        assert_eq!(bytes[1], json!(0x01));
+        assert_eq!(bytes[15], json!(1));
+    }
+
+    #[test]
+    fn hm_domain_short_circuits_and_discards_ips() {
+        // 首个非 IP 地址即作为 proxiedDomain 并 break，先前 IP 被丢弃。
+        let m = host_mapping(&json!(["1.2.3.4", "example.com", "5.6.7.8"])).unwrap();
+        assert_eq!(m, json!({"proxiedDomain": "example.com"}));
+
+        let m = host_mapping(&json!("example.com")).unwrap();
+        assert_eq!(m, json!({"proxiedDomain": "example.com"}));
+    }
+
+    #[test]
+    fn hm_null_empty_and_non_string_array() {
+        assert_eq!(host_mapping(&json!(null)).unwrap(), json!({}));
+        assert_eq!(host_mapping(&json!([])).unwrap(), json!({}));
+        // 数组中的非字符串项被 filter_map 跳过，全部跳过后为空映射。
+        assert_eq!(host_mapping(&json!([1, true])).unwrap(), json!({}));
+        // 字符串项保留，非字符串项跳过。
+        let m = host_mapping(&json!(["1.2.3.4", 123, true, "5.6.7.8"])).unwrap();
+        assert_eq!(m, json!({"ip": [[1, 2, 3, 4], [5, 6, 7, 8]]}));
+    }
+
+    #[test]
+    fn hm_invalid_top_level() {
+        for v in [json!({"a": 1}), json!(123), json!(true)] {
+            assert_eq!(host_mapping(&v).unwrap_err(), "invalid address");
+        }
+    }
+
+    #[test]
+    fn hm_env_address_resolved_as_ip() {
+        const KEY: &str = "RXRAY_TEST_HOST_ENV_GAP";
+        std::env::set_var(KEY, "10.0.0.1");
+        let m = host_mapping(&json!(format!("env:{KEY}"))).unwrap();
+        assert_eq!(m, json!({"ip": [[10, 0, 0, 1]]}));
+        std::env::remove_var(KEY);
+    }
+}
