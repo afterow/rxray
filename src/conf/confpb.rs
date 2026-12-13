@@ -11229,3 +11229,73 @@ mod hex_fixed_gap_tests {
         assert_eq!(hex_fixed("", 0), Some(vec![]));
     }
 }
+
+#[cfg(test)]
+mod normalize_uuid_gap_tests {
+    use super::*;
+
+    const UUID_LOWER: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    #[test]
+    fn nu_standard_formats_and_lowercases() {
+        // 带连字符大写输入归一为小写标准格式。
+        assert_eq!(
+            normalize_uuid("123E4567-E89B-12D3-A456-426614174000").as_deref(),
+            Ok(UUID_LOWER)
+        );
+        // 无连字符 32 hex 也按 8-4-4-4-12 分组。
+        assert_eq!(
+            normalize_uuid("123e4567e89b12d3a456426614174000").as_deref(),
+            Ok(UUID_LOWER)
+        );
+        assert_eq!(
+            normalize_uuid("123E4567E89B12D3A456426614174000").as_deref(),
+            Ok(UUID_LOWER)
+        );
+    }
+
+    #[test]
+    fn nu_urn_whitespace_and_brackets() {
+        assert_eq!(
+            normalize_uuid("urn:uuid:123e4567-e89b-12d3-a456-426614174000").as_deref(),
+            Ok(UUID_LOWER)
+        );
+        assert_eq!(
+            normalize_uuid("URN:UUID:123E4567-E89B-12D3-A456-426614174000").as_deref(),
+            Ok(UUID_LOWER)
+        );
+        assert_eq!(
+            normalize_uuid("{123e4567-e89b-12d3-a456-426614174000}").as_deref(),
+            Ok(UUID_LOWER)
+        );
+        assert_eq!(
+            normalize_uuid("[123e4567e89b12d3a456426614174000]").as_deref(),
+            Ok(UUID_LOWER)
+        );
+        assert_eq!(
+            normalize_uuid("  123e4567-e89b-12d3-a456-426614174000  ").as_deref(),
+            Ok(UUID_LOWER)
+        );
+        // URN 前缀与花括号包裹可叠加。
+        assert_eq!(
+            normalize_uuid("urn:uuid:{123e4567-e89b-12d3-a456-426614174000}").as_deref(),
+            Ok(UUID_LOWER)
+        );
+    }
+
+    #[test]
+    fn nu_rejects_malformed() {
+        assert!(normalize_uuid("123e4567-e89b-12d3-a456-42661417400").is_err()); // 少一位
+        assert!(normalize_uuid("123e4567-e89b-12d3-a456-42661417400g").is_err()); // 非 hex
+        assert!(normalize_uuid("").is_err());
+        assert!(normalize_uuid("not-a-uuid").is_err());
+        assert!(normalize_uuid("{123e4567-e89b-12d3-a456-426614174000").is_err()); // 括号不配对
+                                                                                   // 错误信息含固定前缀并回显原始输入。
+        let err = normalize_uuid("bad-uuid").unwrap_err();
+        assert!(
+            err.contains("invalid UUID"),
+            "错误文案应含 invalid UUID: {err}"
+        );
+        assert!(err.contains("bad-uuid"), "错误文案应回显原始输入: {err}");
+    }
+}
