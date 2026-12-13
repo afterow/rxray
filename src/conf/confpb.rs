@@ -16917,3 +16917,143 @@ mod log_build_gap_tests {
         assert_eq!(o["maskAddress"].as_str(), Some("10.0.0.0/8"));
     }
 }
+
+#[cfg(test)]
+mod xmux_ranges_gap_tests {
+    use super::*;
+
+    const FIVE_KEYS: [&str; 5] = [
+        "maxConcurrency",
+        "maxConnections",
+        "cMaxReuseTimes",
+        "hMaxRequestTimes",
+        "hMaxReusableSecs",
+    ];
+
+    #[test]
+    fn xrd_none_and_empty_object_all_zero() {
+        for raw in [None, Some(&json!({}))] {
+            let (ranges, all_zero, max_conn_to, max_conc_to) =
+                xmux_ranges_direct(raw, "masqueSettings.xmux").unwrap();
+            let r = ranges.as_object().unwrap();
+            assert_eq!(r.len(), 5, "raw={raw:?} 应只含五个范围键");
+            for k in FIVE_KEYS {
+                assert_eq!(r[k], json!({}), "键 {k} 全零应为空对象");
+            }
+            assert!(all_zero);
+            assert_eq!(max_conn_to, 0);
+            assert_eq!(max_conc_to, 0);
+        }
+    }
+
+    #[test]
+    fn xrd_non_object_errors_with_ctx() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = xmux_ranges_direct(Some(&v), "masqueSettings.xmux").unwrap_err();
+            assert!(err.contains("masqueSettings.xmux 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn xrd_unknown_key_rejected() {
+        let err =
+            xmux_ranges_direct(Some(&json!({"bogus": 1})), "masqueSettings.xmux").unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn xrd_number_ranges_and_to_echo() {
+        let (ranges, all_zero, max_conn_to, max_conc_to) = xmux_ranges_direct(
+            Some(&json!({"maxConcurrency": 4, "maxConnections": 8})),
+            "ctx",
+        )
+        .unwrap();
+        let r = ranges.as_object().unwrap();
+        assert_eq!(r["maxConcurrency"], json!({"from": 4, "to": 4}));
+        assert_eq!(r["maxConnections"], json!({"from": 8, "to": 8}));
+        assert_eq!(r["cMaxReuseTimes"], json!({}));
+        assert_eq!(r["hMaxRequestTimes"], json!({}));
+        assert_eq!(r["hMaxReusableSecs"], json!({}));
+        assert!(!all_zero);
+        assert_eq!(max_conn_to, 8);
+        assert_eq!(max_conc_to, 4);
+    }
+
+    #[test]
+    fn xrd_string_range_normalized_min_max() {
+        let (ranges, all_zero, _, _) =
+            xmux_ranges_direct(Some(&json!({"cMaxReuseTimes": "9-3"})), "ctx").unwrap();
+        assert_eq!(ranges["cMaxReuseTimes"], json!({"from": 3, "to": 9}));
+        assert!(!all_zero);
+
+        let (ranges2, _, _, _) =
+            xmux_ranges_direct(Some(&json!({"hMaxRequestTimes": "2-7"})), "ctx").unwrap();
+        assert_eq!(ranges2["hMaxRequestTimes"], json!({"from": 2, "to": 7}));
+    }
+
+    #[test]
+    fn xrd_hkeepalive_period_rules() {
+        // 非零整数：标量插入并使 all_zero=false。
+        let (ranges, all_zero, _, _) =
+            xmux_ranges_direct(Some(&json!({"hKeepAlivePeriod": 30})), "ctx").unwrap();
+        assert_eq!(ranges["hKeepAlivePeriod"], json!(30));
+        assert!(!all_zero);
+
+        // 零值：不插入，仍全零。
+        let (ranges2, all_zero2, _, _) =
+            xmux_ranges_direct(Some(&json!({"hKeepAlivePeriod": 0})), "ctx").unwrap();
+        assert!(!ranges2
+            .as_object()
+            .unwrap()
+            .contains_key("hKeepAlivePeriod"));
+        assert!(all_zero2);
+
+        // 字符串不被 as_i64 接受，静默忽略。
+        let (ranges3, all_zero3, _, _) =
+            xmux_ranges_direct(Some(&json!({"hKeepAlivePeriod": "30"})), "ctx").unwrap();
+        assert!(!ranges3
+            .as_object()
+            .unwrap()
+            .contains_key("hKeepAlivePeriod"));
+        assert!(all_zero3);
+    }
+
+    #[test]
+    fn xrd_all_zero_mixed_zero_forms() {
+        let (ranges, all_zero, _, _) = xmux_ranges_direct(
+            Some(&json!({
+                "maxConcurrency": 0,
+                "maxConnections": "0-0",
+                "cMaxReuseTimes": "",
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "hKeepAlivePeriod": 0
+            })),
+            "ctx",
+        )
+        .unwrap();
+        let r = ranges.as_object().unwrap();
+        for k in FIVE_KEYS {
+            assert_eq!(r[k], json!({}), "键 {k} 应为空对象");
+        }
+        assert!(!r.contains_key("hKeepAlivePeriod"));
+        assert!(all_zero);
+    }
+
+    #[test]
+    fn xrd_invalid_range_propagates_error() {
+        let err = xmux_ranges_direct(Some(&json!({"maxConcurrency": "abc"})), "ctx").unwrap_err();
+        assert!(err.contains("maxConcurrency"), "{err}");
+    }
+
+    #[test]
+    fn xrd_max_to_uses_range_right_end() {
+        let (_, _, max_conn_to, max_conc_to) = xmux_ranges_direct(
+            Some(&json!({"maxConnections": "10-20", "maxConcurrency": "1-5"})),
+            "ctx",
+        )
+        .unwrap();
+        assert_eq!(max_conn_to, 20);
+        assert_eq!(max_conc_to, 5);
+    }
+}
