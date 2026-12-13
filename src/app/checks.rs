@@ -1397,4 +1397,219 @@ mod tests {
         let st = xd_st(Some(vec![xd_vnext(Some("mlkem768x25519plus.abc"))]), None);
         assert!(check_xdrive_transport_out(&o, &st).is_ok());
     }
+
+    fn xb_err(x: &config::XhttpSettings) -> String {
+        xhttp_build_check(x, "").unwrap_err()
+    }
+
+    fn xb_range(to: i64) -> config::XmuxIntRange {
+        config::XmuxIntRange { from: 0, to }
+    }
+
+    #[test]
+    fn xhttp_build_default_ok() {
+        // 全缺省：mode/padding/uplink/method/session/seq 均走默认值，无 downloadSettings。
+        assert!(xhttp_build_check(&config::XhttpSettings::default(), "").is_ok());
+    }
+
+    #[test]
+    fn xhttp_build_extra_non_object_rejected() {
+        for v in [json!("s"), json!([1]), json!(null), json!(42)] {
+            let x = config::XhttpSettings {
+                extra: Some(v),
+                ..Default::default()
+            };
+            let err = xb_err(&x);
+            assert!(err.contains("Failed to unmarshal \"extra\""), "{err}");
+            assert!(err.contains("cannot unmarshal"), "{err}");
+        }
+    }
+
+    #[test]
+    fn xhttp_build_extra_object_field_error() {
+        let x = config::XhttpSettings {
+            extra: Some(json!({"noGRPCHeader": "bad"})),
+            ..Default::default()
+        };
+        let err = xb_err(&x);
+        assert!(err.contains("Failed to unmarshal \"extra\""), "{err}");
+        assert!(err.contains("cannot unmarshal string"), "{err}");
+        assert!(err.contains("noGRPCHeader"), "{err}");
+    }
+
+    #[test]
+    fn xhttp_build_mode_validation() {
+        let bad = config::XhttpSettings {
+            mode: Some("bogus".into()),
+            ..Default::default()
+        };
+        let err = xb_err(&bad);
+        assert!(
+            err.starts_with("infra/conf: Failed to build XHTTP config. > "),
+            "{err}"
+        );
+        assert!(err.contains("unsupported mode: bogus"), "{err}");
+        for m in ["auto", "packet-up", "stream-up", "stream-one"] {
+            let x = config::XhttpSettings {
+                mode: Some(m.into()),
+                ..Default::default()
+            };
+            assert!(xhttp_build_check(&x, "").is_ok(), "mode={m}");
+        }
+    }
+
+    #[test]
+    fn xhttp_build_padding_placement_validation() {
+        let bad = config::XhttpSettings {
+            x_padding_placement: Some("bogus".into()),
+            ..Default::default()
+        };
+        assert!(xb_err(&bad).contains("unsupported padding placement: bogus"));
+        for p in ["cookie", "header", "query", "queryInHeader"] {
+            let x = config::XhttpSettings {
+                x_padding_placement: Some(p.into()),
+                ..Default::default()
+            };
+            assert!(xhttp_build_check(&x, "").is_ok(), "placement={p}");
+        }
+    }
+
+    #[test]
+    fn xhttp_build_padding_method_validation() {
+        let bad = config::XhttpSettings {
+            x_padding_method: Some("bogus".into()),
+            ..Default::default()
+        };
+        assert!(xb_err(&bad).contains("unsupported padding method: bogus"));
+        for m in ["repeat-x", "tokenish"] {
+            let x = config::XhttpSettings {
+                x_padding_method: Some(m.into()),
+                ..Default::default()
+            };
+            assert!(xhttp_build_check(&x, "").is_ok(), "method={m}");
+        }
+    }
+
+    #[test]
+    fn xhttp_build_uplink_placement_validation() {
+        // auto/body 在任意 mode 下合法。
+        let body = config::XhttpSettings {
+            uplink_data_placement: Some("body".into()),
+            ..Default::default()
+        };
+        assert!(xhttp_build_check(&body, "").is_ok());
+        // cookie/header 仅 packet-up 模式允许。
+        for up in ["cookie", "header"] {
+            let non_packet = config::XhttpSettings {
+                uplink_data_placement: Some(up.into()),
+                ..Default::default()
+            };
+            assert!(
+                xb_err(&non_packet).contains("only in packet-up mode"),
+                "{up} 非 packet-up 应拒绝"
+            );
+            let packet = config::XhttpSettings {
+                uplink_data_placement: Some(up.into()),
+                mode: Some("packet-up".into()),
+                ..Default::default()
+            };
+            assert!(xhttp_build_check(&packet, "").is_ok(), "{up}+packet-up");
+        }
+        let bogus = config::XhttpSettings {
+            uplink_data_placement: Some("bogus".into()),
+            ..Default::default()
+        };
+        assert!(xb_err(&bogus).contains("unsupported uplink data placement: bogus"));
+    }
+
+    #[test]
+    fn xhttp_build_uplink_method_get_requires_packet_up() {
+        let get_default = config::XhttpSettings {
+            uplink_http_method: Some("GET".into()),
+            ..Default::default()
+        };
+        assert!(xb_err(&get_default).contains("uplinkHTTPMethod can be GET only in packet-up mode"));
+        // 小写 get 归一为 GET，同样受限。
+        let lowercase = config::XhttpSettings {
+            uplink_http_method: Some("get".into()),
+            ..Default::default()
+        };
+        assert!(xb_err(&lowercase).contains("uplinkHTTPMethod can be GET only in packet-up mode"));
+        let get_packet = config::XhttpSettings {
+            uplink_http_method: Some("GET".into()),
+            mode: Some("packet-up".into()),
+            ..Default::default()
+        };
+        assert!(xhttp_build_check(&get_packet, "").is_ok());
+    }
+
+    #[test]
+    fn xhttp_build_session_and_seq_placement_validation() {
+        let sess_bad = config::XhttpSettings {
+            session_placement: Some("bogus".into()),
+            ..Default::default()
+        };
+        assert!(xb_err(&sess_bad).contains("unsupported session placement: bogus"));
+        let seq_bad = config::XhttpSettings {
+            seq_placement: Some("bogus".into()),
+            ..Default::default()
+        };
+        assert!(xb_err(&seq_bad).contains("unsupported seq placement: bogus"));
+        for p in ["path", "cookie", "header", "query"] {
+            let sess = config::XhttpSettings {
+                session_placement: Some(p.into()),
+                ..Default::default()
+            };
+            assert!(xhttp_build_check(&sess, "").is_ok(), "session={p}");
+            let seq = config::XhttpSettings {
+                seq_placement: Some(p.into()),
+                ..Default::default()
+            };
+            assert!(xhttp_build_check(&seq, "").is_ok(), "seq={p}");
+        }
+    }
+
+    #[test]
+    fn xhttp_build_negative_max_header_bytes_rejected() {
+        let neg = config::XhttpSettings {
+            server_max_header_bytes: -1,
+            ..Default::default()
+        };
+        assert!(xb_err(&neg).contains("invalid negative value of maxHeaderBytes"));
+        let pos = config::XhttpSettings {
+            server_max_header_bytes: 1024,
+            ..Default::default()
+        };
+        assert!(xhttp_build_check(&pos, "").is_ok());
+    }
+
+    #[test]
+    fn xhttp_build_xmux_connection_concurrency_conflict() {
+        let both = config::XhttpSettings {
+            xmux: Some(config::XmuxSettings {
+                max_connections: Some(xb_range(10)),
+                max_concurrency: Some(xb_range(20)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(xb_err(&both)
+            .contains("maxConnections cannot be specified together with maxConcurrency"));
+        let only_conn = config::XhttpSettings {
+            xmux: Some(config::XmuxSettings {
+                max_connections: Some(xb_range(10)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(xhttp_build_check(&only_conn, "").is_ok());
+        let only_conc = config::XhttpSettings {
+            xmux: Some(config::XmuxSettings {
+                max_concurrency: Some(xb_range(20)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(xhttp_build_check(&only_conc, "").is_ok());
+    }
 }
