@@ -12653,3 +12653,86 @@ mod strategy_number_gap_tests {
         assert!(strategy_number(" useip").is_err());
     }
 }
+
+#[cfg(test)]
+mod cipher_method_gap_tests {
+    use super::*;
+
+    #[test]
+    fn cfs_aes_gcm_aliases_and_case() {
+        for text in [
+            "aes-128-gcm",
+            "aead_aes_128_gcm",
+            "AES-128-GCM",
+            "Aes-128-Gcm",
+        ] {
+            assert_eq!(
+                cipher_from_string(text),
+                "AES_128_GCM",
+                "{text} 应映射 AES_128_GCM"
+            );
+        }
+        for text in ["aes-256-gcm", "aead_aes_256_gcm", "AES-256-GCM"] {
+            assert_eq!(
+                cipher_from_string(text),
+                "AES_256_GCM",
+                "{text} 应映射 AES_256_GCM"
+            );
+        }
+    }
+
+    #[test]
+    fn cfs_chacha_aliases() {
+        for text in [
+            "chacha20-poly1305",
+            "aead_chacha20_poly1305",
+            "chacha20-ietf-poly1305",
+            "CHACHA20-POLY1305",
+        ] {
+            assert_eq!(cipher_from_string(text), "CHACHA20_POLY1305");
+        }
+        for text in [
+            "xchacha20-poly1305",
+            "aead_xchacha20_poly1305",
+            "xchacha20-ietf-poly1305",
+        ] {
+            assert_eq!(cipher_from_string(text), "XCHACHA20_POLY1305");
+        }
+    }
+
+    #[test]
+    fn cfs_unknown_falls_back() {
+        for text in ["", "none", "aes-128-cbc", "chacha20", "aes-128-gcm "] {
+            assert_eq!(
+                cipher_from_string(text),
+                "UNKNOWN",
+                "{text:?} 应回退 UNKNOWN"
+            );
+        }
+    }
+
+    #[test]
+    fn ss2022_recognized() {
+        for text in [
+            "2022-blake3-aes-128-gcm",
+            "2022-blake3-aes-256-gcm",
+            "2022-blake3-chacha20-poly1305",
+            "2022-BLAKE3-AES-128-GCM",
+        ] {
+            assert!(is_ss2022_method(text), "{text} 应识别为 2022 方法");
+        }
+    }
+
+    #[test]
+    fn ss2022_rejects_non_matching() {
+        for text in [
+            "",
+            "aes-128-gcm",
+            "chacha20-poly1305",
+            "2022-blake3-aes-128-gcm-extra",
+            "2022-blake3-aes-128-gcm ",
+        ] {
+            assert!(!is_ss2022_method(text), "{text:?} 不应识别为 2022 方法");
+        }
+    }
+}
