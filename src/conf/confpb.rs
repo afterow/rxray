@@ -22085,3 +22085,88 @@ mod balancer_build_gap_tests {
         assert_eq!(out["fallbackTag"].as_str(), Some("fb"));
     }
 }
+
+#[cfg(test)]
+mod noise_segment_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bns_b_hex_plain() {
+        let out = build_noise_segment("b", "0102").unwrap();
+        assert_eq!(out["bytes"], json!([1, 2]));
+    }
+
+    #[test]
+    fn bns_b_hex_prefix_and_whitespace() {
+        let out = build_noise_segment("b", "0xdeadbeef").unwrap();
+        assert_eq!(out["bytes"], json!([0xde, 0xad, 0xbe, 0xef]));
+        let out = build_noise_segment("b", "0X0102").unwrap();
+        assert_eq!(out["bytes"], json!([1, 2]));
+        // 空白被拼接移除。
+        let out = build_noise_segment("b", "0x 01 02").unwrap();
+        assert_eq!(out["bytes"], json!([1, 2]));
+    }
+
+    #[test]
+    fn bns_b_empty_errors() {
+        let err = build_noise_segment("b", "").unwrap_err();
+        assert!(err.contains("empty bytes in noise exp"), "{err}");
+        // 仅前缀，去前缀后为空。
+        let err = build_noise_segment("b", "0x").unwrap_err();
+        assert!(err.contains("empty bytes in noise exp"), "{err}");
+    }
+
+    #[test]
+    fn bns_b_invalid_hex_errors() {
+        let err = build_noise_segment("b", "zz").unwrap_err();
+        assert!(err.contains("invalid hex in noise exp: zz"), "{err}");
+        // 奇数长度非法。
+        let err = build_noise_segment("b", "0x1").unwrap_err();
+        assert!(err.contains("invalid hex in noise exp"), "{err}");
+    }
+
+    #[test]
+    fn bns_r_rc_rd_dispatch() {
+        // r/rc/rd 分发到 noise_segment_size（其边界由 #347 覆盖），合法参数应成功。
+        for (key, arg) in [("r", "10-20"), ("rc", "8"), ("rd", "4")] {
+            let out = build_noise_segment(key, arg);
+            assert!(out.is_ok(), "{key} {arg}: {:?}", out.err());
+        }
+    }
+
+    #[test]
+    fn bns_r_invalid_arg_propagates() {
+        let err = build_noise_segment("r", "not-a-range").unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn bns_t_c_n_no_arg_kinds() {
+        assert_eq!(
+            build_noise_segment("t", "").unwrap(),
+            json!({"kind": "TIMESTAMP"})
+        );
+        assert_eq!(
+            build_noise_segment("c", "").unwrap(),
+            json!({"kind": "COUNTER"})
+        );
+        assert_eq!(
+            build_noise_segment("n", "").unwrap(),
+            json!({"kind": "NONCE"})
+        );
+    }
+
+    #[test]
+    fn bns_t_c_n_with_arg_errors() {
+        for key in ["t", "c", "n"] {
+            let err = build_noise_segment(key, "x").unwrap_err();
+            assert!(err.contains("takes no argument"), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn bns_unknown_key_errors() {
+        let err = build_noise_segment("x", "").unwrap_err();
+        assert!(err.contains("unknown <x> in noise exp"), "{err}");
+    }
+}
