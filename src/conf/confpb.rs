@@ -18104,3 +18104,110 @@ mod domain_rules_build_gap_tests {
         assert!(err.contains("dotless"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod mux_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bmx_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_mux(&v).unwrap_err();
+            assert!(err.contains("mux 必须是对象"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bmx_unknown_key_rejected() {
+        let err = build_mux(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn bmx_empty_object_defaults_reject() {
+        let out = build_mux(&json!({})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.app.proxyman.MultiplexingConfig")
+        );
+        assert!(!o.contains_key("enabled"));
+        assert!(!o.contains_key("concurrency"));
+        assert!(!o.contains_key("xudpConcurrency"));
+        // xudpProxyUDP443 无条件写出，缺省为 reject。
+        assert_eq!(o["xudpProxyUDP443"].as_str(), Some("reject"));
+    }
+
+    #[test]
+    fn bmx_enabled_bool_only_true_inserts() {
+        let yes = build_mux(&json!({"enabled": true})).unwrap();
+        assert_eq!(yes["enabled"].as_bool(), Some(true));
+
+        for v in [json!(false), json!("true"), json!(1), Value::Null] {
+            let out = build_mux(&json!({"enabled": v})).unwrap();
+            assert!(
+                !out.as_object().unwrap().contains_key("enabled"),
+                "enabled={v}"
+            );
+        }
+    }
+
+    #[test]
+    fn bmx_concurrency_nonzero_integer() {
+        let out = build_mux(&json!({"concurrency": 8})).unwrap();
+        assert_eq!(out["concurrency"].as_i64(), Some(8));
+
+        let zero = build_mux(&json!({"concurrency": 0})).unwrap();
+        assert!(!zero.as_object().unwrap().contains_key("concurrency"));
+
+        // 非整数（字符串/浮点小数）不被 as_i64 接受，静默忽略。
+        let bad = build_mux(&json!({"concurrency": "8"})).unwrap();
+        assert!(!bad.as_object().unwrap().contains_key("concurrency"));
+    }
+
+    #[test]
+    fn bmx_xudp_concurrency() {
+        let out = build_mux(&json!({"xudpConcurrency": 4})).unwrap();
+        assert_eq!(out["xudpConcurrency"].as_i64(), Some(4));
+
+        let zero = build_mux(&json!({"xudpConcurrency": 0})).unwrap();
+        assert!(!zero.as_object().unwrap().contains_key("xudpConcurrency"));
+    }
+
+    #[test]
+    fn bmx_xudp_proxy_udp443_whitelist() {
+        for mode in ["reject", "allow", "skip"] {
+            let out = build_mux(&json!({"xudpProxyUDP443": mode})).unwrap();
+            assert_eq!(out["xudpProxyUDP443"].as_str(), Some(mode));
+        }
+    }
+
+    #[test]
+    fn bmx_xudp_proxy_udp443_unknown_and_empty() {
+        let err = build_mux(&json!({"xudpProxyUDP443": "bogus"})).unwrap_err();
+        assert!(err.contains("unknown \"xudpProxyUDP443\""), "{err}");
+
+        // 大小写敏感：Reject 不在白名单。
+        let err2 = build_mux(&json!({"xudpProxyUDP443": "Reject"})).unwrap_err();
+        assert!(err2.contains("unknown \"xudpProxyUDP443\""), "{err2}");
+
+        // 空串回落默认 reject。
+        let empty = build_mux(&json!({"xudpProxyUDP443": ""})).unwrap();
+        assert_eq!(empty["xudpProxyUDP443"].as_str(), Some("reject"));
+    }
+
+    #[test]
+    fn bmx_full_config() {
+        let out = build_mux(&json!({
+            "enabled": true,
+            "concurrency": 16,
+            "xudpConcurrency": 8,
+            "xudpProxyUDP443": "allow"
+        }))
+        .unwrap();
+        assert_eq!(out["enabled"].as_bool(), Some(true));
+        assert_eq!(out["concurrency"].as_i64(), Some(16));
+        assert_eq!(out["xudpConcurrency"].as_i64(), Some(8));
+        assert_eq!(out["xudpProxyUDP443"].as_str(), Some("allow"));
+    }
+}
