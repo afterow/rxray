@@ -16437,3 +16437,132 @@ mod observatory_build_gap_tests {
         assert_eq!(arr[1], json!("b"));
     }
 }
+
+#[cfg(test)]
+mod burst_observatory_build_gap_tests {
+    use super::*;
+
+    fn ping_config(out: &Value) -> &Map<String, Value> {
+        out.as_object().unwrap()["pingConfig"].as_object().unwrap()
+    }
+
+    #[test]
+    fn bo_minimal_ping_config_defaults_head() {
+        let out = build_burst_observatory(&json!({"pingConfig": {}})).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(
+            o["_TypedMessage_"].as_str(),
+            Some("xray.core.app.observatory.burst.Config")
+        );
+        let pc = ping_config(&out);
+        assert_eq!(
+            pc["_TypedMessage_"].as_str(),
+            Some("xray.core.app.observatory.burst.HealthPingConfig")
+        );
+        assert_eq!(pc["httpMethod"].as_str(), Some("HEAD"));
+        assert!(!pc.contains_key("destination"));
+        assert!(!pc.contains_key("interval"));
+        assert!(!o.contains_key("subjectSelector"));
+    }
+
+    #[test]
+    fn bo_full_fields_mapped() {
+        let out = build_burst_observatory(&json!({
+            "subjectSelector": ["s1"],
+            "pingConfig": {
+                "destination": "https://x",
+                "connectivity": "tcp",
+                "interval": "1s",
+                "timeout": "2s",
+                "sampling": 5,
+                "httpMethod": "GET"
+            }
+        }))
+        .unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["subjectSelector"].as_array().unwrap().len(), 1);
+        let pc = ping_config(&out);
+        assert_eq!(pc["destination"].as_str(), Some("https://x"));
+        assert_eq!(pc["connectivity"].as_str(), Some("tcp"));
+        assert_eq!(pc["interval"].as_i64(), Some(1_000_000_000));
+        assert_eq!(pc["timeout"].as_i64(), Some(2_000_000_000));
+        assert_eq!(pc["samplingCount"].as_i64(), Some(5));
+        assert_eq!(pc["httpMethod"].as_str(), Some("GET"));
+    }
+
+    #[test]
+    fn bo_method_trim_and_empty_default() {
+        let out =
+            build_burst_observatory(&json!({"pingConfig": {"httpMethod": "  post "}})).unwrap();
+        assert_eq!(ping_config(&out)["httpMethod"].as_str(), Some("post"));
+        let out2 = build_burst_observatory(&json!({"pingConfig": {"httpMethod": ""}})).unwrap();
+        assert_eq!(ping_config(&out2)["httpMethod"].as_str(), Some("HEAD"));
+    }
+
+    #[test]
+    fn bo_zero_values_omitted() {
+        let out = build_burst_observatory(&json!({"pingConfig": {
+            "interval": "0s",
+            "timeout": "0s",
+            "sampling": 0,
+            "destination": "",
+            "connectivity": ""
+        }}))
+        .unwrap();
+        let pc = ping_config(&out);
+        assert!(!pc.contains_key("interval"));
+        assert!(!pc.contains_key("timeout"));
+        assert!(!pc.contains_key("samplingCount"));
+        assert!(!pc.contains_key("destination"));
+        assert!(!pc.contains_key("connectivity"));
+        assert_eq!(pc["httpMethod"].as_str(), Some("HEAD"));
+    }
+
+    #[test]
+    fn bo_missing_or_null_ping_config_errors() {
+        let err = build_burst_observatory(&json!({})).unwrap_err();
+        assert!(err.contains("valid pingConfig"), "{err}");
+        assert!(build_burst_observatory(&json!({"pingConfig": null})).is_err());
+    }
+
+    #[test]
+    fn bo_ping_config_must_be_object() {
+        assert!(build_burst_observatory(&json!({"pingConfig": "x"})).is_err());
+        assert!(build_burst_observatory(&json!({"pingConfig": [1]})).is_err());
+        let err = build_burst_observatory(&json!({"pingConfig": "x"})).unwrap_err();
+        assert!(err.contains("pingConfig 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn bo_top_level_non_object_errors() {
+        assert!(build_burst_observatory(&json!([])).is_err());
+        assert!(build_burst_observatory(&json!("x")).is_err());
+        assert!(build_burst_observatory(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn bo_unknown_keys_rejected_at_both_levels() {
+        let err = build_burst_observatory(&json!({"pingConfig": {}, "bogus": 1})).unwrap_err();
+        assert!(err.contains("burstObservatory"), "{err}");
+        let err2 = build_burst_observatory(&json!({"pingConfig": {"bogus": 1}})).unwrap_err();
+        assert!(err2.contains("pingConfig"), "{err2}");
+    }
+
+    #[test]
+    fn bo_invalid_interval_propagates() {
+        assert!(build_burst_observatory(&json!({"pingConfig": {"interval": "abc"}})).is_err());
+    }
+
+    #[test]
+    fn bo_subject_selector_filters_non_strings() {
+        let out =
+            build_burst_observatory(&json!({"subjectSelector": ["a", 1, "b"], "pingConfig": {}}))
+                .unwrap();
+        let arr = out.as_object().unwrap()["subjectSelector"]
+            .as_array()
+            .unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0], json!("a"));
+        assert_eq!(arr[1], json!("b"));
+    }
+}
