@@ -23375,3 +23375,141 @@ mod custom_header_tcp_build_gap_tests {
         assert!(!err_seq.as_object().unwrap().contains_key("sequence"));
     }
 }
+
+#[cfg(test)]
+mod tls_cert_build_gap_tests {
+    use super::*;
+
+    fn bytes_of(v: &Value) -> Vec<u8> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b.as_u64().unwrap() as u8)
+            .collect()
+    }
+
+    #[test]
+    fn tlc_non_object_errors() {
+        for v in [json!([]), json!("x"), json!(123), Value::Null] {
+            let err = build_tls_cert(&v).unwrap_err();
+            assert!(err.contains("tlsSettings.certificates"), "{err}");
+        }
+    }
+
+    #[test]
+    fn tlc_strict_unknown_key_errors() {
+        let err = build_tls_cert(&json!({"certificate": ["c"], "bogus": 1})).unwrap_err();
+        assert!(err.contains("tlsSettings.certificates"), "{err}");
+    }
+
+    #[test]
+    fn tlc_empty_error() {
+        let err = build_tls_cert(&json!({})).unwrap_err();
+        assert!(err.contains("both file and bytes are empty"), "{err}");
+    }
+
+    #[test]
+    fn tlc_cert_string_array_joined() {
+        let out = build_tls_cert(&json!({"certificate": ["line1", "line2"]})).unwrap();
+        assert_eq!(bytes_of(&out["certificate"]), b"line1\nline2".to_vec());
+        assert!(!out.as_object().unwrap().contains_key("certificatePath"));
+        assert!(!out.as_object().unwrap().contains_key("key"));
+        // 缺省 usage 为 ENCIPHERMENT。
+        assert_eq!(out["usage"].as_str(), Some("ENCIPHERMENT"));
+    }
+
+    #[test]
+    fn tlc_key_string_array() {
+        let out = build_tls_cert(&json!({
+            "certificate": ["c"],
+            "key": ["k1", "k2"]
+        }))
+        .unwrap();
+        assert_eq!(bytes_of(&out["key"]), b"k1\nk2".to_vec());
+        assert!(!out.as_object().unwrap().contains_key("keyPath"));
+    }
+
+    #[test]
+    fn tlc_usage_mapping() {
+        for (input, expected) in [
+            ("verify", "AUTHORITY_VERIFY"),
+            ("issue", "AUTHORITY_ISSUE"),
+            ("VERIFY", "AUTHORITY_VERIFY"),
+            ("other", "ENCIPHERMENT"),
+            ("", "ENCIPHERMENT"),
+        ] {
+            let out = build_tls_cert(&json!({"certificate": ["c"], "usage": input})).unwrap();
+            assert_eq!(out["usage"].as_str(), Some(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn tlc_one_time_loading_without_path_defaults_true() {
+        let out = build_tls_cert(&json!({"certificate": ["c"]})).unwrap();
+        assert_eq!(out["OneTimeLoading"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn tlc_ocsp_and_build_chain() {
+        let out = build_tls_cert(&json!({
+            "certificate": ["c"],
+            "ocspStapling": 123,
+            "buildChain": true
+        }))
+        .unwrap();
+        assert_eq!(out["ocspStapling"].as_u64(), Some(123));
+        assert_eq!(out["buildChain"].as_bool(), Some(true));
+        // ocspStapling=0 与 buildChain 缺省不写出。
+        let out = build_tls_cert(&json!({"certificate": ["c"], "ocspStapling": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("ocspStapling"));
+        assert!(!out.as_object().unwrap().contains_key("buildChain"));
+    }
+
+    #[test]
+    fn tlc_file_paths_and_loading() {
+        let dir = std::env::temp_dir();
+        let cert_path = dir.join(format!("rxray_tlc_cert_{}.pem", std::process::id()));
+        let key_path = dir.join(format!("rxray_tlc_key_{}.pem", std::process::id()));
+        std::fs::write(&cert_path, b"CERT-DATA\n").unwrap();
+        std::fs::write(&key_path, b"KEY-DATA\n").unwrap();
+
+        // 有文件路径时 oneTimeLoading 缺省 false，不写 OneTimeLoading。
+        let out = build_tls_cert(&json!({
+            "certificateFile": cert_path.to_string_lossy(),
+            "keyFile": key_path.to_string_lossy()
+        }))
+        .unwrap();
+        assert_eq!(bytes_of(&out["certificate"]), b"CERT-DATA\n".to_vec());
+        assert_eq!(bytes_of(&out["key"]), b"KEY-DATA\n".to_vec());
+        assert_eq!(
+            out["certificatePath"].as_str(),
+            Some(cert_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            out["keyPath"].as_str(),
+            Some(key_path.to_string_lossy().as_ref())
+        );
+        assert!(!out.as_object().unwrap().contains_key("OneTimeLoading"));
+
+        // 显式 oneTimeLoading=true 写出。
+        let out = build_tls_cert(&json!({
+            "certificateFile": cert_path.to_string_lossy(),
+            "keyFile": key_path.to_string_lossy(),
+            "oneTimeLoading": true
+        }))
+        .unwrap();
+        assert_eq!(out["OneTimeLoading"].as_bool(), Some(true));
+
+        let _ = std::fs::remove_file(&cert_path);
+        let _ = std::fs::remove_file(&key_path);
+    }
+
+    #[test]
+    fn tlc_missing_cert_file_errors() {
+        let err = build_tls_cert(&json!({
+            "certificateFile": "/nonexistent/rxray-no-such-cert.pem"
+        }))
+        .unwrap_err();
+        assert!(err.contains("failed to parse certificate"), "{err}");
+    }
+}
