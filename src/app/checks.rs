@@ -1612,4 +1612,68 @@ mod tests {
         };
         assert!(xhttp_build_check(&only_conc, "").is_ok());
     }
+
+    #[test]
+    fn xhttp_build_download_stream_one_rejected() {
+        let x = config::XhttpSettings {
+            mode: Some("stream-one".into()),
+            download_settings: Some(Box::new(config::StreamSettings::default())),
+            ..Default::default()
+        };
+        let err = xb_err(&x);
+        assert!(
+            err.contains("Can not use \"downloadSettings\" in \"stream-one\" mode."),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn xhttp_build_download_unknown_network_rejected() {
+        let x = config::XhttpSettings {
+            download_settings: Some(Box::new(config::StreamSettings {
+                network: Some("ftp".into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let err = xb_err(&x);
+        assert!(
+            err.contains("Failed to build \"downloadSettings\""),
+            "{err}"
+        );
+        assert!(err.contains("unknown transport protocol: ftp"), "{err}");
+        // 大写协议名归一为小写后报错。
+        let upper = config::XhttpSettings {
+            download_settings: Some(Box::new(config::StreamSettings {
+                network: Some("FTP".into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(xb_err(&upper).contains("unknown transport protocol: ftp"));
+    }
+
+    #[test]
+    fn xhttp_build_download_network_enum_rejected() {
+        for net in ["ssh", "bogus", "tcp-xyz", "quic2"] {
+            let x = config::XhttpSettings {
+                download_settings: Some(Box::new(config::StreamSettings {
+                    network: Some(net.into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let err = xb_err(&x);
+            assert!(
+                err.contains(&format!("unknown transport protocol: {net}")),
+                "{net} -> {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_xhttp_download_settings_without_xhttp_ok() {
+        // 无内层 xhttpSettings 时薄包装直接放行。
+        assert!(check_xhttp_download_settings(&config::StreamSettings::default()).is_ok());
+    }
 }
