@@ -12603,3 +12603,53 @@ mod private_ip_gap_tests {
         assert!(!requires_transport_security("localhost."));
     }
 }
+
+#[cfg(test)]
+mod strategy_number_gap_tests {
+    use super::*;
+
+    #[test]
+    fn sn_known_strategies_mapped() {
+        let cases = [
+            ("", 0),
+            ("asis", 0),
+            ("useip", 1),
+            ("useipv4", 2),
+            ("useipv6", 3),
+            ("useipv4v6", 4),
+            ("useipv6v4", 5),
+            ("forceip", 6),
+            ("forceipv4", 7),
+            ("forceipv6", 8),
+            ("forceipv4v6", 9),
+            ("forceipv6v4", 10),
+        ];
+        for (text, num) in cases {
+            assert_eq!(
+                strategy_number(text),
+                Ok(num),
+                "策略 {text:?} 应映射到 {num}"
+            );
+        }
+    }
+
+    #[test]
+    fn sn_unknown_strategy_errors_with_original() {
+        let err = strategy_number("unknown").unwrap_err();
+        assert!(
+            err.contains("unsupported target domain strategy"),
+            "错误文案应含固定前缀: {err}"
+        );
+        assert!(err.contains("unknown"), "错误文案应回显原始策略: {err}");
+    }
+
+    #[test]
+    fn sn_near_miss_case_and_whitespace_rejected() {
+        // 近似但不精确匹配的名字拒绝。
+        assert!(strategy_number("useipx").is_err());
+        // 函数自身不做小写归一（大小写归一由调用方 lower() 完成）。
+        assert!(strategy_number("UseIP").is_err());
+        // 不做 trim。
+        assert!(strategy_number(" useip").is_err());
+    }
+}
