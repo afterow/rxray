@@ -13786,3 +13786,43 @@ mod host_mapping_gap_tests {
         std::env::remove_var(KEY);
     }
 }
+
+#[cfg(test)]
+mod addr_address_text_gap_tests {
+    use super::*;
+
+    #[test]
+    fn aat_string_passthrough() {
+        assert_eq!(
+            addr_address_text(&json!("1.2.3.4:443")).unwrap(),
+            "1.2.3.4:443"
+        );
+        assert_eq!(addr_address_text(&json!("")).unwrap(), "");
+    }
+
+    #[test]
+    fn aat_object_address_field() {
+        let v = json!({"address": "example.com:80", "port": 443});
+        assert_eq!(addr_address_text(&v).unwrap(), "example.com:80");
+    }
+
+    #[test]
+    fn aat_object_missing_or_non_string_address_errors() {
+        let err = addr_address_text(&json!({"port": 443})).unwrap_err();
+        assert!(err.contains("streamSettings.address.address 缺失"), "{err}");
+        // address 字段非字符串（数字）→ as_str 为 None，同样报缺失。
+        let err = addr_address_text(&json!({"address": 123})).unwrap_err();
+        assert!(err.contains("streamSettings.address.address 缺失"), "{err}");
+    }
+
+    #[test]
+    fn aat_unsupported_type_errors() {
+        for v in [json!(123), json!(true), json!(null), json!(["a"])] {
+            let err = addr_address_text(&v).unwrap_err();
+            assert!(
+                err.contains("streamSettings.address 必须是字符串或对象"),
+                "{err}"
+            );
+        }
+    }
+}
