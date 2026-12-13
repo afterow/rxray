@@ -1148,4 +1148,146 @@ mod tests {
         );
         assert!(check_xdrive_build(&xdrive_ss(Some(full))).is_ok());
     }
+
+    fn xextra_ok(v: &serde_json::Value) -> bool {
+        xhttp_extra_fields_check(v, "").is_ok()
+    }
+
+    fn xextra_err(v: &serde_json::Value) -> String {
+        xhttp_extra_fields_check(v, "").unwrap_err()
+    }
+
+    #[test]
+    fn xhttp_extra_non_object_and_empty_ok() {
+        assert!(xextra_ok(&json!(null)));
+        assert!(xextra_ok(&json!([1, 2])));
+        assert!(xextra_ok(&json!("s")));
+        assert!(xextra_ok(&json!(42)));
+        assert!(xextra_ok(&json!({})));
+    }
+
+    #[test]
+    fn xhttp_extra_null_values_skipped() {
+        assert!(xextra_ok(&json!({
+            "noGRPCHeader": null,
+            "xPaddingBytes": null,
+            "xmux": null
+        })));
+    }
+
+    #[test]
+    fn xhttp_extra_bool_fields() {
+        assert!(xextra_ok(&json!({
+            "noGRPCHeader": true,
+            "noSSEHeader": false,
+            "xPaddingObfsMode": true
+        })));
+        assert!(xextra_ok(&json!({"NOGRPCHEADER": true}))); // 键名大小写不敏感
+        let err = xextra_err(&json!({"noGRPCHeader": "yes"}));
+        assert!(
+            err.contains(
+                "cannot unmarshal string into Go struct field SplitHTTPConfig.noGRPCHeader of type bool"
+            ),
+            "{err}"
+        );
+        let err2 = xextra_err(&json!({"noSSEHeader": [1]}));
+        assert!(
+            err2.contains(
+                "cannot unmarshal array into Go struct field SplitHTTPConfig.noSSEHeader of type bool"
+            ),
+            "{err2}"
+        );
+    }
+
+    #[test]
+    fn xhttp_extra_string_fields() {
+        assert!(xextra_ok(&json!({
+            "xPaddingPlacement": "random",
+            "seqPlacement": "x",
+            "xPaddingKey": "k"
+        })));
+        let err = xextra_err(&json!({"xPaddingMethod": 123}));
+        assert!(
+            err.contains(
+                "cannot unmarshal number into Go struct field SplitHTTPConfig.xPaddingMethod of type string"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn xhttp_extra_int_fields() {
+        assert!(xextra_ok(&json!({"serverMaxHeaderBytes": 1024})));
+        assert!(xextra_ok(&json!({"scMaxBufferedPosts": 100})));
+        assert!(xextra_ok(&json!({"serverMaxHeaderBytes": -1}))); // 负整数仍算 int
+        let err = xextra_err(&json!({"serverMaxHeaderBytes": "1024"}));
+        assert!(err.contains("of type int32"), "{err}");
+        let err2 = xextra_err(&json!({"scMaxBufferedPosts": 1.5}));
+        assert!(err2.contains("of type int64"), "{err2}");
+    }
+
+    #[test]
+    fn xhttp_extra_object_fields() {
+        assert!(xextra_ok(
+            &json!({"xmux": {"a": 1}, "downloadSettings": {}})
+        ));
+        let err = xextra_err(&json!({"xmux": [1]}));
+        assert!(err.contains("of type conf.XmuxConfig"), "{err}");
+        let err2 = xextra_err(&json!({"downloadSettings": "x"}));
+        assert!(err2.contains("of type conf.StreamConfig"), "{err2}");
+    }
+
+    #[test]
+    fn xhttp_extra_range_fields_valid() {
+        assert!(xextra_ok(&json!({"xPaddingBytes": 100})));
+        assert!(xextra_ok(&json!({"scMaxEachPostBytes": "100-200"})));
+        assert!(xextra_ok(&json!({"uplinkChunkSize": "1-2"})));
+        assert!(xextra_ok(&json!({"XPADDINGBYTES": "1-2"}))); // 大小写不敏感
+    }
+
+    #[test]
+    fn xhttp_extra_range_fields_invalid() {
+        let bad = [
+            json!({"xPaddingBytes": "abc"}),
+            json!({"scMinPostsIntervalMs": "1-2-3"}),
+            json!({"scStreamUpServerSecs": "-"}),
+            json!({"uplinkChunkSize": "1-"}),
+            json!({"xPaddingBytes": 1.5}),
+            json!({"xPaddingBytes": "-5-10"}),
+        ];
+        for v in &bad {
+            let err = xextra_err(v);
+            assert!(
+                err.contains(
+                    "Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                ),
+                "{v} -> {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn xhttp_extra_unknown_keys_skipped() {
+        assert!(xextra_ok(
+            &json!({"unknownField": 123, "another": "x", "weird": [1, 2]})
+        ));
+    }
+
+    #[test]
+    fn xhttp_extra_head_prefix_and_kind() {
+        let err = xhttp_extra_fields_check(&json!({"noGRPCHeader": [1]}), "PREFIX > ").unwrap_err();
+        assert!(
+            err.starts_with(
+                "PREFIX > json: cannot unmarshal array into Go struct field SplitHTTPConfig.noGRPCHeader of type bool"
+            ),
+            "{err}"
+        );
+        let err2 = xextra_err(&json!({"noSSEHeader": {"a": 1}}));
+        assert!(
+            err2.contains(
+                "cannot unmarshal object into Go struct field SplitHTTPConfig.noSSEHeader of type bool"
+            ),
+            "{err2}"
+        );
+    }
 }
