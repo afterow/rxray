@@ -1768,3 +1768,71 @@ mod dns_server_entry_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod lua_script_path_gap_tests {
+    use super::*;
+
+    #[test]
+    fn lsp_base64_inline_scripts_unavailable() {
+        for s in ["base64:abc", "base64+gzip:abc"] {
+            let err = lua_script_path(s).unwrap_err();
+            assert!(err.contains("currently unavailable"), "{s}: {err}");
+        }
+    }
+
+    #[test]
+    fn lsp_extension_must_be_lua_case_insensitive() {
+        // 非 .lua 扩展名一律拒绝（含无扩展名、双扩展名取最后一段）。
+        for s in ["script.txt", "script", "script.lua.txt", "script.LU"] {
+            let err = lua_script_path(s).unwrap_err();
+            assert!(
+                err.contains("Lua file extension must be .lua"),
+                "{s}: {err}"
+            );
+        }
+        // 绝对路径 + 大小写不敏感扩展名直接采用（存在性在 prepare 读取阶段才检查）。
+        let p = lua_script_path("/tmp/SomeScript.LUA").unwrap();
+        assert_eq!(p, std::path::PathBuf::from("/tmp/SomeScript.LUA"));
+    }
+
+    #[test]
+    fn lsp_relative_missing_returns_file_does_not_exist() {
+        // 独特文件名避免命中测试环境里的 XRAY_LOCATION_* / cwd / exe 目录。
+        let name = format!("zz-no-such-rxray-lua-{}.lua", std::process::id());
+        let err = lua_script_path(&name).unwrap_err();
+        assert_eq!(err, "file does not exist");
+    }
+
+    #[test]
+    fn lsp_prepare_propagates_path_errors() {
+        let err = lua_script_prepare("base64:abc").unwrap_err();
+        assert!(err.contains("currently unavailable"), "{err}");
+        let err = lua_script_prepare("script.txt").unwrap_err();
+        assert!(err.contains("Lua file extension must be .lua"), "{err}");
+    }
+
+    #[test]
+    fn lsp_prepare_missing_absolute_file_reports_open_not_found() {
+        let path = "/nonexistent/rxray-lua-script.lua";
+        let err = lua_script_prepare(path).unwrap_err();
+        assert!(err.contains("no such file or directory"), "{err}");
+        assert!(err.contains(path), "{err}");
+    }
+
+    #[test]
+    fn lsp_prepare_reads_existing_lua_file() {
+        let path = std::env::temp_dir().join(format!(
+            "rxray-lua-test-{}-{}.lua",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "function HandleDNSQuery() end\n").unwrap();
+        let result = lua_script_prepare(path.to_str().unwrap());
+        assert!(result.is_ok(), "{result:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+}
