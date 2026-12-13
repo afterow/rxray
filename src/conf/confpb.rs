@@ -24209,3 +24209,197 @@ mod tls_config_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("echSocketSettings"));
     }
 }
+
+#[cfg(test)]
+mod http_header_settings_build_gap_tests {
+    use super::*;
+
+    const HTTP_CFG_MARKER: &str = "xray.transport.internet.headers.http.Config";
+    const REQ_MARKER: &str = "xray.transport.internet.headers.http.RequestConfig";
+    const RESP_MARKER: &str = "xray.transport.internet.headers.http.ResponseConfig";
+    const VERSION_MARKER: &str = "xray.transport.internet.headers.http.Version";
+    const METHOD_MARKER: &str = "xray.transport.internet.headers.http.Method";
+    const STATUS_MARKER: &str = "xray.transport.internet.headers.http.Status";
+
+    fn hh_build(v: Value) -> Result<Value, String> {
+        build_http_header_settings(&v)
+    }
+
+    #[test]
+    fn hh_non_object_errors() {
+        let err = hh_build(json!([])).unwrap_err();
+        assert!(err.contains("tcpSettings.header 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn hh_strict_unknown_key_errors() {
+        let err = hh_build(json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("tcpSettings.header.bogus"), "{err}");
+    }
+
+    #[test]
+    fn hh_type_key_allowed_but_ignored() {
+        // type 由外层 build_tcp_settings 分发，本函数仅放行不读取。
+        let out = hh_build(json!({"type": "http"})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(HTTP_CFG_MARKER));
+    }
+
+    #[test]
+    fn hh_empty_default() {
+        let out = hh_build(json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(HTTP_CFG_MARKER));
+        assert_eq!(out["request"]["_TypedMessage_"].as_str(), Some(REQ_MARKER));
+        assert_eq!(
+            out["response"]["_TypedMessage_"].as_str(),
+            Some(RESP_MARKER)
+        );
+        assert_eq!(out["request"]["uri"][0].as_str(), Some("/"));
+        assert_eq!(out["request"]["header"].as_array().unwrap().len(), 12);
+        assert_eq!(out["response"]["header"].as_array().unwrap().len(), 5);
+        assert!(!out["request"].as_object().unwrap().contains_key("version"));
+        assert!(!out["request"].as_object().unwrap().contains_key("method"));
+        assert!(!out["response"].as_object().unwrap().contains_key("status"));
+        assert!(!out["response"].as_object().unwrap().contains_key("version"));
+    }
+
+    #[test]
+    fn hh_request_version_and_method() {
+        let out = hh_build(json!({
+            "request": {"version": "HTTP/1.1", "method": "GET"}
+        }))
+        .unwrap();
+        assert_eq!(
+            out["request"]["version"]["_TypedMessage_"].as_str(),
+            Some(VERSION_MARKER)
+        );
+        assert_eq!(
+            out["request"]["version"]["value"].as_str(),
+            Some("HTTP/1.1")
+        );
+        assert_eq!(
+            out["request"]["method"]["_TypedMessage_"].as_str(),
+            Some(METHOD_MARKER)
+        );
+        assert_eq!(out["request"]["method"]["value"].as_str(), Some("GET"));
+    }
+
+    #[test]
+    fn hh_request_path_string_and_array() {
+        let out = hh_build(json!({"request": {"path": "/a"}})).unwrap();
+        assert_eq!(out["request"]["uri"][0].as_str(), Some("/a"));
+        let out = hh_build(json!({"request": {"path": ["/a", "/b"]}})).unwrap();
+        assert_eq!(out["request"]["uri"][0].as_str(), Some("/a"));
+        assert_eq!(out["request"]["uri"][1].as_str(), Some("/b"));
+    }
+
+    #[test]
+    fn hh_request_path_empty_array_keeps_default() {
+        let out = hh_build(json!({"request": {"path": []}})).unwrap();
+        assert_eq!(out["request"]["uri"][0].as_str(), Some("/"));
+    }
+
+    #[test]
+    fn hh_request_headers_replace_defaults() {
+        let out = hh_build(json!({
+            "request": {"headers": {"X-Test": "v1"}}
+        }))
+        .unwrap();
+        let headers = out["request"]["header"].as_array().unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0]["name"].as_str(), Some("X-Test"));
+        assert_eq!(headers[0]["value"][0].as_str(), Some("v1"));
+    }
+
+    #[test]
+    fn hh_request_headers_array_value() {
+        let out = hh_build(json!({
+            "request": {"headers": {"X-Multi": ["a", "b"]}}
+        }))
+        .unwrap();
+        let h = &out["request"]["header"][0];
+        assert_eq!(h["value"][0].as_str(), Some("a"));
+        assert_eq!(h["value"][1].as_str(), Some("b"));
+    }
+
+    #[test]
+    fn hh_request_header_null_value_error() {
+        let err = hh_build(json!({"request": {"headers": {"X-Null": null}}})).unwrap_err();
+        assert!(err.contains("empty HTTP header value: X-Null"), "{err}");
+    }
+
+    #[test]
+    fn hh_request_headers_not_object_error() {
+        let err = hh_build(json!({"request": {"headers": "x"}})).unwrap_err();
+        assert!(err.contains("request.headers 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn hh_request_not_object_error() {
+        let err = hh_build(json!({"request": "x"})).unwrap_err();
+        assert!(err.contains("request 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn hh_response_status_both() {
+        let out = hh_build(json!({
+            "response": {"status": "404", "reason": "Not Found"}
+        }))
+        .unwrap();
+        let st = &out["response"]["status"];
+        assert_eq!(st["_TypedMessage_"].as_str(), Some(STATUS_MARKER));
+        assert_eq!(st["code"].as_str(), Some("404"));
+        assert_eq!(st["reason"].as_str(), Some("Not Found"));
+    }
+
+    #[test]
+    fn hh_response_status_defaults() {
+        // 仅 reason：code 缺省 200。
+        let out = hh_build(json!({"response": {"reason": "OK"}})).unwrap();
+        assert_eq!(out["response"]["status"]["code"].as_str(), Some("200"));
+        assert_eq!(out["response"]["status"]["reason"].as_str(), Some("OK"));
+        // 仅 status：reason 缺省 OK。
+        let out = hh_build(json!({"response": {"status": "500"}})).unwrap();
+        assert_eq!(out["response"]["status"]["code"].as_str(), Some("500"));
+        assert_eq!(out["response"]["status"]["reason"].as_str(), Some("OK"));
+    }
+
+    #[test]
+    fn hh_response_version() {
+        let out = hh_build(json!({"response": {"version": "HTTP/2"}})).unwrap();
+        assert_eq!(
+            out["response"]["version"]["_TypedMessage_"].as_str(),
+            Some(VERSION_MARKER)
+        );
+        assert_eq!(out["response"]["version"]["value"].as_str(), Some("HTTP/2"));
+    }
+
+    #[test]
+    fn hh_response_headers_replace_defaults() {
+        let out = hh_build(json!({
+            "response": {"headers": {"Content-Type": "text/plain"}}
+        }))
+        .unwrap();
+        let headers = out["response"]["header"].as_array().unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0]["name"].as_str(), Some("Content-Type"));
+        assert_eq!(headers[0]["value"][0].as_str(), Some("text/plain"));
+    }
+
+    #[test]
+    fn hh_response_header_null_value_error() {
+        let err = hh_build(json!({"response": {"headers": {"X": null}}})).unwrap_err();
+        assert!(err.contains("empty HTTP header value: X"), "{err}");
+    }
+
+    #[test]
+    fn hh_response_not_object_error() {
+        let err = hh_build(json!({"response": "x"})).unwrap_err();
+        assert!(err.contains("response 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn hh_response_headers_not_object_error() {
+        let err = hh_build(json!({"response": {"headers": []}})).unwrap_err();
+        assert!(err.contains("response.headers 必须是对象"), "{err}");
+    }
+}
