@@ -16748,3 +16748,172 @@ mod api_build_gap_tests {
         assert!(err.contains("api"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod log_build_gap_tests {
+    use super::*;
+
+    #[test]
+    fn bl_none_defaults_console_warning_without_access_type() {
+        let out = build_log(None).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["_TypedMessage_"].as_str(), Some("xray.app.log.Config"));
+        assert_eq!(o["errorLogType"].as_str(), Some("Console"));
+        assert_eq!(o["errorLogLevel"].as_str(), Some("Warning"));
+        // None 分支不插 accessLogType。
+        assert!(!o.contains_key("accessLogType"));
+        assert!(!o.contains_key("accessLogPath"));
+    }
+
+    #[test]
+    fn bl_empty_object_defaults_both_console_and_warning() {
+        let out = build_log(Some(&json!({}))).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["errorLogType"].as_str(), Some("Console"));
+        assert_eq!(o["accessLogType"].as_str(), Some("Console"));
+        assert_eq!(o["errorLogLevel"].as_str(), Some("Warning"));
+        assert!(!o.contains_key("errorLogPath"));
+        assert!(!o.contains_key("accessLogPath"));
+    }
+
+    #[test]
+    fn bl_non_object_errors() {
+        assert!(build_log(Some(&json!([]))).is_err());
+        assert!(build_log(Some(&json!("x"))).is_err());
+        assert!(build_log(Some(&json!(123))).is_err());
+        assert!(build_log(Some(&Value::Null)).is_err());
+        let err = build_log(Some(&json!([]))).unwrap_err();
+        assert!(err.contains("log 段必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn bl_access_none_file_empty_and_non_string() {
+        let none = build_log(Some(&json!({"access": "none"}))).unwrap();
+        assert_eq!(none["accessLogType"].as_str(), Some("None"));
+        assert!(!none.as_object().unwrap().contains_key("accessLogPath"));
+
+        let file = build_log(Some(&json!({"access": "/var/log/a.log"}))).unwrap();
+        assert_eq!(file["accessLogType"].as_str(), Some("File"));
+        assert_eq!(file["accessLogPath"].as_str(), Some("/var/log/a.log"));
+
+        let empty = build_log(Some(&json!({"access": ""}))).unwrap();
+        assert_eq!(empty["accessLogType"].as_str(), Some("Console"));
+        assert!(!empty.as_object().unwrap().contains_key("accessLogPath"));
+
+        // 非字符串按缺失处理，保持默认 Console。
+        let num = build_log(Some(&json!({"access": 123}))).unwrap();
+        assert_eq!(num["accessLogType"].as_str(), Some("Console"));
+    }
+
+    #[test]
+    fn bl_access_none_value_is_case_sensitive() {
+        // 现状：access/error 的 "none" 直接 match，不做小写归一；"None" 落入文件路径分支。
+        let out = build_log(Some(&json!({"access": "None"}))).unwrap();
+        assert_eq!(out["accessLogType"].as_str(), Some("File"));
+        assert_eq!(out["accessLogPath"].as_str(), Some("None"));
+    }
+
+    #[test]
+    fn bl_error_none_file_and_empty() {
+        let none = build_log(Some(&json!({"error": "none"}))).unwrap();
+        assert_eq!(none["errorLogType"].as_str(), Some("None"));
+        assert!(!none.as_object().unwrap().contains_key("errorLogPath"));
+
+        let file = build_log(Some(&json!({"error": "/var/log/e.log"}))).unwrap();
+        assert_eq!(file["errorLogType"].as_str(), Some("File"));
+        assert_eq!(file["errorLogPath"].as_str(), Some("/var/log/e.log"));
+
+        let empty = build_log(Some(&json!({"error": ""}))).unwrap();
+        assert_eq!(empty["errorLogType"].as_str(), Some("Console"));
+    }
+
+    #[test]
+    fn bl_log_levels_case_insensitive() {
+        for (input, expected) in [
+            ("debug", "Debug"),
+            ("info", "Info"),
+            ("error", "Error"),
+            ("warning", "Warning"),
+            ("weird", "Warning"),
+            ("", "Warning"),
+            ("DEBUG", "Debug"),
+        ] {
+            let out = build_log(Some(&json!({"logLevel": input}))).unwrap();
+            assert_eq!(
+                out["errorLogLevel"].as_str(),
+                Some(expected),
+                "logLevel={input}"
+            );
+        }
+    }
+
+    #[test]
+    fn bl_log_level_none_sets_both_types_none() {
+        let out = build_log(Some(&json!({"logLevel": "none"}))).unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["errorLogType"].as_str(), Some("None"));
+        assert_eq!(o["accessLogType"].as_str(), Some("None"));
+    }
+
+    #[test]
+    fn bl_log_level_none_overrides_types_but_keeps_paths() {
+        let out = build_log(Some(&json!({
+            "access": "/a.log",
+            "error": "/b.log",
+            "logLevel": "none"
+        })))
+        .unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["accessLogType"].as_str(), Some("None"));
+        assert_eq!(o["errorLogType"].as_str(), Some("None"));
+        // 路径在前置分支已插入，logLevel=none 只改类型，不删除路径。
+        assert_eq!(o["accessLogPath"].as_str(), Some("/a.log"));
+        assert_eq!(o["errorLogPath"].as_str(), Some("/b.log"));
+    }
+
+    #[test]
+    fn bl_dns_log_bool_only_true_inserts() {
+        let yes = build_log(Some(&json!({"dnsLog": true}))).unwrap();
+        assert_eq!(yes["enableDnsLog"].as_bool(), Some(true));
+
+        for v in [json!(false), json!("true"), json!(1), Value::Null] {
+            let out = build_log(Some(&json!({"dnsLog": v}))).unwrap();
+            assert!(
+                !out.as_object().unwrap().contains_key("enableDnsLog"),
+                "dnsLog={v} 不应插入"
+            );
+        }
+    }
+
+    #[test]
+    fn bl_mask_address_non_empty_string_only() {
+        let masked = build_log(Some(&json!({"maskAddress": "1.2.3.0/24"}))).unwrap();
+        assert_eq!(masked["maskAddress"].as_str(), Some("1.2.3.0/24"));
+
+        let empty = build_log(Some(&json!({"maskAddress": ""}))).unwrap();
+        assert!(!empty.as_object().unwrap().contains_key("maskAddress"));
+
+        let num = build_log(Some(&json!({"maskAddress": 123}))).unwrap();
+        assert!(!num.as_object().unwrap().contains_key("maskAddress"));
+    }
+
+    #[test]
+    fn bl_top_level_keys_case_insensitive() {
+        let out = build_log(Some(&json!({
+            "ACCESS": "/a.log",
+            "ERROR": "/b.log",
+            "LOGLEVEL": "debug",
+            "DNSLOG": true,
+            "MASKADDRESS": "10.0.0.0/8"
+        })))
+        .unwrap();
+        let o = out.as_object().unwrap();
+        assert_eq!(o["accessLogType"].as_str(), Some("File"));
+        assert_eq!(o["accessLogPath"].as_str(), Some("/a.log"));
+        assert_eq!(o["errorLogType"].as_str(), Some("File"));
+        assert_eq!(o["errorLogPath"].as_str(), Some("/b.log"));
+        assert_eq!(o["errorLogLevel"].as_str(), Some("Debug"));
+        assert_eq!(o["enableDnsLog"].as_bool(), Some(true));
+        assert_eq!(o["maskAddress"].as_str(), Some("10.0.0.0/8"));
+    }
+}
