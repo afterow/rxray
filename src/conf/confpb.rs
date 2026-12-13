@@ -15187,3 +15187,28 @@ mod vmess_security_gap_tests {
         assert_eq!(vmess_security(" aes-128-gcm"), "AUTO");
     }
 }
+
+#[cfg(test)]
+mod chrome_major_version_gap_tests {
+    use super::*;
+
+    #[test]
+    fn cmv_never_below_floor_and_matches_day_formula() {
+        let version = chrome_major_version();
+        // 任何时间都不应低于硬下限 144。
+        assert!(version >= 144, "Chrome 主版本号不应低于 144: {version}");
+
+        // 按实现同一基准独立复算，固化基准日 20466（2026-01-13）、偏移 35 与 35 天步长。
+        let days = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_secs() / 86400) as i64)
+            .unwrap_or(0);
+        let time_diff = days - 20466 - 35;
+        let expected = if time_diff < 0 {
+            144
+        } else {
+            144 + time_diff / 35
+        };
+        assert_eq!(version, expected);
+    }
+}
