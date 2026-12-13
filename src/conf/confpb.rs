@@ -11407,3 +11407,54 @@ mod xdns_domain_len_gap_tests {
         assert!(xdns_domain_len(&"a".repeat(255)).is_err()); // 含尾点整体超 255
     }
 }
+
+#[cfg(test)]
+mod count_ports_gap_tests {
+    use super::*;
+
+    #[test]
+    fn cp_none_and_number() {
+        assert_eq!(count_ports(None::<&serde_json::Value>), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!(80))), 1);
+        assert_eq!(count_ports(Some(&serde_json::json!(0))), 0);
+        // 负数/浮点无法 as_u64，按当前实现回退为 0。
+        assert_eq!(count_ports(Some(&serde_json::json!(-1))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!(1.5))), 0);
+    }
+
+    #[test]
+    fn cp_string_single_and_list() {
+        assert_eq!(count_ports(Some(&serde_json::json!("80"))), 1);
+        assert_eq!(count_ports(Some(&serde_json::json!("0"))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!(" 443 "))), 1);
+        assert_eq!(count_ports(Some(&serde_json::json!("80,443"))), 2);
+        assert_eq!(count_ports(Some(&serde_json::json!("80, 443 ,8080"))), 3);
+        assert_eq!(count_ports(Some(&serde_json::json!("80,,443"))), 2); // 空段跳过
+        assert_eq!(count_ports(Some(&serde_json::json!(""))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!(","))), 0);
+    }
+
+    #[test]
+    fn cp_ranges_and_invalid() {
+        assert_eq!(count_ports(Some(&serde_json::json!("1000-1002"))), 3);
+        assert_eq!(count_ports(Some(&serde_json::json!("80-80"))), 1);
+        assert_eq!(count_ports(Some(&serde_json::json!("1-5"))), 5);
+        // 混合单端口与范围。
+        assert_eq!(count_ports(Some(&serde_json::json!("80,1000-1002,443"))), 5);
+        // 反向/零起点/非法范围不计入。
+        assert_eq!(count_ports(Some(&serde_json::json!("5-1"))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!("0-10"))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!("abc"))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!("abc-100"))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!("100-xyz"))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!("100-"))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!("-100"))), 0);
+    }
+
+    #[test]
+    fn cp_other_types_zero() {
+        assert_eq!(count_ports(Some(&serde_json::json!(true))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!([1, 2]))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!({"a": 1}))), 0);
+    }
+}
