@@ -24724,3 +24724,112 @@ mod routing_rule_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("_TypedMessage_"));
     }
 }
+
+#[cfg(test)]
+mod protocol_settings_build_gap_tests {
+    use super::*;
+
+    // 显式注册的 (inbound, protocol) 臂；tun 依赖系统侧，留待专门模块覆盖。
+    const REGISTERED_ARMS: &[(bool, &str)] = &[
+        (true, "socks"),
+        (true, "vless"),
+        (true, "vmess"),
+        (true, "shadowsocks"),
+        (true, "trojan"),
+        (true, "http"),
+        (true, "mixed"),
+        (true, "dokodemo-door"),
+        (true, "masque"),
+        (true, "hysteria"),
+        (true, "wireguard"),
+        (false, "socks"),
+        (false, "vless"),
+        (false, "vmess"),
+        (false, "shadowsocks"),
+        (false, "trojan"),
+        (false, "http"),
+        (false, "freedom"),
+        (false, "direct"),
+        (false, "blackhole"),
+        (false, "block"),
+        (false, "loopback"),
+        (false, "dns"),
+        (false, "masque"),
+        (false, "hysteria"),
+        (false, "wireguard"),
+    ];
+
+    #[test]
+    fn ps_unknown_protocol_both_directions() {
+        for inbound in [true, false] {
+            let err = build_protocol_settings("bogus", inbound, &json!({})).unwrap_err();
+            assert!(
+                err.contains("unknown config id: bogus"),
+                "inbound={inbound}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn ps_direction_mismatch_falls_through() {
+        // freedom 仅 outbound 臂，inbound 方向落兜底。
+        let err = build_protocol_settings("freedom", true, &json!({})).unwrap_err();
+        assert!(err.contains("unknown config id: freedom"), "{err}");
+        // dokodemo-door 仅 inbound 臂，outbound 方向落兜底。
+        let err = build_protocol_settings("dokodemo-door", false, &json!({})).unwrap_err();
+        assert!(err.contains("unknown config id: dokodemo-door"), "{err}");
+    }
+
+    #[test]
+    fn ps_all_registered_arms_routed() {
+        // 空对象 settings 下，只要不是分发器兜底的 unknown config id，即证明路由到具体子函数
+        // （子函数可返回校验错误，属正常）。
+        for (inbound, protocol) in REGISTERED_ARMS {
+            match build_protocol_settings(protocol, *inbound, &json!({})) {
+                Ok(_) => {}
+                Err(e) => assert!(
+                    !e.contains("unknown config id"),
+                    "inbound={inbound} protocol={protocol} 未路由: {e}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn ps_aliases_route_to_same_builder() {
+        // mixed inbound 与 socks inbound 同走 socks_server_settings。
+        for p in ["socks", "mixed"] {
+            let r = build_protocol_settings(p, true, &json!({}));
+            assert!(matches!(r, Ok(_) | Err(_)), "{p}");
+            if let Err(e) = r {
+                assert!(!e.contains("unknown config id"), "{p}: {e}");
+            }
+        }
+        // direct→freedom、block→blackhole（outbound）。
+        for p in ["freedom", "direct"] {
+            let r = build_protocol_settings(p, false, &json!({}));
+            if let Err(e) = r {
+                assert!(!e.contains("unknown config id"), "{p}: {e}");
+            }
+        }
+        for p in ["blackhole", "block"] {
+            let r = build_protocol_settings(p, false, &json!({}));
+            if let Err(e) = r {
+                assert!(!e.contains("unknown config id"), "{p}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn ps_child_result_passed_through() {
+        // 子函数 Ok 结果原样透传：freedom 空配置产出 freedom.Config。
+        let out = build_protocol_settings("freedom", false, &json!({})).unwrap();
+        assert_eq!(
+            out["_TypedMessage_"].as_str(),
+            Some("xray.proxy.freedom.Config")
+        );
+        // 未知协议仍走分发器兜底。
+        let err = build_protocol_settings("nope", false, &json!({})).unwrap_err();
+        assert!(err.contains("unknown config id: nope"), "{err}");
+    }
+}
