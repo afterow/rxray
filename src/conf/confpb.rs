@@ -25518,3 +25518,251 @@ mod inbound_build_gap_tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod outbound_build_gap_tests {
+    use super::*;
+
+    const SENDER_MARKER: &str = "xray.app.proxyman.SenderConfig";
+    const FREEDOM_MARKER: &str = "xray.proxy.freedom.Config";
+
+    #[test]
+    fn outbound_non_object_errors() {
+        let err = build_outbound(&json!([])).unwrap_err();
+        assert!(err.contains("outbound 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn outbound_strict_unknown_key_errors() {
+        let err = build_outbound(&json!({"protocol": "freedom", "bogus": 1})).unwrap_err();
+        assert!(err.contains("outbound.bogus"), "{err}");
+    }
+
+    #[test]
+    fn outbound_missing_protocol_errors() {
+        let err = build_outbound(&json!({"tag": "x"})).unwrap_err();
+        assert!(err.contains("outbound 缺少 protocol"), "{err}");
+    }
+
+    #[test]
+    fn outbound_empty_protocol_errors() {
+        let err = build_outbound(&json!({"protocol": ""})).unwrap_err();
+        assert!(err.contains("outbound 缺少 protocol"), "{err}");
+    }
+
+    #[test]
+    fn outbound_target_strategy_invalid() {
+        let err =
+            build_outbound(&json!({"protocol": "freedom", "targetStrategy": "bogus"})).unwrap_err();
+        assert!(
+            err.contains("unsupported target domain strategy: bogus"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn outbound_send_through_non_string_errors() {
+        let err = build_outbound(&json!({"protocol": "freedom", "sendThrough": 123})).unwrap_err();
+        assert!(err.contains("outbound sendThrough 必须是字符串"), "{err}");
+    }
+
+    #[test]
+    fn outbound_send_through_invalid_address() {
+        let err = build_outbound(&json!({"protocol": "freedom", "sendThrough": "not-an-ip"}))
+            .unwrap_err();
+        assert!(err.contains("unable to send through: not-an-ip"), "{err}");
+    }
+
+    #[test]
+    fn outbound_send_through_ip() {
+        let out =
+            build_outbound(&json!({"protocol": "freedom", "sendThrough": "1.2.3.4"})).unwrap();
+        let sender = &out["senderSettings"];
+        assert_eq!(sender["via"].as_str(), Some("1.2.3.4"));
+        assert!(!sender.as_object().unwrap().contains_key("viaCidr"));
+    }
+
+    #[test]
+    fn outbound_send_through_cidr() {
+        let out =
+            build_outbound(&json!({"protocol": "freedom", "sendThrough": "1.2.3.0/24"})).unwrap();
+        let sender = &out["senderSettings"];
+        assert_eq!(sender["via"].as_str(), Some("1.2.3.0"));
+        assert_eq!(sender["viaCidr"].as_str(), Some("24"));
+    }
+
+    #[test]
+    fn outbound_send_through_origin_and_srcip() {
+        for special in ["origin", "srcip"] {
+            let out =
+                build_outbound(&json!({"protocol": "freedom", "sendThrough": special})).unwrap();
+            assert_eq!(out["senderSettings"]["via"].as_str(), Some(special));
+        }
+    }
+
+    #[test]
+    fn outbound_send_through_null_skipped() {
+        let out = build_outbound(&json!({"protocol": "freedom", "sendThrough": null})).unwrap();
+        assert!(!out["senderSettings"]
+            .as_object()
+            .unwrap()
+            .contains_key("via"));
+    }
+
+    #[test]
+    fn outbound_stream_settings_mounted() {
+        let out = build_outbound(&json!({
+            "protocol": "freedom",
+            "streamSettings": {"network": "tcp"}
+        }))
+        .unwrap();
+        assert_eq!(
+            out["senderSettings"]["streamSettings"]["protocolName"].as_str(),
+            Some("tcp")
+        );
+    }
+
+    #[test]
+    fn outbound_stream_settings_null_skipped() {
+        let out = build_outbound(&json!({
+            "protocol": "freedom",
+            "streamSettings": null
+        }))
+        .unwrap();
+        assert!(!out["senderSettings"]
+            .as_object()
+            .unwrap()
+            .contains_key("streamSettings"));
+    }
+
+    #[test]
+    fn outbound_stream_error_passthrough() {
+        let err = build_outbound(&json!({
+            "protocol": "freedom",
+            "streamSettings": {"network": "bogus"}
+        }))
+        .unwrap_err();
+        assert!(err.contains("unknown transport protocol"), "{err}");
+    }
+
+    #[test]
+    fn outbound_mux_mounted() {
+        let out = build_outbound(&json!({"protocol": "freedom", "mux": {}})).unwrap();
+        assert!(out["senderSettings"]["multiplexSettings"].is_object());
+    }
+
+    #[test]
+    fn outbound_mux_null_skipped() {
+        let out = build_outbound(&json!({"protocol": "freedom", "mux": null})).unwrap();
+        assert!(!out["senderSettings"]
+            .as_object()
+            .unwrap()
+            .contains_key("multiplexSettings"));
+    }
+
+    #[test]
+    fn outbound_mux_error_passthrough() {
+        let err = build_outbound(&json!({
+            "protocol": "freedom",
+            "mux": {"xudpProxyUDP443": "bad"}
+        }))
+        .unwrap_err();
+        assert!(err.contains("unknown \"xudpProxyUDP443\": bad"), "{err}");
+    }
+
+    #[test]
+    fn outbound_unknown_protocol_error() {
+        let err = build_outbound(&json!({"protocol": "bogus"})).unwrap_err();
+        assert!(err.contains("unknown config id: bogus"), "{err}");
+    }
+
+    #[test]
+    fn outbound_settings_passed_to_protocol_builder() {
+        let err =
+            build_outbound(&json!({"protocol": "freedom", "settings": {"bogus": 1}})).unwrap_err();
+        assert!(err.contains("freedom settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn outbound_freedom_success_markers() {
+        let out = build_outbound(&json!({"protocol": "freedom"})).unwrap();
+        assert_eq!(
+            out["senderSettings"]["_TypedMessage_"].as_str(),
+            Some(SENDER_MARKER)
+        );
+        assert_eq!(
+            out["proxySettings"]["_TypedMessage_"].as_str(),
+            Some(FREEDOM_MARKER)
+        );
+    }
+
+    #[test]
+    fn outbound_xdrive_transport_wrong_protocol() {
+        let err = build_outbound(&json!({
+            "protocol": "freedom",
+            "streamSettings": {"network": "xdrive"}
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("the xdrive transport can only be used by VLESS"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn outbound_freedom_target_strategy_migrates_to_sockopt() {
+        let out =
+            build_outbound(&json!({"protocol": "freedom", "targetStrategy": "useipv4"})).unwrap();
+        let ds = out["senderSettings"]["streamSettings"]["socketSettings"]["domainStrategy"]
+            .as_str()
+            .unwrap();
+        assert_eq!(ds, "USE_IP4");
+        // freedom 分支不写 sender.targetStrategy。
+        assert!(!out["senderSettings"]
+            .as_object()
+            .unwrap()
+            .contains_key("targetStrategy"));
+    }
+
+    #[test]
+    fn outbound_freedom_settings_domain_strategy_migrates() {
+        let out = build_outbound(&json!({
+            "protocol": "freedom",
+            "settings": {"domainStrategy": "UseIPv4"}
+        }))
+        .unwrap();
+        let ds = out["senderSettings"]["streamSettings"]["socketSettings"]["domainStrategy"]
+            .as_str()
+            .unwrap();
+        assert_eq!(ds, "USE_IP4");
+    }
+
+    #[test]
+    fn outbound_non_freedom_target_strategy_written_to_sender() {
+        let out =
+            build_outbound(&json!({"protocol": "blackhole", "targetStrategy": "useipv4"})).unwrap();
+        assert_eq!(
+            out["senderSettings"]["targetStrategy"].as_str(),
+            Some("USE_IP4")
+        );
+        assert!(!out["senderSettings"]
+            .as_object()
+            .unwrap()
+            .contains_key("streamSettings"));
+    }
+
+    #[test]
+    fn outbound_tag_passthrough_and_empty_omitted() {
+        let out = build_outbound(&json!({"protocol": "freedom", "tag": "out-tag"})).unwrap();
+        assert_eq!(out["tag"].as_str(), Some("out-tag"));
+        let out = build_outbound(&json!({"protocol": "freedom", "tag": ""})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("tag"));
+    }
+
+    #[test]
+    fn outbound_returns_plain_object() {
+        let out = build_outbound(&json!({"protocol": "freedom"})).unwrap();
+        assert!(out.is_object());
+        assert!(!out.as_object().unwrap().contains_key("_TypedMessage_"));
+    }
+}
