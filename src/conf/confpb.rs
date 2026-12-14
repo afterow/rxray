@@ -27755,3 +27755,231 @@ mod ss_inbound_build_gap_tests {
         assert!(err.contains("users must have empty method"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod masque_inbound_build_gap_tests {
+    use super::*;
+
+    const SERVER_MARKER: &str = "xray.proxy.masque.ServerConfig";
+    const ACCOUNT_MARKER: &str = "xray.proxy.masque.Account";
+
+    fn ok_address() -> Value {
+        json!({"address": "1.2.3.4"})
+    }
+
+    #[test]
+    fn mi_non_object_rejected() {
+        // 与多数 builder 不同：masque 入站入口要求对象，非对象直接报错。
+        let err = build_masque_inbound(&json!([])).unwrap_err();
+        assert!(err.contains("MASQUE settings 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn mi_strict_unknown_key_errors() {
+        let mut v = ok_address();
+        v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
+        let err = build_masque_inbound(&v).unwrap_err();
+        assert!(err.contains("masque settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn mi_strict_rejects_port_key() {
+        let err = build_masque_inbound(&json!({"address": "1.2.3.4", "port": 8080})).unwrap_err();
+        assert!(err.contains("masque settings.port"), "{err}");
+    }
+
+    #[test]
+    fn mi_missing_address_errors() {
+        let err = build_masque_inbound(&json!({})).unwrap_err();
+        assert!(err.contains("address\" is not set"), "{err}");
+    }
+
+    #[test]
+    fn mi_valid_ipv4_success() {
+        let out = build_masque_inbound(&ok_address()).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SERVER_MARKER));
+        assert_eq!(out["address"][0].as_str(), Some("1.2.3.4"));
+    }
+
+    #[test]
+    fn mi_valid_ipv4_prefix_passthrough() {
+        let out = build_masque_inbound(&json!({"address": "10.0.0.0/24"})).unwrap();
+        assert_eq!(out["address"][0].as_str(), Some("10.0.0.0/24"));
+    }
+
+    #[test]
+    fn mi_valid_ipv6_success() {
+        let out = build_masque_inbound(&json!({"address": "2001:db8::1"})).unwrap();
+        assert_eq!(out["address"][0].as_str(), Some("2001:db8::1"));
+    }
+
+    #[test]
+    fn mi_invalid_ip_errors() {
+        let err = build_masque_inbound(&json!({"address": "not-an-ip"})).unwrap_err();
+        assert!(err.contains("invalid \"address\" not-an-ip"), "{err}");
+    }
+
+    #[test]
+    fn mi_prefix_too_large_errors() {
+        let err = build_masque_inbound(&json!({"address": "1.2.3.4/33"})).unwrap_err();
+        assert!(err.contains("invalid \"address\" 1.2.3.4/33"), "{err}");
+    }
+
+    #[test]
+    fn mi_prefix_non_numeric_errors() {
+        let err = build_masque_inbound(&json!({"address": "1.2.3.4/ab"})).unwrap_err();
+        assert!(err.contains("invalid \"address\" 1.2.3.4/ab"), "{err}");
+    }
+
+    #[test]
+    fn mi_duplicate_ipv4_rejected() {
+        let err = build_masque_inbound(&json!({"address": ["1.1.1.1", "2.2.2.2"]})).unwrap_err();
+        assert!(err.contains("at most one IPv4 and one IPv6"), "{err}");
+    }
+
+    #[test]
+    fn mi_one_v4_one_v6_ok() {
+        let out = build_masque_inbound(&json!({"address": ["1.2.3.4", "2001:db8::1"]})).unwrap();
+        let addrs = out["address"].as_array().unwrap();
+        assert_eq!(addrs.len(), 2);
+        assert_eq!(addrs[0].as_str(), Some("1.2.3.4"));
+        assert_eq!(addrs[1].as_str(), Some("2001:db8::1"));
+    }
+
+    #[test]
+    fn mi_mtu_valid_written() {
+        let out = build_masque_inbound(&json!({"address": "1.2.3.4", "mtu": 1400})).unwrap();
+        assert_eq!(out["mtu"].as_u64(), Some(1400));
+    }
+
+    #[test]
+    fn mi_mtu_zero_omitted() {
+        let out = build_masque_inbound(&json!({"address": "1.2.3.4", "mtu": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("mtu"));
+    }
+
+    #[test]
+    fn mi_mtu_too_small_errors() {
+        let err = build_masque_inbound(&json!({"address": "1.2.3.4", "mtu": 100})).unwrap_err();
+        assert!(err.contains("must be between 1280 and 65535"), "{err}");
+    }
+
+    #[test]
+    fn mi_mtu_too_large_errors() {
+        let err = build_masque_inbound(&json!({"address": "1.2.3.4", "mtu": 70000})).unwrap_err();
+        assert!(err.contains("must be between 1280 and 65535"), "{err}");
+    }
+
+    #[test]
+    fn mi_mtu_boundaries_ok() {
+        for mtu in [1280, 65535] {
+            let out = build_masque_inbound(&json!({"address": "1.2.3.4", "mtu": mtu})).unwrap();
+            assert_eq!(out["mtu"].as_u64(), Some(mtu));
+        }
+    }
+
+    #[test]
+    fn mi_user_success_shape() {
+        let out = build_masque_inbound(&json!({
+            "address": "1.2.3.4",
+            "users": [{"email": "a@b.c", "pass": "pw", "level": 2}]
+        }))
+        .unwrap();
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["email"].as_str(), Some("a@b.c"));
+        assert_eq!(users[0]["level"].as_u64(), Some(2));
+        let acc = &users[0]["account"];
+        assert_eq!(acc["_TypedMessage_"].as_str(), Some(ACCOUNT_MARKER));
+        assert_eq!(acc["password"].as_str(), Some("pw"));
+    }
+
+    #[test]
+    fn mi_user_missing_email_errors() {
+        let err = build_masque_inbound(&json!({
+            "address": "1.2.3.4",
+            "users": [{"pass": "pw"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("\"email\" is empty"), "{err}");
+    }
+
+    #[test]
+    fn mi_user_email_colon_rejected() {
+        let err = build_masque_inbound(&json!({
+            "address": "1.2.3.4",
+            "users": [{"email": "a:b", "pass": "pw"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("invalid \"email\" a:b"), "{err}");
+    }
+
+    #[test]
+    fn mi_user_missing_pass_errors() {
+        let err = build_masque_inbound(&json!({
+            "address": "1.2.3.4",
+            "users": [{"email": "a@b.c"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("\"pass\" of a@b.c is empty"), "{err}");
+    }
+
+    #[test]
+    fn mi_user_duplicate_email_rejected_case_insensitive() {
+        let err = build_masque_inbound(&json!({
+            "address": "1.2.3.4",
+            "users": [
+                {"email": "A@B.C", "pass": "p1"},
+                {"email": "a@b.c", "pass": "p2"}
+            ]
+        }))
+        .unwrap_err();
+        assert!(err.contains("duplicate \"email\""), "{err}");
+    }
+
+    #[test]
+    fn mi_user_non_object_rejected() {
+        let err = build_masque_inbound(&json!({
+            "address": "1.2.3.4",
+            "users": ["x"]
+        }))
+        .unwrap_err();
+        assert!(err.contains("MASQUE users: invalid user"), "{err}");
+    }
+
+    #[test]
+    fn mi_clients_preferred_over_users() {
+        let out = build_masque_inbound(&json!({
+            "address": "1.2.3.4",
+            "clients": [{"email": "c@x.y", "pass": "cp"}],
+            "users": [{"email": "u@x.y", "pass": "up"}]
+        }))
+        .unwrap();
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["email"].as_str(), Some("c@x.y"));
+    }
+
+    #[test]
+    fn mi_clients_empty_does_not_fallback_to_users() {
+        // 现状：clients:[] 命中 Some(空)，循环 0 次，不回退 users。
+        let out = build_masque_inbound(&json!({
+            "address": "1.2.3.4",
+            "clients": [],
+            "users": [{"email": "u@x.y", "pass": "up"}]
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("users"));
+    }
+
+    #[test]
+    fn mi_user_level_zero_omitted() {
+        let out = build_masque_inbound(&json!({
+            "address": "1.2.3.4",
+            "users": [{"email": "a@b.c", "pass": "pw", "level": 0}]
+        }))
+        .unwrap();
+        let u = out["users"][0].as_object().unwrap();
+        assert!(!u.contains_key("level"));
+    }
+}
