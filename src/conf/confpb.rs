@@ -25766,3 +25766,151 @@ mod outbound_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("_TypedMessage_"));
     }
 }
+
+#[cfg(test)]
+mod trojan_inbound_build_gap_tests {
+    use super::*;
+
+    const SERVER_MARKER: &str = "xray.proxy.trojan.ServerConfig";
+    const ACCOUNT_MARKER: &str = "xray.proxy.trojan.Account";
+
+    #[test]
+    fn ti_non_object_tolerated_empty_config() {
+        // 现状：settings 非对象时容错为空配置，仍返回 ServerConfig。
+        let out = build_trojan_inbound(&json!([])).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SERVER_MARKER));
+        assert!(!out.as_object().unwrap().contains_key("users"));
+        assert!(!out.as_object().unwrap().contains_key("fallbacks"));
+    }
+
+    #[test]
+    fn ti_strict_unknown_key_errors() {
+        let err = build_trojan_inbound(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("trojan settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn ti_empty_default_marker() {
+        let out = build_trojan_inbound(&json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SERVER_MARKER));
+        assert!(!out.as_object().unwrap().contains_key("users"));
+        assert!(!out.as_object().unwrap().contains_key("fallbacks"));
+    }
+
+    #[test]
+    fn ti_users_from_users_array() {
+        let out = build_trojan_inbound(&json!({"users": [{"password": "pw1"}]})).unwrap();
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(
+            users[0]["account"]["_TypedMessage_"].as_str(),
+            Some(ACCOUNT_MARKER)
+        );
+        assert_eq!(users[0]["account"]["password"].as_str(), Some("pw1"));
+    }
+
+    #[test]
+    fn ti_clients_preferred_over_users() {
+        let out = build_trojan_inbound(&json!({
+            "clients": [{"password": "c"}],
+            "users": [{"password": "u"}]
+        }))
+        .unwrap();
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["account"]["password"].as_str(), Some("c"));
+    }
+
+    #[test]
+    fn ti_clients_empty_does_not_fallback_to_users() {
+        // clients 为空数组时 Some(空)，不会回退到 users。
+        let out = build_trojan_inbound(&json!({
+            "clients": [],
+            "users": [{"password": "u"}]
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("users"));
+    }
+
+    #[test]
+    fn ti_user_non_object_error() {
+        let err = build_trojan_inbound(&json!({"users": ["x"]})).unwrap_err();
+        assert!(err.contains("trojan user 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn ti_user_flow_rejected() {
+        let err = build_trojan_inbound(&json!({
+            "users": [{"password": "p", "flow": "xtls-rprx-vision"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("Flow for Trojan 已移除"), "{err}");
+    }
+
+    #[test]
+    fn ti_user_email_level_and_empty_password() {
+        let out = build_trojan_inbound(&json!({
+            "users": [{"email": "a@b.com", "level": 3}]
+        }))
+        .unwrap();
+        let user = &out["users"][0];
+        assert_eq!(user["email"].as_str(), Some("a@b.com"));
+        assert_eq!(user["level"].as_u64(), Some(3));
+        assert_eq!(
+            user["account"]["_TypedMessage_"].as_str(),
+            Some(ACCOUNT_MARKER)
+        );
+        assert!(!user["account"]
+            .as_object()
+            .unwrap()
+            .contains_key("password"));
+    }
+
+    #[test]
+    fn ti_user_level_zero_omitted() {
+        let out = build_trojan_inbound(&json!({"users": [{"password": "p", "level": 0}]})).unwrap();
+        assert!(!out["users"][0].as_object().unwrap().contains_key("level"));
+    }
+
+    #[test]
+    fn ti_fallbacks_routed() {
+        let out = build_trojan_inbound(&json!({
+            "fallbacks": [{"dest": "127.0.0.1:80"}]
+        }))
+        .unwrap();
+        let fbs = out["fallbacks"].as_array().unwrap();
+        assert_eq!(fbs.len(), 1);
+        assert_eq!(fbs[0]["type"].as_str(), Some("tcp"));
+        assert_eq!(fbs[0]["dest"].as_str(), Some("127.0.0.1:80"));
+    }
+
+    #[test]
+    fn ti_fallbacks_empty_omitted() {
+        let out = build_trojan_inbound(&json!({"fallbacks": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("fallbacks"));
+    }
+
+    #[test]
+    fn ti_fallback_error_passthrough() {
+        let err = build_trojan_inbound(&json!({"fallbacks": [{}]})).unwrap_err();
+        assert!(err.contains("Trojan fallbacks"), "{err}");
+    }
+
+    #[test]
+    fn ti_fallback_path_must_start_slash() {
+        let err = build_trojan_inbound(&json!({
+            "fallbacks": [{"dest": "127.0.0.1:80", "path": "bad"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("must be empty or start with"), "{err}");
+    }
+
+    #[test]
+    fn ti_fallback_xver_invalid() {
+        let err = build_trojan_inbound(&json!({
+            "fallbacks": [{"dest": "127.0.0.1:80", "xver": 3}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("invalid PROXY protocol version"), "{err}");
+    }
+}
