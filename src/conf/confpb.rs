@@ -25048,3 +25048,196 @@ mod stream_settings_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("_TypedMessage_"));
     }
 }
+
+#[cfg(test)]
+mod dns_build_gap_tests {
+    use super::*;
+
+    const DNS_MARKER: &str = "xray.app.dns.Config";
+
+    fn dns_build(v: Value) -> Result<Value, String> {
+        build_dns(&v)
+    }
+
+    #[test]
+    fn dns_non_object_errors() {
+        let err = dns_build(json!([])).unwrap_err();
+        assert!(err.contains("dns 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn dns_strict_unknown_key_errors() {
+        let err = dns_build(json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("dns.bogus"), "{err}");
+    }
+
+    #[test]
+    fn dns_empty_default() {
+        let out = dns_build(json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(DNS_MARKER));
+        for key in [
+            "nameServer",
+            "staticHosts",
+            "queryStrategy",
+            "tag",
+            "clientIp",
+            "script",
+        ] {
+            assert!(!out.as_object().unwrap().contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn dns_query_strategy_ipv4_written() {
+        let out = dns_build(json!({"queryStrategy": "UseIPv4"})).unwrap();
+        assert_eq!(out["queryStrategy"].as_str(), Some("USE_IP4"));
+    }
+
+    #[test]
+    fn dns_query_strategy_use_ip_omitted() {
+        // USE_IP 是默认值，不写入。
+        let out = dns_build(json!({"queryStrategy": "UseIP"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("queryStrategy"));
+        // 未知值兜底为 USE_IP，同样省略。
+        let out = dns_build(json!({"queryStrategy": "bogus"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("queryStrategy"));
+    }
+
+    #[test]
+    fn dns_servers_not_array_error() {
+        let err = dns_build(json!({"servers": "x"})).unwrap_err();
+        assert!(err.contains("dns.servers 必须是数组"), "{err}");
+    }
+
+    #[test]
+    fn dns_servers_string_share_policy_id() {
+        // 纯字符串 server 的策略键不含地址，多个字符串项共享同一 policyID（现状）。
+        let out = dns_build(json!({"servers": ["8.8.8.8", "1.1.1.1"]})).unwrap();
+        let servers = out["nameServer"].as_array().unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0]["policyID"].as_u64(), Some(1));
+        assert_eq!(servers[1]["policyID"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn dns_servers_object_distinct_policy_id() {
+        // 对象 server 带不同 tag，策略键不同，policyID 递增分配。
+        let out = dns_build(json!({
+            "servers": [
+                {"address": "8.8.8.8", "tag": "a"},
+                {"address": "1.1.1.1", "tag": "b"}
+            ]
+        }))
+        .unwrap();
+        let servers = out["nameServer"].as_array().unwrap();
+        assert_eq!(servers[0]["policyID"].as_u64(), Some(1));
+        assert_eq!(servers[1]["policyID"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn dns_servers_dedup_policy_id() {
+        let out = dns_build(json!({"servers": ["8.8.8.8", "8.8.8.8"]})).unwrap();
+        let servers = out["nameServer"].as_array().unwrap();
+        assert_eq!(servers[0]["policyID"].as_u64(), Some(1));
+        assert_eq!(servers[1]["policyID"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn dns_hosts_routed() {
+        let out = dns_build(json!({"hosts": {"a.com": "1.2.3.4"}})).unwrap();
+        assert!(
+            out["staticHosts"].is_array() && !out["staticHosts"].as_array().unwrap().is_empty()
+        );
+    }
+
+    #[test]
+    fn dns_client_ip_bytes() {
+        let out = dns_build(json!({"clientIp": "1.2.3.4"})).unwrap();
+        let ip = out["clientIp"].as_array().unwrap();
+        assert_eq!(ip.len(), 4);
+        assert_eq!(ip[0].as_u64(), Some(1));
+        assert_eq!(ip[3].as_u64(), Some(4));
+    }
+
+    #[test]
+    fn dns_client_ip_invalid_error() {
+        let err = dns_build(json!({"clientIp": "not-an-ip"})).unwrap_err();
+        assert!(err.contains("not an IP address"), "{err}");
+    }
+
+    #[test]
+    fn dns_script_conflict_flags() {
+        for flag in [
+            "disableFallback",
+            "disableFallbackIfMatch",
+            "enableParallelQuery",
+        ] {
+            let err = dns_build(json!({"script": "x", flag: true})).unwrap_err();
+            assert!(err.contains("DNS script cannot be used"), "{flag}: {err}");
+        }
+    }
+
+    #[test]
+    fn dns_script_alone() {
+        let out = dns_build(json!({"script": "return 1"})).unwrap();
+        assert_eq!(out["script"].as_str(), Some("return 1"));
+    }
+
+    #[test]
+    fn dns_script_with_plain_servers_ok() {
+        // 字符串 server 项不是对象，跳过 script 专属检查，可与 script 共存。
+        let out = dns_build(json!({"script": "x", "servers": ["8.8.8.8"]})).unwrap();
+        assert_eq!(out["script"].as_str(), Some("x"));
+        assert_eq!(out["nameServer"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dns_script_server_domain_conflict() {
+        let err = dns_build(json!({
+            "script": "x",
+            "servers": [{"address": "8.8.8.8", "domains": ["example.com"]}]
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("DNS script cannot be used with domains"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn dns_bool_and_tag_fields_passthrough() {
+        let out = dns_build(json!({
+            "tag": "dns-tag",
+            "disableCache": true,
+            "serveStale": true,
+            "disableFallback": true,
+            "disableFallbackIfMatch": true,
+            "enableParallelQuery": true
+        }))
+        .unwrap();
+        assert_eq!(out["tag"].as_str(), Some("dns-tag"));
+        for key in [
+            "disableCache",
+            "serveStale",
+            "disableFallback",
+            "disableFallbackIfMatch",
+            "enableParallelQuery",
+        ] {
+            assert_eq!(out[key].as_bool(), Some(true), "{key}");
+        }
+    }
+
+    #[test]
+    fn dns_bool_false_omitted() {
+        let out = dns_build(json!({"disableCache": false})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("disableCache"));
+    }
+
+    #[test]
+    fn dns_serve_expired_ttl() {
+        let out = dns_build(json!({"serveExpiredTTL": 3600})).unwrap();
+        assert_eq!(out["serveExpiredTTL"].as_u64(), Some(3600));
+        let out = dns_build(json!({"serveExpiredTTL": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("serveExpiredTTL"));
+    }
+}
