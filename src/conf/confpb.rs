@@ -26701,3 +26701,282 @@ mod vless_outbound_build_gap_tests {
         assert!(!acc.contains_key("testseed"));
     }
 }
+
+#[cfg(test)]
+mod vmess_outbound_build_gap_tests {
+    use super::*;
+
+    const OUTBOUND_MARKER: &str = "xray.proxy.vmess.outbound.Config";
+    const ACCOUNT_MARKER: &str = "xray.proxy.vmess.Account";
+    const UUID_A: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const UUID_B: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+
+    fn ok_simplified() -> Value {
+        json!({
+            "address": "1.2.3.4",
+            "port": 443,
+            "id": UUID_A
+        })
+    }
+
+    #[test]
+    fn vmo_non_object_tolerated_missing_address() {
+        // 现状：settings 非对象容错为空，vnext 默认 [{}]，最终因缺 address 报错。
+        let err = build_vmess_outbound(&json!([])).unwrap_err();
+        assert!(err.contains("\"address\" is not set"), "{err}");
+    }
+
+    #[test]
+    fn vmo_strict_unknown_key_errors() {
+        let mut v = ok_simplified();
+        v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
+        let err = build_vmess_outbound(&v).unwrap_err();
+        assert!(err.contains("vmess settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn vmo_missing_address_errors() {
+        let err = build_vmess_outbound(&json!({"port": 443, "id": UUID_A})).unwrap_err();
+        assert!(err.contains("\"address\" is not set"), "{err}");
+    }
+
+    #[test]
+    fn vmo_vnext_empty_rejected() {
+        let err = build_vmess_outbound(&json!({
+            "vnext": [],
+            "address": "1.2.3.4",
+            "id": UUID_A
+        }))
+        .unwrap_err();
+        assert!(err.contains("should have one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn vmo_vnext_multiple_rejected() {
+        let err = build_vmess_outbound(&json!({"vnext": [{}, {}]})).unwrap_err();
+        assert!(err.contains("should have one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn vmo_vnext_member_address_preferred() {
+        let out = build_vmess_outbound(&json!({
+            "address": "1.1.1.1",
+            "port": 443,
+            "vnext": [{
+                "address": "5.6.7.8",
+                "port": 8443,
+                "users": [{"id": UUID_A}]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["Receiver"]["address"].as_str(), Some("5.6.7.8"));
+        assert_eq!(out["Receiver"]["port"].as_u64(), Some(8443));
+    }
+
+    #[test]
+    fn vmo_vnext_member_missing_address_falls_back_top() {
+        let out = build_vmess_outbound(&json!({
+            "address": "1.1.1.1",
+            "vnext": [{"port": 8443, "users": [{"id": UUID_A}]}]
+        }))
+        .unwrap();
+        assert_eq!(out["Receiver"]["address"].as_str(), Some("1.1.1.1"));
+    }
+
+    #[test]
+    fn vmo_vnext_member_empty_address_falls_back_top() {
+        let out = build_vmess_outbound(&json!({
+            "address": "1.1.1.1",
+            "vnext": [{"address": "", "users": [{"id": UUID_A}]}]
+        }))
+        .unwrap();
+        assert_eq!(out["Receiver"]["address"].as_str(), Some("1.1.1.1"));
+    }
+
+    #[test]
+    fn vmo_vnext_member_port_preferred() {
+        let out = build_vmess_outbound(&json!({
+            "address": "1.1.1.1",
+            "port": 443,
+            "vnext": [{
+                "address": "5.6.7.8",
+                "port": 8443,
+                "users": [{"id": UUID_A}]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["Receiver"]["port"].as_u64(), Some(8443));
+    }
+
+    #[test]
+    fn vmo_port_zero_omitted() {
+        let out = build_vmess_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "port": 0
+        }))
+        .unwrap();
+        assert!(!out["Receiver"].as_object().unwrap().contains_key("port"));
+    }
+
+    #[test]
+    fn vmo_success_shape_receiver() {
+        let out = build_vmess_outbound(&ok_simplified()).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(OUTBOUND_MARKER));
+        // 现状：出站 server 挂在大写 Receiver 键下，而非 vnext。
+        assert!(out.as_object().unwrap().contains_key("Receiver"));
+        assert!(!out.as_object().unwrap().contains_key("vnext"));
+        assert_eq!(out["Receiver"]["address"].as_str(), Some("1.2.3.4"));
+        assert_eq!(out["Receiver"]["port"].as_u64(), Some(443));
+        let acc = &out["Receiver"]["user"]["account"];
+        assert_eq!(acc["_TypedMessage_"].as_str(), Some(ACCOUNT_MARKER));
+        assert!(acc["id"].as_str().unwrap().contains("aaaa"));
+        // 缺省 security 落到 AUTO。
+        assert_eq!(acc["securitySettings"]["type"].as_str(), Some("AUTO"));
+    }
+
+    #[test]
+    fn vmo_security_mapping_and_unknown_default() {
+        let aes = build_vmess_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "security": "aes-128-gcm"
+        }))
+        .unwrap();
+        assert_eq!(
+            aes["Receiver"]["user"]["account"]["securitySettings"]["type"].as_str(),
+            Some("AES128_GCM")
+        );
+
+        let chacha = build_vmess_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "security": "chacha20-poly1305"
+        }))
+        .unwrap();
+        assert_eq!(
+            chacha["Receiver"]["user"]["account"]["securitySettings"]["type"].as_str(),
+            Some("CHACHA20_POLY1305")
+        );
+
+        let weird = build_vmess_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "security": "not-a-real-cipher"
+        }))
+        .unwrap();
+        assert_eq!(
+            weird["Receiver"]["user"]["account"]["securitySettings"]["type"].as_str(),
+            Some("AUTO")
+        );
+    }
+
+    #[test]
+    fn vmo_experiments_passthrough_and_omit() {
+        let with_exp = build_vmess_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "experiments": "some-experiment"
+        }))
+        .unwrap();
+        assert_eq!(
+            with_exp["Receiver"]["user"]["account"]["testsEnabled"].as_str(),
+            Some("some-experiment")
+        );
+
+        let no_exp = build_vmess_outbound(&ok_simplified()).unwrap();
+        assert!(!no_exp["Receiver"]["user"]["account"]
+            .as_object()
+            .unwrap()
+            .contains_key("testsEnabled"));
+    }
+
+    #[test]
+    fn vmo_level_email_passthrough_and_omit() {
+        let with_fields = build_vmess_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "level": 2,
+            "email": "a@b.c"
+        }))
+        .unwrap();
+        let user = &with_fields["Receiver"]["user"];
+        assert_eq!(user["level"].as_u64(), Some(2));
+        assert_eq!(user["email"].as_str(), Some("a@b.c"));
+
+        let omitted = build_vmess_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "level": 0,
+            "email": ""
+        }))
+        .unwrap();
+        let user = omitted["Receiver"]["user"].as_object().unwrap();
+        assert!(!user.contains_key("level"));
+        assert!(!user.contains_key("email"));
+    }
+
+    #[test]
+    fn vmo_missing_id_errors() {
+        let err = build_vmess_outbound(&json!({"address": "1.2.3.4"})).unwrap_err();
+        assert!(err.contains("missing id"), "{err}");
+    }
+
+    #[test]
+    fn vmo_invalid_uuid_errors() {
+        let err = build_vmess_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": "not-a-uuid"
+        }))
+        .unwrap_err();
+        assert!(!err.contains(OUTBOUND_MARKER));
+    }
+
+    #[test]
+    fn vmo_users_multiple_rejected() {
+        let err = build_vmess_outbound(&json!({
+            "vnext": [{
+                "address": "5.6.7.8",
+                "users": [{"id": UUID_A}, {"id": UUID_B}]
+            }]
+        }))
+        .unwrap_err();
+        assert!(err.contains("should have one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn vmo_users_single_preferred_over_top_level() {
+        let out = build_vmess_outbound(&json!({
+            "address": "1.1.1.1",
+            "id": UUID_B,
+            "security": "aes-128-gcm",
+            "vnext": [{
+                "address": "5.6.7.8",
+                "users": [{
+                    "id": UUID_A,
+                    "security": "chacha20-poly1305",
+                    "level": 3,
+                    "email": "u@x.y"
+                }]
+            }]
+        }))
+        .unwrap();
+        let user = &out["Receiver"]["user"];
+        assert!(user["account"]["id"].as_str().unwrap().contains("aaaa"));
+        assert_eq!(
+            user["account"]["securitySettings"]["type"].as_str(),
+            Some("CHACHA20_POLY1305")
+        );
+        assert_eq!(user["level"].as_u64(), Some(3));
+        assert_eq!(user["email"].as_str(), Some("u@x.y"));
+    }
+
+    #[test]
+    fn vmo_users_non_object_member_missing_id() {
+        let err = build_vmess_outbound(&json!({
+            "vnext": [{"address": "5.6.7.8", "users": ["x"]}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("missing id"), "{err}");
+    }
+}
