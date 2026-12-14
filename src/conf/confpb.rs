@@ -26980,3 +26980,173 @@ mod vmess_outbound_build_gap_tests {
         assert!(err.contains("missing id"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod vmess_inbound_build_gap_tests {
+    use super::*;
+
+    const INBOUND_MARKER: &str = "xray.proxy.vmess.inbound.Config";
+    const ACCOUNT_MARKER: &str = "xray.proxy.vmess.Account";
+    const UUID_A: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const UUID_B: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+
+    #[test]
+    fn vmi_non_object_tolerated_empty_output() {
+        // 现状：settings 非对象容错为空，inbound 不强制 address，返回空配置。
+        let out = build_vmess_inbound(&json!([])).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(INBOUND_MARKER));
+        assert!(!out.as_object().unwrap().contains_key("user"));
+        assert!(!out.as_object().unwrap().contains_key("default"));
+    }
+
+    #[test]
+    fn vmi_empty_object_success() {
+        let out = build_vmess_inbound(&json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(INBOUND_MARKER));
+        assert!(out.as_object().unwrap().is_empty() || out["_TypedMessage_"].is_string());
+    }
+
+    #[test]
+    fn vmi_strict_unknown_key_errors() {
+        let err = build_vmess_inbound(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("vmess settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn vmi_strict_rejects_address_key() {
+        // 白名单仅 users/clients/default，address 属于未知键。
+        let err = build_vmess_inbound(&json!({"address": "1.2.3.4"})).unwrap_err();
+        assert!(err.contains("vmess settings.address"), "{err}");
+    }
+
+    #[test]
+    fn vmi_default_level_positive_written() {
+        let out = build_vmess_inbound(&json!({"default": {"level": 3}})).unwrap();
+        assert_eq!(out["default"]["level"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn vmi_default_level_zero_omitted() {
+        let out = build_vmess_inbound(&json!({"default": {"level": 0}})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("default"));
+    }
+
+    #[test]
+    fn vmi_default_non_object_ignored() {
+        let out = build_vmess_inbound(&json!({"default": 5})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("default"));
+    }
+
+    #[test]
+    fn vmi_users_from_users_array() {
+        let out = build_vmess_inbound(&json!({"users": [{"id": UUID_A}]})).unwrap();
+        let users = out["user"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(
+            users[0]["account"]["_TypedMessage_"].as_str(),
+            Some(ACCOUNT_MARKER)
+        );
+        assert!(users[0]["account"]["id"].as_str().unwrap().contains("aaaa"));
+    }
+
+    #[test]
+    fn vmi_clients_preferred_over_users() {
+        let out = build_vmess_inbound(&json!({
+            "clients": [{"id": UUID_A}],
+            "users": [{"id": UUID_B}]
+        }))
+        .unwrap();
+        let users = out["user"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert!(users[0]["account"]["id"].as_str().unwrap().contains("aaaa"));
+    }
+
+    #[test]
+    fn vmi_clients_empty_does_not_fallback_to_users() {
+        let out = build_vmess_inbound(&json!({
+            "clients": [],
+            "users": [{"id": UUID_A}]
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("user"));
+    }
+
+    #[test]
+    fn vmi_users_empty_array_omitted() {
+        let out = build_vmess_inbound(&json!({"users": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("user"));
+    }
+
+    #[test]
+    fn vmi_user_non_object_error() {
+        let err = build_vmess_inbound(&json!({"users": ["x"]})).unwrap_err();
+        assert!(err.contains("invalid VMess user"), "{err}");
+    }
+
+    #[test]
+    fn vmi_user_missing_id_error() {
+        let err = build_vmess_inbound(&json!({"users": [{}]})).unwrap_err();
+        assert!(err.contains("missing id"), "{err}");
+    }
+
+    #[test]
+    fn vmi_user_invalid_uuid_error() {
+        let err = build_vmess_inbound(&json!({"users": [{"id": "bad-uuid"}]})).unwrap_err();
+        assert!(err.contains("invalid UUID"), "{err}");
+    }
+
+    #[test]
+    fn vmi_user_security_mapping_and_default() {
+        let out = build_vmess_inbound(&json!({
+            "users": [{"id": UUID_A, "security": "aes-128-gcm"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            out["user"][0]["account"]["securitySettings"]["type"].as_str(),
+            Some("AES128_GCM")
+        );
+
+        let def = build_vmess_inbound(&json!({"users": [{"id": UUID_A}]})).unwrap();
+        assert_eq!(
+            def["user"][0]["account"]["securitySettings"]["type"].as_str(),
+            Some("AUTO")
+        );
+    }
+
+    #[test]
+    fn vmi_user_experiments_and_level_email() {
+        let out = build_vmess_inbound(&json!({
+            "users": [{
+                "id": UUID_A,
+                "experiments": "exp-x",
+                "level": 2,
+                "email": "a@b.c"
+            }]
+        }))
+        .unwrap();
+        let u = &out["user"][0];
+        assert_eq!(u["account"]["testsEnabled"].as_str(), Some("exp-x"));
+        assert_eq!(u["level"].as_u64(), Some(2));
+        assert_eq!(u["email"].as_str(), Some("a@b.c"));
+
+        let omitted = build_vmess_inbound(&json!({
+            "users": [{"id": UUID_A, "level": 0, "email": ""}]
+        }))
+        .unwrap();
+        let u = omitted["user"][0].as_object().unwrap();
+        assert!(!u.contains_key("level"));
+        assert!(!u.contains_key("email"));
+    }
+
+    #[test]
+    fn vmi_multiple_users_preserved_order() {
+        let out = build_vmess_inbound(&json!({
+            "users": [{"id": UUID_A}, {"id": UUID_B}]
+        }))
+        .unwrap();
+        let users = out["user"].as_array().unwrap();
+        assert_eq!(users.len(), 2);
+        assert!(users[0]["account"]["id"].as_str().unwrap().contains("aaaa"));
+        assert!(users[1]["account"]["id"].as_str().unwrap().contains("bbbb"));
+    }
+}
