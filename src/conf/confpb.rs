@@ -26269,3 +26269,435 @@ mod vless_inbound_build_gap_tests {
         assert!(err.contains("VLESS fallbacks"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod vless_outbound_build_gap_tests {
+    use super::*;
+
+    const OUTBOUND_MARKER: &str = "xray.proxy.vless.outbound.Config";
+    const ACCOUNT_MARKER: &str = "xray.proxy.vless.Account";
+    const REVERSE_MARKER: &str = "xray.proxy.vless.Reverse";
+    const UUID_A: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const UUID_B: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+
+    fn ok_simplified() -> Value {
+        json!({
+            "address": "1.2.3.4",
+            "port": 443,
+            "id": UUID_A,
+            "encryption": "none"
+        })
+    }
+
+    #[test]
+    fn vo_non_object_tolerated_missing_address() {
+        // 现状：settings 非对象容错为空，vnext 默认 [{}]，最终因缺 address 报错。
+        let err = build_vless_outbound(&json!([])).unwrap_err();
+        assert!(err.contains("\"address\" is not set"), "{err}");
+    }
+
+    #[test]
+    fn vo_strict_unknown_key_errors() {
+        let mut v = ok_simplified();
+        v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
+        let err = build_vless_outbound(&v).unwrap_err();
+        assert!(err.contains("vless settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn vo_missing_address_errors() {
+        let err = build_vless_outbound(&json!({
+            "port": 443,
+            "id": UUID_A,
+            "encryption": "none"
+        }))
+        .unwrap_err();
+        assert!(err.contains("\"address\" is not set"), "{err}");
+    }
+
+    #[test]
+    fn vo_vnext_empty_rejected() {
+        let err = build_vless_outbound(&json!({
+            "vnext": [],
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none"
+        }))
+        .unwrap_err();
+        assert!(err.contains("one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn vo_vnext_multiple_rejected() {
+        let err = build_vless_outbound(&json!({"vnext": [{}, {}]})).unwrap_err();
+        assert!(err.contains("one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn vo_vnext_member_address_preferred() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.1.1.1",
+            "port": 443,
+            "vnext": [{
+                "address": "5.6.7.8",
+                "port": 8443,
+                "users": [{"id": UUID_A, "encryption": "none"}]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["vnext"]["address"].as_str(), Some("5.6.7.8"));
+        assert_eq!(out["vnext"]["port"].as_u64(), Some(8443));
+    }
+
+    #[test]
+    fn vo_vnext_member_missing_address_falls_back_top() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.1.1.1",
+            "vnext": [{
+                "port": 8443,
+                "users": [{"id": UUID_A, "encryption": "none"}]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["vnext"]["address"].as_str(), Some("1.1.1.1"));
+    }
+
+    #[test]
+    fn vo_vnext_member_empty_address_falls_back_top() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.1.1.1",
+            "vnext": [{
+                "address": "",
+                "users": [{"id": UUID_A, "encryption": "none"}]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["vnext"]["address"].as_str(), Some("1.1.1.1"));
+    }
+
+    #[test]
+    fn vo_vnext_member_port_preferred() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.1.1.1",
+            "port": 443,
+            "vnext": [{
+                "address": "5.6.7.8",
+                "port": 8443,
+                "users": [{"id": UUID_A, "encryption": "none"}]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["vnext"]["port"].as_u64(), Some(8443));
+    }
+
+    #[test]
+    fn vo_port_zero_omitted() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "port": 0
+        }))
+        .unwrap();
+        assert!(!out["vnext"].as_object().unwrap().contains_key("port"));
+    }
+
+    #[test]
+    fn vo_simplified_success_shape() {
+        let out = build_vless_outbound(&ok_simplified()).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(OUTBOUND_MARKER));
+        assert_eq!(out["vnext"]["address"].as_str(), Some("1.2.3.4"));
+        assert_eq!(out["vnext"]["port"].as_u64(), Some(443));
+        let acc = &out["vnext"]["user"]["account"];
+        assert_eq!(acc["_TypedMessage_"].as_str(), Some(ACCOUNT_MARKER));
+        assert!(acc["id"].as_str().unwrap().contains("aaaa"));
+        assert_eq!(acc["encryption"].as_str(), Some("none"));
+    }
+
+    #[test]
+    fn vo_simplified_fields_copied() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 443,
+            "id": UUID_A,
+            "encryption": "none",
+            "flow": "xtls-rprx-vision",
+            "level": 2,
+            "email": "a@b.c",
+            "testpre": 12345
+        }))
+        .unwrap();
+        let user = &out["vnext"]["user"];
+        assert_eq!(user["level"].as_u64(), Some(2));
+        assert_eq!(user["email"].as_str(), Some("a@b.c"));
+        let acc = &user["account"];
+        assert_eq!(acc["flow"].as_str(), Some("xtls-rprx-vision"));
+        assert_eq!(acc["encryption"].as_str(), Some("none"));
+        assert_eq!(acc["testpre"].as_u64(), Some(12345));
+    }
+
+    #[test]
+    fn vo_level_zero_and_empty_email_omitted() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "level": 0,
+            "email": ""
+        }))
+        .unwrap();
+        let user = out["vnext"]["user"].as_object().unwrap();
+        assert!(!user.contains_key("level"));
+        assert!(!user.contains_key("email"));
+    }
+
+    #[test]
+    fn vo_missing_id_errors() {
+        let err = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "encryption": "none"
+        }))
+        .unwrap_err();
+        assert!(err.contains("missing id"), "{err}");
+    }
+
+    #[test]
+    fn vo_invalid_uuid_errors() {
+        let err = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": "not-a-uuid",
+            "encryption": "none"
+        }))
+        .unwrap_err();
+        assert!(!err.contains(OUTBOUND_MARKER));
+    }
+
+    #[test]
+    fn vo_encryption_required_errors() {
+        let err = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A
+        }))
+        .unwrap_err();
+        assert!(err.contains("please add/set"), "{err}");
+    }
+
+    #[test]
+    fn vo_encryption_unsupported_errors() {
+        let err = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "aes-128-gcm"
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("unsupported \"encryption\": aes-128-gcm"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn vo_flow_udp443_ok() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "flow": "xtls-rprx-vision-udp443"
+        }))
+        .unwrap();
+        assert_eq!(
+            out["vnext"]["user"]["account"]["flow"].as_str(),
+            Some("xtls-rprx-vision-udp443")
+        );
+    }
+
+    #[test]
+    fn vo_flow_invalid_errors() {
+        let err = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "flow": "bad"
+        }))
+        .unwrap_err();
+        assert!(err.contains("doesn't support \"bad\""), "{err}");
+    }
+
+    #[test]
+    fn vo_users_multiple_rejected() {
+        let err = build_vless_outbound(&json!({
+            "vnext": [{
+                "address": "5.6.7.8",
+                "users": [
+                    {"id": UUID_A, "encryption": "none"},
+                    {"id": UUID_B, "encryption": "none"}
+                ]
+            }]
+        }))
+        .unwrap_err();
+        assert!(err.contains("should have one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn vo_users_single_preferred_over_top_level() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.1.1.1",
+            "id": UUID_B,
+            "encryption": "none",
+            "vnext": [{
+                "address": "5.6.7.8",
+                "users": [{
+                    "id": UUID_A,
+                    "encryption": "none",
+                    "level": 3,
+                    "email": "u@x.y"
+                }]
+            }]
+        }))
+        .unwrap();
+        let user = &out["vnext"]["user"];
+        assert!(user["account"]["id"].as_str().unwrap().contains("aaaa"));
+        assert_eq!(user["level"].as_u64(), Some(3));
+        assert_eq!(user["email"].as_str(), Some("u@x.y"));
+    }
+
+    #[test]
+    fn vo_users_non_object_member_missing_id() {
+        let err = build_vless_outbound(&json!({
+            "vnext": [{"address": "5.6.7.8", "users": ["x"]}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("missing id"), "{err}");
+    }
+
+    #[test]
+    fn vo_user_reverse_rejected_in_outbound() {
+        let err = build_vless_outbound(&json!({
+            "vnext": [{
+                "address": "5.6.7.8",
+                "users": [{
+                    "id": UUID_A,
+                    "encryption": "none",
+                    "reverse": {"tag": "r1"}
+                }]
+            }]
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("please use simplified outbound's config style"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn vo_reverse_non_object_errors() {
+        let err = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "reverse": "x"
+        }))
+        .unwrap_err();
+        assert!(err.contains("VLESS reverse 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn vo_reverse_empty_tag_errors() {
+        let err = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "reverse": {}
+        }))
+        .unwrap_err();
+        assert!(err.contains("can't be empty"), "{err}");
+    }
+
+    #[test]
+    fn vo_reverse_success_writes_account() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "reverse": {"tag": "r1"}
+        }))
+        .unwrap();
+        let rev = &out["vnext"]["user"]["account"]["reverse"];
+        assert_eq!(rev["_TypedMessage_"].as_str(), Some(REVERSE_MARKER));
+        assert_eq!(rev["tag"].as_str(), Some("r1"));
+    }
+
+    #[test]
+    fn vo_reverse_sniffing_success() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "reverse": {
+                "tag": "r1",
+                "sniffing": {"enabled": true, "destOverride": ["http", "tls"]}
+            }
+        }))
+        .unwrap();
+        let sn = &out["vnext"]["user"]["account"]["reverse"]["sniffing"];
+        assert_eq!(sn["destinationOverride"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn vo_reverse_sniffing_error_passthrough() {
+        let err = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "reverse": {"tag": "r1", "sniffing": "bad"}
+        }))
+        .unwrap_err();
+        assert!(err.contains("VLESS reverse: invalid"), "{err}");
+    }
+
+    #[test]
+    fn vo_reverse_ignored_in_vnext_form() {
+        // 现状：vnext 形式（无顶层 address）下顶层 reverse 被静默忽略。
+        let out = build_vless_outbound(&json!({
+            "vnext": [{
+                "address": "5.6.7.8",
+                "users": [{"id": UUID_A, "encryption": "none"}]
+            }],
+            "reverse": {"tag": "r1"}
+        }))
+        .unwrap();
+        let acc = out["vnext"]["user"]["account"].as_object().unwrap();
+        assert!(!acc.contains_key("reverse"));
+    }
+
+    #[test]
+    fn vo_testseed_four_from_user() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "testseed": [1, 2, 3, 4]
+        }))
+        .unwrap();
+        assert_eq!(
+            out["vnext"]["user"]["account"]["testseed"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn vo_testseed_short_omitted() {
+        let out = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "testseed": [1, 2]
+        }))
+        .unwrap();
+        let acc = out["vnext"]["user"]["account"].as_object().unwrap();
+        assert!(!acc.contains_key("testseed"));
+    }
+}
