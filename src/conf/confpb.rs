@@ -25914,3 +25914,200 @@ mod trojan_inbound_build_gap_tests {
         assert!(err.contains("invalid PROXY protocol version"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod trojan_outbound_build_gap_tests {
+    use super::*;
+
+    const CLIENT_MARKER: &str = "xray.proxy.trojan.ClientConfig";
+    const ACCOUNT_MARKER: &str = "xray.proxy.trojan.Account";
+
+    #[test]
+    fn to_non_object_tolerated_then_missing_address() {
+        // 现状：非对象 settings 容错为空，最终报缺地址。
+        let err = build_trojan_outbound(&json!([])).unwrap_err();
+        assert!(err.contains("Trojan server address is not set"), "{err}");
+    }
+
+    #[test]
+    fn to_strict_unknown_key_errors() {
+        let err = build_trojan_outbound(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("trojan settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn to_missing_address_errors() {
+        let err = build_trojan_outbound(&json!({"port": 443, "password": "p"})).unwrap_err();
+        assert!(err.contains("Trojan server address is not set"), "{err}");
+    }
+
+    #[test]
+    fn to_missing_port_errors() {
+        let err =
+            build_trojan_outbound(&json!({"address": "1.2.3.4", "password": "p"})).unwrap_err();
+        assert!(err.contains("Invalid Trojan port"), "{err}");
+    }
+
+    #[test]
+    fn to_zero_port_errors() {
+        let err = build_trojan_outbound(&json!({"address": "1.2.3.4", "port": 0, "password": "p"}))
+            .unwrap_err();
+        assert!(err.contains("Invalid Trojan port"), "{err}");
+    }
+
+    #[test]
+    fn to_missing_password_errors() {
+        let err = build_trojan_outbound(&json!({"address": "1.2.3.4", "port": 443})).unwrap_err();
+        assert!(err.contains("Trojan password is not specified"), "{err}");
+    }
+
+    #[test]
+    fn to_minimal_success_markers() {
+        let out = build_trojan_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 443,
+            "password": "pw"
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(CLIENT_MARKER));
+        assert_eq!(out["server"]["address"].as_str(), Some("1.2.3.4"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(443));
+        assert_eq!(
+            out["server"]["user"]["account"]["_TypedMessage_"].as_str(),
+            Some(ACCOUNT_MARKER)
+        );
+        assert_eq!(
+            out["server"]["user"]["account"]["password"].as_str(),
+            Some("pw")
+        );
+    }
+
+    #[test]
+    fn to_multiple_servers_rejected() {
+        let err = build_trojan_outbound(&json!({
+            "servers": [
+                {"address": "a", "port": 1, "password": "p"},
+                {"address": "b", "port": 2, "password": "p"}
+            ]
+        }))
+        .unwrap_err();
+        assert!(err.contains("one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn to_server_member_preferred_over_top_level() {
+        let out = build_trojan_outbound(&json!({
+            "address": "top",
+            "port": 443,
+            "password": "top-pw",
+            "servers": [{"address": "srv", "port": 8443, "password": "srv-pw"}]
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("srv"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(8443));
+        assert_eq!(
+            out["server"]["user"]["account"]["password"].as_str(),
+            Some("srv-pw")
+        );
+    }
+
+    #[test]
+    fn to_server_member_falls_back_to_top_level() {
+        let out = build_trojan_outbound(&json!({
+            "address": "top",
+            "port": 443,
+            "password": "top-pw",
+            "servers": [{}]
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("top"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(443));
+        assert_eq!(
+            out["server"]["user"]["account"]["password"].as_str(),
+            Some("top-pw")
+        );
+    }
+
+    #[test]
+    fn to_empty_top_address_uses_server_member() {
+        let out = build_trojan_outbound(&json!({
+            "address": "",
+            "port": 443,
+            "password": "p",
+            "servers": [{"address": "srv"}]
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("srv"));
+    }
+
+    #[test]
+    fn to_server_flow_rejected() {
+        let err = build_trojan_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 443,
+            "password": "p",
+            "servers": [{"flow": "xtls-rprx-vision"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("Flow for Trojan 已移除"), "{err}");
+    }
+
+    #[test]
+    fn to_top_level_flow_ignored() {
+        // 现状：仅校验 server 成员的 flow，顶层 flow 被 strict 放行但不使用。
+        let out = build_trojan_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 443,
+            "password": "p",
+            "flow": "xtls-rprx-vision"
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("1.2.3.4"));
+    }
+
+    #[test]
+    fn to_level_and_email_passthrough() {
+        let out = build_trojan_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 443,
+            "password": "p",
+            "level": 5,
+            "email": "a@b.com"
+        }))
+        .unwrap();
+        let user = &out["server"]["user"];
+        assert_eq!(user["level"].as_u64(), Some(5));
+        assert_eq!(user["email"].as_str(), Some("a@b.com"));
+    }
+
+    #[test]
+    fn to_member_level_email_preferred() {
+        let out = build_trojan_outbound(&json!({
+            "address": "top",
+            "port": 443,
+            "password": "top-pw",
+            "level": 1,
+            "email": "top@x.com",
+            "servers": [{"level": 9, "email": "srv@x.com"}]
+        }))
+        .unwrap();
+        let user = &out["server"]["user"];
+        assert_eq!(user["level"].as_u64(), Some(9));
+        assert_eq!(user["email"].as_str(), Some("srv@x.com"));
+    }
+
+    #[test]
+    fn to_level_zero_omitted() {
+        let out = build_trojan_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 443,
+            "password": "p",
+            "level": 0
+        }))
+        .unwrap();
+        assert!(!out["server"]["user"]
+            .as_object()
+            .unwrap()
+            .contains_key("level"));
+    }
+}
