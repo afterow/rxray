@@ -26111,3 +26111,161 @@ mod trojan_outbound_build_gap_tests {
             .contains_key("level"));
     }
 }
+
+#[cfg(test)]
+mod vless_inbound_build_gap_tests {
+    use super::*;
+
+    const INBOUND_MARKER: &str = "xray.proxy.vless.inbound.Config";
+    const ACCOUNT_MARKER: &str = "xray.proxy.vless.Account";
+    const UUID_A: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const UUID_B: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+
+    #[test]
+    fn vi_non_object_tolerated_missing_decryption() {
+        // 现状：settings 非对象容错为空，最终因缺 decryption 报错。
+        let err = build_vless_inbound(&json!([])).unwrap_err();
+        assert!(err.contains("please add/set"), "{err}");
+    }
+
+    #[test]
+    fn vi_strict_unknown_key_errors() {
+        let err = build_vless_inbound(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("vless settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn vi_missing_decryption_errors() {
+        let err = build_vless_inbound(&json!({})).unwrap_err();
+        assert!(err.contains("decryption"), "{err}");
+    }
+
+    #[test]
+    fn vi_decryption_none_success() {
+        let out = build_vless_inbound(&json!({"decryption": "none"})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(INBOUND_MARKER));
+        assert_eq!(out["decryption"].as_str(), Some("none"));
+        assert!(!out.as_object().unwrap().contains_key("users"));
+        assert!(!out.as_object().unwrap().contains_key("fallbacks"));
+    }
+
+    #[test]
+    fn vi_decryption_unsupported_errors() {
+        let err = build_vless_inbound(&json!({"decryption": "bogus"})).unwrap_err();
+        assert!(err.contains("unsupported \"decryption\": bogus"), "{err}");
+    }
+
+    #[test]
+    fn vi_top_flow_vision_ok() {
+        let out = build_vless_inbound(&json!({
+            "decryption": "none",
+            "flow": "xtls-rprx-vision"
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(INBOUND_MARKER));
+    }
+
+    #[test]
+    fn vi_top_flow_invalid_errors() {
+        let err = build_vless_inbound(&json!({"decryption": "none", "flow": "bad"})).unwrap_err();
+        assert!(err.contains("doesn't support \"bad\""), "{err}");
+    }
+
+    #[test]
+    fn vi_users_from_users_array() {
+        let out = build_vless_inbound(&json!({
+            "decryption": "none",
+            "users": [{"id": UUID_A}]
+        }))
+        .unwrap();
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(
+            users[0]["account"]["_TypedMessage_"].as_str(),
+            Some(ACCOUNT_MARKER)
+        );
+        assert!(users[0]["account"]["id"].as_str().unwrap().contains("aaaa"));
+    }
+
+    #[test]
+    fn vi_clients_preferred_over_users() {
+        let out = build_vless_inbound(&json!({
+            "decryption": "none",
+            "clients": [{"id": UUID_A}],
+            "users": [{"id": UUID_B}]
+        }))
+        .unwrap();
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        let id = users[0]["account"]["id"].as_str().unwrap();
+        assert!(id.contains("aaaa"), "应取 clients 的 id，实际 {id}");
+    }
+
+    #[test]
+    fn vi_clients_empty_does_not_fallback_to_users() {
+        let out = build_vless_inbound(&json!({
+            "decryption": "none",
+            "clients": [],
+            "users": [{"id": UUID_A}]
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("users"));
+    }
+
+    #[test]
+    fn vi_user_non_object_error() {
+        let err = build_vless_inbound(&json!({"decryption": "none", "users": ["x"]})).unwrap_err();
+        assert!(err.contains("VLESS users: invalid user"), "{err}");
+    }
+
+    #[test]
+    fn vi_user_missing_id_error() {
+        let err = build_vless_inbound(&json!({"decryption": "none", "users": [{}]})).unwrap_err();
+        assert!(err.contains("missing id"), "{err}");
+    }
+
+    #[test]
+    fn vi_user_encryption_rejected_inbound() {
+        let err = build_vless_inbound(&json!({
+            "decryption": "none",
+            "users": [{"id": UUID_A, "encryption": "none"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("should not be in inbound settings"), "{err}");
+    }
+
+    #[test]
+    fn vi_user_flow_invalid_error() {
+        let err = build_vless_inbound(&json!({
+            "decryption": "none",
+            "users": [{"id": UUID_A, "flow": "bad"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("doesn't support \"bad\""), "{err}");
+    }
+
+    #[test]
+    fn vi_fallbacks_routed() {
+        let out = build_vless_inbound(&json!({
+            "decryption": "none",
+            "fallbacks": [{"dest": "127.0.0.1:80"}]
+        }))
+        .unwrap();
+        let fbs = out["fallbacks"].as_array().unwrap();
+        assert_eq!(fbs.len(), 1);
+        assert_eq!(fbs[0]["type"].as_str(), Some("tcp"));
+    }
+
+    #[test]
+    fn vi_fallbacks_empty_omitted() {
+        let out = build_vless_inbound(&json!({"decryption": "none", "fallbacks": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("fallbacks"));
+    }
+
+    #[test]
+    fn vi_fallback_error_passthrough() {
+        let err =
+            build_vless_inbound(&json!({"decryption": "none", "fallbacks": [{}]})).unwrap_err();
+        assert!(err.contains("VLESS fallbacks"), "{err}");
+    }
+}
