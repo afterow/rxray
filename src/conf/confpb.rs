@@ -27437,3 +27437,321 @@ mod ss_outbound_build_gap_tests {
         assert_eq!(out["_TypedMessage_"].as_str(), Some(SS2022_MARKER));
     }
 }
+
+#[cfg(test)]
+mod ss_inbound_build_gap_tests {
+    use super::*;
+
+    const SERVER_MARKER: &str = "xray.proxy.shadowsocks.ServerConfig";
+    const ACCOUNT_MARKER: &str = "xray.proxy.shadowsocks.Account";
+    const SS2022_SERVER_MARKER: &str = "xray.proxy.shadowsocks_2022.ServerConfig";
+    const SS2022_MULTI_MARKER: &str = "xray.proxy.shadowsocks_2022.MultiUserServerConfig";
+    const SS2022_RELAY_MARKER: &str = "xray.proxy.shadowsocks_2022.RelayServerConfig";
+    const SS2022_ACCOUNT_MARKER: &str = "xray.proxy.shadowsocks_2022.Account";
+    const RELAY_DEST_MARKER: &str = "xray.proxy.shadowsocks_2022.RelayDestination";
+
+    #[test]
+    fn ssi_non_object_tolerated_missing_password() {
+        // 现状：settings 非对象容错为空，普通单用户分支因缺 password 报错。
+        let err = build_ss_inbound(&json!([])).unwrap_err();
+        assert!(err.contains("password is not specified"), "{err}");
+    }
+
+    #[test]
+    fn ssi_strict_unknown_key_errors() {
+        let err = build_ss_inbound(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("shadowsocks settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn ssi_strict_rejects_address_key() {
+        // 入站白名单仅 method/password/level/email/users/clients/network。
+        let err = build_ss_inbound(&json!({"address": "1.2.3.4"})).unwrap_err();
+        assert!(err.contains("shadowsocks settings.address"), "{err}");
+    }
+
+    #[test]
+    fn ssi_single_user_success_shape() {
+        let out = build_ss_inbound(&json!({
+            "method": "aes-128-gcm",
+            "password": "pw"
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SERVER_MARKER));
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        let acc = &users[0]["account"];
+        assert_eq!(acc["_TypedMessage_"].as_str(), Some(ACCOUNT_MARKER));
+        assert_eq!(acc["password"].as_str(), Some("pw"));
+        assert_eq!(acc["cipherType"].as_str(), Some("AES_128_GCM"));
+        // 缺省 network 回退为 ["TCP"]。
+        assert_eq!(out["network"].as_array().unwrap().len(), 1);
+        assert_eq!(out["network"][0].as_str(), Some("TCP"));
+    }
+
+    #[test]
+    fn ssi_single_missing_password_errors() {
+        let err = build_ss_inbound(&json!({"method": "aes-128-gcm"})).unwrap_err();
+        assert!(err.contains("password is not specified"), "{err}");
+    }
+
+    #[test]
+    fn ssi_single_unknown_cipher_errors() {
+        let err = build_ss_inbound(&json!({
+            "method": "bogus",
+            "password": "pw"
+        }))
+        .unwrap_err();
+        assert!(err.contains("unknown cipher method: bogus"), "{err}");
+    }
+
+    #[test]
+    fn ssi_single_email_level_passthrough_and_omit() {
+        let out = build_ss_inbound(&json!({
+            "method": "aes-128-gcm",
+            "password": "pw",
+            "level": 2,
+            "email": "a@b.c"
+        }))
+        .unwrap();
+        let u = &out["users"][0];
+        assert_eq!(u["level"].as_u64(), Some(2));
+        assert_eq!(u["email"].as_str(), Some("a@b.c"));
+
+        let omitted = build_ss_inbound(&json!({
+            "method": "aes-128-gcm",
+            "password": "pw",
+            "level": 0,
+            "email": ""
+        }))
+        .unwrap();
+        let u = omitted["users"][0].as_object().unwrap();
+        assert!(!u.contains_key("level"));
+        assert!(!u.contains_key("email"));
+    }
+
+    #[test]
+    fn ssi_users_from_users_array() {
+        let out = build_ss_inbound(&json!({
+            "users": [{"method": "aes-256-gcm", "password": "pw1"}]
+        }))
+        .unwrap();
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(
+            users[0]["account"]["cipherType"].as_str(),
+            Some("AES_256_GCM")
+        );
+    }
+
+    #[test]
+    fn ssi_clients_preferred_over_users() {
+        let out = build_ss_inbound(&json!({
+            "clients": [{"method": "aes-128-gcm", "password": "client-pw"}],
+            "users": [{"method": "aes-256-gcm", "password": "user-pw"}]
+        }))
+        .unwrap();
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["account"]["password"].as_str(), Some("client-pw"));
+    }
+
+    #[test]
+    fn ssi_clients_empty_does_not_fallback_to_users() {
+        // 现状：clients:[] 命中 Some(空)，不回退 users，落到顶层单用户分支。
+        let out = build_ss_inbound(&json!({
+            "method": "aes-128-gcm",
+            "password": "top-pw",
+            "clients": [],
+            "users": [{"method": "aes-256-gcm", "password": "user-pw"}]
+        }))
+        .unwrap();
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["account"]["password"].as_str(), Some("top-pw"));
+    }
+
+    #[test]
+    fn ssi_users_empty_array_falls_to_single() {
+        let out = build_ss_inbound(&json!({
+            "method": "aes-128-gcm",
+            "password": "top-pw",
+            "users": []
+        }))
+        .unwrap();
+        assert_eq!(out["users"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            out["users"][0]["account"]["password"].as_str(),
+            Some("top-pw")
+        );
+    }
+
+    #[test]
+    fn ssi_user_missing_password_errors() {
+        let err = build_ss_inbound(&json!({
+            "users": [{"method": "aes-128-gcm"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("password is not specified"), "{err}");
+    }
+
+    #[test]
+    fn ssi_user_unknown_cipher_errors() {
+        let err = build_ss_inbound(&json!({
+            "users": [{"method": "bogus", "password": "pw"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("unsupported cipher method: bogus"), "{err}");
+    }
+
+    #[test]
+    fn ssi_users_multiple_preserved_order() {
+        let out = build_ss_inbound(&json!({
+            "users": [
+                {"method": "aes-128-gcm", "password": "pw1"},
+                {"method": "chacha20-poly1305", "password": "pw2"}
+            ]
+        }))
+        .unwrap();
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0]["account"]["password"].as_str(), Some("pw1"));
+        assert_eq!(
+            users[1]["account"]["cipherType"].as_str(),
+            Some("CHACHA20_POLY1305")
+        );
+    }
+
+    #[test]
+    fn ssi_user_non_object_tolerated_missing_password() {
+        // 现状：users 成员非对象容错为空 Map，最终因缺 password 报错。
+        let err = build_ss_inbound(&json!({"users": ["x"]})).unwrap_err();
+        assert!(err.contains("password is not specified"), "{err}");
+    }
+
+    #[test]
+    fn ssi_2022_single_success() {
+        let out = build_ss_inbound(&json!({
+            "method": "2022-blake3-aes-128-gcm",
+            "password": "pw",
+            "level": 2,
+            "email": "a@b.c"
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SS2022_SERVER_MARKER));
+        assert_eq!(out["method"].as_str(), Some("2022-blake3-aes-128-gcm"));
+        assert_eq!(out["key"].as_str(), Some("pw"));
+        assert_eq!(out["level"].as_u64(), Some(2));
+        assert_eq!(out["email"].as_str(), Some("a@b.c"));
+    }
+
+    #[test]
+    fn ssi_2022_single_no_password_key_omitted() {
+        let out = build_ss_inbound(&json!({
+            "method": "2022-blake3-aes-128-gcm"
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SS2022_SERVER_MARKER));
+        assert!(!out.as_object().unwrap().contains_key("key"));
+    }
+
+    #[test]
+    fn ssi_2022_single_level_zero_email_empty_omitted() {
+        let out = build_ss_inbound(&json!({
+            "method": "2022-blake3-aes-128-gcm",
+            "password": "pw",
+            "level": 0,
+            "email": ""
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("level"));
+        assert!(!out.as_object().unwrap().contains_key("email"));
+    }
+
+    #[test]
+    fn ssi_2022_multi_non_aes_rejected() {
+        let err = build_ss_inbound(&json!({
+            "method": "2022-blake3-chacha20-poly1305",
+            "users": [{"password": "pw"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("only blake3-aes-*-gcm methods"), "{err}");
+    }
+
+    #[test]
+    fn ssi_2022_multi_user_success() {
+        let out = build_ss_inbound(&json!({
+            "method": "2022-blake3-aes-128-gcm",
+            "users": [{"password": "pw1"}, {"password": "pw2"}]
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SS2022_MULTI_MARKER));
+        let users = out["users"].as_array().unwrap();
+        assert_eq!(users.len(), 2);
+        assert_eq!(
+            users[0]["account"]["_TypedMessage_"].as_str(),
+            Some(SS2022_ACCOUNT_MARKER)
+        );
+        assert_eq!(users[0]["account"]["key"].as_str(), Some("pw1"));
+        assert_eq!(users[1]["account"]["key"].as_str(), Some("pw2"));
+    }
+
+    #[test]
+    fn ssi_2022_multi_user_method_nonempty_rejected() {
+        let err = build_ss_inbound(&json!({
+            "method": "2022-blake3-aes-128-gcm",
+            "users": [{"method": "aes-128-gcm", "password": "pw"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("users must have empty method"), "{err}");
+    }
+
+    #[test]
+    fn ssi_2022_relay_success() {
+        let out = build_ss_inbound(&json!({
+            "method": "2022-blake3-aes-128-gcm",
+            "users": [{
+                "address": "1.2.3.4",
+                "port": 8388,
+                "password": "pw",
+                "level": 2,
+                "email": "r@x.y"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SS2022_RELAY_MARKER));
+        let dests = out["destinations"].as_array().unwrap();
+        assert_eq!(dests.len(), 1);
+        let d = &dests[0];
+        assert_eq!(d["_TypedMessage_"].as_str(), Some(RELAY_DEST_MARKER));
+        assert_eq!(d["address"].as_str(), Some("1.2.3.4"));
+        assert_eq!(d["port"].as_u64(), Some(8388));
+        assert_eq!(d["key"].as_str(), Some("pw"));
+        assert_eq!(d["level"].as_u64(), Some(2));
+        assert_eq!(d["email"].as_str(), Some("r@x.y"));
+    }
+
+    #[test]
+    fn ssi_2022_relay_missing_address_rejected() {
+        // 首个用户有 address 进入 relay 分支，第二个用户 address 为空串报错。
+        let err = build_ss_inbound(&json!({
+            "method": "2022-blake3-aes-128-gcm",
+            "users": [
+                {"address": "1.2.3.4", "password": "pw1"},
+                {"address": "", "password": "pw2"}
+            ]
+        }))
+        .unwrap_err();
+        assert!(err.contains("all users must have relay address"), "{err}");
+    }
+
+    #[test]
+    fn ssi_2022_relay_user_method_rejected() {
+        let err = build_ss_inbound(&json!({
+            "method": "2022-blake3-aes-128-gcm",
+            "users": [{"address": "1.2.3.4", "method": "aes-128-gcm", "password": "pw"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("users must have empty method"), "{err}");
+    }
+}
