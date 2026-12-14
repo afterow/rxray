@@ -27150,3 +27150,290 @@ mod vmess_inbound_build_gap_tests {
         assert!(users[1]["account"]["id"].as_str().unwrap().contains("bbbb"));
     }
 }
+
+#[cfg(test)]
+mod ss_outbound_build_gap_tests {
+    use super::*;
+
+    const SS_MARKER: &str = "xray.proxy.shadowsocks.ClientConfig";
+    const SS2022_MARKER: &str = "xray.proxy.shadowsocks_2022.ClientConfig";
+    const ACCOUNT_MARKER: &str = "xray.proxy.shadowsocks.Account";
+
+    fn ok_basic() -> Value {
+        json!({
+            "address": "1.2.3.4",
+            "port": 8388,
+            "method": "aes-128-gcm",
+            "password": "pw"
+        })
+    }
+
+    #[test]
+    fn sso_non_object_tolerated_missing_address() {
+        // 现状：settings 非对象容错为空，servers 默认 [{}]，最终因缺 address 报错。
+        let err = build_ss_outbound(&json!([])).unwrap_err();
+        assert!(err.contains("address is not set"), "{err}");
+    }
+
+    #[test]
+    fn sso_strict_unknown_key_errors() {
+        let mut v = ok_basic();
+        v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
+        let err = build_ss_outbound(&v).unwrap_err();
+        assert!(err.contains("shadowsocks settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn sso_missing_address_errors() {
+        let err = build_ss_outbound(&json!({
+            "port": 8388,
+            "method": "aes-128-gcm",
+            "password": "pw"
+        }))
+        .unwrap_err();
+        assert!(err.contains("address is not set"), "{err}");
+    }
+
+    #[test]
+    fn sso_servers_empty_rejected() {
+        let err = build_ss_outbound(&json!({
+            "servers": [],
+            "address": "1.2.3.4",
+            "port": 8388,
+            "method": "aes-128-gcm",
+            "password": "pw"
+        }))
+        .unwrap_err();
+        assert!(err.contains("should have one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn sso_servers_multiple_rejected() {
+        let err = build_ss_outbound(&json!({"servers": [{}, {}]})).unwrap_err();
+        assert!(err.contains("should have one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn sso_port_zero_rejected() {
+        let err = build_ss_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 0,
+            "method": "aes-128-gcm",
+            "password": "pw"
+        }))
+        .unwrap_err();
+        assert!(err.contains("Invalid Shadowsocks port"), "{err}");
+    }
+
+    #[test]
+    fn sso_missing_password_errors() {
+        let err = build_ss_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 8388,
+            "method": "aes-128-gcm"
+        }))
+        .unwrap_err();
+        assert!(err.contains("password is not specified"), "{err}");
+    }
+
+    #[test]
+    fn sso_unknown_cipher_errors() {
+        let err = build_ss_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 8388,
+            "method": "bogus-cipher",
+            "password": "pw"
+        }))
+        .unwrap_err();
+        assert!(err.contains("unknown cipher method: bogus-cipher"), "{err}");
+    }
+
+    #[test]
+    fn sso_empty_method_unknown_cipher() {
+        let err = build_ss_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 8388,
+            "password": "pw"
+        }))
+        .unwrap_err();
+        assert!(err.contains("unknown cipher method"), "{err}");
+    }
+
+    #[test]
+    fn sso_member_address_preferred() {
+        let out = build_ss_outbound(&json!({
+            "address": "1.1.1.1",
+            "servers": [{
+                "address": "5.6.7.8",
+                "port": 8388,
+                "method": "aes-128-gcm",
+                "password": "pw"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("5.6.7.8"));
+    }
+
+    #[test]
+    fn sso_member_address_falls_back_top() {
+        let out = build_ss_outbound(&json!({
+            "address": "1.1.1.1",
+            "servers": [{
+                "port": 8388,
+                "method": "aes-128-gcm",
+                "password": "pw"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("1.1.1.1"));
+    }
+
+    #[test]
+    fn sso_member_empty_address_falls_back_top() {
+        let out = build_ss_outbound(&json!({
+            "address": "1.1.1.1",
+            "servers": [{
+                "address": "",
+                "port": 8388,
+                "method": "aes-128-gcm",
+                "password": "pw"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("1.1.1.1"));
+    }
+
+    #[test]
+    fn sso_member_port_preferred() {
+        let out = build_ss_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 8388,
+            "servers": [{
+                "address": "1.2.3.4",
+                "port": 9999,
+                "method": "aes-128-gcm",
+                "password": "pw"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["port"].as_u64(), Some(9999));
+    }
+
+    #[test]
+    fn sso_member_method_password_preferred() {
+        let out = build_ss_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 8388,
+            "method": "aes-128-gcm",
+            "password": "top-pw",
+            "servers": [{
+                "address": "1.2.3.4",
+                "port": 8388,
+                "method": "chacha20-poly1305",
+                "password": "member-pw"
+            }]
+        }))
+        .unwrap();
+        let acc = &out["server"]["user"]["account"];
+        assert_eq!(acc["cipherType"].as_str(), Some("CHACHA20_POLY1305"));
+        assert_eq!(acc["password"].as_str(), Some("member-pw"));
+    }
+
+    #[test]
+    fn sso_success_shape() {
+        let out = build_ss_outbound(&ok_basic()).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SS_MARKER));
+        assert_eq!(out["server"]["address"].as_str(), Some("1.2.3.4"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(8388));
+        let acc = &out["server"]["user"]["account"];
+        assert_eq!(acc["_TypedMessage_"].as_str(), Some(ACCOUNT_MARKER));
+        assert_eq!(acc["password"].as_str(), Some("pw"));
+        assert_eq!(acc["cipherType"].as_str(), Some("AES_128_GCM"));
+    }
+
+    #[test]
+    fn sso_cipher_mapping() {
+        let cases = [
+            ("aes-256-gcm", "AES_256_GCM"),
+            ("chacha20-poly1305", "CHACHA20_POLY1305"),
+            ("xchacha20-poly1305", "XCHACHA20_POLY1305"),
+        ];
+        for (method, expected) in cases {
+            let out = build_ss_outbound(&json!({
+                "address": "1.2.3.4",
+                "port": 8388,
+                "method": method,
+                "password": "pw"
+            }))
+            .unwrap();
+            assert_eq!(
+                out["server"]["user"]["account"]["cipherType"].as_str(),
+                Some(expected),
+                "method {method}"
+            );
+        }
+    }
+
+    #[test]
+    fn sso_level_email_written() {
+        let out = build_ss_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 8388,
+            "method": "aes-128-gcm",
+            "password": "pw",
+            "level": 2,
+            "email": "a@b.c"
+        }))
+        .unwrap();
+        let user = &out["server"]["user"];
+        assert_eq!(user["level"].as_u64(), Some(2));
+        assert_eq!(user["email"].as_str(), Some("a@b.c"));
+    }
+
+    #[test]
+    fn sso_level_zero_email_empty_omitted() {
+        let out = build_ss_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 8388,
+            "method": "aes-128-gcm",
+            "password": "pw",
+            "level": 0,
+            "email": ""
+        }))
+        .unwrap();
+        let user = out["server"]["user"].as_object().unwrap();
+        assert!(!user.contains_key("level"));
+        assert!(!user.contains_key("email"));
+    }
+
+    #[test]
+    fn sso_ss2022_success_flat_shape() {
+        let out = build_ss_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 8388,
+            "method": "2022-blake3-aes-128-gcm",
+            "password": "pw"
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SS2022_MARKER));
+        assert_eq!(out["address"].as_str(), Some("1.2.3.4"));
+        assert_eq!(out["port"].as_u64(), Some(8388));
+        assert_eq!(out["method"].as_str(), Some("2022-blake3-aes-128-gcm"));
+        assert_eq!(out["key"].as_str(), Some("pw"));
+        // ss2022 分支提前返回，不包 server/user。
+        assert!(!out.as_object().unwrap().contains_key("server"));
+    }
+
+    #[test]
+    fn sso_ss2022_method_lowercased() {
+        let out = build_ss_outbound(&json!({
+            "address": "1.2.3.4",
+            "port": 8388,
+            "method": "2022-BLAKE3-AES-256-GCM",
+            "password": "pw"
+        }))
+        .unwrap();
+        assert_eq!(out["method"].as_str(), Some("2022-blake3-aes-256-gcm"));
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SS2022_MARKER));
+    }
+}
