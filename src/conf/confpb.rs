@@ -24833,3 +24833,218 @@ mod protocol_settings_build_gap_tests {
         assert!(err.contains("unknown config id: nope"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod stream_settings_build_gap_tests {
+    use super::*;
+
+    fn ss_build(v: Value) -> Result<Value, String> {
+        build_stream_settings(&v)
+    }
+
+    #[test]
+    fn ss_non_object_errors() {
+        let err = ss_build(json!([])).unwrap_err();
+        assert!(err.contains("streamSettings 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn ss_strict_unknown_key_errors() {
+        let err = ss_build(json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("streamSettings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn ss_default_proto_tcp() {
+        let out = ss_build(json!({})).unwrap();
+        assert_eq!(out["protocolName"].as_str(), Some("tcp"));
+        assert!(!out.as_object().unwrap().contains_key("transportSettings"));
+        assert!(!out.as_object().unwrap().contains_key("securityType"));
+    }
+
+    #[test]
+    fn ss_network_mapping_table() {
+        let cases = [
+            ("raw", "tcp"),
+            ("tcp", "tcp"),
+            ("TCP", "tcp"),
+            ("xhttp", "splithttp"),
+            ("splithttp", "splithttp"),
+            ("kcp", "mkcp"),
+            ("mkcp", "mkcp"),
+            ("grpc", "grpc"),
+            ("ws", "websocket"),
+            ("websocket", "websocket"),
+            ("httpupgrade", "httpupgrade"),
+            ("hysteria", "hysteria"),
+            ("masque", "masque"),
+            ("xdrive", "xdrive"),
+        ];
+        for (input, expected) in cases {
+            let out = ss_build(json!({"network": input})).unwrap();
+            assert_eq!(
+                out["protocolName"].as_str(),
+                Some(expected),
+                "network={input}"
+            );
+        }
+    }
+
+    #[test]
+    fn ss_unknown_network_error() {
+        let err = ss_build(json!({"network": "bogus"})).unwrap_err();
+        assert!(err.contains("unknown transport protocol: bogus"), "{err}");
+    }
+
+    #[test]
+    fn ss_method_overrides_network() {
+        let out = ss_build(json!({"network": "tcp", "method": "ws"})).unwrap();
+        assert_eq!(out["protocolName"].as_str(), Some("websocket"));
+    }
+
+    #[test]
+    fn ss_security_none_and_empty() {
+        for sec in ["none", ""] {
+            let out = ss_build(json!({"security": sec})).unwrap();
+            assert!(
+                !out.as_object().unwrap().contains_key("securityType"),
+                "{sec}"
+            );
+        }
+    }
+
+    #[test]
+    fn ss_security_unknown_error() {
+        let err = ss_build(json!({"security": "bogus"})).unwrap_err();
+        assert!(err.contains("Unknown security \"bogus\""), "{err}");
+    }
+
+    #[test]
+    fn ss_security_xtls_removed() {
+        let err = ss_build(json!({"security": "xtls"})).unwrap_err();
+        assert!(err.contains("Legacy XTLS 已移除"), "{err}");
+    }
+
+    #[test]
+    fn ss_security_tls_empty_settings() {
+        let out = ss_build(json!({"security": "tls"})).unwrap();
+        assert_eq!(
+            out["securityType"].as_str(),
+            Some("xray.transport.internet.tls.Config")
+        );
+        assert_eq!(out["securitySettings"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ss_security_reality_empty_settings_error() {
+        let err = ss_build(json!({"security": "reality", "network": "tcp"})).unwrap_err();
+        assert!(err.contains("REALITY: Empty"), "{err}");
+    }
+
+    #[test]
+    fn ss_security_reality_proto_restriction() {
+        let err = ss_build(json!({
+            "security": "reality",
+            "network": "ws",
+            "realitySettings": {}
+        }))
+        .unwrap_err();
+        assert!(err.contains("only supports RAW, XHTTP and gRPC"), "{err}");
+    }
+
+    #[test]
+    fn ss_security_reality_tcp_passes_proto_check() {
+        // tcp 允许 reality，空 realitySettings 进入 build_reality_config（Ok 或子校验 Err 均可），
+        // 但不应再报协议限制。
+        let r = ss_build(json!({"security": "reality", "network": "tcp", "realitySettings": {}}));
+        match r {
+            Ok(out) => assert_eq!(out["protocolName"].as_str(), Some("tcp")),
+            Err(e) => assert!(!e.contains("only supports"), "{e}"),
+        }
+    }
+
+    #[test]
+    fn ss_tcp_transport_routed() {
+        let out = ss_build(json!({"tcpSettings": {}})).unwrap();
+        let ts = out["transportSettings"].as_array().unwrap();
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0]["protocolName"].as_str(), Some("tcp"));
+    }
+
+    #[test]
+    fn ss_raw_settings_priority_over_tcp() {
+        // rawSettings 与 tcpSettings 同时存在时只取 raw（or 短路），仅一个 tcp transport。
+        let out = ss_build(json!({"rawSettings": {}, "tcpSettings": {}})).unwrap();
+        let ts = out["transportSettings"].as_array().unwrap();
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0]["protocolName"].as_str(), Some("tcp"));
+    }
+
+    #[test]
+    fn ss_transport_arms_routed_table() {
+        // 各 transport settings 键存在即进入对应 builder；空 settings 下子 builder 可能返回
+        // 校验错误（Err 也证明路由），但绝不能是 network 解析阶段的 unknown transport。
+        let arms = [
+            ("wsSettings", "websocket"),
+            ("grpcSettings", "grpc"),
+            ("kcpSettings", "mkcp"),
+            ("httpupgradeSettings", "httpupgrade"),
+            ("xhttpSettings", "splithttp"),
+            ("hysteriaSettings", "hysteria"),
+            ("masqueSettings", "masque"),
+            ("xdriveSettings", "xdrive"),
+        ];
+        for (key, proto) in arms {
+            let mut m = Map::new();
+            m.insert("network".into(), json!("tcp"));
+            m.insert(key.into(), json!({}));
+            let v = Value::Object(m);
+            match ss_build(v) {
+                Ok(out) => {
+                    let ts = out["transportSettings"].as_array().unwrap();
+                    assert!(
+                        ts.iter().any(|t| t["protocolName"].as_str() == Some(proto)),
+                        "{key} 未路由到 {proto}"
+                    );
+                }
+                Err(e) => assert!(!e.contains("unknown transport protocol"), "{key}: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ss_port_nonzero_and_zero_omitted() {
+        let out = ss_build(json!({"port": 443})).unwrap();
+        assert_eq!(out["port"].as_u64(), Some(443));
+        let out = ss_build(json!({"port": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("port"));
+    }
+
+    #[test]
+    fn ss_address_string_present() {
+        let out = ss_build(json!({"address": "1.2.3.4"})).unwrap();
+        assert!(out.as_object().unwrap().contains_key("address"));
+    }
+
+    #[test]
+    fn ss_sockopt_routed() {
+        let out = ss_build(json!({"sockopt": {}})).unwrap();
+        assert!(out.as_object().unwrap().contains_key("socketSettings"));
+    }
+
+    #[test]
+    fn ss_finalmask_routed() {
+        let out = ss_build(json!({
+            "finalmask": {"tcp": [{"type": "filter", "settings": {}}]}
+        }))
+        .unwrap();
+        assert!(out["tcpmasks"].is_array() && !out["tcpmasks"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ss_returns_plain_object_without_typed() {
+        let out = ss_build(json!({})).unwrap();
+        assert!(out.is_object());
+        assert!(!out.as_object().unwrap().contains_key("_TypedMessage_"));
+    }
+}
