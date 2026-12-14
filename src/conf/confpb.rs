@@ -25241,3 +25241,280 @@ mod dns_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("serveExpiredTTL"));
     }
 }
+
+#[cfg(test)]
+mod inbound_build_gap_tests {
+    use super::*;
+
+    const RECEIVER_MARKER: &str = "xray.app.proxyman.ReceiverConfig";
+    const DOKODEMO_MARKER: &str = "xray.proxy.dokodemo.Config";
+    const SNIFFING_MARKER: &str = "xray.app.proxyman.SniffingConfig";
+
+    #[test]
+    fn inbound_non_object_errors() {
+        let err = build_inbound(&json!([])).unwrap_err();
+        assert!(err.contains("inbound 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn inbound_strict_unknown_key_errors() {
+        let err = build_inbound(&json!({"protocol": "dokodemo-door", "port": 1080, "bogus": 1}))
+            .unwrap_err();
+        assert!(err.contains("inbound.bogus"), "{err}");
+    }
+
+    #[test]
+    fn inbound_missing_protocol_errors() {
+        let err = build_inbound(&json!({"port": 1080})).unwrap_err();
+        assert!(err.contains("inbound 缺少 protocol"), "{err}");
+    }
+
+    #[test]
+    fn inbound_empty_protocol_errors() {
+        let err = build_inbound(&json!({"protocol": "", "port": 1080})).unwrap_err();
+        assert!(err.contains("inbound 缺少 protocol"), "{err}");
+    }
+
+    #[test]
+    fn inbound_anyip_without_port_errors() {
+        let err = build_inbound(&json!({"protocol": "dokodemo-door"})).unwrap_err();
+        assert!(err.contains("Listen on AnyIP but no Port"), "{err}");
+    }
+
+    #[test]
+    fn inbound_specific_ip_without_port_errors() {
+        let err = build_inbound(&json!({"protocol": "dokodemo-door", "listen": "127.0.0.1"}))
+            .unwrap_err();
+        assert!(err.contains("Listen on specific ip without port"), "{err}");
+    }
+
+    #[test]
+    fn inbound_domain_listen_without_port_ok() {
+        let out =
+            build_inbound(&json!({"protocol": "dokodemo-door", "listen": "example.com"})).unwrap();
+        let recv = &out["receiverSettings"];
+        assert_eq!(recv["listen"].as_str(), Some("example.com"));
+        assert!(!recv.as_object().unwrap().contains_key("portList"));
+    }
+
+    #[test]
+    fn inbound_ip_listen_with_port_ok() {
+        let out = build_inbound(&json!({
+            "protocol": "dokodemo-door",
+            "listen": "127.0.0.1",
+            "port": 1080
+        }))
+        .unwrap();
+        let recv = &out["receiverSettings"];
+        assert_eq!(recv["listen"].as_str(), Some("127.0.0.1"));
+        assert_eq!(recv["portList"].as_u64(), Some(1080));
+    }
+
+    #[test]
+    fn inbound_anyip_with_port_writes_portlist() {
+        let out = build_inbound(&json!({"protocol": "dokodemo-door", "port": 1080})).unwrap();
+        assert_eq!(out["receiverSettings"]["portList"].as_u64(), Some(1080));
+    }
+
+    #[test]
+    fn inbound_port_array_passthrough() {
+        let out =
+            build_inbound(&json!({"protocol": "dokodemo-door", "port": [1080, 1081]})).unwrap();
+        let ports = out["receiverSettings"]["portList"].as_array().unwrap();
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[1].as_u64(), Some(1081));
+    }
+
+    #[test]
+    fn inbound_stream_settings_mounted() {
+        let out = build_inbound(&json!({
+            "protocol": "dokodemo-door",
+            "port": 1080,
+            "streamSettings": {"network": "tcp"}
+        }))
+        .unwrap();
+        assert_eq!(
+            out["receiverSettings"]["streamSettings"]["protocolName"].as_str(),
+            Some("tcp")
+        );
+    }
+
+    #[test]
+    fn inbound_stream_settings_null_skipped() {
+        let out = build_inbound(&json!({
+            "protocol": "dokodemo-door",
+            "port": 1080,
+            "streamSettings": null
+        }))
+        .unwrap();
+        assert!(!out["receiverSettings"]
+            .as_object()
+            .unwrap()
+            .contains_key("streamSettings"));
+    }
+
+    #[test]
+    fn inbound_sniffing_mounted() {
+        let out = build_inbound(&json!({
+            "protocol": "dokodemo-door",
+            "port": 1080,
+            "sniffing": {"enabled": true}
+        }))
+        .unwrap();
+        let sn = &out["receiverSettings"]["sniffingSettings"];
+        assert_eq!(sn["_TypedMessage_"].as_str(), Some(SNIFFING_MARKER));
+        assert_eq!(sn["enabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn inbound_sniffing_null_skipped() {
+        let out = build_inbound(&json!({
+            "protocol": "dokodemo-door",
+            "port": 1080,
+            "sniffing": null
+        }))
+        .unwrap();
+        assert!(!out["receiverSettings"]
+            .as_object()
+            .unwrap()
+            .contains_key("sniffingSettings"));
+    }
+
+    #[test]
+    fn inbound_sniffing_error_passthrough() {
+        let err = build_inbound(&json!({
+            "protocol": "dokodemo-door",
+            "port": 1080,
+            "sniffing": {"destOverride": ["bogus"]}
+        }))
+        .unwrap_err();
+        assert!(err.contains("unknown protocol: bogus"), "{err}");
+    }
+
+    #[test]
+    fn inbound_unknown_protocol_error() {
+        let err = build_inbound(&json!({"protocol": "bogus", "port": 1080})).unwrap_err();
+        assert!(err.contains("unknown config id: bogus"), "{err}");
+    }
+
+    #[test]
+    fn inbound_settings_passed_to_protocol_builder() {
+        let err = build_inbound(&json!({
+            "protocol": "dokodemo-door",
+            "port": 1080,
+            "settings": {"bogus": 1}
+        }))
+        .unwrap_err();
+        assert!(err.contains("dokodemo-door settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn inbound_dokodemo_success_markers() {
+        let out = build_inbound(&json!({"protocol": "dokodemo-door", "port": 1080})).unwrap();
+        assert_eq!(
+            out["receiverSettings"]["_TypedMessage_"].as_str(),
+            Some(RECEIVER_MARKER)
+        );
+        assert_eq!(
+            out["proxySettings"]["_TypedMessage_"].as_str(),
+            Some(DOKODEMO_MARKER)
+        );
+    }
+
+    #[test]
+    fn inbound_masque_transport_conflict() {
+        let err = build_inbound(&json!({
+            "protocol": "dokodemo-door",
+            "port": 1080,
+            "streamSettings": {"network": "masque"}
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("the masque transport can only be used by the masque inbound"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn inbound_xdrive_transport_wrong_protocol() {
+        let err = build_inbound(&json!({
+            "protocol": "dokodemo-door",
+            "port": 1080,
+            "streamSettings": {"network": "xdrive"}
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("the xdrive transport can only be used by VLESS"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn inbound_tag_passthrough() {
+        let out =
+            build_inbound(&json!({"protocol": "dokodemo-door", "port": 1080, "tag": "in-tag"}))
+                .unwrap();
+        assert_eq!(out["tag"].as_str(), Some("in-tag"));
+    }
+
+    #[test]
+    fn inbound_empty_tag_omitted() {
+        let out =
+            build_inbound(&json!({"protocol": "dokodemo-door", "port": 1080, "tag": ""})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("tag"));
+    }
+
+    #[test]
+    fn inbound_returns_plain_object() {
+        let out = build_inbound(&json!({"protocol": "dokodemo-door", "port": 1080})).unwrap();
+        assert!(out.is_object());
+        assert!(!out.as_object().unwrap().contains_key("_TypedMessage_"));
+    }
+
+    #[test]
+    fn xdrive_inbound_requires_vless() {
+        let err = validate_xdrive_inbound("dokodemo-door", &json!({}), None).unwrap_err();
+        assert!(err.contains("only be used by VLESS"), "{err}");
+    }
+
+    #[test]
+    fn xdrive_inbound_requires_decryption() {
+        let err =
+            validate_xdrive_inbound("vless", &json!({"decryption": "none"}), None).unwrap_err();
+        assert!(err.contains("needs VLESS"), "{err}");
+    }
+
+    #[test]
+    fn xdrive_inbound_flow_rejected() {
+        let err = validate_xdrive_inbound(
+            "vless",
+            &json!({"decryption": "x", "users": [{"flow": "xtls-rprx-vision"}]}),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("doesn't support VLESS \"flow\""), "{err}");
+    }
+
+    #[test]
+    fn xdrive_inbound_ok_with_decryption() {
+        validate_xdrive_inbound("vless", &json!({"decryption": "x"}), None).unwrap();
+    }
+
+    #[test]
+    fn xdrive_inbound_multi_port_rejected() {
+        // count_ports 仅识别数字/字符串，逗号字符串计为 2 个端口。
+        let err = validate_xdrive_inbound(
+            "vless",
+            &json!({"decryption": "x"}),
+            Some(&json!("1080,1081")),
+        )
+        .unwrap_err();
+        assert!(err.contains("only listen on one port"), "{err}");
+    }
+
+    #[test]
+    fn xdrive_inbound_single_port_string_ok() {
+        validate_xdrive_inbound("vless", &json!({"decryption": "x"}), Some(&json!("1080")))
+            .unwrap();
+    }
+}
