@@ -1712,3 +1712,127 @@ mod pbjson_helpers_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod pbjson_codec_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn typed_message(type_name: &str, inner: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_len_field(&mut out, 1, type_name.as_bytes());
+        if !inner.is_empty() {
+            put_len_field(&mut out, 2, inner);
+        }
+        out
+    }
+
+    #[test]
+    fn ip_or_domain_body_variants() {
+        // IPv4 走 field 1，原始 4 字节。
+        assert_eq!(
+            ip_or_domain_body(&json!("1.2.3.4")).unwrap(),
+            vec![0x0A, 4, 1, 2, 3, 4]
+        );
+        // IPv6 同样 field 1，16 字节。
+        let v6 = ip_or_domain_body(&json!("::1")).unwrap();
+        assert_eq!(v6.len(), 2 + 16);
+        assert_eq!(v6[0], 0x0A);
+        assert_eq!(v6[1], 16);
+        assert_eq!(&v6[2..], &{
+            let mut a = [0u8; 16];
+            a[15] = 1;
+            a
+        });
+        // 非 IP 走 field 2 的域名字节串。
+        let mut want = vec![0x12, 11];
+        want.extend_from_slice(b"example.com");
+        assert_eq!(ip_or_domain_body(&json!("example.com")).unwrap(), want);
+        // 非字符串直接报错。
+        assert_eq!(
+            ip_or_domain_body(&json!(1)).unwrap_err(),
+            "IPOrDomain expects string"
+        );
+    }
+
+    #[test]
+    fn port_list_body_variants() {
+        // 单个端口：range 内 from/to 都写。
+        assert_eq!(port_list_body(&json!(80)).unwrap(), vec![0x0A, 2, 0x08, 80]);
+        // 逗号串：两个 range。
+        let two = port_list_body(&json!("10-20,30")).unwrap();
+        assert_eq!(two[0], 0x0A);
+        assert_eq!(two[1], 4); // 10、20 各一字节 varint + tag
+                               // 数组形态等价于逗号串。
+        assert!(!port_list_body(&json!([80, "100-200"])).unwrap().is_empty());
+        // 0 的一端不写：`0-5` 只剩 to（field 2）。
+        assert_eq!(
+            port_list_body(&json!("0-5")).unwrap(),
+            vec![0x0A, 2, 0x10, 5]
+        );
+        // 不认识的类型：空 body。
+        assert!(port_list_body(&json!(true)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ip_or_domain_roundtrip() {
+        // IPv6 在 dump 侧带方括号（官方 `net.IP.String()` 之后又包了一层）。
+        for (text, back) in [
+            ("1.2.3.4", "1.2.3.4"),
+            ("::1", "[::1]"),
+            ("example.com", "example.com"),
+        ] {
+            let body = ip_or_domain_body(&json!(text)).unwrap();
+            assert_eq!(
+                decode_message("xray.common.net.IPOrDomain", &body, false).unwrap(),
+                json!(back)
+            );
+        }
+    }
+
+    #[test]
+    fn port_list_roundtrip() {
+        let one = port_list_body(&json!(80)).unwrap();
+        assert_eq!(
+            decode_message("xray.common.net.PortList", &one, false).unwrap(),
+            json!(80)
+        );
+        let rng = port_list_body(&json!("10-20")).unwrap();
+        assert_eq!(
+            decode_message("xray.common.net.PortList", &rng, false).unwrap(),
+            json!("10-20")
+        );
+        let multi = port_list_body(&json!("10-20,30")).unwrap();
+        assert_eq!(
+            decode_message("xray.common.net.PortList", &multi, false).unwrap(),
+            json!("10-20,30")
+        );
+    }
+
+    #[test]
+    fn dump_api_typed_message_is_sorted_and_untyped_at_top() {
+        let inner = ip_or_domain_body(&json!("1.2.3.4")).unwrap();
+        let buf = typed_message("xray.common.net.IPOrDomain", &inner);
+        let v = dump_message_for_api("xray.common.serial.TypedMessage", &buf).unwrap();
+        assert_eq!(
+            v,
+            json!({"type": "xray.common.net.IPOrDomain", "value": "1.2.3.4"})
+        );
+        // 未知类型与坏字节都返回 None。
+        assert!(dump_message_for_api("xray.nope.Nope", &buf).is_none());
+        assert!(dump_message_for_api("xray.common.serial.TypedMessage", &[0xFF, 0xFF]).is_none());
+    }
+
+    #[test]
+    fn dump_typed_message_injects_inner_type_name() {
+        // 内层是标量时不会注入 `_TypedMessage_`，外层仍是 (type, value) 两键。
+        let buf = typed_message(
+            "xray.common.net.PortList",
+            &port_list_body(&json!(80)).unwrap(),
+        );
+        let v = dump_typed_message("xray.common.serial.TypedMessage", &buf, true).unwrap();
+        assert_eq!(v, json!({"type": "xray.common.net.PortList", "value": 80}));
+        // 外层永远是 (type, value) 两键，类型名不会出现在顶层对象里。
+        assert!(v.get("_TypedMessage_").is_none());
+    }
+}
