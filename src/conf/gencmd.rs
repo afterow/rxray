@@ -586,3 +586,82 @@ mod tests {
         assert_eq!(cmd_uuid("example"), "feb54431-301b-52bb-a6dd-e1e93e81bb9e");
     }
 }
+
+// ================================================================ 证书/密钥生成辅助（BK-1）
+
+#[cfg(test)]
+mod gencmd_keys_tests {
+    use super::*;
+
+    #[test]
+    fn random64_is_full_width_and_varies() {
+        let a = random64();
+        let b = random64();
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b, "连续两次随机种子不应相同");
+        assert!(a.iter().any(|x| *x != 0));
+    }
+
+    #[test]
+    fn curve25519_pair_is_deterministic_and_hashes_public() {
+        let private = [42u8; 32];
+        let (_s1, pub1, hash1) = curve25519_pair(private);
+        let (_s2, pub2, hash2) = curve25519_pair(private);
+        assert_eq!(pub1, pub2, "同一私钥必须给同一公钥");
+        assert_eq!(hash1, hash2);
+        assert_eq!(
+            &hash1[..],
+            blake3::hash(&pub1).as_bytes(),
+            "hash 是公钥的 blake3"
+        );
+
+        let (_s3, pub3, _) = curve25519_pair([43u8; 32]);
+        assert_ne!(pub1, pub3);
+    }
+
+    #[test]
+    fn curve25519_pair_clamps_private_key() {
+        // 全 0 私钥经 clamping 后首字节清低 3 位、末字节清最高位并置次高位置 1。
+        let (secret, _, _) = curve25519_pair([0u8; 32]);
+        let bytes = secret.to_bytes();
+        assert_eq!(bytes[0] & 0b111, 0, "首字节低 3 位必须清空");
+        assert_eq!(bytes[31] & 0b1000_0000, 0, "末字节最高位必须清空");
+        assert_eq!(bytes[31] & 0b0100_0000, 0b0100_0000, "末字节次高位必须置 1");
+    }
+
+    #[test]
+    fn curve25519_encoding_switches_alphabet_and_padding() {
+        use base64::Engine as _;
+        let bytes = [0xfbu8; 32];
+        let std_text = curve25519_encoding(true).encode(bytes);
+        let url_text = curve25519_encoding(false).encode(bytes);
+        assert!(
+            std_text.contains('+') || std_text.contains('/'),
+            "标准表允许 +/"
+        );
+        assert!(
+            !url_text.contains('+') && !url_text.contains('/'),
+            "{url_text}"
+        );
+        assert!(
+            url_text.contains('-') || url_text.contains('_'),
+            "{url_text}"
+        );
+        assert_eq!(std_text.len(), 44, "标准编码带填充");
+        assert_eq!(url_text.len(), 43, "RawURL 编码不带填充");
+    }
+
+    #[test]
+    fn mlkem768_seed_is_deterministic() {
+        let seed = [7u8; 64];
+        let (client1, hash1) = mlkem768_from_seed(seed);
+        let (client2, hash2) = mlkem768_from_seed(seed);
+        assert_eq!(client1, client2, "同种子必须给同一封装公钥");
+        assert_eq!(hash1, hash2);
+        assert_eq!(&hash1[..], blake3::hash(&client1).as_bytes());
+        assert_eq!(client1.len(), 1184, "ML-KEM-768 封装公钥长度");
+
+        let (client3, _) = mlkem768_from_seed([8u8; 64]);
+        assert_ne!(client1, client3);
+    }
+}
