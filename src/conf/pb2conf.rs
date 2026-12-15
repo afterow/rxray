@@ -7279,3 +7279,143 @@ mod pb2conf_tls_gap_tests {
         assert_eq!(zero, json!({}));
     }
 }
+
+// ================================================================ pb→JSON reality 配置（BG-2）
+
+#[cfg(test)]
+mod pb2conf_reality_gap_tests {
+    use super::*;
+
+    #[test]
+    fn reality_empty_yields_empty_object() {
+        assert_eq!(from_reality(&json!({})).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn reality_server_name_and_fingerprint_aliases() {
+        let upper = from_reality(&json!({"serverName": "a.com", "Fingerprint": "chrome"})).unwrap();
+        assert_eq!(upper["serverName"], json!("a.com"));
+        assert_eq!(upper["fingerprint"], json!("chrome"));
+
+        // 小写 fingerprint 也认。
+        let lower = from_reality(&json!({"fingerprint": "firefox"})).unwrap();
+        assert_eq!(lower["fingerprint"], json!("firefox"));
+
+        let empty = from_reality(&json!({"serverName": "", "Fingerprint": ""})).unwrap();
+        assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn reality_key_material_is_base64url() {
+        let v = from_reality(&json!({
+            "publicKey": [1, 2, 3],
+            "privateKey": [4, 5, 6],
+            "mldsa65Verify": [7, 8],
+            "mldsa65Seed": [9]
+        }))
+        .unwrap();
+        assert_eq!(v["publicKey"], json!("AQID"));
+        assert_eq!(v["privateKey"], json!("BAUG"));
+        assert_eq!(v["mldsa65Verify"], json!("Bwg"));
+        assert_eq!(v["mldsa65Seed"], json!("CQ"));
+
+        let empty = from_reality(&json!({
+            "publicKey": [],
+            "privateKey": [],
+            "mldsa65Verify": [],
+            "mldsa65Seed": []
+        }))
+        .unwrap();
+        assert_eq!(empty, json!({}), "空字节数组不写出");
+    }
+
+    #[test]
+    fn reality_short_ids_strip_zero_padding() {
+        let v = from_reality(&json!({
+            "shortId": [171, 205, 0, 0],
+            "shortIds": [[1, 2, 0], [0, 0], []]
+        }))
+        .unwrap();
+        assert_eq!(v["shortId"], json!("abcd"));
+        assert_eq!(v["shortIds"], json!(["0102", "", ""]));
+
+        // shortId 全零则不写。
+        let zero = from_reality(&json!({"shortId": [0, 0]})).unwrap();
+        assert!(zero.get("shortId").is_none());
+    }
+
+    #[test]
+    fn reality_client_versions_join_with_dots() {
+        let v = from_reality(&json!({
+            "minClientVer": [1, 8, 0],
+            "maxClientVer": [2, 0]
+        }))
+        .unwrap();
+        assert_eq!(v["minClientVer"], json!("1.8.0"));
+        assert_eq!(v["maxClientVer"], json!("2.0"));
+
+        let empty = from_reality(&json!({"minClientVer": []})).unwrap();
+        assert!(empty.get("minClientVer").is_none());
+    }
+
+    #[test]
+    fn reality_fallback_target_and_flags() {
+        let v = from_reality(&json!({
+            "dest": "/dev/shm/x.sock",
+            "type": "unix",
+            "xver": 2,
+            "show": true,
+            "spiderX": "/spx",
+            "maxTimeDiff": 60000,
+            "masterKeyLog": "/tmp/r.log",
+            "serverNames": ["a.com", "b.com"]
+        }))
+        .unwrap();
+        assert_eq!(v["target"], json!("/dev/shm/x.sock"), "dest 反向成 target");
+        assert_eq!(v["type"], json!("unix"));
+        assert_eq!(v["xver"], json!(2));
+        assert_eq!(v["show"], json!(true));
+        assert_eq!(v["spiderX"], json!("/spx"));
+        assert_eq!(v["maxTimeDiff"], json!(60000));
+        assert_eq!(v["masterKeyLog"], json!("/tmp/r.log"));
+        assert_eq!(v["serverNames"], json!(["a.com", "b.com"]));
+
+        let zeros = from_reality(&json!({
+            "dest": "",
+            "type": "",
+            "xver": 0,
+            "show": false,
+            "spiderX": "",
+            "maxTimeDiff": 0,
+            "masterKeyLog": "",
+            "serverNames": []
+        }))
+        .unwrap();
+        assert_eq!(zeros, json!({}), "零值全部不写出");
+    }
+
+    #[test]
+    fn reality_limit_fallback_nested_limits() {
+        let v = from_reality(&json!({
+            "limitFallbackUpload": {"afterBytes": 1024, "bytesPerSec": 512, "burstBytesPerSec": 0},
+            "limitFallbackDownload": {"afterBytes": 0, "bytesPerSec": 0, "burstBytesPerSec": 2048}
+        }))
+        .unwrap();
+        assert_eq!(
+            v["limitFallbackUpload"],
+            json!({"AfterBytes": 1024, "BytesPerSec": 512})
+        );
+        assert_eq!(
+            v["limitFallbackDownload"],
+            json!({"BurstBytesPerSec": 2048})
+        );
+
+        // 全零上限整体不写出；null 也不写。
+        let zeros = from_reality(&json!({
+            "limitFallbackUpload": {"afterBytes": 0, "bytesPerSec": 0, "burstBytesPerSec": 0},
+            "limitFallbackDownload": null
+        }))
+        .unwrap();
+        assert_eq!(zeros, json!({}));
+    }
+}
