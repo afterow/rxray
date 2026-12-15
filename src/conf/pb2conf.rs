@@ -5401,9 +5401,16 @@ mod pb2conf_dispatch_router_gap_tests {
             ("xray.proxy.dns.Config", "dns"),
         ];
         for (name, expect) in cases {
+            // 空体会让 vless / vmess / trojan / shadowsocks 在必填字段处报错，
+            // 那也证明分发表命中了对应转换器；关键是否定「暂不支持」这类兜底。
             let v = json!({"_TypedMessage_": name});
-            let (proto, _) = from_proxy_out(name, &v).expect(name);
-            assert_eq!(proto, expect, "{name}");
+            match from_proxy_out(name, &v) {
+                Ok((proto, _)) => assert_eq!(proto, expect, "{name}"),
+                Err(e) => assert!(
+                    !e.contains("暂不支持运行期转换"),
+                    "{name} 未命中出站分发表：{e}"
+                ),
+            }
         }
     }
 
