@@ -6510,3 +6510,207 @@ mod pb2conf_accounts_endpoints_gap_tests {
         );
     }
 }
+
+// ================================================================ pb→JSON freedom 子结构 / loopback / blackhole / ss2022（BF-3）
+
+#[cfg(test)]
+mod pb2conf_freedom_parts_gap_tests {
+    use super::*;
+
+    #[test]
+    fn final_rule_action_and_log_level() {
+        let block = from_freedom_final_rule(&json!({"action": "Block"})).unwrap();
+        assert_eq!(block["action"], json!("block"));
+        let allow = from_freedom_final_rule(&json!({"action": "Allow"})).unwrap();
+        assert_eq!(allow["action"], json!("allow"));
+        let missing = from_freedom_final_rule(&json!({})).unwrap();
+        assert_eq!(missing["action"], json!("allow"));
+
+        for (pb, expect) in [
+            ("Unknown", "none"),
+            ("Debug", "debug"),
+            ("Warning", "warning"),
+            ("Error", "error"),
+        ] {
+            let v = from_freedom_final_rule(&json!({"action": "Block", "logLevel": pb})).unwrap();
+            assert_eq!(v["logLevel"], json!(expect), "pb={pb}");
+        }
+        // Info 是缺省，不写出。
+        let info =
+            from_freedom_final_rule(&json!({"action": "Block", "logLevel": "Info"})).unwrap();
+        assert!(info.get("logLevel").is_none());
+    }
+
+    #[test]
+    fn final_rule_networks_ports_ip_and_delay() {
+        let v = from_freedom_final_rule(&json!({
+            "action": "Block",
+            "networks": ["TCP", "", "UNKNOWN", "udp"],
+            "portList": "80,443",
+            "ip": [{"Value": {"Custom": {"cidr": "1.2.3.0/24"}}}],
+            "delay": {"min": 10, "max": 40}
+        }))
+        .unwrap();
+        assert_eq!(v["action"], json!("block"));
+        assert_eq!(v["network"], json!(["tcp", "udp"]));
+        assert_eq!(v["port"], json!("80,443"));
+        assert_eq!(v["ip"], json!(["1.2.3.0/24"]));
+        assert_eq!(v["delay"], json!("10-40"));
+
+        let same = from_freedom_final_rule(&json!({"delay": {"min": 5, "max": 5}})).unwrap();
+        assert_eq!(same["delay"], json!(5));
+
+        let all_zero = from_freedom_final_rule(&json!({"delay": {"min": 0, "max": 0}})).unwrap();
+        assert!(all_zero.get("delay").is_none());
+        assert!(all_zero.get("network").is_none());
+        assert!(all_zero.get("ip").is_none());
+    }
+
+    #[test]
+    fn fragment_packets_and_ranges() {
+        let tls = from_freedom_fragment(&json!({})).unwrap();
+        assert_eq!(tls["packets"], json!(""), "from=0,to=0 落空串");
+        assert_eq!(tls["length"], json!(0));
+        assert_eq!(tls["interval"], json!(0));
+        assert!(tls.get("maxSplit").is_none());
+
+        let hello = from_freedom_fragment(&json!({"packetsTo": 1})).unwrap();
+        assert_eq!(hello["packets"], json!("tlshello"));
+
+        let custom = from_freedom_fragment(&json!({
+            "packetsFrom": 2,
+            "packetsTo": 5,
+            "lengthMin": 100,
+            "lengthMax": 200,
+            "intervalMin": 7,
+            "intervalMax": 7,
+            "maxSplitMin": 10,
+            "maxSplitMax": 20
+        }))
+        .unwrap();
+        assert_eq!(custom["packets"], json!("2-5"));
+        assert_eq!(custom["length"], json!("100-200"));
+        assert_eq!(custom["interval"], json!(7));
+        assert_eq!(custom["maxSplit"], json!("10-20"));
+    }
+
+    #[test]
+    fn noise_rand_str_and_hex() {
+        let rand = from_freedom_noise(&json!({"lengthMin": 1, "lengthMax": 3})).unwrap();
+        assert_eq!(rand["type"], json!("rand"));
+        assert_eq!(rand["packet"], json!("1-3"));
+
+        // 全可打印字节按 str 输出。
+        let s = from_freedom_noise(&json!({"packet": [104, 105]})).unwrap();
+        assert_eq!(s["type"], json!("str"));
+        assert_eq!(s["packet"], json!("hi"));
+
+        // 含不可打印字节按 hex 输出。
+        let h = from_freedom_noise(&json!({"packet": [0, 255], "applyTo": "ip"})).unwrap();
+        assert_eq!(h["type"], json!("hex"));
+        assert_eq!(h["packet"], json!("00ff"));
+        assert_eq!(h["applyTo"], json!("ip"));
+
+        let empty = from_freedom_noise(&json!({"applyTo": ""})).unwrap();
+        assert_eq!(empty["type"], json!("hex"));
+        assert_eq!(empty["packet"], json!(""));
+        assert!(empty.get("applyTo").is_none());
+
+        let delay = from_freedom_noise(&json!({
+            "packet": [104],
+            "delayMin": 0,
+            "delayMax": 2
+        }))
+        .unwrap();
+        assert_eq!(delay["delay"], json!("0-2"));
+    }
+
+    #[test]
+    fn loopback_tag_and_sniffing() {
+        assert_eq!(from_loopback(&Map::new()).unwrap(), json!({}));
+        let v = from_loopback(
+            &json!({"inboundTag": "in-1", "sniffing": {"enabled": true}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(v["inboundTag"], json!("in-1"));
+        assert_eq!(v["sniffing"]["enabled"], json!(true));
+
+        let empty = from_loopback(
+            &json!({"inboundTag": "", "sniffing": null})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn blackhole_response_kinds_and_data() {
+        assert_eq!(from_blackhole(&Map::new()).unwrap(), json!({}));
+
+        let def = from_blackhole(&json!({"response": {}}).as_object().unwrap().clone()).unwrap();
+        assert_eq!(def["response"]["type"], json!("none"), "缺 type 落 none");
+
+        let http = from_blackhole(
+            &json!({"response": {"type": "http", "customResponseData": [104, 105]}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(http["response"]["type"], json!("http"));
+        assert_eq!(http["response"]["customResponseData"], json!("aGk="));
+
+        let empty_data = from_blackhole(
+            &json!({"response": {"type": "none", "customResponseData": []}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert!(empty_data["response"].get("customResponseData").is_none());
+    }
+
+    #[test]
+    fn ss2022_client_requires_address_method_key() {
+        let ok = from_ss2022_client(
+            &json!({"address": "1.2.3.4", "port": 8388, "method": "2022-blake3-aes-128-gcm", "key": "k"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            json!({
+                "address": "1.2.3.4",
+                "port": 8388,
+                "method": "2022-blake3-aes-128-gcm",
+                "password": "k"
+            })
+        );
+
+        assert_eq!(
+            from_ss2022_client(&Map::new()).unwrap_err(),
+            "SS-2022 出站缺少 address"
+        );
+        assert_eq!(
+            from_ss2022_client(&json!({"address": "a"}).as_object().unwrap().clone()).unwrap_err(),
+            "SS-2022 出站缺少 method"
+        );
+        assert_eq!(
+            from_ss2022_client(
+                &json!({"address": "a", "method": "m"})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+            .unwrap_err(),
+            "SS-2022 出站缺少 key"
+        );
+    }
+}
