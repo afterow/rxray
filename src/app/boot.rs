@@ -224,6 +224,10 @@ transport/internet: failed to listen on address: {addr} > {inner}"
             crate::app::policy::install(&cfg);
             emit_dns_clients(&cfg);
             emit_inbound_debug(&cfg);
+            // 建 server 期的告警（如 wireguard「Using built-in TCP/IP stack」）在 `run` 里
+            // 同样要可见，官方顺序是在 `core: Xray … started` 之前输出。
+            flush_create_phase_warnings();
+            flush_pending_warnings();
             log_line(
                 LogLevel::Warning,
                 &format!("core: Xray {XRAY_COMPAT_VERSION} started"),

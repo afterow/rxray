@@ -2184,6 +2184,12 @@ fn parse_wireguard_key(text: &str) -> Result<String, String> {
 }
 
 fn build_wireguard(settings: &Value) -> Result<Value, String> {
+    build_wireguard_dir(settings, true)
+}
+
+/// `is_inbound` 决定「客户端语义」的来源：入站看配置里的 `IsClient`，
+/// 出站按官方实现一律走 `NewClient`（`proxy/wireguard/client.go`），恒为客户端。
+fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, String> {
     let obj = settings
         .as_object()
         .ok_or("wireguard settings 必须是对象")?;
@@ -2204,11 +2210,14 @@ fn build_wireguard(settings: &Value) -> Result<Value, String> {
     let secret_raw = obj.get("secretKey").and_then(|v| v.as_str()).unwrap_or("");
     let secret = parse_wireguard_key(secret_raw)
         .map_err(|e| format!("invalid WireGuard secret key: {e}"))?;
-    let is_client = obj
-        .get("IsClient")
-        .or_else(|| get_ci(obj, "isClient"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let is_client = if is_inbound {
+        obj.get("IsClient")
+            .or_else(|| get_ci(obj, "isClient"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    } else {
+        true
+    };
     let mut out = Map::new();
     out.insert("secretKey".into(), json!(secret));
     match obj.get("address") {
@@ -2862,7 +2871,8 @@ fn build_protocol_settings(
         (false, "masque") => build_masque_outbound(settings),
         (true, "hysteria") => build_hysteria_inbound(settings),
         (false, "hysteria") => build_hysteria_outbound(settings),
-        (true, "wireguard") | (false, "wireguard") => build_wireguard(settings),
+        (true, "wireguard") => build_wireguard_dir(settings, true),
+        (false, "wireguard") => build_wireguard_dir(settings, false),
         (true, "tun") => build_tun(settings),
         // 官方 inbound/outbound 各有一张注册表，未注册的协议 id 直接报
         // `unknown config id: <protocol>`（infra/conf/loader.go）。
@@ -28775,6 +28785,23 @@ mod build_wireguard_gap_tests {
             Some(PEER_MARKER)
         );
         assert!(user["account"].get("endpoint").is_none());
+    }
+
+    #[test]
+    fn wg_outbound_is_always_client() {
+        // 出站即使不写 IsClient 也按客户端处理：产出 peers + isClient=true。
+        let v = base(json!({"peers": [{"publicKey": HEX64, "endpoint": "1.1.1.1:51820"}]}));
+        let out = build_wireguard_dir(&v, false).unwrap();
+        assert_eq!(out["isClient"].as_bool(), Some(true));
+        assert_eq!(out["peers"].as_array().unwrap().len(), 1);
+        assert!(out.as_object().unwrap().get("users").is_none());
+    }
+
+    #[test]
+    fn wg_outbound_peer_without_endpoint_rejected() {
+        let v = base(json!({"peers": [{"publicKey": HEX64}]}));
+        let err = build_wireguard_dir(&v, false).unwrap_err();
+        assert_eq!(err, "proxy/wireguard: peer without endpoint");
     }
 }
 

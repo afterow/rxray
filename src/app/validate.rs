@@ -2375,11 +2375,22 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
     for o in &cfg.outbounds {
         if o.protocol == "wireguard" {
             let st = o.settings.clone().unwrap_or_default();
-            if st.peers.clone().unwrap_or_default().is_empty() {
+            let peers = st.peers.clone().unwrap_or_default();
+            if peers.is_empty() {
                 return Err(
                     "CREATE_RAW:main: failed to create server > proxy/wireguard: empty peers"
                         .to_string(),
                 );
+            }
+            // 客户端只能主动向有 endpoint 的 peer 握手，官方 `NewClient` 在建 server 期就拦。
+            for p in &peers {
+                if p.endpoint.as_deref().map(str::is_empty).unwrap_or(true) {
+                    return Err(
+                        "CREATE_RAW:main: failed to create server > proxy/wireguard: \
+peer without endpoint"
+                            .to_string(),
+                    );
+                }
             }
         }
         // 建 server 期的传输绑定已在前面统一处理（官方 `not hysteria transport`）。
