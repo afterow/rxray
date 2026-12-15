@@ -3214,3 +3214,193 @@ mod duration_field_gap_tests {
         assert!(e.contains("123"), "{e}");
     }
 }
+
+// ================================================================ 宽松解码族（BD-1）
+
+#[cfg(test)]
+mod lenient_decoders_gap_tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct WAttrs {
+        #[serde(default, deserialize_with = "de_attrs")]
+        a: std::collections::BTreeMap<String, Option<String>>,
+    }
+
+    #[derive(Deserialize)]
+    struct WList {
+        #[serde(default, deserialize_with = "de_string_list")]
+        v: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct WOptList {
+        #[serde(default, deserialize_with = "de_opt_string_list")]
+        v: Option<Vec<String>>,
+    }
+
+    #[derive(Deserialize)]
+    struct WAny {
+        #[serde(default, deserialize_with = "de_lenient_any")]
+        v: Option<serde_json::Value>,
+    }
+
+    #[derive(Deserialize)]
+    struct WBool {
+        #[serde(default, deserialize_with = "de_lenient_bool")]
+        v: Option<bool>,
+    }
+
+    #[derive(Deserialize)]
+    struct WBoolFalse {
+        #[serde(default, deserialize_with = "de_lenient_bool_false")]
+        v: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct WString {
+        #[serde(default, deserialize_with = "de_lenient_string")]
+        v: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct WStringOrEmpty {
+        #[serde(default, deserialize_with = "de_string_or_empty")]
+        v: String,
+    }
+
+    #[derive(Deserialize)]
+    struct WU32 {
+        #[serde(default, deserialize_with = "de_lenient_u32")]
+        v: Option<u32>,
+    }
+
+    #[derive(Deserialize)]
+    struct WU64 {
+        #[serde(default, deserialize_with = "de_lenient_u64")]
+        v: u64,
+    }
+
+    #[derive(Deserialize)]
+    struct WStrList {
+        #[serde(default, deserialize_with = "de_lenient_string_list")]
+        v: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct WStrMap {
+        #[serde(default, deserialize_with = "de_lenient_map")]
+        v: std::collections::HashMap<String, String>,
+    }
+
+    #[derive(Deserialize)]
+    struct WPresent {
+        #[serde(default, deserialize_with = "de_present_value")]
+        v: Option<serde_json::Value>,
+    }
+
+    fn w<T: for<'de> Deserialize<'de>>(json: serde_json::Value) -> T {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn attrs_absent_is_empty_and_null_values_kept() {
+        assert!(w::<WAttrs>(serde_json::json!({})).a.is_empty());
+        let x = w::<WAttrs>(serde_json::json!({"a": {"k": "v", "n": null}}));
+        assert_eq!(x.a["k"].as_deref(), Some("v"));
+        assert_eq!(x.a.len(), 2);
+        assert!(x.a["n"].is_none());
+    }
+
+    #[test]
+    fn string_list_accepts_one_array_and_null() {
+        assert_eq!(w::<WList>(serde_json::json!({"v": "s"})).v, vec!["s"]);
+        assert_eq!(
+            w::<WList>(serde_json::json!({"v": ["a", null, "b"]})).v,
+            vec!["a", "", "b"]
+        );
+        assert!(w::<WList>(serde_json::json!({"v": 1})).v.is_empty());
+        assert!(w::<WList>(serde_json::json!({})).v.is_empty());
+    }
+
+    #[test]
+    fn opt_string_list_keeps_none_vs_empty() {
+        assert!(w::<WOptList>(serde_json::json!({"v": 1})).v.is_none());
+        assert_eq!(
+            w::<WOptList>(serde_json::json!({"v": ["a"]})).v,
+            Some(vec!["a".to_string()])
+        );
+        assert!(w::<WOptList>(serde_json::json!({})).v.is_none());
+    }
+
+    #[test]
+    fn any_and_present_keep_null_as_some() {
+        assert_eq!(
+            w::<WAny>(serde_json::json!({"v": null})).v,
+            Some(serde_json::Value::Null)
+        );
+        assert_eq!(
+            w::<WPresent>(serde_json::json!({"v": null})).v,
+            Some(serde_json::Value::Null)
+        );
+        assert_eq!(
+            w::<WPresent>(serde_json::json!({"v": [1]})).v,
+            Some(serde_json::json!([1]))
+        );
+    }
+
+    #[test]
+    fn lenient_bool_variants() {
+        assert_eq!(w::<WBool>(serde_json::json!({"v": true})).v, Some(true));
+        assert_eq!(w::<WBool>(serde_json::json!({"v": 5})).v, Some(true));
+        assert_eq!(w::<WBool>(serde_json::json!({"v": "x"})).v, None);
+        assert_eq!(w::<WBool>(serde_json::json!({"v": null})).v, None);
+        assert!(!w::<WBoolFalse>(serde_json::json!({"v": null})).v);
+        assert!(w::<WBoolFalse>(serde_json::json!({"v": true})).v);
+        assert!(!w::<WBoolFalse>(serde_json::json!({})).v);
+    }
+
+    #[test]
+    fn lenient_string_and_or_empty() {
+        assert_eq!(
+            w::<WString>(serde_json::json!({"v": "s"})).v,
+            Some("s".to_string())
+        );
+        assert!(w::<WString>(serde_json::json!({"v": 1})).v.is_none());
+        assert_eq!(
+            w::<WStringOrEmpty>(serde_json::json!({"v": null})).v,
+            String::new()
+        );
+        assert_eq!(
+            w::<WStringOrEmpty>(serde_json::json!({"v": "abc"})).v,
+            "abc"
+        );
+    }
+
+    #[test]
+    fn lenient_numbers() {
+        assert_eq!(w::<WU32>(serde_json::json!({"v": 7})).v, Some(7));
+        assert_eq!(w::<WU32>(serde_json::json!({"v": -1})).v, None);
+        assert_eq!(w::<WU32>(serde_json::json!({"v": "7"})).v, None);
+        assert_eq!(
+            w::<WU32>(serde_json::json!({"v": 4294967296u64})).v,
+            None,
+            "超出 u32 应丢成 None"
+        );
+        assert_eq!(w::<WU64>(serde_json::json!({"v": null})).v, 0);
+        assert_eq!(w::<WU64>(serde_json::json!({"v": 9})).v, 9);
+    }
+
+    #[test]
+    fn lenient_lists_and_maps_skip_bad_elements() {
+        assert_eq!(
+            w::<WStrList>(serde_json::json!({"v": ["a", 1, "b"]})).v,
+            vec!["a", "b"]
+        );
+        assert!(w::<WStrList>(serde_json::json!({"v": "a"})).v.is_empty());
+        let m = w::<WStrMap>(serde_json::json!({"v": {"a": "1", "b": 2}})).v;
+        assert_eq!(m.len(), 1);
+        assert_eq!(m["a"], "1");
+    }
+}
