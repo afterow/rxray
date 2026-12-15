@@ -12120,3 +12120,165 @@ mod jsonspan_predicates_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod jsonspan_stream_network_tests {
+    use super::*;
+
+    fn err_of_inbound(ss: &str) -> String {
+        let cfg = format!(
+            "{{\"inbounds\":[{{\"tag\":\"t\",\"protocol\":\"vless\",\"port\":1,\"streamSettings\":{ss}}}]}}"
+        );
+        inbound_build_error(&cfg).expect("应当报错")
+    }
+
+    const HEAD: &str = "infra/conf: failed to build inbound config with tag t > ";
+
+    #[test]
+    fn removed_http_and_quic_transports() {
+        let msg = err_of_inbound(r#"{"network":"http"}"#);
+        assert!(msg.starts_with(HEAD), "unexpected: {msg}");
+        assert!(
+            msg.contains(
+                "common/errors: The feature HTTP transport (without header padding, etc.) has been removed and migrated to XHTTP stream-one H2 & H3."
+            ),
+            "unexpected: {msg}"
+        );
+        // h2 是 http 的别名。
+        let msg = err_of_inbound(r#"{"network":"h2"}"#);
+        assert!(
+            msg.contains("The feature HTTP transport"),
+            "unexpected: {msg}"
+        );
+        let msg = err_of_inbound(r#"{"network":"quic"}"#);
+        assert!(
+            msg.contains(
+                "common/errors: The feature QUIC transport (without web service, etc.) has been removed and migrated to XHTTP stream-one H3."
+            ),
+            "unexpected: {msg}"
+        );
+    }
+
+    #[test]
+    fn unknown_transport_names_the_value() {
+        let msg = err_of_inbound(r#"{"network":"Bogus"}"#);
+        // `network` 先做 ASCII 小写化再匹配，报错里带的是小写后的值。
+        assert_eq!(
+            msg,
+            format!("{HEAD}infra/conf: Config: unknown transport protocol: bogus")
+        );
+    }
+
+    #[test]
+    fn reality_transport_restriction() {
+        let msg = err_of_inbound(r#"{"network":"ws","security":"reality"}"#);
+        assert_eq!(
+            msg,
+            format!("{HEAD}infra/conf: REALITY only supports RAW, XHTTP and gRPC for now.")
+        );
+        // RAW/XHTTP/gRPC 放行，不再报 REALITY 限制。
+        for net in ["raw", "tcp", "xhttp", "splithttp", "grpc"] {
+            let cfg = format!(
+                "{{\"inbounds\":[{{\"tag\":\"t\",\"protocol\":\"vless\",\"port\":1,\"streamSettings\":{{\"network\":\"{net}\",\"security\":\"reality\"}}}}]}}"
+            );
+            if let Some(msg) = inbound_build_error(&cfg) {
+                assert!(!msg.contains("REALITY only supports"), "{net}: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_tcp_header_type_errors() {
+        let base =
+            "infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > ";
+        let msg = err_of_inbound(r#"{"network":"tcp","tcpSettings":{"header":null}}"#);
+        assert_eq!(
+            msg,
+            format!("{HEAD}{base}infra/conf: type not found in JSON context")
+        );
+
+        let msg = err_of_inbound(r#"{"network":"tcp","tcpSettings":{"header":{}}}"#);
+        assert_eq!(
+            msg,
+            format!("{HEAD}{base}infra/conf: type not found in JSON context")
+        );
+
+        let msg = err_of_inbound(r#"{"network":"tcp","tcpSettings":{"header":{"type":null}}}"#);
+        assert_eq!(msg, format!("{HEAD}{base}infra/conf: unknown config id: "));
+
+        let msg = err_of_inbound(r#"{"network":"tcp","tcpSettings":{"header":{"type":42}}}"#);
+        assert_eq!(
+            msg,
+            format!("{HEAD}{base}json: cannot unmarshal number into Go value of type string")
+        );
+
+        let msg = err_of_inbound(r#"{"network":"tcp","tcpSettings":{"header":{"type":"foo"}}}"#);
+        assert_eq!(
+            msg,
+            format!("{HEAD}{base}infra/conf: unknown config id: foo")
+        );
+    }
+
+    #[test]
+    fn raw_tcp_header_authenticator_field_types() {
+        let base =
+            "infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > ";
+        let msg = err_of_inbound(
+            r#"{"network":"tcp","tcpSettings":{"header":{"type":"http","request":{"version":1}}}}"#,
+        );
+        assert_eq!(
+            msg,
+            format!(
+                "{HEAD}{base}json: cannot unmarshal number into Go struct field Authenticator.request.version of type string"
+            )
+        );
+        // headers 的值必须是字符串或字符串数组（元素可为 null）。
+        let msg = err_of_inbound(
+            r#"{"network":"tcp","tcpSettings":{"header":{"type":"http","request":{"headers":{"Host":5}}}}}"#,
+        );
+        assert!(
+            msg.starts_with(&format!(
+                "{HEAD}{base}infra/conf: unknown format of a string list: "
+            )),
+            "unexpected: {msg}"
+        );
+        // 合法形态不报 RAW 头错误。
+        let cfg = "{\"inbounds\":[{\"tag\":\"t\",\"protocol\":\"vless\",\"port\":1,\"streamSettings\":{\"network\":\"tcp\",\"tcpSettings\":{\"header\":{\"type\":\"http\",\"request\":{\"version\":\"1.1\",\"headers\":{\"Host\":[\"a\",null]}}}}}}]}";
+        if let Some(msg) = inbound_build_error(cfg) {
+            assert!(!msg.contains("RAW config"), "unexpected: {msg}");
+        }
+    }
+
+    #[test]
+    fn xhttp_extra_field_checks() {
+        let head = format!("{HEAD}infra/conf: Failed to build XHTTP config. > infra/conf: Failed to unmarshal \"extra\". > ");
+        let msg = err_of_inbound(r#"{"network":"xhttp","xhttpSettings":{"extra":5}}"#);
+        assert_eq!(
+            msg,
+            format!(
+                "{head}json: cannot unmarshal number into Go value of type conf.SplitHTTPConfig"
+            )
+        );
+        let msg = err_of_inbound(
+            r#"{"network":"xhttp","xhttpSettings":{"extra":{"xPaddingPlacement":1}}}"#,
+        );
+        assert_eq!(
+            msg,
+            format!(
+                "{head}json: cannot unmarshal number into Go struct field SplitHTTPConfig.xPaddingPlacement of type string"
+            )
+        );
+        let msg = err_of_inbound(
+            r#"{"network":"xhttp","xhttpSettings":{"extra":{"xPaddingBytes":"abc"}}}"#,
+        );
+        assert_eq!(
+            msg,
+            format!("{head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer.")
+        );
+        // 合法 extra 不报 XHTTP 错误。
+        let cfg = "{\"inbounds\":[{\"tag\":\"t\",\"protocol\":\"vless\",\"port\":1,\"streamSettings\":{\"network\":\"xhttp\",\"xhttpSettings\":{\"extra\":{\"xPaddingBytes\":\"100-1000\",\"noGRPCHeader\":true}}}}}]}";
+        if let Some(msg) = inbound_build_error(cfg) {
+            assert!(!msg.contains("XHTTP config"), "unexpected: {msg}");
+        }
+    }
+}
