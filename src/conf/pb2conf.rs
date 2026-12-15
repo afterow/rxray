@@ -8502,3 +8502,127 @@ mod pb2conf_dns_app_gap_tests {
         assert_eq!(bad, "dns.nameServer.address.network=TCP 暂不支持运行期转换");
     }
 }
+
+// ================================================================ pb→JSON vless/vmess 入站（BI-1）
+
+#[cfg(test)]
+mod pb2conf_vless_vmess_in_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn vless_in_users_and_default_decryption() {
+        let v = from_vless_in(&map(json!({
+            "users": [
+                {"level": 1, "account": {"id": "uuid-1", "flow": "xtls-rprx-vision"}},
+                {"account": {"id": "uuid-2", "flow": ""}}
+            ]
+        })))
+        .unwrap();
+        assert_eq!(
+            v["clients"],
+            json!([
+                {"level": 1, "id": "uuid-1", "flow": "xtls-rprx-vision"},
+                {"id": "uuid-2"}
+            ])
+        );
+        assert_eq!(v["decryption"], json!("none"), "缺省 decryption 是 none");
+
+        // 空 users 不写 clients，decryption 仍写。
+        let empty = from_vless_in(&Map::new()).unwrap();
+        assert_eq!(empty, json!({"decryption": "none"}));
+    }
+
+    #[test]
+    fn vless_in_requires_user_id() {
+        assert_eq!(
+            from_vless_in(&map(json!({"users": [{"level": 1}]}))).unwrap_err(),
+            "vless 用户缺少 id"
+        );
+    }
+
+    #[test]
+    fn vless_in_mlkem_decryption_text() {
+        let base = from_vless_in(&map(json!({"decryption": "TAIL"}))).unwrap();
+        assert_eq!(
+            base["decryption"],
+            json!("mlkem768x25519plus.native.0s.TAIL"),
+            "secondsFrom 缺省 0、secondsTo 缺省 0 时只给 from"
+        );
+
+        let range = from_vless_in(&map(json!({
+            "decryption": "TAIL",
+            "xorMode": 1,
+            "secondsFrom": 1,
+            "secondsTo": 3,
+            "padding": "p"
+        })))
+        .unwrap();
+        assert_eq!(
+            range["decryption"],
+            json!("mlkem768x25519plus.xorpub.1-3s.p.TAIL")
+        );
+
+        let bad = from_vless_in(&map(json!({"decryption": "T", "xorMode": 7}))).unwrap_err();
+        assert_eq!(bad, "VLESS xorMode=7 暂不支持运行期转换");
+    }
+
+    #[test]
+    fn vless_in_fallbacks() {
+        let v = from_vless_in(&map(json!({
+            "decryption": "none",
+            "fallbacks": [
+                {"name": "h2", "alpn": "h2", "path": "/p", "dest": "8080"},
+                {"dest": "serve-ws-none", "type": "serve", "xver": 2}
+            ]
+        })))
+        .unwrap();
+        assert_eq!(
+            v["fallbacks"],
+            json!([
+                {"name": "h2", "alpn": "h2", "path": "/p", "dest": "8080"},
+                {"dest": "serve-ws-none", "xver": 2}
+            ])
+        );
+
+        let none = from_vless_in(&map(json!({"fallbacks": []}))).unwrap();
+        assert!(none.get("fallbacks").is_none());
+    }
+
+    #[test]
+    fn vmess_in_default_level_and_users() {
+        let v = from_vmess_in(&map(json!({
+            "default": {"level": 2},
+            "user": [
+                {"level": 1, "account": {"id": "u1", "securitySettings": {"type": "CHACHA20_POLY1305"}}},
+                {"account": {"id": "u2"}}
+            ]
+        })))
+        .unwrap();
+        assert_eq!(v["default"], json!({"level": 2}));
+        assert_eq!(
+            v["clients"],
+            json!([
+                {"level": 1, "id": "u1", "security": "chacha20-poly1305"},
+                {"id": "u2"}
+            ])
+        );
+
+        let zeros = from_vmess_in(&map(json!({"default": {"level": 0}, "user": []}))).unwrap();
+        assert_eq!(zeros, json!({}), "level 0 与空 user 都不写出");
+
+        assert_eq!(from_vmess_in(&Map::new()).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn vmess_in_default_without_level() {
+        let v = from_vmess_in(&map(json!({"default": {}}))).unwrap();
+        assert!(v.get("default").is_none(), "default 里没有 level 就不写");
+
+        let e = from_vmess_in(&map(json!({"user": [{"account": {}}]}))).unwrap_err();
+        assert_eq!(e, "vmess 用户缺少 id");
+    }
+}
