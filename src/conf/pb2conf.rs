@@ -9262,3 +9262,129 @@ mod pb2conf_noise_custom_header_gap_tests {
         );
     }
 }
+
+// ================================================================ pb→JSON hysteria / trojan 入站（BI-5）
+
+#[cfg(test)]
+mod pb2conf_hysteria_trojan_in_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn hysteria_in_users() {
+        let v = from_hysteria_in(&map(json!({
+            "users": [
+                {"level": 2, "email": "a@b.c", "account": {"auth": "pw1"}},
+                {"account": {}},
+                {"account": null}
+            ]
+        })))
+        .unwrap();
+        assert_eq!(v["version"], json!(2), "JSON 侧靠 version:2 选 hysteria");
+        assert_eq!(
+            v["users"],
+            json!([
+                {"auth": "pw1", "email": "a@b.c", "level": 2},
+                {},
+                {}
+            ]),
+            "level 0、空 email、缺 auth 都不写出"
+        );
+
+        assert_eq!(
+            from_hysteria_in(&Map::new()).unwrap(),
+            json!({"version": 2}),
+            "没用户也写 version"
+        );
+        assert_eq!(
+            from_hysteria_in(&map(json!({"users": []}))).unwrap(),
+            json!({"version": 2})
+        );
+    }
+
+    #[test]
+    fn hysteria_out_server_fields() {
+        let v = from_hysteria_out(&map(json!({
+            "server": {"address": "hy.example", "port": 8443}
+        })))
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"version": 2, "address": "hy.example", "port": 8443})
+        );
+
+        let ipv4 = from_hysteria_out(&map(json!({
+            "server": {"address": {"ip": [1, 2, 3, 4]}, "port": 0}
+        })))
+        .unwrap();
+        assert_eq!(
+            ipv4,
+            json!({"version": 2, "address": "1.2.3.4"}),
+            "port 0 不写出"
+        );
+
+        let ipv6 = from_hysteria_out(&map(json!({
+            "server": {"address": {"ip": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]}}
+        })))
+        .unwrap();
+        assert_eq!(ipv6["address"], json!("::1"));
+
+        let domain = from_hysteria_out(&map(json!({
+            "server": {"address": {"domain": "d.example"}}
+        })))
+        .unwrap();
+        assert_eq!(domain["address"], json!("d.example"));
+
+        let bad = from_hysteria_out(&map(json!({
+            "server": {"address": {"ip": [1, 2]}}
+        })))
+        .unwrap_err();
+        assert_eq!(bad, "hysteria server.address: IP 字节长度非法（2）");
+
+        assert_eq!(
+            from_hysteria_out(&Map::new()).unwrap(),
+            json!({"version": 2})
+        );
+        assert_eq!(
+            from_hysteria_out(&map(json!({"server": {"address": ""}}))).unwrap(),
+            json!({"version": 2}),
+            "空地址不写出"
+        );
+    }
+
+    #[test]
+    fn trojan_in_users_and_fallbacks() {
+        let v = from_trojan_in(&map(json!({
+            "users": [
+                {"level": 1, "account": {"password": "pw"}},
+                {"account": {}}
+            ],
+            "fallbacks": [
+                {"name": "tr", "alpn": "h2", "path": "/x", "dest": "8080", "xver": 1},
+                {"dest": "serve-ws-none", "type": "serve"}
+            ]
+        })))
+        .unwrap();
+        assert_eq!(v["clients"], json!([{"level": 1, "password": "pw"}, {}]));
+        assert_eq!(
+            v["fallbacks"],
+            json!([
+                {"name": "tr", "alpn": "h2", "path": "/x", "dest": "8080", "xver": 1},
+                {"dest": "serve-ws-none"}
+            ])
+        );
+
+        assert_eq!(
+            from_trojan_in(&Map::new()).unwrap(),
+            json!({}),
+            "空配置给空对象"
+        );
+        assert_eq!(
+            from_trojan_in(&map(json!({"fallbacks": []}))).unwrap(),
+            json!({})
+        );
+    }
+}
