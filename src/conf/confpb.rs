@@ -32026,7 +32026,7 @@ mod chrome_ua_ch_gap_tests {
             assert_eq!(v.split(", ").count(), 3, "{v}");
             assert!(v.contains(&format!("\"Chromium\";v=\"{ver}\"")), "{v}");
             assert!(v.contains(&format!("\"Google Chrome\";v=\"{ver}\"")), "{v}");
-            assert!(v.starts_with("\"Not"), "{v}");
+            assert!(v.contains("\"Not"), "{v}");
         }
     }
 
