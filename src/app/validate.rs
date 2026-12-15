@@ -2234,23 +2234,6 @@ infra/conf: failed to build stream settings for outbound detour",
 infra/conf: the masque transport can only be used by the masque outbound"
             ));
         }
-        // 官方 `proxy/hysteria.NewClient`（`client.go:35-37`）与 `proxy/masque.NewClient`
-        // （`client.go:60-64`）在建 server 期先看 stream settings 里的 `ProtocolSettings`
-        // 是不是同协议传输：不是就报 `not <协议> transport`。也就是说这两个出站**必须**
-        // 配 `streamSettings.network` 且与该协议同名，缺省或不匹配都算错。
-        if matches!(o.protocol.as_str(), "hysteria" | "masque") {
-            let want = o.protocol.as_str();
-            let net = o
-                .stream_settings
-                .as_ref()
-                .and_then(|s| s.network.as_deref())
-                .map(|n| n.to_ascii_lowercase());
-            if net.as_deref() != Some(want) {
-                return Err(format!(
-                    "CREATE_RAW:main: failed to create server > proxy/{want}: not {want} transport"
-                ));
-            }
-        }
         // 官方 `HysteriaClientConfig.Build` 只认 version=2，且 address/port 必填。
         if o.protocol == "hysteria" {
             let st = o.settings.clone().unwrap_or_default();
@@ -2332,6 +2315,23 @@ infra/conf: Failed to build MASQUE config. > infra/conf: {e}"
                 return Err("masque outbound: empty path".to_string());
             }
         }
+        // 官方 `proxy/hysteria.NewClient`（`client.go:35-37`）与 `proxy/masque.NewClient`
+        // （`client.go:60-64`）在建 server 期先看 stream settings 里的 `ProtocolSettings`
+        // 是不是同协议传输：不是就报 `not <协议> transport`。也就是说这两个出站**必须**
+        // 配 `streamSettings.network` 且与该协议同名，缺省或不匹配都算错。
+        if matches!(o.protocol.as_str(), "hysteria" | "masque") {
+            let want = o.protocol.as_str();
+            let net = o
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .map(|n| n.to_ascii_lowercase());
+            if net.as_deref() != Some(want) {
+                return Err(format!(
+                    "CREATE_RAW:main: failed to create server > proxy/{want}: not {want} transport"
+                ));
+            }
+        }
         // 官方 `buildFinalRule` 对仍在用 `blockDelay` 的规则逐条提示迁移到 `delay`。
         if o.protocol == "freedom" {
             let has_block_delay = o
@@ -2393,7 +2393,6 @@ peer without endpoint"
                 }
             }
         }
-        // 建 server 期的传输绑定已在前面统一处理（官方 `not hysteria transport`）。
     }
     if let Some(routing) = cfg.routing.as_ref() {
         // 官方 `infra/conf/routing.go`：规则必须至少有一个目标，否则加载期就报。
