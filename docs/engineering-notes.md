@@ -434,6 +434,52 @@ VM 噪声大（rxray 三轮 125–227），这组数字只作本机相对回归�
 要下结论需在更大机器/CI runner 复跑。当前无错误、无丢包，且 TCP 数据面静态审计无白捡优化，
 不据此改动数据面代码。
 
+### 交替测量（`--interleave N`）与中继缓冲（2026-12-16 复测）
+
+**先纠正一个测量方法错误。** 早前所有「rxray 比官方快 N 倍」的结论都来自 `--both`
+（先跑完 rxray 再跑完官方）或反过来，这些都是「固定先后顺序」的测量。本机 2 vCPU、
+进程会互相抢核，同一个官方二进制在不同次序里能测出 **1697 MB/s 与 3757 MB/s**，
+差 2.2 倍。于是加 `--interleave N`：每轮把每个二进制各起一次进程、样本合并取中位，
+把顺序偏差平摊到两边。**看两版谁快只能用这个模式，`--both` 的数字不要拿来下结论。**
+
+改前/改后自我对照用 `--against PATH`（配合 `--interleave`），不再需要拿官方版当参照物：
+
+```
+python3 testenv/tools/throughput_bench.py --interleave 6 --size-mb 32 --rounds 2
+python3 testenv/tools/throughput_bench.py --interleave 4 --size-mb 32 --rounds 1 \
+    --binary target/release/rxray --label 新版 --against /tmp/rxray-旧版
+```
+
+2026-12-16 复测（master `c2ae279` 的 release 二进制，2 核 4GB，交替 6 轮 ×12 样本）：
+
+| 场景 | rxray | 官方 26.11.9 | 比值 |
+| --- | --- | --- | --- |
+| 32MB 吞吐 | 2951.9 MB/s | 2977.3 MB/s | 0.99x |
+| 64MB 吞吐 | 3286.2 MB/s | 3003.8 MB/s | 1.09x |
+| 32MB / 64MB 延迟中位 | 1.01 / 1.05 ms | 1.03 / 1.05 ms | 持平 |
+| `--chain` vmess 加密链 | 2899.4 MB/s | 2390.2 MB/s | 1.21x |
+| `--udp` 收包 pps | ~4691 | ~1725 | 2.7x |
+| `--async-concurrency 64` | 322.9 MB/s / 中位 501 ms | 95.1 MB/s / 1274 ms | 3.4x |
+
+结论没变：裸转发与加密链都已和官方同量级，多连接与 UDP 转发反而更好。**「和 Go 差不多」这条线已经过了。**
+
+**中继缓冲实验（8 KiB → 32 KiB）。** `tokio::io::copy_bidirectional` 内部固定 8 KiB，
+每 8 KiB 一次 read + 一次 write 系统调用。新增 `app/stream.rs::copy_both`（走
+`copy_bidirectional_with_sizes`，`RELAY_BUF = 32 * 1024`，与 Go `io.Copy` 默认值同量级），
+把 outbound/router/hysteria/trojan/tls13 以及 vless、ss 入站的搬运统一到它。实测收益：
+8 KiB 与 32 KiB 交替对比 32MB 为 **1.06x**、64MB 为 **1.01x**，都压在噪声里——
+回环上瓶颈是内存拷贝而不是系统调用次数。也就是说**这个改动不是性能优化，是把口径和 Go 对齐**，
+不要指望它带来吞吐提升。
+
+**协议层的硬上限（踩过一次，务必记住）：**
+
+- vmess 单个数据块上限 **16384 字节，且这个长度含 AEAD 开销与填充**
+  （`proto/vmess.rs` 收侧校验 `size > 16384` 直接判 `chunk size` 错），
+  所以 `serve.rs` 里 vmess 入站的上下行缓冲**不能**跟着放大，必须留在 8 KiB；
+  放大后症状是链路卡死、`ray_buffer_size_e2e.py` 的 512KB 往返超时。
+- ss（经典与 2022）写入侧自己按 `0x3FFF` / `MAX_CHUNK` 切块，vless 是裸流，两者放大安全。
+- 通用结论：放大某个搬运缓冲前，先确认它下游的**协议帧长上限**，而不是只看 API 签名。
+
 ## 内存占用对比基线与 mem_bench 工具（2026-12-12 建）
 
 工具：`testenv/tools/mem_bench.py`（不进 CI，手动跑；复用 `throughput_bench.py` 的配置/HTTP 服务/端口工具）。
