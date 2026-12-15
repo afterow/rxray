@@ -641,3 +641,18 @@ python3 testenv/tools/config_diff.py --rxray target/debug/rxray   # 本地 dev �
 `Using built-in TCP/IP stack` 在 `-test` 里官方会打（Build 期），`run` 里打在
 `core: Xray … started` 之前；本仓原先只在 `-test` 排这条（create 期队列只在成功路径 flush），
 `run` 里反而看不到。`run` 路径因此补了一次 `flush_create_phase_warnings()`。
+
+## 性能对照先跑「自检」：`--self-check`（2026-12-16 加）
+
+交替测量解决了「固定先后顺序」的偏差，但没解决「当时机器有多吵」。同一台机器上同一份官方
+二进制跟自己交替对测，比值本来应该 ≈1.00；2026-12-16 在这台 4 vCPU 云主机上实测是
+**0.87x / 0.92x**（A 槽位系统性偏慢 8~13%），说明单次 6 轮的噪声底就在 ±10% 量级。
+
+所以读性能数字的顺序是：
+
+1. `throughput_bench.py --self-check --binary <同一份二进制> --interleave 4`，先看噪声底。
+2. 噪声底已知后再跑 `--binary target/release/rxray --against testenv/bin/xray --interleave 6`。
+3. 落在噪声底内的差异一律按「持平」处理，不要拿 0.93x / 1.09x 这种数去论证优化有效。
+
+同日复测（32/64 MB，交替 6 轮 ×18 样本）：rxray 3084.8 vs 官方 3326.7 = 0.93x，
+延迟 1.06 vs 1.05 ms —— 在自检噪声底之内，结论仍是「与 Go 持平」。

@@ -835,6 +835,8 @@ def main() -> int:
     ap.add_argument("--interleave", type=int, default=0, metavar="N",
                     help="交替对比：两版各起 N 次进程、样本合并。回环测量受缓存/抢占影响大，"
                          "判断「谁快」优先用它，而不是 --both 的先后顺序")
+    ap.add_argument("--self-check", action="store_true",
+                    help="噪声基线：同一个二进制跟自己交替对测，比值应≈1.00，偏离越多说明当时机器越吵")
     ap.add_argument("--direct", action="store_true", help="加跑裸回环基线")
     ap.add_argument("--chain", action="store_true", help="加跑 vmess 加密链（client→server）")
     ap.add_argument("--size-mb", type=int, default=64)
@@ -914,9 +916,12 @@ def main() -> int:
             if args.direct:
                 results.append(run_direct(args.size_mb, args.rounds, args.latency_n, http_port, d))
             if args.interleave > 0:
-                pairs = ([("rxray", RXRAY), ("official", OFFICIAL)]
-                         if not args.against
-                         else [(args.label, args.binary), ("against", args.against)])
+                if args.self_check:
+                    pairs = [("self-A", args.binary), ("self-B", args.binary)]
+                elif not args.against:
+                    pairs = [("rxray", RXRAY), ("official", OFFICIAL)]
+                else:
+                    pairs = [(args.label, args.binary), ("against", args.against)]
                 results.extend(run_interleaved(
                     pairs,
                     args.size_mb, args.rounds, args.latency_n, http_port, 28200, d,
