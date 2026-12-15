@@ -48,6 +48,10 @@ def normalize(text: str, tmpdir: str) -> list[str]:
         # 版本横幅两边必然不同（rxray-0.1.0 / 提交号），不参与比较。
         if line.startswith("Xray ") or line.startswith("A unified platform"):
             continue
+        # Info 行只描述「在读哪个文件」，两边 stdout/stderr 流不同会让合并顺序抖动，
+        # 属于测量噪声，不是口径差异。
+        if line.startswith("[Info] "):
+            continue
         if not line.strip():
             continue
         out.append(line)
@@ -130,11 +134,28 @@ def builtin_cases() -> list[dict]:
     })
 
     # ---- wireguard 密钥长度 ----
+    # 两边都接受短密钥（官方 -test 同样放行），peer 带 endpoint 以隔离 endpoint 校验的干扰。
     add("wireguard 短密钥", {
         "inbounds": [socks_in],
         "outbounds": [{
             "protocol": "wireguard",
-            "settings": {"secretKey": "AAAA", "address": ["10.0.0.2/32"], "peers": [{"publicKey": "AAAA"}]},
+            "settings": {
+                "secretKey": "AAAA",
+                "address": ["10.0.0.2/32"],
+                "peers": [{"publicKey": "AAAA", "endpoint": "1.1.1.1:51820"}],
+            },
+        }],
+    })
+    # 客户端 peer 缺 endpoint：官方在建 handler 阶段报错，本仓前移到配置构建。
+    add("wireguard 客户端 peer 缺 endpoint", {
+        "inbounds": [socks_in],
+        "outbounds": [{
+            "protocol": "wireguard",
+            "settings": {
+                "secretKey": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                "address": ["10.0.0.2/32"],
+                "peers": [{"publicKey": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}],
+            },
         }],
     })
 
