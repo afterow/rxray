@@ -31727,3 +31727,126 @@ mod mask_fakedns_dnspolicy_gap_tests {
         );
     }
 }
+
+// ================================================================ xdns 域名校验 / 出站地址提取（BB-4）
+
+#[cfg(test)]
+mod xdns_domain_address_gap_tests {
+    use super::*;
+
+    #[test]
+    fn xdl_counts_labels_and_root() {
+        assert_eq!(xdns_domain_len("a.com").unwrap(), 7);
+        assert_eq!(xdns_domain_len("a").unwrap(), 3);
+        assert_eq!(
+            xdns_domain_len("").unwrap_err(),
+            "dnsmessage: bad name".to_string()
+        );
+        assert_eq!(
+            xdns_domain_len("a..b").unwrap_err(),
+            "dnsmessage: bad name".to_string()
+        );
+    }
+
+    #[test]
+    fn xdl_label_over_63_rejected() {
+        let long = "a".repeat(64);
+        assert_eq!(
+            xdns_domain_len(&long).unwrap_err(),
+            "dnsmessage: bad name".to_string()
+        );
+    }
+
+    #[test]
+    fn xdl_over_255_rejected() {
+        let name = vec!["abcdefgh"; 28].join("."); // 28*8 + 27 = 251，加尾点 252
+        assert!(xdns_domain_len(&name).is_ok());
+        let name2 = vec!["abcdefghij"; 24].join("."); // 24*10+23 = 263
+        assert_eq!(
+            xdns_domain_len(&name2).unwrap_err(),
+            "dnsmessage: bad name".to_string()
+        );
+    }
+
+    #[test]
+    fn cxd_ok() {
+        assert!(check_xdns_domain("example.com", 255, 63, 0).is_ok());
+        assert!(check_xdns_domain("a.com", 8, 3, 512).is_ok());
+        assert!(check_xdns_domain("a.com", 255, 63, 4096).is_ok());
+    }
+
+    #[test]
+    fn cxd_double_dot_rejected() {
+        assert_eq!(
+            check_xdns_domain("a..b", 255, 63, 0).unwrap_err(),
+            "invalid domain".to_string()
+        );
+    }
+
+    #[test]
+    fn cxd_limit_ranges_rejected() {
+        assert_eq!(
+            check_xdns_domain("a.com", 256, 63, 0).unwrap_err(),
+            "lenLimit < 0 || lenLimit > 255".to_string()
+        );
+        assert_eq!(
+            check_xdns_domain("a.com", 255, 64, 0).unwrap_err(),
+            "labelLimit < 0 || labelLimit > 63".to_string()
+        );
+        assert_eq!(
+            check_xdns_domain("a.com", 255, 63, 511).unwrap_err(),
+            "edns0 != 0 && (edns0 < 512 || edns0 > 4096)".to_string()
+        );
+        assert_eq!(
+            check_xdns_domain("a.com", 255, 63, 4097).unwrap_err(),
+            "edns0 != 0 && (edns0 < 512 || edns0 > 4096)".to_string()
+        );
+    }
+
+    #[test]
+    fn cxd_len_limit_must_cover_name_plus_root() {
+        assert_eq!(
+            check_xdns_domain("a.com", 7, 63, 0).unwrap_err(),
+            "lenLimit < int(name.Length)+1".to_string()
+        );
+        assert!(check_xdns_domain("a.com", 8, 63, 0).is_ok());
+    }
+
+    #[test]
+    fn cxd_non_ascii_domain_is_idna_checked() {
+        assert!(check_xdns_domain("例子.com", 255, 63, 0).is_ok());
+    }
+
+    #[test]
+    fn ato_variants() {
+        assert_eq!(address_text_of(&json!("a.com")).as_deref(), Some("a.com"));
+        assert_eq!(
+            address_text_of(&json!({"address": "b.com", "port": 1})).as_deref(),
+            Some("b.com")
+        );
+        assert!(address_text_of(&json!({"port": 1})).is_none());
+        assert!(address_text_of(&json!(123)).is_none());
+        assert!(address_text_of(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn ta_prefers_top_level_address() {
+        let settings = json!({"address": "top.com", "servers": [{"address": "srv.com"}]});
+        assert_eq!(trojan_address(&settings).as_deref(), Some("top.com"));
+    }
+
+    #[test]
+    fn ta_falls_back_to_first_server() {
+        let settings = json!({"servers": [{"address": "srv.com"}, {"address": "x.com"}]});
+        assert_eq!(trojan_address(&settings).as_deref(), Some("srv.com"));
+    }
+
+    #[test]
+    fn ta_object_address_and_missing() {
+        let settings = json!({"address": {"address": "obj.com"}});
+        assert_eq!(trojan_address(&settings).as_deref(), Some("obj.com"));
+        assert!(trojan_address(&json!({"servers": []})).is_none());
+        assert!(trojan_address(&json!({})).is_none());
+        assert!(trojan_address(&json!("x")).is_none());
+    }
+}
