@@ -4822,3 +4822,161 @@ mod tests {
         assert_eq!(ss_cipher_name("PLAIN"), "plain");
     }
 }
+
+// ================================================================ pb→JSON 基础辅助（BD-3）
+
+#[cfg(test)]
+mod pb2conf_basic_helpers_gap_tests {
+    use super::*;
+
+    #[test]
+    fn typed_name_reads_marker_and_ignores_others() {
+        assert_eq!(
+            typed_name(&json!({"_TypedMessage_": "xray.foo.Config"})),
+            Some("xray.foo.Config")
+        );
+        assert_eq!(typed_name(&json!({"_TypedMessage_": 1})), None);
+        assert_eq!(typed_name(&json!({})), None);
+        assert_eq!(typed_name(&json!("x")), None);
+    }
+
+    #[test]
+    fn body_strips_marker_and_rejects_non_object() {
+        let b = body(&json!({"_TypedMessage_": "t", "a": 1}), "ctx").unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b["a"].as_u64(), Some(1));
+        assert!(body(&json!([]), "ctx").is_err());
+        assert_eq!(body(&json!(1), "ctx").unwrap_err(), "ctx 必须是对象");
+    }
+
+    #[test]
+    fn scalar_getters() {
+        let v = json!({"s": "x", "b": true, "u": 7, "i": -3, "n": null});
+        assert_eq!(str_of(&v, "s").as_deref(), Some("x"));
+        assert_eq!(str_of(&v, "u"), None);
+        assert!(bool_of(&v, "b"));
+        assert!(!bool_of(&v, "s"));
+        assert_eq!(u64_of(&v, "u"), Some(7));
+        assert_eq!(u64_of(&v, "i"), None);
+        assert_eq!(u64_of_value(v.get("u")), Some(7));
+        assert_eq!(u64_of_value(None), None);
+        assert_eq!(i64_of(&v, "i"), Some(-3));
+        assert_eq!(i64_of(&v, "u"), Some(7));
+        assert_eq!(str_of_value(Some(&json!("z"))).as_deref(), Some("z"));
+        assert!(bool_of_value(Some(&json!(true))));
+        assert!(!bool_of_value(Some(&json!("true"))));
+        assert!(!bool_of_value(None));
+    }
+
+    #[test]
+    fn str_list_keeps_only_strings() {
+        assert_eq!(str_list(Some(&json!(["a", 1, "b"]))), vec!["a", "b"]);
+        assert!(str_list(Some(&json!("a"))).is_empty());
+        assert!(str_list(None).is_empty());
+    }
+
+    #[test]
+    fn bytes_of_needs_u8_range_array() {
+        assert_eq!(bytes_of(Some(&json!([1, 2, 255]))), Some(vec![1, 2, 255]));
+        assert_eq!(bytes_of(Some(&json!([256]))), None);
+        assert_eq!(bytes_of(Some(&json!("ab"))), None);
+        assert_eq!(bytes_of(None), None);
+    }
+
+    #[test]
+    fn ip_or_domain_variants() {
+        assert_eq!(ip_or_domain(None, "c").unwrap(), None);
+        assert_eq!(ip_or_domain(Some(&Value::Null), "c").unwrap(), None);
+        assert_eq!(
+            ip_or_domain(Some(&json!("a.com")), "c").unwrap(),
+            Some("a.com".to_string())
+        );
+        assert_eq!(ip_or_domain(Some(&json!("")), "c").unwrap(), None);
+        assert_eq!(
+            ip_or_domain(Some(&json!({"domain": "b.com"})), "c").unwrap(),
+            Some("b.com".to_string())
+        );
+        assert_eq!(
+            ip_or_domain(Some(&json!({"ip": [1, 2, 3, 4]})), "c").unwrap(),
+            Some("1.2.3.4".to_string())
+        );
+        let v6: Vec<u8> = {
+            let mut a = vec![0u8; 16];
+            a[15] = 1;
+            a
+        };
+        assert_eq!(
+            ip_or_domain(Some(&json!({"ip": v6})), "c").unwrap(),
+            Some("::1".to_string())
+        );
+        let e = ip_or_domain(Some(&json!({"ip": [1, 2]})), "c").unwrap_err();
+        assert!(e.starts_with("c: IP 字节长度非法（2）"), "{e}");
+        assert_eq!(ip_or_domain(Some(&json!({})), "c").unwrap(), None);
+    }
+
+    #[test]
+    fn ip_bytes_text_formats_v4_v6_and_rejects_other() {
+        assert_eq!(
+            ip_bytes_text(Some(&json!([10, 0, 0, 1]))),
+            Some("10.0.0.1".into())
+        );
+        let mut a = vec![0u8; 16];
+        a[0] = 0x20;
+        a[1] = 0x01;
+        assert_eq!(ip_bytes_text(Some(&json!(a))), Some("2001::".into()));
+        assert_eq!(ip_bytes_text(Some(&json!([1, 2, 3]))), None);
+        assert_eq!(ip_bytes_text(None), None);
+    }
+
+    #[test]
+    fn ports_of_accepts_number_string_and_ranges() {
+        assert_eq!(ports_of(Some(&json!(1080))), vec![(1080, 1080)]);
+        assert_eq!(
+            ports_of(Some(&json!("1000-2000,3000"))),
+            vec![(1000, 2000), (3000, 3000)]
+        );
+        assert_eq!(
+            ports_of(Some(&json!("1080 , 2000-2001"))),
+            vec![(1080, 1080), (2000, 2001)]
+        );
+        assert!(ports_of(Some(&json!("bad"))).is_empty());
+        assert_eq!(
+            ports_of(Some(
+                &json!({"range": [{"From": 1, "To": 3}, {"from": 5, "to": 5}]})
+            )),
+            vec![(1, 3), (5, 5)]
+        );
+        assert_eq!(ports_of(Some(&json!({"range": [{"To": 9}]}))), vec![(0, 9)]);
+        assert!(ports_of(None).is_empty());
+    }
+
+    #[test]
+    fn user_fields_emit_level_only_when_positive() {
+        let (m, acc) = user_fields(&json!({"level": 2, "account": {"x": 1}}));
+        assert_eq!(m["level"].as_u64(), Some(2));
+        assert_eq!(acc["x"].as_u64(), Some(1));
+        let (m2, acc2) = user_fields(&json!({"level": 0}));
+        assert!(m2.is_empty());
+        assert!(acc2.is_null());
+    }
+
+    #[test]
+    fn account_body_handles_null_and_requires_object() {
+        assert!(account_body(&Value::Null, "acc").unwrap().is_empty());
+        assert_eq!(
+            account_body(&json!({"_TypedMessage_": "t", "id": "x"}), "acc")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(account_body(&json!("x"), "acc").is_err());
+    }
+
+    #[test]
+    fn acc_value_wraps_map() {
+        let mut m = Map::new();
+        m.insert("k".into(), json!(1));
+        assert_eq!(acc_value(&m), json!({"k": 1}));
+        assert_eq!(acc_value(&Map::new()), json!({}));
+    }
+}
