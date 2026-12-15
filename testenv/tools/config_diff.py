@@ -335,6 +335,37 @@ def builtin_cases() -> list[dict]:
         "inbounds": [{"protocol": "socks", "listen": "300.1.1.1", "port": 10800, "settings": {"udp": True}}],
         "outbounds": [freedom],
     })
+    # ---- 反向/回环/黑洞出站、路由规则、其它口径 ----
+    add("reverse 出站缺 settings", {"inbounds": [socks_in], "outbounds": [{"protocol": "reverse", "settings": {}}]})
+    add("reverse 出站 portals 缺 domain", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "reverse", "settings": {"portals": [{"tag": "p"}]}}]})
+    add("loopback 出站缺 inboundTag", {"inbounds": [socks_in], "outbounds": [{"protocol": "loopback", "settings": {}}]})
+    add("loopback 出站引不存在 inboundTag", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "loopback", "settings": {"inboundTag": "nope"}}]})
+    add("blackhole 带 response", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "blackhole", "settings": {"response": {"type": "http"}}}]})
+    add("freedom sendThrough 非法", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "sendThrough": "1.2.3", "settings": {}}]})
+    add("routing 规则无 type 只有 domain", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
+        "rules": [{"domain": ["a.com"], "outboundTag": "proxy"}]}})
+    add("routing 规则引不存在 inboundTag", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
+        "rules": [{"type": "field", "inboundTag": ["nope"], "outboundTag": "proxy"}]}})
+    add("routing 规则 outboundTag 不存在", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
+        "rules": [{"type": "field", "domain": ["a.com"], "outboundTag": "nope"}]}})
+    add("dns 服务器端口越界", {"inbounds": [socks_in], "outbounds": [freedom], "dns": {"servers": ["8.8.8.8:99999"]}})
+    add("stream network 非法", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"network": "bogus"}, "settings": {}}]})
+    add("sockopt interface 空串", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"sockopt": {"interface": ""}}, "settings": {}}]})
+    # 官方对 tun 只做配置转换，不校验也建不出设备（-test 一律 OK），本仓对齐同一口径。
+    add("tun 入站基本形态", {"inbounds": [
+        {"protocol": "tun", "settings": {"name": "10.0.0.1/30", "mtu": 1500}}], "outbounds": [freedom]})
+    add("policy 字段类型错", {"inbounds": [socks_in], "outbounds": [freedom], "policy": {
+        "system": {"statsInboundUplink": "x"}}})
+    add("xhttp 非法 mode", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"network": "xhttp", "xhttpSettings": {"path": "/", "mode": "bogus"}},
+         "settings": {}}]})
+
     add("vmess 入站 id 非法", {
         "inbounds": [{"protocol": "vmess", "port": 10805, "settings": {"clients": [{"id": "not-a-uuid"}]}}],
         "outbounds": [freedom],
