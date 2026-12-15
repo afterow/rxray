@@ -31705,7 +31705,7 @@ mod mask_fakedns_dnspolicy_gap_tests {
         let key = dns_policy_key(None, false, " UseIP4 ", " Tag ", &[], &[], &[], &[]);
         assert_eq!(
             key,
-            "client=none|skip=0|qs=useip4|tag=tag|domains=[]|expected=[]|expect=[]|unexpected=[]"
+            "client=none|skip=0|qs=useip4|tag=tag|domains=[]|expected=[]|expect=[]|unexpected=[]|"
         );
     }
 
@@ -31723,7 +31723,7 @@ mod mask_fakedns_dnspolicy_gap_tests {
         );
         assert_eq!(
             key,
-            "client=1.2.3.4|skip=1|qs=asis|tag=t|domains=a.com,b.com|expected=x|expect=[]|unexpected=y,z"
+            "client=1.2.3.4|skip=1|qs=asis|tag=t|domains=a.com,b.com|expected=x|expect=[]|unexpected=y,z|"
         );
     }
 }
