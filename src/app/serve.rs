@@ -332,7 +332,8 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         let (mut sr, mut sw) = tokio::io::split(tcp);
         let up = async move {
             use tokio::io::AsyncWriteExt as _;
-            let mut buf = vec![0u8; crate::app::stream::RELAY_BUF];
+            // vmess 单个数据块上限 16384（含 AEAD 开销与填充），不能跟着放大。
+            let mut buf = vec![0u8; 8192];
             if !prelude.is_empty() {
                 up_writer.write_chunk(&mut sw, &prelude).await?;
                 sw.flush().await?;
@@ -355,7 +356,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             // 而不是等头部到齐后再上传。
             crate::vmess::read_response_header(&mut sr, &keys).await?;
             let mut total = 0u64;
-            let mut buf = Vec::with_capacity(crate::app::stream::RELAY_BUF);
+            let mut buf = Vec::with_capacity(8192);
             loop {
                 buf.clear();
                 let more = down_reader.read_chunk(&mut sr, &mut buf).await?;
