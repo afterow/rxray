@@ -8828,3 +8828,215 @@ mod pb2conf_finalmask_basic_gap_tests {
         assert!(v["settings"].get("paddingMax").is_none(), "0 不写出");
     }
 }
+
+// ================================================================ pb→JSON finalmask 扩展类型（BI-3）
+
+#[cfg(test)]
+mod pb2conf_finalmask_ext_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn final_mask_list_requires_array() {
+        let list = from_final_mask_list(
+            &json!([
+                {"_TypedMessage_": "xray.transport.internet.finalmask.salamander.Config", "password": "p"},
+                {"_TypedMessage_": "xray.transport.internet.finalmask.mkcp.original.Config"}
+            ]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            list,
+            json!([
+                {"type": "salamander", "settings": {"password": "p"}},
+                {"type": "mkcp-legacy"}
+            ])
+        );
+        assert_eq!(
+            from_final_mask_list(&json!({}), true).unwrap_err(),
+            "finalmask 的 mask 列表必须是数组"
+        );
+    }
+
+    #[test]
+    fn xmc_mask_uuid_and_profiles() {
+        let v = from_xmc_mask(&map(json!({
+            "password": "pw",
+            "hostname": "h.example",
+            "profiles": [
+                {
+                    "username": "u1",
+                    "uuid": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255],
+                    "texturesValue": "tv",
+                    "texturesSignature": "ts"
+                },
+                {"uuid": [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}
+            ]
+        })))
+        .unwrap();
+        assert_eq!(v["type"], json!("xmc"));
+        assert_eq!(v["settings"]["password"], json!("pw"));
+        assert_eq!(v["settings"]["hostname"], json!("h.example"));
+        assert_eq!(
+            v["settings"]["profiles"],
+            json!([
+                {
+                    "username": "u1",
+                    "uuid": "00010203-0405-0607-0809-0a0b0c0d0eff",
+                    "texturesValue": "tv",
+                    "texturesSignature": "ts"
+                },
+                {"uuid": "10000000-0000-0000-0000-000000000000"}
+            ])
+        );
+
+        assert_eq!(
+            from_xmc_mask(&map(json!({"profiles": [{"uuid": [1, 2]}]}))).unwrap_err(),
+            "xmc profile 的 uuid 长度不是 16"
+        );
+        assert_eq!(
+            from_xmc_mask(&map(json!({"profiles": [{"uuid": "not-bytes"}]}))).unwrap_err(),
+            "xmc profile 的 uuid 必须是数组"
+        );
+        assert_eq!(
+            from_xmc_mask(&Map::new()).unwrap(),
+            json!({"type": "xmc"}),
+            "全空时只有 type"
+        );
+    }
+
+    #[test]
+    fn xdns_mask_domains_and_resolvers() {
+        let v = from_xdns_mask(&map(json!({
+            "domains": [
+                {"name": "a.com", "lenLimit": 3, "types": [1, 28]},
+                {"name": "b.com", "lenLimit": 3, "types": [1, 28]},
+                {"name": "c.com", "labelLimit": 5, "edns0": 1}
+            ],
+            "resolvers": [
+                {"type": "https", "addr": "https://dns.example/dns-query", "worker": 2},
+                {"type": "udp", "addr": "8.8.8.8:53"}
+            ],
+            "extraPoll": 30
+        })))
+        .unwrap();
+        assert_eq!(v["type"], json!("xdns"));
+        assert_eq!(
+            v["settings"]["domains"],
+            json!([
+                {"lenLimit": 3, "types": [1, 28], "names": ["a.com", "b.com"]},
+                {"labelLimit": 5, "edns0": 1, "names": ["c.com"]}
+            ])
+        );
+        assert_eq!(
+            v["settings"]["resolvers"],
+            json!([
+                {"addrs": ["https://dns.example/dns-query"], "worker": 2},
+                {"addrs": ["udp://8.8.8.8:53"]}
+            ])
+        );
+        assert_eq!(v["settings"]["extraPoll"], json!(30));
+
+        let empty = from_xdns_mask(&Map::new()).unwrap();
+        assert_eq!(empty, json!({"type": "xdns"}));
+    }
+
+    #[test]
+    fn realm_mask_url_and_options() {
+        let v = from_realm_mask(&map(json!({
+            "scheme": "http",
+            "host": "2001:db8::1",
+            "port": "8443",
+            "token": "tk",
+            "ID": "id1",
+            "stunServers": ["stun:1.1.1.1:3478"],
+            "IPMode": "dual",
+            "portMapping": {"enabled": true, "timeout": 5, "lifetime": 0}
+        })))
+        .unwrap();
+        assert_eq!(v["type"], json!("realm"));
+        assert_eq!(
+            v["settings"]["url"],
+            json!("realm+http://tk@[2001:db8::1]:8443/id1")
+        );
+        assert_eq!(v["settings"]["stunServers"], json!(["stun:1.1.1.1:3478"]));
+        assert_eq!(v["settings"]["ipMode"], json!("dual"));
+        assert_eq!(
+            v["settings"]["portMapping"],
+            json!({"enabled": true, "timeout": 5})
+        );
+
+        let dflt = from_realm_mask(&map(json!({
+            "host": "realm.example",
+            "port": "443",
+            "token": "t",
+            "ID": "i"
+        })))
+        .unwrap();
+        assert_eq!(
+            dflt["settings"]["url"],
+            json!("realm://t@realm.example:443/i"),
+            "scheme 缺省 https 落 realm"
+        );
+        assert!(dflt["settings"].get("portMapping").is_none());
+    }
+
+    #[test]
+    fn udphop_mask_modes() {
+        let v = from_udphop_mask(&map(json!({
+            "local": true,
+            "remoteOnce": true,
+            "intervalMin": 1,
+            "intervalMax": 3,
+            "remoteIPs": ["1.1.1.1", "8.8.8.8"]
+        })))
+        .unwrap();
+        assert_eq!(v["type"], json!("udphop"));
+        assert_eq!(v["settings"]["mode"], json!("intervalLocal,perConnRemote"));
+        assert_eq!(v["settings"]["interval"], json!("1-3"));
+        assert_eq!(v["settings"]["remoteIPs"], json!(["1.1.1.1", "8.8.8.8"]));
+
+        let empty = from_udphop_mask(&Map::new()).unwrap();
+        assert_eq!(
+            empty,
+            json!({"type": "udphop", "settings": {"interval": "0"}}),
+            "没有模式就不写 mode，interval 恒写"
+        );
+    }
+
+    #[test]
+    fn quic_params_mapping() {
+        let v = from_quic_params(&json!({
+            "congestion": "brutal",
+            "bbrProfile": "conservative",
+            "brutalUp": 1,
+            "brutalDown": 2,
+            "disablePathMtuDiscovery": true,
+            "disableGSO": true,
+            "initStreamReceiveWindow": 1024,
+            "maxConnReceiveWindow": 4096,
+            "keepAlivePeriod": 0
+        }))
+        .unwrap();
+        assert_eq!(v["congestion"], json!("brutal"));
+        assert_eq!(v["bbrProfile"], json!("conservative"));
+        assert_eq!(v["brutalUp"], json!("8 bps"));
+        assert_eq!(v["brutalDown"], json!("16 bps"));
+        assert_eq!(
+            v["disablePathMTUDiscovery"],
+            json!(true),
+            "键名换成 JSON 侧拼法"
+        );
+        assert_eq!(v["disableGSO"], json!(true));
+        assert_eq!(v["initStreamReceiveWindow"], json!(1024));
+        assert_eq!(v["maxConnectionReceiveWindow"], json!(4096));
+        assert!(v.get("keepAlivePeriod").is_none(), "0 不写出");
+
+        let standard = from_quic_params(&json!({"bbrProfile": "standard"})).unwrap();
+        assert_eq!(standard, json!({}), "bbrProfile standard 是缺省值，不写");
+    }
+}
