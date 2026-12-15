@@ -1369,3 +1369,123 @@ mod tests {
         assert!(read_port_addr(&[0x00, 0x50, 0x02]).is_none());
     }
 }
+
+#[cfg(test)]
+mod mux_parser_tests {
+    use super::*;
+
+    /// 手工拼一个 UDP `New` 帧：地址后紧跟 8 字节 GlobalID（官方 full-cone 分支）。
+    fn udp_new_frame(session: u16, target: &Target, gid: [u8; 8]) -> Vec<u8> {
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&session.to_be_bytes());
+        meta.push(STATUS_NEW);
+        meta.push(0);
+        meta.push(NETWORK_UDP);
+        put_port_addr(&mut meta, target);
+        meta.extend_from_slice(&gid);
+        let mut out = Vec::new();
+        out.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+        out.extend_from_slice(&meta);
+        out
+    }
+
+    #[test]
+    fn parser_waits_for_complete_meta_and_data() {
+        let frame = encode_frame(7, STATUS_KEEP, 0, None, Some(b"payload"));
+        let mut p = FrameParser::default();
+        // 逐字节喂入：除最后一字节外都应返回 None。
+        for (i, b) in frame.iter().enumerate() {
+            p.push(&[*b]);
+            let got = p.next();
+            if i + 1 == frame.len() {
+                let f = got.expect("完整帧应当解析出来");
+                assert_eq!(f.session, 7);
+                assert_eq!(f.status, STATUS_KEEP);
+                assert_eq!(f.data.as_deref(), Some(&b"payload"[..]));
+            } else {
+                assert!(got.is_none(), "第 {} 字节就解析出了帧", i + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn parser_handles_back_to_back_frames() {
+        let mut buf = encode_frame(1, STATUS_NEW, 0, Some(&Target::new("a.com", 80)), None);
+        buf.extend_from_slice(&encode_frame(1, STATUS_END, 0, None, None));
+        let mut p = FrameParser::default();
+        p.push(&buf);
+        let first = p.next().expect("第一帧");
+        assert_eq!(first.status, STATUS_NEW);
+        assert_eq!(
+            first.target.as_ref().map(|t| t.host.as_str()),
+            Some("a.com")
+        );
+        let second = p.next().expect("第二帧");
+        assert_eq!(second.status, STATUS_END);
+        assert!(p.next().is_none(), "缓冲区应当已清空");
+    }
+
+    #[test]
+    fn parser_reads_udp_global_id() {
+        let target = Target::new("1.2.3.4", 53);
+        let gid = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let frame = udp_new_frame(9, &target, gid);
+        let mut p = FrameParser::default();
+        p.push(&frame);
+        let f = p.next().expect("UDP New 帧");
+        assert_eq!(f.network, NETWORK_UDP);
+        assert_eq!(f.global_id, Some(gid));
+        let got = f.target.expect("目标地址");
+        assert_eq!(got.host, "1.2.3.4");
+        assert_eq!(got.port, 53);
+    }
+
+    #[test]
+    fn parser_reads_keep_frame_target_for_udp() {
+        // 官方 xudp：Keep 帧在 network=UDP 时仍带一次目标地址。
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&5u16.to_be_bytes());
+        meta.push(STATUS_KEEP);
+        meta.push(OPTION_DATA);
+        meta.push(NETWORK_UDP);
+        put_port_addr(&mut meta, &Target::new("example.com", 443));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+        buf.extend_from_slice(&meta);
+        buf.extend_from_slice(&3u16.to_be_bytes());
+        buf.extend_from_slice(b"abc");
+        let mut p = FrameParser::default();
+        p.push(&buf);
+        let f = p.next().expect("Keep 帧");
+        assert_eq!(f.network, NETWORK_UDP);
+        let t = f.target.expect("Keep 帧应带目标");
+        assert_eq!(t.host, "example.com");
+        assert_eq!(t.port, 443);
+        assert_eq!(f.data.as_deref(), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn parser_drops_short_meta_but_keeps_stream_aligned() {
+        // 元数据不足 4 字节：该帧被丢弃（drain），下一个完整帧仍能解析。
+        let mut buf = vec![0x00, 0x03, 1, 2, 3];
+        buf.extend_from_slice(&encode_frame(2, STATUS_KEEPALIVE, 0, None, None));
+        let mut p = FrameParser::default();
+        p.push(&buf);
+        assert!(p.next().is_none(), "短元数据帧被丢弃，本次调用不出帧");
+        let f = p.next().expect("短元数据之后的帧");
+        assert_eq!(f.session, 2);
+        assert_eq!(f.status, STATUS_KEEPALIVE);
+    }
+
+    #[test]
+    fn parser_keeps_buffer_when_data_truncated() {
+        let frame = encode_frame(3, STATUS_KEEP, 0, None, Some(b"hello"));
+        let (head, tail) = frame.split_at(frame.len() - 2);
+        let mut p = FrameParser::default();
+        p.push(head);
+        assert!(p.next().is_none(), "数据段没到齐不能出帧");
+        p.push(tail);
+        let f = p.next().expect("补齐后应当出帧");
+        assert_eq!(f.data.as_deref(), Some(&b"hello"[..]));
+    }
+}
