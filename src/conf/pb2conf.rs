@@ -9040,3 +9040,225 @@ mod pb2conf_finalmask_ext_gap_tests {
         assert_eq!(standard, json!({}), "bbrProfile standard 是缺省值，不写");
     }
 }
+
+// ================================================================ pb→JSON noise / 自定义头（BI-4）
+
+#[cfg(test)]
+mod pb2conf_noise_custom_header_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn noise_mask_items_and_segments() {
+        let v = from_noise_mask(&map(json!({
+            "resetMin": 1,
+            "resetMax": 3,
+            "script": "s.js",
+            "items": [
+                {
+                    "segments": [
+                        {"kind": "BYTES", "bytes": [1, 255]},
+                        {"kind": "RANDOM", "minSize": 1, "maxSize": 2},
+                        {"kind": "TIMESTAMP"},
+                        {"kind": "COUNTER"},
+                        {"kind": "NONCE"}
+                    ],
+                    "delayMin": 0,
+                    "delayMax": 0
+                },
+                {"randMin": 2, "randMax": 4, "packet": [9, 9], "delayMin": 1, "delayMax": 1}
+            ]
+        })))
+        .unwrap();
+        assert_eq!(v["type"], json!("noise"));
+        let s = &v["settings"];
+        assert_eq!(s["reset"], json!("1-3"));
+        assert_eq!(s["script"], json!("s.js"));
+        assert_eq!(
+            s["noise"],
+            json!([
+                {"type": "exp", "packet": "<b 0x01ff><r 1-2><t><c><n>"},
+                {"rand": "2-4", "packet": [9, 9], "delay": "1"}
+            ])
+        );
+
+        let bad = from_noise_mask(&map(json!({
+            "items": [{"segments": [{"kind": "WHAT"}]}]
+        })))
+        .unwrap_err();
+        assert_eq!(bad, "noise segment kind WHAT 不认识");
+
+        assert_eq!(
+            from_noise_mask(&map(json!({"items": [{"segments": 1}]}))).unwrap_err(),
+            "noise item 必须是对象"
+        );
+    }
+
+    #[test]
+    fn custom_header_tcp_sequences() {
+        let v = from_custom_header_tcp(&map(json!({
+            "clients": [
+                {"sequence": [{"delayMin": 1, "delayMax": 2, "rand": 3, "packet": [1], "save": "c", "var": "v"}]},
+                {"sequence": []}
+            ],
+            "errors": [{"sequence": [{"randRangeMin": 1, "randRangeMax": 2}]}]
+        })))
+        .unwrap();
+        assert_eq!(v["type"], json!("header-custom"));
+        assert_eq!(
+            v["settings"]["clients"],
+            json!([
+                [{"delay": "1-2", "rand": 3, "packet": [1], "capture": "c", "reuse": "v"}],
+                []
+            ])
+        );
+        assert_eq!(v["settings"]["errors"], json!([[{"randRange": "1-2"}]]));
+        assert!(v["settings"].get("servers").is_none(), "缺键不写出");
+
+        assert_eq!(
+            from_custom_header_tcp(&map(
+                json!({"clients": [{"sequence": [{"packet": "str"}]}]})
+            ))
+            .unwrap_err(),
+            "custom item 的 packet 必须是数组"
+        );
+    }
+
+    #[test]
+    fn custom_header_udp_ignores_delay() {
+        let v = from_custom_header_udp(
+            &map(json!({
+                "client": [{"delayMin": 5, "delayMax": 9, "rand": 1}],
+                "server": [{}]
+            })),
+            true,
+        )
+        .unwrap();
+        assert_eq!(v["type"], json!("header-custom"));
+        assert_eq!(v["settings"]["mode"], json!("standalone"));
+        assert_eq!(
+            v["settings"]["client"],
+            json!([{"rand": 1}]),
+            "UDP 侧忽略 delay"
+        );
+        assert_eq!(v["settings"]["server"], json!([{}]));
+
+        let relay = from_custom_header_udp(&map(json!({"client": []})), false).unwrap();
+        assert_eq!(
+            relay,
+            json!({"type": "header-custom", "settings": {"client": []}})
+        );
+    }
+
+    #[test]
+    fn custom_item_with_transform_expr() {
+        let v = from_custom_item(
+            &json!({
+                "expr": {
+                    "op": "xor",
+                    "args": [
+                        {"Value": {"Bytes": [1, 2]}},
+                        {"Value": {"U64": 7}},
+                        {"Value": {"Var": "v"}},
+                        {"Value": {"Metadata": "m"}},
+                        {"Value": {"Expr": {"op": "not"}}}
+                    ]
+                }
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            v["transform"],
+            json!({
+                "op": "xor",
+                "args": [
+                    {"bytes": [1, 2]},
+                    {"u64": 7},
+                    {"reuse": "v"},
+                    {"metadata": "m"},
+                    {"transform": {"op": "not"}}
+                ]
+            })
+        );
+
+        assert_eq!(
+            from_custom_transform_arg(&json!({})).unwrap_err(),
+            "transform arg 缺少 Value"
+        );
+        assert_eq!(
+            from_custom_transform_arg(&json!({"Value": 1})).unwrap_err(),
+            "transform arg 的 Value 必须是对象"
+        );
+        assert_eq!(
+            from_custom_transform_arg(&json!({"Value": {}})).unwrap_err(),
+            "transform arg 的取值类型不认识"
+        );
+        assert_eq!(
+            from_custom_transform_arg(&json!({"Value": {"Bytes": "x"}})).unwrap_err(),
+            "transform arg 的 Bytes 必须是数组"
+        );
+        assert_eq!(
+            from_custom_transform(&json!({})).unwrap(),
+            json!({}),
+            "空 transform 给空对象"
+        );
+    }
+
+    #[test]
+    fn http_header_templates_and_explicit_headers() {
+        // 非字典序头名视为内置模板，省略 headers。
+        let template = from_http_header(&map(json!({
+            "request": {
+                "version": {"value": "1.1"},
+                "method": {"value": "GET"},
+                "uri": ["/a"],
+                "header": [
+                    {"name": "Host", "value": ["x.com"]},
+                    {"name": "Accept", "value": ["*/*"]}
+                ]
+            }
+        })))
+        .unwrap();
+        assert_eq!(template["type"], json!("http"));
+        assert_eq!(template["request"]["version"], json!("1.1"));
+        assert_eq!(template["request"]["method"], json!("GET"));
+        assert_eq!(template["request"]["path"], json!(["/a"]));
+        assert!(
+            template["request"].get("headers").is_none(),
+            "非字典序会被当作模板省略"
+        );
+
+        // 字典序头名按名归并。
+        let explicit = from_http_header(&map(json!({
+            "request": {
+                "header": [
+                    {"name": "Accept", "value": ["*/*", "text/html"]},
+                    {"name": "Host", "value": ["x.com"]}
+                ]
+            },
+            "response": {
+                "status": {"code": "404", "reason": "Not Found"},
+                "header": [{"name": "X", "value": ["1"]}]
+            }
+        })))
+        .unwrap();
+        assert_eq!(
+            explicit["request"]["headers"],
+            json!({"Accept": ["*/*", "text/html"], "Host": ["x.com"]})
+        );
+        assert_eq!(explicit["response"]["status"], json!("404"));
+        assert_eq!(explicit["response"]["reason"], json!("Not Found"));
+        assert_eq!(explicit["response"]["headers"], json!({"X": ["1"]}));
+
+        let bare = from_http_header(&Map::new()).unwrap();
+        assert_eq!(
+            bare,
+            json!({"type": "http"}),
+            "无 request/response 只给 type"
+        );
+    }
+}
