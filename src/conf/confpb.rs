@@ -27983,3 +27983,184 @@ mod masque_inbound_build_gap_tests {
         assert!(!u.contains_key("level"));
     }
 }
+
+// ================================================================ masque 出站（AX-2）
+
+#[cfg(test)]
+mod masque_outbound_build_gap_tests {
+    use super::*;
+
+    const CLIENT_MARKER: &str = "xray.proxy.masque.ClientConfig";
+    const ENDPOINT_MARKER: &str = "xray.common.protocol.ServerEndpoint";
+
+    #[test]
+    fn mo_non_object_rejected() {
+        let err = build_masque_outbound(&json!("x")).unwrap_err();
+        assert!(err.contains("MASQUE settings 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn mo_strict_unknown_key_errors() {
+        let err = build_masque_outbound(&json!({"address": "1.2.3.4", "port": 443, "bogus": 1}))
+            .unwrap_err();
+        assert!(err.contains("masque settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn mo_strict_rejects_users_key() {
+        let err = build_masque_outbound(&json!({
+            "address": "1.2.3.4", "port": 443, "users": [{"pass": "p"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("masque settings.users"), "{err}");
+    }
+
+    #[test]
+    fn mo_strict_ignores_null_unknown_key() {
+        let out = build_masque_outbound(&json!({"address": "1.2.3.4", "port": 443, "bogus": null}))
+            .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(CLIENT_MARKER));
+    }
+
+    #[test]
+    fn mo_missing_address_errors() {
+        let err = build_masque_outbound(&json!({"port": 443})).unwrap_err();
+        assert!(err.contains("is not set"), "{err}");
+        assert!(err.contains("address"), "{err}");
+    }
+
+    #[test]
+    fn mo_uppercase_address_not_recognized() {
+        // strict_keys 大小写不敏感放行，但取值按原键名查，故仍报未设置。
+        let err = build_masque_outbound(&json!({"ADDRESS": "1.2.3.4", "port": 443})).unwrap_err();
+        assert!(err.contains("is not set"), "{err}");
+    }
+
+    #[test]
+    fn mo_address_object_form_ok() {
+        let out = build_masque_outbound(&json!({
+            "address": {"address": "2001:db8::5"}, "port": 8443
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("2001:db8::5"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(8443));
+    }
+
+    #[test]
+    fn mo_address_object_missing_field_errors() {
+        let err = build_masque_outbound(&json!({"address": {}, "port": 443})).unwrap_err();
+        assert!(err.contains("缺失"), "{err}");
+    }
+
+    #[test]
+    fn mo_address_non_string_errors() {
+        let err = build_masque_outbound(&json!({"address": 123, "port": 443})).unwrap_err();
+        assert!(err.contains("必须是字符串或对象"), "{err}");
+    }
+
+    #[test]
+    fn mo_port_missing_errors() {
+        let err = build_masque_outbound(&json!({"address": "1.2.3.4"})).unwrap_err();
+        assert!(err.contains("is not set"), "{err}");
+        assert!(err.contains("port"), "{err}");
+    }
+
+    #[test]
+    fn mo_port_zero_errors() {
+        let err = build_masque_outbound(&json!({"address": "1.2.3.4", "port": 0})).unwrap_err();
+        assert!(err.contains("is not set"), "{err}");
+    }
+
+    #[test]
+    fn mo_port_string_treated_as_zero() {
+        let err = build_masque_outbound(&json!({"address": "1.2.3.4", "port": "443"})).unwrap_err();
+        assert!(err.contains("is not set"), "{err}");
+    }
+
+    #[test]
+    fn mo_success_shape() {
+        let out = build_masque_outbound(&json!({"address": "1.2.3.4", "port": 443})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(CLIENT_MARKER));
+        assert_eq!(
+            out["server"]["_TypedMessage_"].as_str(),
+            Some(ENDPOINT_MARKER)
+        );
+        assert_eq!(out["server"]["address"].as_str(), Some("1.2.3.4"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(443));
+        assert!(!out.as_object().unwrap().contains_key("remoteDns"));
+    }
+
+    #[test]
+    fn mo_domain_address_passthrough() {
+        let out = build_masque_outbound(&json!({"address": "example.com", "port": 443})).unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("example.com"));
+    }
+
+    #[test]
+    fn mo_remote_dns_single_string() {
+        let out = build_masque_outbound(&json!({
+            "address": "1.2.3.4", "port": 443, "remoteDNS": "1.1.1.1"
+        }))
+        .unwrap();
+        let list = out["remoteDns"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].as_str(), Some("1.1.1.1"));
+    }
+
+    #[test]
+    fn mo_remote_dns_comma_list_trimmed() {
+        let out = build_masque_outbound(&json!({
+            "address": "1.2.3.4", "port": 443, "remoteDNS": "1.1.1.1, 8.8.8.8"
+        }))
+        .unwrap();
+        let list = out["remoteDns"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].as_str(), Some("8.8.8.8"));
+    }
+
+    #[test]
+    fn mo_remote_dns_array_with_ipv6() {
+        let out = build_masque_outbound(&json!({
+            "address": "1.2.3.4", "port": 443, "remoteDNS": ["1.1.1.1", "::1"]
+        }))
+        .unwrap();
+        assert_eq!(out["remoteDns"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn mo_remote_dns_invalid_ip_errors() {
+        let err = build_masque_outbound(&json!({
+            "address": "1.2.3.4", "port": 443, "remoteDNS": "not-ip"
+        }))
+        .unwrap_err();
+        assert!(err.contains("remoteDNS"), "{err}");
+        assert!(err.contains("invalid"), "{err}");
+    }
+
+    #[test]
+    fn mo_remote_dns_empty_array_omitted() {
+        let out = build_masque_outbound(&json!({
+            "address": "1.2.3.4", "port": 443, "remoteDNS": []
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("remoteDns"));
+    }
+
+    #[test]
+    fn mo_remote_dns_non_string_omitted() {
+        let out = build_masque_outbound(&json!({
+            "address": "1.2.3.4", "port": 443, "remoteDNS": 123
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("remoteDns"));
+    }
+
+    #[test]
+    fn mo_remote_dns_null_omitted() {
+        let out = build_masque_outbound(&json!({
+            "address": "1.2.3.4", "port": 443, "remoteDNS": null
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("remoteDns"));
+    }
+}
