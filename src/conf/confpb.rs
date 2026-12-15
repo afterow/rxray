@@ -31095,3 +31095,117 @@ mod vmess_account_build_gap_tests {
         assert_eq!(out["id"].as_str(), Some(UUID));
     }
 }
+
+// ================================================================ client endpoint（BA-4）
+
+#[cfg(test)]
+mod client_endpoint_build_gap_tests {
+    use super::*;
+
+    fn obj(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn ce_simplified_address_and_port() {
+        let out = build_client_endpoint(
+            &obj(json!({"address": "a.com", "port": 1080})),
+            "acc",
+            "ctx",
+        )
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("a.com"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(1080));
+        assert!(!out["server"].as_object().unwrap().contains_key("user"));
+    }
+
+    #[test]
+    fn ce_simplified_empty_address_errors() {
+        let err = build_client_endpoint(&obj(json!({"address": ""})), "acc", "http settings")
+            .unwrap_err();
+        assert!(err.contains("http settings.address 为空"), "{err}");
+    }
+
+    #[test]
+    fn ce_missing_servers_errors_with_http_label() {
+        let err = build_client_endpoint(&obj(json!({})), "acc", "http settings").unwrap_err();
+        assert!(err.contains("HTTP settings"), "{err}");
+        assert!(err.contains("one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn ce_socks_label_used_in_error() {
+        let err = build_client_endpoint(&obj(json!({})), "acc", "socks settings").unwrap_err();
+        assert!(err.contains("SOCKS settings"), "{err}");
+    }
+
+    #[test]
+    fn ce_servers_single_ok() {
+        let out = build_client_endpoint(
+            &obj(json!({"servers": [{"address": "1.1.1.1", "port": 5353}]})),
+            "acc",
+            "ctx",
+        )
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("1.1.1.1"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(5353));
+    }
+
+    #[test]
+    fn ce_servers_zero_errors() {
+        let err = build_client_endpoint(&obj(json!({"servers": []})), "acc", "ctx").unwrap_err();
+        assert!(err.contains("one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn ce_servers_users_two_errors() {
+        let err = build_client_endpoint(
+            &obj(json!({"servers": [{"address": "a", "users": [{}, {}]}]})),
+            "acc",
+            "ctx",
+        )
+        .unwrap_err();
+        assert!(err.contains("should have one member at most"), "{err}");
+    }
+
+    #[test]
+    fn ce_servers_user_fields_written() {
+        let out = build_client_endpoint(
+            &obj(json!({"servers": [{
+                "address": "a.com",
+                "users": [{"user": "u", "pass": "p", "level": 3, "email": "e@x"}]
+            }]})),
+            "xray.proxy.socks.Account",
+            "ctx",
+        )
+        .unwrap();
+        let user = &out["server"]["user"];
+        assert_eq!(user["level"].as_u64(), Some(3));
+        assert_eq!(user["email"].as_str(), Some("e@x"));
+        assert_eq!(
+            user["account"]["_TypedMessage_"].as_str(),
+            Some("xray.proxy.socks.Account")
+        );
+        assert_eq!(user["account"]["username"].as_str(), Some("u"));
+        assert_eq!(user["account"]["password"].as_str(), Some("p"));
+    }
+
+    #[test]
+    fn ce_port_zero_omitted() {
+        let out = build_client_endpoint(&obj(json!({"address": "a.com"})), "acc", "ctx").unwrap();
+        assert!(!out["server"].as_object().unwrap().contains_key("port"));
+    }
+
+    #[test]
+    fn ce_user_without_pass_keeps_username_only() {
+        let out = build_client_endpoint(
+            &obj(json!({"address": "a.com", "user": "onlyname"})),
+            "acc",
+            "ctx",
+        )
+        .unwrap();
+        let account = &out["server"]["user"]["account"];
+        assert_eq!(account["username"].as_str(), Some("onlyname"));
+        assert!(!account.as_object().unwrap().contains_key("password"));
+    }
+}
