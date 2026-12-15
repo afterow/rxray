@@ -228,8 +228,16 @@ pub(crate) fn load_checked_paths(paths: &[String]) -> Result<Config, String> {
     let cfg = (if paths.len() <= 1 {
         load_single_config(&paths[0])
     } else {
-        // 逐文件的 `Reading config` 已由调用方预打印
-        let (merged, logs) = crate::mergeconf::load_merged_logged(paths, false)?;
+        // 逐文件的 `Reading config` 已由调用方预打印。
+        // 注意：这里的错误也必须带上 `main: failed to load config files: [...]` 前缀——
+        // 用 `?` 会绕过外层统一的 `map_err`，官方多文件报错是带前缀的。
+        let (merged, logs) = crate::mergeconf::load_merged_logged(paths, false).map_err(|e| {
+            if e.starts_with("main: failed to load config files") {
+                e
+            } else {
+                format!("main: failed to load config files: [{label}] > {e}")
+            }
+        })?;
         for line in &logs {
             print_conf_info(line);
         }
@@ -282,6 +290,29 @@ mod tests {
     fn compare_versions_leading_zeros_numeric() {
         // Rust 整数解析接受前导零，"1.02" 按 2 比较。
         assert_eq!(compare_versions("1.02", "1.2").unwrap(), 0);
+    }
+
+    #[test]
+    fn multi_file_load_error_carries_prefix() {
+        // 多文件加载的错误走的是 `mergeconf` 的裸错误，必须补回官方前缀，
+        // 否则 `-test` 输出会少一层 `main: failed to load config files: [...]`。
+        let paths = vec![
+            "/nonexistent-rxray/a.json".to_string(),
+            "/nonexistent-rxray/b.json".to_string(),
+        ];
+        let err = load_checked_paths(&paths).unwrap_err();
+        assert!(
+            err.starts_with(
+                "main: failed to load config files: [/nonexistent-rxray/a.json /nonexistent-rxray/b.json] > "
+            ),
+            "{err}"
+        );
+        // 不能重复包前缀。
+        assert_eq!(
+            err.matches("main: failed to load config files").count(),
+            1,
+            "{err}"
+        );
     }
 
     #[test]
