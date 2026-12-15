@@ -32165,3 +32165,79 @@ mod noise_script_gap_tests {
         );
     }
 }
+
+// ================================================================ geosite/geoip 文件与系统 hosts（BC-5）
+
+#[cfg(test)]
+mod geo_file_hosts_gap_tests {
+    use super::*;
+
+    /// 构造最小 GeoIP 原型文件：顶层 0x0a(field1,len) + 内层 0x0a(field1,len) + code。
+    fn geo_bytes(code: &str) -> Vec<u8> {
+        let inner = {
+            let mut v = vec![0x0a, code.len() as u8];
+            v.extend_from_slice(code.as_bytes());
+            v
+        };
+        let mut out = vec![0x0a, inner.len() as u8];
+        out.extend_from_slice(&inner);
+        out
+    }
+
+    fn write_geo(name: &str, code: &str) -> String {
+        let dir = std::env::temp_dir().join("rxray-geo-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, geo_bytes(code)).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn gfh_finds_code() {
+        let path = write_geo("geoip-test-cn.dat", "cn");
+        assert!(geo_file_has_code(&path, "cn").unwrap());
+    }
+
+    #[test]
+    fn gfh_missing_code_reports_eof() {
+        let path = write_geo("geoip-test-us.dat", "us");
+        let err = geo_file_has_code(&path, "cn").unwrap_err();
+        assert!(err.contains("failed to check code cn"), "{err}");
+        assert!(err.ends_with("EOF"), "{err}");
+    }
+
+    #[test]
+    fn gfh_missing_file_reports_open_failure() {
+        let err = geo_file_has_code("/nonexistent/geoip-xyz.dat", "cn").unwrap_err();
+        assert!(err.starts_with("failed to open "), "{err}");
+    }
+
+    #[test]
+    fn gfh_truncated_file_reports_eof() {
+        let dir = std::env::temp_dir().join("rxray-geo-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("geoip-test-trunc.dat");
+        std::fs::write(&path, [0x0au8, 0x10, 0x0a]).unwrap();
+        let err = geo_file_has_code(&path.to_string_lossy(), "cn").unwrap_err();
+        assert!(err.contains("unexpected EOF"), "{err}");
+    }
+
+    #[test]
+    fn gfh_zero_body_length_rejected() {
+        let dir = std::env::temp_dir().join("rxray-geo-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("geoip-test-zero.dat");
+        std::fs::write(&path, [0x0au8, 0x00]).unwrap();
+        let err = geo_file_has_code(&path.to_string_lossy(), "cn").unwrap_err();
+        assert!(err.contains("invalid body length"), "{err}");
+    }
+
+    #[test]
+    fn shm_reads_system_hosts() {
+        let list = system_host_mappings().unwrap();
+        // 只要有 /etc/hosts 就至少能解析出 localhost 一类条目。
+        for entry in &list {
+            assert!(entry.get("domain").is_some(), "{entry}");
+        }
+    }
+}
