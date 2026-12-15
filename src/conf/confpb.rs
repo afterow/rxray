@@ -32036,3 +32036,76 @@ mod chrome_ua_ch_gap_tests {
         assert_ne!(chrome_ua_ch(144), chrome_ua_ch(145));
     }
 }
+
+// ================================================================ xmc RSA 派生与 DER 编码（BC-3）
+
+#[cfg(test)]
+mod xmc_rsa_der_gap_tests {
+    use super::*;
+
+    fn found(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn dwp_is_deterministic_odd_and_512bit() {
+        let mut a = Sha256Stream::new(b"pw-p-prime".to_vec());
+        let mut b = Sha256Stream::new(b"pw-p-prime".to_vec());
+        let pa = derive_witness_prime(&mut a);
+        let pb = derive_witness_prime(&mut b);
+        assert_eq!(pa, pb);
+        assert_eq!(pa.bits(), 512);
+        assert_eq!(&pa % 2u32, BigUint::from(1u32));
+    }
+
+    #[test]
+    fn dwp_different_seeds_differ() {
+        let mut a = Sha256Stream::new(b"seed-a".to_vec());
+        let mut b = Sha256Stream::new(b"seed-b".to_vec());
+        assert_ne!(derive_witness_prime(&mut a), derive_witness_prime(&mut b));
+    }
+
+    #[test]
+    fn dxr_is_deterministic_and_uses_65537() {
+        let k1 = derive_xmc_rsa("secret").unwrap();
+        let k2 = derive_xmc_rsa("secret").unwrap();
+        assert_eq!(k1.n, k2.n);
+        assert_eq!(k1.e, 65537u32);
+        assert_eq!(k1.n.bits(), 1024);
+    }
+
+    #[test]
+    fn dxr_password_changes_key() {
+        let k1 = derive_xmc_rsa("secret").unwrap();
+        let k2 = derive_xmc_rsa("other").unwrap();
+        assert_ne!(k1.n, k2.n);
+    }
+
+    #[test]
+    fn der_pkcs1_shape() {
+        let k = derive_xmc_rsa("secret").unwrap();
+        let der = pkcs1_der(&k);
+        assert_eq!(der[0], 0x30);
+        assert_eq!(der[1], 0x82, "长度应为两字节长形式");
+        // 版本号 INTEGER 0 紧跟在头部之后。
+        assert_eq!(&der[4..7], &[0x02, 0x01, 0x00]);
+    }
+
+    #[test]
+    fn der_pkix_contains_rsa_oid_and_bitstring() {
+        let k = derive_xmc_rsa("secret").unwrap();
+        let der = pkix_public_der(&k);
+        assert_eq!(der[0], 0x30);
+        assert!(
+            found(
+                &der,
+                &[
+                    0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+                    0x05, 0x00
+                ]
+            ),
+            "应包含 rsaEncryption AlgorithmIdentifier"
+        );
+        assert!(der.iter().any(|b| *b == 0x03), "应包含 BIT STRING");
+    }
+}
