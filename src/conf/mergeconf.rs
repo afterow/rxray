@@ -706,3 +706,135 @@ mod mergeconf_gap_tests {
         assert_eq!(merge_configs(&[]), json!({}));
     }
 }
+
+#[cfg(test)]
+mod mergeconf_load_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("rxray_mc_{}_{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn put(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn missing_file_reports_open_error() {
+        let dir = tmpdir("missing");
+        let p = dir.join("nope.json").to_string_lossy().to_string();
+        let err = load_merged(std::slice::from_ref(&p)).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "infra/conf/serial: failed to read config: &{{Name:{p} Format:json}} > open {p}: no such file or directory"
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_extension_has_empty_format() {
+        // `format_of` 对不认识的扩展名返回空串，错误链里的 `Format:` 也就为空。
+        let dir = tmpdir("ext");
+        let p = dir.join("conf.cfg").to_string_lossy().to_string();
+        let err = load_merged(std::slice::from_ref(&p)).unwrap_err();
+        assert!(
+            err.starts_with(&format!(
+                "infra/conf/serial: failed to read config: &{{Name:{p} Format:}}"
+            )),
+            "unexpected: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_file_reports_eof() {
+        if crate::configfmt::strict_json_enabled() {
+            return;
+        }
+        let dir = tmpdir("empty");
+        let p = put(&dir, "empty.json", "");
+        let err = load_merged(std::slice::from_ref(&p)).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > infra/conf/serial: failed to read config file > EOF"
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comment_only_file_is_empty_config() {
+        let dir = tmpdir("comment");
+        let p = put(&dir, "c.json", "// 只有注释\n/* 块注释 */\n");
+        let v = load_merged(&[p]).unwrap();
+        assert_eq!(v, json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_json_reports_decode_error() {
+        let dir = tmpdir("badjson");
+        let p = put(&dir, "bad.json", "{\"log\": }");
+        let err = load_merged(std::slice::from_ref(&p)).unwrap_err();
+        assert!(err.starts_with(&format!(
+            "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > "
+        )));
+        assert!(
+            err.contains("failed to read config file > "),
+            "unexpected: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_files_merge_with_logs() {
+        let dir = tmpdir("merge");
+        let a = put(
+            &dir,
+            "a.json",
+            r#"{"inbounds":[{"tag":"in1","port":1000}],"outbounds":[{"tag":"o1"}]}"#,
+        );
+        let b = put(
+            &dir,
+            "b.json",
+            r#"{"inbounds":[{"tag":"in1","port":2000}],"outbounds":[{"tag":"o2"}]}"#,
+        );
+        let (v, logs) = load_merged_logged(&[a.clone(), b.clone()], false).unwrap();
+        // 同 tag 的 inbound 原位替换；新 tag 的 outbound 前置。
+        assert_eq!(v["inbounds"], json!([{"tag": "in1", "port": 2000}]));
+        assert_eq!(v["outbounds"], json!([{"tag": "o2"}, {"tag": "o1"}]));
+        assert_eq!(logs.len(), 2);
+        assert!(
+            logs[0].ends_with("a.json] updated inbound with tag: in1")
+                || logs[0].contains("updated inbound with tag: in1"),
+            "unexpected: {logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("prepend outbound with tag: o2")),
+            "unexpected: {logs:?}"
+        );
+        // 只要结果时日志被丢弃，内容一致。
+        assert_eq!(load_merged(&[a, b]).unwrap(), v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toml_file_is_loaded() {
+        let dir = tmpdir("toml");
+        let p = put(&dir, "c.toml", "[log]\nloglevel = \"warning\"\n");
+        let v = load_merged(&[p]).unwrap();
+        assert_eq!(v, json!({"log": {"loglevel": "warning"}}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
