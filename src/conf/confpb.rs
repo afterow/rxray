@@ -30536,3 +30536,118 @@ mod http_header_list_gap_tests {
         assert!(err.contains("ctx.headers.Accept"), "{err}");
     }
 }
+
+// ================================================================ xmc finalmask（AZ-5）
+
+#[cfg(test)]
+mod xmc_mask_build_gap_tests {
+    use super::*;
+
+    const XMC: &str = "xray.transport.internet.finalmask.xmc.Config";
+
+    fn m(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn profile() -> Value {
+        json!({
+            "username": "Steve_1",
+            "uuid": "123e4567-e89b-12d3-a456-426614174000",
+            "texturesValue": "dGV4dHVyZXM=",
+            "texturesSignature": "c2ln"
+        })
+    }
+
+    #[test]
+    fn xm_profiles_missing_errors() {
+        let err = build_xmc_mask(&m(json!({"password": "pw"}))).unwrap_err();
+        assert!(err.contains("minecraft profiles are required"), "{err}");
+    }
+
+    #[test]
+    fn xm_profiles_null_errors() {
+        let err = build_xmc_mask(&m(json!({"password": "pw", "profiles": null}))).unwrap_err();
+        assert!(err.contains("minecraft profiles are required"), "{err}");
+    }
+
+    #[test]
+    fn xm_profiles_non_array_errors() {
+        let err = build_xmc_mask(&m(json!({"password": "pw", "profiles": "x"}))).unwrap_err();
+        assert!(err.contains("[]conf.XMCProfile"), "{err}");
+    }
+
+    #[test]
+    fn xm_empty_password_errors() {
+        let err = build_xmc_mask(&m(json!({"profiles": [profile()]}))).unwrap_err();
+        assert!(err.contains("empty password"), "{err}");
+    }
+
+    #[test]
+    fn xm_profile_non_object_errors() {
+        let err = build_xmc_mask(&m(json!({"password": "pw", "profiles": [5]}))).unwrap_err();
+        assert!(err.contains("type conf.XMCProfile"), "{err}");
+    }
+
+    #[test]
+    fn xm_short_username_errors() {
+        let mut p = profile();
+        p["username"] = json!("ab");
+        let err = build_xmc_mask(&m(json!({"password": "pw", "profiles": [p]}))).unwrap_err();
+        assert!(err.contains("invalid minecraft profile username"), "{err}");
+    }
+
+    #[test]
+    fn xm_username_with_invalid_chars_errors() {
+        let mut p = profile();
+        p["username"] = json!("steve!");
+        let err = build_xmc_mask(&m(json!({"password": "pw", "profiles": [p]}))).unwrap_err();
+        assert!(err.contains("invalid minecraft profile username"), "{err}");
+    }
+
+    #[test]
+    fn xm_invalid_uuid_errors() {
+        let mut p = profile();
+        p["uuid"] = json!("not-a-uuid");
+        let err = build_xmc_mask(&m(json!({"password": "pw", "profiles": [p]}))).unwrap_err();
+        assert!(err.contains("invalid minecraft profile UUID"), "{err}");
+    }
+
+    #[test]
+    fn xm_incomplete_textures_errors() {
+        let mut p = profile();
+        p["texturesSignature"] = json!("");
+        let err = build_xmc_mask(&m(json!({"password": "pw", "profiles": [p]}))).unwrap_err();
+        assert!(
+            err.contains("incomplete minecraft profile textures"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn xm_success_builds_config() {
+        let out = build_xmc_mask(&m(json!({"password": "pw", "profiles": [profile()]}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(XMC));
+        assert_eq!(out["password"].as_str(), Some("pw"));
+        assert!(!out["rsaPrivateKey"].as_array().unwrap().is_empty());
+        assert!(!out["rsaPublicKey"].as_array().unwrap().is_empty());
+        let p = &out["profiles"][0];
+        assert_eq!(
+            p["_TypedMessage_"].as_str(),
+            Some("xray.transport.internet.finalmask.xmc.Profile")
+        );
+        assert_eq!(p["username"].as_str(), Some("Steve_1"));
+        assert_eq!(p["uuid"].as_array().unwrap().len(), 16);
+        assert!(!out.as_object().unwrap().contains_key("hostname"));
+    }
+
+    #[test]
+    fn xm_hostname_written_when_set() {
+        let out = build_xmc_mask(&m(json!({
+            "password": "pw",
+            "profiles": [profile()],
+            "hostname": "mc.example.com"
+        })))
+        .unwrap();
+        assert_eq!(out["hostname"].as_str(), Some("mc.example.com"));
+    }
+}
