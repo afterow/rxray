@@ -28424,3 +28424,309 @@ mod hysteria_outbound_build_gap_tests {
         assert_eq!(out["server"]["address"].as_str(), Some("1.2.3.4"));
     }
 }
+
+// ================================================================ wireguard（AX-5）
+
+#[cfg(test)]
+mod build_wireguard_gap_tests {
+    use super::*;
+
+    const DEVICE_MARKER: &str = "xray.proxy.wireguard.DeviceConfig";
+    const PEER_MARKER: &str = "xray.proxy.wireguard.PeerConfig";
+
+    const HEX64: &str = concat!(
+        "abcdef01", "23456789", "abcdef01", "23456789", "abcdef01", "23456789", "abcdef01",
+        "23456789"
+    );
+
+    fn b64_zero32() -> String {
+        "A".repeat(43)
+    }
+
+    fn base(extra: Value) -> Value {
+        let mut obj = Map::new();
+        obj.insert("secretKey".into(), json!(HEX64));
+        if let Value::Object(m) = extra {
+            for (k, v) in m {
+                obj.insert(k, v);
+            }
+        }
+        Value::Object(obj)
+    }
+
+    #[test]
+    fn wg_non_object_rejected() {
+        let err = build_wireguard(&json!("x")).unwrap_err();
+        assert!(err.contains("wireguard settings 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn wg_strict_unknown_key_errors() {
+        let err = build_wireguard(&base(json!({"bogus": 1}))).unwrap_err();
+        assert!(err.contains("wireguard settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn wg_dns_alias_key_rejected_by_strict() {
+        // 实现里读取 "dns" 作为 remoteDNS 别名，但白名单未放行，故直接报错。
+        let err = build_wireguard(&base(json!({"dns": ["1.1.1.1"]}))).unwrap_err();
+        assert!(err.contains("wireguard settings.dns"), "{err}");
+    }
+
+    #[test]
+    fn wg_missing_secret_errors() {
+        let err = build_wireguard(&json!({})).unwrap_err();
+        assert!(err.contains("invalid WireGuard secret key"), "{err}");
+    }
+
+    #[test]
+    fn wg_hex_secret_lowercased() {
+        let out = build_wireguard(&base(json!({}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(DEVICE_MARKER));
+        assert_eq!(out["secretKey"].as_str(), Some(HEX64));
+    }
+
+    #[test]
+    fn wg_uppercase_hex_secret_normalized() {
+        let v = json!({"secretKey": HEX64.to_uppercase()});
+        let out = build_wireguard(&v).unwrap();
+        assert_eq!(out["secretKey"].as_str(), Some(HEX64));
+    }
+
+    #[test]
+    fn wg_base64_secret_decoded_to_hex() {
+        let v = json!({"secretKey": b64_zero32()});
+        let out = build_wireguard(&v).unwrap();
+        let expected = "0".repeat(64);
+        assert_eq!(out["secretKey"].as_str(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn wg_invalid_secret_base64_errors() {
+        let err = build_wireguard(&json!({"secretKey": "!!!!"})).unwrap_err();
+        assert!(err.contains("failed to deserialize key"), "{err}");
+    }
+
+    #[test]
+    fn wg_default_endpoint_when_address_missing() {
+        let out = build_wireguard(&base(json!({}))).unwrap();
+        let ep = out["endpoint"].as_array().unwrap();
+        assert_eq!(ep.len(), 2);
+        assert_eq!(ep[0].as_str(), Some("10.0.0.1"));
+    }
+
+    #[test]
+    fn wg_default_endpoint_when_address_null() {
+        let out = build_wireguard(&base(json!({"address": null}))).unwrap();
+        assert_eq!(out["endpoint"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wg_address_passthrough() {
+        // 显式 address 时原样透传（不包装成数组），与缺省的双栈数组不同。
+        let out = build_wireguard(&base(json!({"address": "192.168.1.2/32"}))).unwrap();
+        assert_eq!(out["endpoint"].as_str(), Some("192.168.1.2/32"));
+    }
+
+    #[test]
+    fn wg_default_mtu_1420() {
+        let out = build_wireguard(&base(json!({}))).unwrap();
+        assert_eq!(out["mtu"].as_i64(), Some(1420));
+    }
+
+    #[test]
+    fn wg_custom_mtu() {
+        let out = build_wireguard(&base(json!({"mtu": 1280}))).unwrap();
+        assert_eq!(out["mtu"].as_i64(), Some(1280));
+    }
+
+    #[test]
+    fn wg_peer_non_object_rejected() {
+        let err = build_wireguard(&base(json!({"peers": [1]}))).unwrap_err();
+        assert!(err.contains("invalid peer"), "{err}");
+    }
+
+    #[test]
+    fn wg_peer_strict_unknown_key_errors() {
+        let err = build_wireguard(&base(json!({"peers": [{"bogus": 1}]}))).unwrap_err();
+        assert!(err.contains("wireguard peer.bogus"), "{err}");
+    }
+
+    #[test]
+    fn wg_peer_public_key_normalized() {
+        let out = build_wireguard(&json!({
+            "secretKey": HEX64,
+            "peers": [{"publicKey": HEX64.to_uppercase()}]
+        }))
+        .unwrap();
+        let peer = &out["users"][0]["account"];
+        assert_eq!(peer["_TypedMessage_"].as_str(), Some(PEER_MARKER));
+        assert_eq!(peer["publicKey"].as_str(), Some(HEX64));
+    }
+
+    #[test]
+    fn wg_peer_invalid_public_key_errors() {
+        let err = build_wireguard(&json!({
+            "secretKey": HEX64, "peers": [{"publicKey": "!!!!"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("invalid WireGuard key"), "{err}");
+    }
+
+    #[test]
+    fn wg_peer_keep_alive_stringified() {
+        let out = build_wireguard(&json!({
+            "secretKey": HEX64, "peers": [{"keepAlive": 25}]
+        }))
+        .unwrap();
+        assert_eq!(out["users"][0]["account"]["keepAlive"].as_str(), Some("25"));
+    }
+
+    #[test]
+    fn wg_peer_zero_keep_alive_omitted() {
+        let out = build_wireguard(&json!({
+            "secretKey": HEX64, "peers": [{"keepAlive": 0}]
+        }))
+        .unwrap();
+        assert!(!out["users"][0]["account"]
+            .as_object()
+            .unwrap()
+            .contains_key("keepAlive"));
+    }
+
+    #[test]
+    fn wg_peer_default_allowed_ips() {
+        let out = build_wireguard(&json!({
+            "secretKey": HEX64, "peers": [{}]
+        }))
+        .unwrap();
+        let ips = out["users"][0]["account"]["allowedIps"].as_array().unwrap();
+        assert_eq!(ips.len(), 2);
+        assert_eq!(ips[0].as_str(), Some("0.0.0.0/0"));
+        assert_eq!(ips[1].as_str(), Some("::0/0"));
+    }
+
+    #[test]
+    fn wg_peer_allowed_ips_passthrough() {
+        let out = build_wireguard(&json!({
+            "secretKey": HEX64, "peers": [{"allowedIPs": ["10.0.0.0/8"]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            out["users"][0]["account"]["allowedIps"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn wg_server_mode_user_fields() {
+        let out = build_wireguard(&json!({
+            "secretKey": HEX64,
+            "peers": [{"email": "p@x.y", "level": 2}]
+        }))
+        .unwrap();
+        let u = &out["users"][0];
+        assert_eq!(u["email"].as_str(), Some("p@x.y"));
+        assert_eq!(u["level"].as_u64(), Some(2));
+        assert!(u["account"]["_TypedMessage_"].as_str() == Some(PEER_MARKER));
+        assert!(!out.as_object().unwrap().contains_key("peers"));
+        assert!(!out.as_object().unwrap().contains_key("isClient"));
+    }
+
+    #[test]
+    fn wg_client_mode_outputs_peers() {
+        let out = build_wireguard(&json!({
+            "secretKey": HEX64, "IsClient": true, "peers": [{}]
+        }))
+        .unwrap();
+        assert_eq!(out["isClient"].as_bool(), Some(true));
+        assert_eq!(
+            out["peers"][0]["_TypedMessage_"].as_str(),
+            Some(PEER_MARKER)
+        );
+        assert!(!out.as_object().unwrap().contains_key("users"));
+    }
+
+    #[test]
+    fn wg_client_mode_lowercase_key() {
+        let out = build_wireguard(&json!({
+            "secretKey": HEX64, "isClient": true
+        }))
+        .unwrap();
+        assert_eq!(out["isClient"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn wg_client_mode_string_flag_ignored() {
+        let out = build_wireguard(&json!({
+            "secretKey": HEX64, "IsClient": "true"
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("isClient"));
+    }
+
+    #[test]
+    fn wg_reserved_array_three_bytes() {
+        let out = build_wireguard(&base(json!({"reserved": [1, 2, 3]}))).unwrap();
+        assert_eq!(out["reserved"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn wg_reserved_wrong_length_errors() {
+        let err = build_wireguard(&base(json!({"reserved": [1, 2]}))).unwrap_err();
+        assert!(err.contains("3 bytes"), "{err}");
+    }
+
+    #[test]
+    fn wg_reserved_empty_array_omitted() {
+        let out = build_wireguard(&base(json!({"reserved": []}))).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("reserved"));
+    }
+
+    #[test]
+    fn wg_reserved_base64_string() {
+        let out = build_wireguard(&base(json!({"reserved": "AQID"}))).unwrap();
+        let r = out["reserved"].as_array().unwrap();
+        assert_eq!(r[0].as_u64(), Some(1));
+        assert_eq!(r[2].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn wg_reserved_invalid_string_errors() {
+        let err = build_wireguard(&base(json!({"reserved": "!!!!"}))).unwrap_err();
+        assert!(err.contains("3 bytes"), "{err}");
+    }
+
+    #[test]
+    fn wg_reserved_number_errors() {
+        let err = build_wireguard(&base(json!({"reserved": 5}))).unwrap_err();
+        assert!(err.contains("3 bytes"), "{err}");
+    }
+
+    #[test]
+    fn wg_no_kernel_tun_flag() {
+        let out = build_wireguard(&base(json!({"noKernelTun": true}))).unwrap();
+        assert_eq!(out["noKernelTun"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn wg_no_kernel_tun_false_omitted() {
+        let out = build_wireguard(&base(json!({"noKernelTun": false}))).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("noKernelTun"));
+    }
+
+    #[test]
+    fn wg_remote_dns_list() {
+        let out = build_wireguard(&base(json!({"remoteDNS": "1.1.1.1, 8.8.8.8"}))).unwrap();
+        assert_eq!(out["DNS"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wg_remote_dns_absent_omitted() {
+        let out = build_wireguard(&base(json!({}))).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("DNS"));
+    }
+}
