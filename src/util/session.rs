@@ -65,3 +65,44 @@ mod tests {
         assert_ne!(a, b);
     }
 }
+
+#[cfg(test)]
+mod session_id_tests {
+    use super::*;
+
+    #[test]
+    fn ids_stay_nonzero_under_many_allocations() {
+        // xorshift 有 0 不动点，new_id 里显式把 0 改 1；连发 5000 个都要非 0。
+        for _ in 0..5000 {
+            assert_ne!(new_id(), 0);
+        }
+    }
+
+    #[test]
+    fn consecutive_ids_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2000 {
+            assert!(seen.insert(new_id()), "连续分配的 id 出现重复");
+        }
+    }
+
+    #[test]
+    fn ids_are_not_monotonic() {
+        // 打散后不应呈单调递增：至少要有一次下降。
+        let ids: Vec<u32> = (0..64).map(|_| new_id()).collect();
+        assert!(
+            ids.windows(2).any(|w| w[1] < w[0]),
+            "id 序列看似单调：{ids:?}"
+        );
+    }
+
+    #[test]
+    fn seed_is_stable_inside_process() {
+        // 进程内种子固定：只是推进 NEXT，所以同一进程两次调用的序列可复现
+        // （这里只验证 seed 不随调用变化，直接比较两次取值）。
+        let s1 = seed();
+        let s2 = seed();
+        assert_eq!(s1, s2);
+        assert_ne!(s1, 0);
+    }
+}
