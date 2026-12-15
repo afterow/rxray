@@ -28730,3 +28730,423 @@ mod build_wireguard_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("DNS"));
     }
 }
+
+// ================================================================ xhttp 传输设置（AY-1）
+
+#[cfg(test)]
+mod xhttp_settings_build_gap_tests {
+    use super::*;
+
+    const MARKER: &str = "xray.transport.internet.splithttp.Config";
+
+    #[test]
+    fn xs_non_object_rejected() {
+        let err = build_xhttp_settings(&json!("x")).unwrap_err();
+        assert!(err.contains("xhttpSettings 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn xs_strict_unknown_key_errors() {
+        let err = build_xhttp_settings(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("xhttpSettings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn xs_legacy_keys_silently_accepted() {
+        // 26.11.9 已删除的旧键：官方静默忽略，不报错。
+        let out = build_xhttp_settings(&json!({
+            "sessionPlacement": "query",
+            "sessionKey": "k",
+            "httpVersion": "2"
+        }))
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+        assert!(!out.as_object().unwrap().contains_key("sessionPlacement"));
+    }
+
+    #[test]
+    fn xs_headers_host_rejected() {
+        let err = build_xhttp_settings(&json!({"headers": {"Host": "a.com"}})).unwrap_err();
+        assert!(err.contains("can't contain"), "{err}");
+    }
+
+    #[test]
+    fn xs_headers_passthrough() {
+        let out = build_xhttp_settings(&json!({"headers": {"X-A": "1"}})).unwrap();
+        assert_eq!(out["headers"]["X-A"].as_str(), Some("1"));
+    }
+
+    #[test]
+    fn xs_headers_non_object_errors() {
+        let err = build_xhttp_settings(&json!({"headers": "x"})).unwrap_err();
+        assert!(err.contains("headers 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn xs_headers_non_string_value_errors() {
+        let err = build_xhttp_settings(&json!({"headers": {"X-A": 1}})).unwrap_err();
+        assert!(err.contains("必须是字符串"), "{err}");
+    }
+
+    #[test]
+    fn xs_mode_default_auto() {
+        let out = build_xhttp_settings(&json!({})).unwrap();
+        assert_eq!(out["mode"].as_str(), Some("auto"));
+    }
+
+    #[test]
+    fn xs_mode_empty_defaults_auto() {
+        let out = build_xhttp_settings(&json!({"mode": ""})).unwrap();
+        assert_eq!(out["mode"].as_str(), Some("auto"));
+    }
+
+    #[test]
+    fn xs_mode_invalid_errors() {
+        let err = build_xhttp_settings(&json!({"mode": "bogus"})).unwrap_err();
+        assert!(err.contains("unsupported mode: bogus"), "{err}");
+    }
+
+    #[test]
+    fn xs_mode_valid_variants() {
+        for m in ["packet-up", "stream-up", "stream-one"] {
+            let out = build_xhttp_settings(&json!({"mode": m})).unwrap();
+            assert_eq!(out["mode"].as_str(), Some(m));
+        }
+    }
+
+    #[test]
+    fn xs_download_settings_in_stream_one_errors() {
+        let err = build_xhttp_settings(&json!({
+            "mode": "stream-one", "downloadSettings": {"network": "tcp"}
+        }))
+        .unwrap_err();
+        assert!(err.contains("stream-one"), "{err}");
+    }
+
+    #[test]
+    fn xs_padding_bytes_range_output() {
+        let out = build_xhttp_settings(&json!({"xPaddingBytes": "100-200"})).unwrap();
+        assert_eq!(out["xPaddingBytes"]["from"].as_i64(), Some(100));
+        assert_eq!(out["xPaddingBytes"]["to"].as_i64(), Some(200));
+    }
+
+    #[test]
+    fn xs_padding_bytes_default_empty_object() {
+        let out = build_xhttp_settings(&json!({})).unwrap();
+        assert!(out["xPaddingBytes"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn xs_padding_bytes_zero_rejected() {
+        let err = build_xhttp_settings(&json!({"xPaddingBytes": "0-100"})).unwrap_err();
+        assert!(err.contains("cannot be disabled"), "{err}");
+    }
+
+    #[test]
+    fn xs_padding_defaults() {
+        let out = build_xhttp_settings(&json!({})).unwrap();
+        assert_eq!(out["xPaddingKey"].as_str(), Some("x_padding"));
+        assert_eq!(out["xPaddingHeader"].as_str(), Some("X-Padding"));
+        assert_eq!(out["xPaddingPlacement"].as_str(), Some("queryInHeader"));
+        assert_eq!(out["xPaddingMethod"].as_str(), Some("repeat-x"));
+        assert!(!out.as_object().unwrap().contains_key("xPaddingObfsMode"));
+    }
+
+    #[test]
+    fn xs_padding_custom_values() {
+        let out = build_xhttp_settings(&json!({
+            "xPaddingKey": "pk",
+            "xPaddingHeader": "X-P",
+            "xPaddingPlacement": "cookie",
+            "xPaddingMethod": "tokenish"
+        }))
+        .unwrap();
+        assert_eq!(out["xPaddingKey"].as_str(), Some("pk"));
+        assert_eq!(out["xPaddingPlacement"].as_str(), Some("cookie"));
+        assert_eq!(out["xPaddingMethod"].as_str(), Some("tokenish"));
+    }
+
+    #[test]
+    fn xs_padding_placement_invalid_errors() {
+        let err = build_xhttp_settings(&json!({"xPaddingPlacement": "body"})).unwrap_err();
+        assert!(err.contains("unsupported padding placement"), "{err}");
+    }
+
+    #[test]
+    fn xs_padding_method_invalid_errors() {
+        let err = build_xhttp_settings(&json!({"xPaddingMethod": "nope"})).unwrap_err();
+        assert!(err.contains("unsupported padding method"), "{err}");
+    }
+
+    #[test]
+    fn xs_padding_obfs_mode_flag() {
+        let out = build_xhttp_settings(&json!({"xPaddingObfsMode": true})).unwrap();
+        assert_eq!(out["xPaddingObfsMode"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn xs_uplink_method_default_post() {
+        let out = build_xhttp_settings(&json!({})).unwrap();
+        assert_eq!(out["uplinkHTTPMethod"].as_str(), Some("POST"));
+    }
+
+    #[test]
+    fn xs_uplink_method_uppercased() {
+        let out = build_xhttp_settings(&json!({"uplinkHTTPMethod": "put"})).unwrap();
+        assert_eq!(out["uplinkHTTPMethod"].as_str(), Some("PUT"));
+    }
+
+    #[test]
+    fn xs_uplink_get_requires_packet_up() {
+        let err = build_xhttp_settings(&json!({"uplinkHTTPMethod": "GET"})).unwrap_err();
+        assert!(err.contains("only in packet-up mode"), "{err}");
+        let out = build_xhttp_settings(&json!({
+            "mode": "packet-up", "uplinkHTTPMethod": "GET"
+        }))
+        .unwrap();
+        assert_eq!(out["uplinkHTTPMethod"].as_str(), Some("GET"));
+    }
+
+    #[test]
+    fn xs_uplink_data_cookie_requires_packet_up() {
+        let err = build_xhttp_settings(&json!({"uplinkDataPlacement": "cookie"})).unwrap_err();
+        assert!(err.contains("only in packet-up mode"), "{err}");
+    }
+
+    #[test]
+    fn xs_uplink_data_cookie_in_packet_up_default_key() {
+        let out = build_xhttp_settings(&json!({
+            "mode": "packet-up", "uplinkDataPlacement": "cookie"
+        }))
+        .unwrap();
+        assert_eq!(out["uplinkDataKey"].as_str(), Some("x_data"));
+    }
+
+    #[test]
+    fn xs_uplink_data_invalid_placement_errors() {
+        let err = build_xhttp_settings(&json!({"uplinkDataPlacement": "nope"})).unwrap_err();
+        assert!(err.contains("unsupported uplink data placement"), "{err}");
+    }
+
+    #[test]
+    fn xs_uplink_data_auto_default_key() {
+        let out = build_xhttp_settings(&json!({})).unwrap();
+        assert_eq!(out["uplinkDataPlacement"].as_str(), Some("auto"));
+        assert_eq!(out["uplinkDataKey"].as_str(), Some("X-Data"));
+    }
+
+    #[test]
+    fn xs_uplink_data_body_has_no_key() {
+        let out = build_xhttp_settings(&json!({"uplinkDataPlacement": "body"})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("uplinkDataKey"));
+    }
+
+    #[test]
+    fn xs_session_cookie_default_key() {
+        let out = build_xhttp_settings(&json!({"sessionIDPlacement": "cookie"})).unwrap();
+        assert_eq!(out["sessionIDKey"].as_str(), Some("x_session"));
+    }
+
+    #[test]
+    fn xs_session_header_default_key() {
+        let out = build_xhttp_settings(&json!({"sessionIDPlacement": "header"})).unwrap();
+        assert_eq!(out["sessionIDKey"].as_str(), Some("X-Session"));
+    }
+
+    #[test]
+    fn xs_session_path_has_no_key() {
+        let out = build_xhttp_settings(&json!({})).unwrap();
+        assert_eq!(out["sessionIDPlacement"].as_str(), Some("path"));
+        assert!(!out.as_object().unwrap().contains_key("sessionIDKey"));
+    }
+
+    #[test]
+    fn xs_session_placement_invalid_errors() {
+        let err = build_xhttp_settings(&json!({"sessionIDPlacement": "body"})).unwrap_err();
+        assert!(err.contains("unsupported session placement"), "{err}");
+    }
+
+    #[test]
+    fn xs_seq_header_default_key() {
+        let out = build_xhttp_settings(&json!({"seqPlacement": "header"})).unwrap();
+        assert_eq!(out["seqKey"].as_str(), Some("X-Seq"));
+    }
+
+    #[test]
+    fn xs_seq_placement_invalid_errors() {
+        let err = build_xhttp_settings(&json!({"seqPlacement": "body"})).unwrap_err();
+        assert!(err.contains("unsupported seq placement"), "{err}");
+    }
+
+    #[test]
+    fn xs_session_table_too_small_errors() {
+        let err = build_xhttp_settings(&json!({"sessionIDTable": "HEX"})).unwrap_err();
+        assert!(err.contains("too small"), "{err}");
+    }
+
+    #[test]
+    fn xs_session_table_ok_and_mapped() {
+        let out = build_xhttp_settings(&json!({
+            "sessionIDTable": "Base62", "sessionIDLength": "7-8"
+        }))
+        .unwrap();
+        assert_eq!(
+            out["sessionIDTable"].as_str(),
+            Some("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+        );
+        assert_eq!(out["sessionIDLength"]["from"].as_i64(), Some(7));
+    }
+
+    #[test]
+    fn xs_session_table_custom_charset_passthrough() {
+        let out = build_xhttp_settings(&json!({
+            "sessionIDTable": "0123456789abcdefghijklmnopqrstuv", "sessionIDLength": "8"
+        }))
+        .unwrap();
+        assert_eq!(
+            out["sessionIDTable"].as_str(),
+            Some("0123456789abcdefghijklmnopqrstuv")
+        );
+    }
+
+    #[test]
+    fn xs_session_length_from_zero_errors() {
+        let err = build_xhttp_settings(&json!({
+            "sessionIDTable": "Base62", "sessionIDLength": "0-8"
+        }))
+        .unwrap_err();
+        assert!(err.contains("must be greater than 0"), "{err}");
+    }
+
+    #[test]
+    fn xs_session_table_non_ascii_errors() {
+        let table = format!("{}{}", "A".repeat(61), "é");
+        let err = build_xhttp_settings(&json!({
+            "sessionIDTable": table, "sessionIDLength": "7-8"
+        }))
+        .unwrap_err();
+        assert!(err.contains("only ASCII"), "{err}");
+    }
+
+    #[test]
+    fn xs_server_max_header_negative_errors() {
+        let err = build_xhttp_settings(&json!({"serverMaxHeaderBytes": -1})).unwrap_err();
+        assert!(err.contains("maxHeaderBytes"), "{err}");
+    }
+
+    #[test]
+    fn xs_server_max_header_written() {
+        let out = build_xhttp_settings(&json!({"serverMaxHeaderBytes": 8192})).unwrap();
+        assert_eq!(out["serverMaxHeaderBytes"].as_i64(), Some(8192));
+    }
+
+    #[test]
+    fn xs_sc_max_buffered_posts_written() {
+        let out = build_xhttp_settings(&json!({"scMaxBufferedPosts": 4})).unwrap();
+        assert_eq!(out["scMaxBufferedPosts"].as_i64(), Some(4));
+    }
+
+    #[test]
+    fn xs_sc_max_buffered_posts_zero_omitted() {
+        let out = build_xhttp_settings(&json!({"scMaxBufferedPosts": 0})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("scMaxBufferedPosts"));
+    }
+
+    #[test]
+    fn xs_sc_ranges_output() {
+        let out = build_xhttp_settings(&json!({
+            "scMaxEachPostBytes": "1000000",
+            "scMinPostsIntervalMs": "10-20",
+            "scStreamUpServerSecs": "20-80",
+            "uplinkChunkSize": "4096"
+        }))
+        .unwrap();
+        assert_eq!(out["scMaxEachPostBytes"]["from"].as_i64(), Some(1000000));
+        assert_eq!(out["scMinPostsIntervalMs"]["to"].as_i64(), Some(20));
+        assert_eq!(out["scStreamUpServerSecs"]["from"].as_i64(), Some(20));
+        assert_eq!(out["uplinkChunkSize"]["from"].as_i64(), Some(4096));
+    }
+
+    #[test]
+    fn xs_extra_merge_overrides_and_removes() {
+        // extra 整体替换，但 host/path/mode 一律以外层为准；外层没给则删除该键（回落默认）。
+        let out = build_xhttp_settings(&json!({
+            "path": "/p",
+            "extra": {"host": "extra.com", "mode": "stream-one", "xPaddingBytes": "100-200"}
+        }))
+        .unwrap();
+        assert_eq!(out["path"].as_str(), Some("/p"));
+        assert_eq!(out["mode"].as_str(), Some("auto"));
+        assert!(!out.as_object().unwrap().contains_key("host"));
+        assert_eq!(out["xPaddingBytes"]["from"].as_i64(), Some(100));
+    }
+
+    #[test]
+    fn xs_extra_host_overridden_by_outer() {
+        let out = build_xhttp_settings(&json!({
+            "host": "outer.com",
+            "extra": {"host": "extra.com", "path": "/x"}
+        }))
+        .unwrap();
+        assert_eq!(out["host"].as_str(), Some("outer.com"));
+        // path 外层未给 → 从 extra 中删除
+        assert!(!out.as_object().unwrap().contains_key("path"));
+    }
+
+    #[test]
+    fn xs_extra_non_object_errors() {
+        let err = build_xhttp_settings(&json!({"extra": "x"})).unwrap_err();
+        assert!(err.contains("Failed to unmarshal"), "{err}");
+    }
+
+    #[test]
+    fn xs_extra_unknown_key_rejected_after_merge() {
+        let err = build_xhttp_settings(&json!({"extra": {"foo": 1}})).unwrap_err();
+        assert!(err.contains("xhttpSettings.foo"), "{err}");
+    }
+
+    #[test]
+    fn xs_h2_params_serialized_bytes() {
+        let out = build_xhttp_settings(&json!({"h2Params": {"a": 1}})).unwrap();
+        let bytes = out["h2Params"].as_array().unwrap();
+        let text: String = bytes
+            .iter()
+            .map(|b| b.as_u64().unwrap() as u8 as char)
+            .collect();
+        assert_eq!(text, r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn xs_h2_params_absent_omitted() {
+        let out = build_xhttp_settings(&json!({})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("h2Params"));
+    }
+
+    #[test]
+    fn xs_xmux_absent_gives_empty_object() {
+        let out = build_xhttp_settings(&json!({})).unwrap();
+        assert!(out["xmux"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn xs_xmux_non_object_errors() {
+        let err = build_xhttp_settings(&json!({"xmux": "x"})).unwrap_err();
+        assert!(err.contains("xmux 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn xs_no_grpc_and_sse_header_flags() {
+        let out = build_xhttp_settings(&json!({
+            "noGRPCHeader": true, "noSSEHeader": true
+        }))
+        .unwrap();
+        assert_eq!(out["noGRPCHeader"].as_bool(), Some(true));
+        assert_eq!(out["noSSEHeader"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn xs_marker_present() {
+        let out = build_xhttp_settings(&json!({})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
+    }
+}
