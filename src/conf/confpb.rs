@@ -29123,9 +29123,17 @@ mod xhttp_settings_build_gap_tests {
     }
 
     #[test]
-    fn xs_xmux_absent_gives_empty_object() {
+    fn xs_xmux_absent_gives_default_object() {
+        // 全空时官方给一套等值区间默认值，不是空对象。
         let out = build_xhttp_settings(&json!({})).unwrap();
-        assert!(out["xmux"].as_object().unwrap().is_empty());
+        let xmux = out["xmux"].as_object().unwrap();
+        assert_eq!(xmux["maxConnections"]["from"].as_i64(), Some(3));
+        assert_eq!(xmux["maxConnections"]["to"].as_i64(), Some(3));
+        assert_eq!(xmux["hMaxRequestTimes"]["from"].as_i64(), Some(600));
+        assert_eq!(xmux["hMaxRequestTimes"]["to"].as_i64(), Some(900));
+        assert_eq!(xmux["hMaxReusableSecs"]["from"].as_i64(), Some(1800));
+        assert_eq!(xmux["hMaxReusableSecs"]["to"].as_i64(), Some(3000));
+        assert!(!xmux.contains_key("hKeepAlivePeriod"));
     }
 
     #[test]
