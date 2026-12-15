@@ -4980,3 +4980,193 @@ mod pb2conf_basic_helpers_gap_tests {
         assert_eq!(acc_value(&Map::new()), json!({}));
     }
 }
+
+// ================================================================ pb→JSON 文本格式化（BD-4）
+
+#[cfg(test)]
+mod pb2conf_text_formatters_gap_tests {
+    use super::*;
+
+    #[test]
+    fn range_text_collapses_equal_bounds() {
+        assert_eq!(range_text(5, 5), json!(5));
+        assert_eq!(range_text(1, 3), json!("1-3"));
+        assert_eq!(range_text(0, 0), json!(0));
+    }
+
+    #[test]
+    fn range_json_accepts_number_object_and_empty() {
+        assert_eq!(range_json(None), None);
+        assert_eq!(range_json(Some(&Value::Null)), None);
+        assert_eq!(range_json(Some(&json!(7))), Some(json!(7)));
+        assert_eq!(
+            range_json(Some(&json!({"From": 1, "To": 4}))),
+            Some(json!("1-4"))
+        );
+        assert_eq!(
+            range_json(Some(&json!({"from": 2, "to": 2}))),
+            Some(json!(2))
+        );
+        assert_eq!(range_json(Some(&json!({}))), Some(json!(0)));
+        assert_eq!(range_json(Some(&json!({"From": 3}))), None);
+    }
+
+    #[test]
+    fn domain_rule_text_geosite_and_custom() {
+        let geo = json!({"Value": {"Geosite": {"code": "CN", "attrs": "ads"}}});
+        assert_eq!(domain_rule_text(&geo).unwrap(), "geosite:cn@ads");
+        let geo2 = json!({"Value": {"Geosite": {"file": "mysite.dat", "code": "XX"}}});
+        assert_eq!(domain_rule_text(&geo2).unwrap(), "ext:mysite.dat:xx");
+        assert_eq!(
+            domain_rule_text(&json!({"Value": {"Geosite": {}}})).unwrap_err(),
+            "geosite 规则缺少 code"
+        );
+
+        for (kind, expect) in [
+            ("", "v"),
+            ("Substr", "v"),
+            ("Domain", "domain:v"),
+            ("Full", "full:v"),
+            ("Regex", "regexp:v"),
+        ] {
+            let v = json!({"Value": {"Custom": {"type": kind, "value": "v"}}});
+            assert_eq!(domain_rule_text(&v).unwrap(), expect, "type={kind}");
+        }
+        let bad = json!({"Value": {"Custom": {"type": "Weird", "value": "v"}}});
+        assert_eq!(
+            domain_rule_text(&bad).unwrap_err(),
+            "未知的域名规则类型 Weird"
+        );
+        assert_eq!(
+            domain_rule_text(&json!({})).unwrap_err(),
+            "无法识别的域名规则"
+        );
+    }
+
+    #[test]
+    fn ip_rule_text_geoip_custom_and_reverse() {
+        assert_eq!(
+            ip_rule_text(&json!({"Value": {"Geoip": {"code": "CN"}}})).unwrap(),
+            "geoip:cn"
+        );
+        assert_eq!(
+            ip_rule_text(&json!({"Value": {"Geoip": {"code": "cn", "reverseMatch": true}}}))
+                .unwrap(),
+            "!geoip:cn"
+        );
+        assert_eq!(
+            ip_rule_text(&json!({"Value": {"Geoip": {"file": "my.dat", "code": "xx"}}})).unwrap(),
+            "ext:my.dat:xx"
+        );
+        assert_eq!(
+            ip_rule_text(&json!({"Value": {"Geoip": {}}})).unwrap_err(),
+            "geoip 规则缺少 code"
+        );
+
+        let cidr = json!({"Value": {"Custom": {"cidr": {"ip": [10, 0, 0, 0], "prefix": 8}}}});
+        assert_eq!(ip_rule_text(&cidr).unwrap(), "10.0.0.0/8");
+        let cidr_rev = json!({"Value": {"Custom": {
+            "cidr": {"ip": [192, 168, 0, 0], "prefix": 16}, "reverseMatch": true
+        }}});
+        assert_eq!(ip_rule_text(&cidr_rev).unwrap(), "!192.168.0.0/16");
+
+        let mut ip6 = vec![0u8; 16];
+        ip6[0] = 0x20;
+        ip6[1] = 0x01;
+        let v6 = json!({"Value": {"Custom": {"cidr": {"ip": ip6, "prefix": 32}}}});
+        assert_eq!(ip_rule_text(&v6).unwrap(), "2001::/32");
+
+        assert_eq!(
+            ip_rule_text(&json!({"Value": {"Custom": {}}})).unwrap_err(),
+            "CIDR 规则缺少 ip"
+        );
+        assert_eq!(ip_rule_text(&json!({})).unwrap_err(), "无法识别的 IP 规则");
+    }
+
+    #[test]
+    fn noise_seg_text_kinds() {
+        assert_eq!(
+            noise_seg_text(&json!({"kind": "BYTES", "bytes": [1, 255]})).unwrap(),
+            "<b 0x01ff>"
+        );
+        assert_eq!(
+            noise_seg_text(&json!({"kind": "RANDOM", "minSize": 1, "maxSize": 4})).unwrap(),
+            "<r 1-4>"
+        );
+        assert_eq!(
+            noise_seg_text(&json!({"kind": "RANDOM", "minSize": 3, "maxSize": 3})).unwrap(),
+            "<r 3>"
+        );
+        assert_eq!(
+            noise_seg_text(&json!({"kind": "RANDOM_ASCII", "minSize": 1, "maxSize": 2})).unwrap(),
+            "<rc 1-2>"
+        );
+        assert_eq!(
+            noise_seg_text(&json!({"kind": "RANDOM_DIGIT", "minSize": 1, "maxSize": 2})).unwrap(),
+            "<rd 1-2>"
+        );
+        assert_eq!(
+            noise_seg_text(&json!({"kind": "TIMESTAMP"})).unwrap(),
+            "<t>"
+        );
+        assert_eq!(noise_seg_text(&json!({"kind": "COUNTER"})).unwrap(), "<c>");
+        assert_eq!(noise_seg_text(&json!({"kind": "NONCE"})).unwrap(), "<n>");
+        assert_eq!(
+            noise_seg_text(&json!({"kind": "BAD"})).unwrap_err(),
+            "noise segment kind BAD 不认识"
+        );
+        assert!(noise_seg_text(&json!("x")).is_err());
+    }
+
+    #[test]
+    fn mlkem_inbound_decryption_builds_text() {
+        let mut m = Map::new();
+        m.insert("padding".into(), json!("pad"));
+        assert_eq!(
+            mlkem_inbound_decryption(&m, "none").unwrap(),
+            None,
+            "tail 为 none 时不输出"
+        );
+        assert_eq!(
+            mlkem_inbound_decryption(&m, "K").unwrap(),
+            Some("mlkem768x25519plus.native.0s.pad.K".to_string())
+        );
+        m.insert("xorMode".into(), json!(1));
+        m.insert("secondsFrom".into(), json!(5));
+        m.insert("secondsTo".into(), json!(9));
+        assert_eq!(
+            mlkem_inbound_decryption(&m, "K").unwrap(),
+            Some("mlkem768x25519plus.xorpub.5-9s.pad.K".to_string())
+        );
+        m.remove("padding");
+        assert_eq!(
+            mlkem_inbound_decryption(&m, "K").unwrap(),
+            Some("mlkem768x25519plus.xorpub.5-9s.K".to_string())
+        );
+        m.insert("xorMode".into(), json!(7));
+        assert_eq!(
+            mlkem_inbound_decryption(&m, "K").unwrap_err(),
+            "VLESS xorMode=7 暂不支持运行期转换"
+        );
+    }
+
+    #[test]
+    fn mlkem_outbound_encryption_builds_text() {
+        let mut m = Map::new();
+        assert_eq!(mlkem_outbound_encryption(&m, "").unwrap(), None);
+        assert_eq!(mlkem_outbound_encryption(&m, "none").unwrap(), None);
+        assert_eq!(
+            mlkem_outbound_encryption(&m, "K").unwrap(),
+            Some("mlkem768x25519plus.native.1rtt.K".to_string())
+        );
+        m.insert("xorMode".into(), json!(2));
+        m.insert("seconds".into(), json!(30));
+        m.insert("padding".into(), json!("pad"));
+        assert_eq!(
+            mlkem_outbound_encryption(&m, "K").unwrap(),
+            Some("mlkem768x25519plus.random.0rtt.pad.K".to_string())
+        );
+        m.insert("xorMode".into(), json!(3));
+        assert!(mlkem_outbound_encryption(&m, "K").is_err());
+    }
+}
