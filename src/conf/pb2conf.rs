@@ -7666,7 +7666,8 @@ mod pb2conf_transport_ext_gap_tests {
         })))
         .unwrap();
         assert_eq!(v["warp"]["privateKey"], json!("AQID"));
-        assert_eq!(v["warp"]["publicKey"], json!("BAU"));
+        // 标准 base64 带填充，与 base64url 无填充不同。
+        assert_eq!(v["warp"]["publicKey"], json!("BAU="));
         assert_eq!(v["warp"]["address"], json!(["172.16.0.2/32"]));
         assert!(v.get("host").is_none(), "启用 warp 时默认 host 省略");
         assert!(v.get("path").is_none(), "启用 warp 时默认 path 省略");
@@ -8068,5 +8069,182 @@ mod pb2conf_inbound_outbound_gap_tests {
             full,
             json!({"enabled": true, "concurrency": -1, "xudpConcurrency": 16, "xudpProxyUDP443": "skip"})
         );
+    }
+}
+
+// ================================================================ pb→JSON app 段分发与 api（BH-3）
+
+#[cfg(test)]
+mod pb2conf_app_dispatch_gap_tests {
+    use super::*;
+
+    #[test]
+    fn commander_requires_tag_and_maps_services() {
+        assert_eq!(from_commander(&Map::new()).unwrap_err(), "api 缺少 tag");
+        assert_eq!(
+            from_commander(&json!({"tag": ""}).as_object().unwrap().clone()).unwrap_err(),
+            "api 缺少 tag"
+        );
+
+        let v = from_commander(
+            &json!({
+                "tag": "api",
+                "listen": "127.0.0.1:8080",
+                "service": [
+                    {"_TypedMessage_": "xray.app.commander.ReflectionConfig"},
+                    {"_TypedMessage_": "xray.app.proxyman.command.Config"},
+                    {"_TypedMessage_": "xray.app.log.command.Config"},
+                    {"_TypedMessage_": "xray.app.stats.command.Config"},
+                    {"_TypedMessage_": "xray.core.app.observatory.command.Config"},
+                    {"_TypedMessage_": "xray.app.router.command.Config"},
+                    {"_TypedMessage_": "xray.app.unknown.Command"}
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(v["tag"], json!("api"));
+        assert_eq!(v["listen"], json!("127.0.0.1:8080"));
+        assert_eq!(
+            v["services"],
+            json!([
+                "reflectionservice",
+                "handlerservice",
+                "loggerservice",
+                "statsservice",
+                "observatoryservice",
+                "routingservice"
+            ]),
+            "未知 service 静默丢弃"
+        );
+    }
+
+    #[test]
+    fn commander_without_listen_or_services() {
+        let v = from_commander(
+            &json!({"tag": "a", "listen": "", "service": []})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(v, json!({"tag": "a"}));
+    }
+
+    #[test]
+    fn apply_app_noop_for_dispatcher_and_proxyman() {
+        for name in [
+            "xray.app.dispatcher.Config",
+            "xray.app.proxyman.InboundConfig",
+            "xray.app.proxyman.OutboundConfig",
+        ] {
+            let mut out = Map::new();
+            apply_app(&json!({"_TypedMessage_": name}), &mut out).unwrap();
+            assert!(out.is_empty(), "name={name}");
+        }
+    }
+
+    #[test]
+    fn apply_app_maps_log_routing_stats_dns() {
+        let mut out = Map::new();
+        apply_app(
+            &json!({"_TypedMessage_": "xray.app.log.Config", "errorLogLevel": "Debug"}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out["log"]["loglevel"], json!("debug"));
+
+        apply_app(
+            &json!({"_TypedMessage_": "xray.app.router.Config"}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out["routing"], json!({}));
+
+        apply_app(
+            &json!({"_TypedMessage_": "xray.app.stats.Config"}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out["stats"], json!({}), "stats 恒写空对象，忽略 pb 内容");
+
+        apply_app(&json!({"_TypedMessage_": "xray.app.dns.Config"}), &mut out).unwrap();
+        assert_eq!(out["dns"], json!({}));
+    }
+
+    #[test]
+    fn apply_app_maps_commander_metrics_and_observatories() {
+        let mut out = Map::new();
+        apply_app(
+            &json!({"_TypedMessage_": "xray.app.commander.Config", "tag": "api"}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out["api"], json!({"tag": "api"}));
+
+        apply_app(
+            &json!({"_TypedMessage_": "xray.app.metrics.Config", "tag": "Metrics", "listen": "127.0.0.1:1111"}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            out["metrics"],
+            json!({"tag": "Metrics", "listen": "127.0.0.1:1111"})
+        );
+
+        apply_app(
+            &json!({
+                "_TypedMessage_": "xray.core.app.observatory.Config",
+                "subjectSelector": ["o"]
+            }),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out["observatory"]["subjectSelector"], json!(["o"]));
+
+        apply_app(
+            &json!({
+                "_TypedMessage_": "xray.core.app.observatory.burst.Config",
+                "pingConfig": {"destination": "https://cp.cloudflare.com"}
+            }),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            out["burstObservatory"]["pingConfig"]["destination"],
+            json!("https://cp.cloudflare.com")
+        );
+    }
+
+    #[test]
+    fn apply_app_metrics_empty_and_unknown_app() {
+        let mut out = Map::new();
+        apply_app(
+            &json!({"_TypedMessage_": "xray.app.metrics.Config"}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out["metrics"], json!({}), "缺省 metrics 也写空对象");
+
+        let mut out2 = Map::new();
+        let e = apply_app(
+            &json!({"_TypedMessage_": "xray.app.weird.Config"}),
+            &mut out2,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "xray.app.weird.Config: 该 app 的 pb 配置暂不支持运行期转换（当前支持 log / routing / stats）"
+        );
+        assert!(out2.is_empty(), "失败不写入任何键");
+    }
+
+    #[test]
+    fn apply_app_requires_object() {
+        let mut out = Map::new();
+        let e = apply_app(&json!("not-an-object"), &mut out).unwrap_err();
+        assert_eq!(e, "app 必须是对象");
     }
 }
