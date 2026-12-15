@@ -2323,8 +2323,9 @@ mod dumpnorm_lookup_tests {
         let fill = apply_list(&input, REALITY, false);
         assert_eq!(fill[0]["serverName"], json!("a.com"));
         assert!(fill[1].is_object(), "不保留 null 时按零值对象展开");
-        assert_eq!(fill[1]["serverName"], json!(""));
-        assert_eq!(fill[1]["show"], json!(false));
+        // `Kind::Str` 对应带 omitempty 的字符串字段：零值不落键。
+        assert!(fill[1].get("serverName").is_none(), "零值字符串不落键");
+        assert_eq!(fill[1]["show"], json!(false), "bool 零值落 false");
 
         // 非数组输入原样返回。
         let scalar = json!({"a": 1});
