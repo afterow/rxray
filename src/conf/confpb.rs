@@ -28656,8 +28656,11 @@ mod build_wireguard_gap_tests {
 
     #[test]
     fn wg_client_mode_outputs_peers() {
+        // 客户端 peer 必须有 endpoint（官方 NewClient 同口径）。
         let out = build_wireguard(&json!({
-            "secretKey": HEX64, "IsClient": true, "peers": [{}]
+            "secretKey": HEX64,
+            "IsClient": true,
+            "peers": [{"endpoint": "1.1.1.1:51820"}]
         }))
         .unwrap();
         assert_eq!(out["isClient"].as_bool(), Some(true));
