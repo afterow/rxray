@@ -6188,3 +6188,126 @@ mod pb2conf_xhttp_gap_tests {
         );
     }
 }
+
+// ================================================================ pb→JSON ws / dokodemo（BF-1）
+
+#[cfg(test)]
+mod pb2conf_ws_dokodemo_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn ws_empty_map_yields_empty_object() {
+        assert_eq!(from_ws(&Map::new(), "wsSettings").unwrap(), json!({}));
+    }
+
+    #[test]
+    fn ws_ed_appends_query_parameter() {
+        let plain = from_ws(&map(json!({"path": "/ws", "ed": 2})), "wsSettings").unwrap();
+        assert_eq!(plain["path"], json!("/ws?ed=2"));
+
+        let with_query = from_ws(&map(json!({"path": "/ws?a=1", "ed": 5})), "wsSettings").unwrap();
+        assert_eq!(with_query["path"], json!("/ws?a=1&ed=5"));
+
+        let no_ed = from_ws(&map(json!({"path": "/ws", "ed": 0})), "wsSettings").unwrap();
+        assert_eq!(no_ed["path"], json!("/ws"));
+
+        let only_ed = from_ws(&map(json!({"ed": 3})), "wsSettings").unwrap();
+        assert_eq!(only_ed["path"], json!("?ed=3"));
+    }
+
+    #[test]
+    fn ws_host_headers_and_proxy_protocol() {
+        let v = from_ws(
+            &map(json!({
+                "path": "/x",
+                "host": "cdn.example.com",
+                "header": {"X-A": "1"},
+                "acceptProxyProtocol": true
+            })),
+            "wsSettings",
+        )
+        .unwrap();
+        assert_eq!(v["host"], json!("cdn.example.com"));
+        assert_eq!(v["headers"], json!({"X-A": "1"}));
+        assert_eq!(v["acceptProxyProtocol"], json!(true));
+
+        let empty = from_ws(
+            &map(json!({"host": "", "header": {}, "acceptProxyProtocol": false})),
+            "wsSettings",
+        )
+        .unwrap();
+        assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn ws_heartbeat_only_for_ws_context() {
+        let body = json!({"path": "/ws", "heartbeatPeriod": 30});
+        let ws = from_ws(&map(body.clone()), "wsSettings").unwrap();
+        assert_eq!(ws["heartbeatPeriod"], json!(30));
+
+        let hu = from_ws(&map(body), "httpupgradeSettings").unwrap();
+        assert!(hu.get("heartbeatPeriod").is_none(), "{hu}");
+
+        let zero = from_ws(&map(json!({"heartbeatPeriod": 0})), "wsSettings").unwrap();
+        assert!(zero.get("heartbeatPeriod").is_none());
+    }
+
+    #[test]
+    fn dokodemo_empty_map_yields_empty_object() {
+        assert_eq!(from_dokodemo(&Map::new()).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn dokodemo_networks_lowercase_and_skip_unknown() {
+        let v = from_dokodemo(&map(json!({
+            "allowedNetworks": ["TCP", "", "UNKNOWN", "udp"]
+        })))
+        .unwrap();
+        assert_eq!(v["network"], json!(["tcp", "udp"]));
+
+        let all_skipped = from_dokodemo(&map(json!({"allowedNetworks": ["unknown"]}))).unwrap();
+        assert!(all_skipped.get("network").is_none());
+    }
+
+    #[test]
+    fn dokodemo_rewrite_target_and_port_map() {
+        let v = from_dokodemo(&map(json!({
+            "rewriteAddress": "example.com",
+            "rewritePort": 8080,
+            "portMap": {"80": 8080},
+            "followRedirect": true,
+            "userLevel": 2
+        })))
+        .unwrap();
+        assert_eq!(v["address"], json!("example.com"));
+        assert_eq!(v["port"], json!(8080));
+        assert_eq!(v["portMap"], json!({"80": 8080}));
+        assert_eq!(v["followRedirect"], json!(true));
+        assert_eq!(v["userLevel"], json!(2));
+
+        let zeros = from_dokodemo(&map(json!({
+            "rewriteAddress": "",
+            "rewritePort": 0,
+            "portMap": {},
+            "followRedirect": false,
+            "userLevel": 0
+        })))
+        .unwrap();
+        assert_eq!(zeros, json!({}), "零值与空值都不写出");
+    }
+
+    #[test]
+    fn dokodemo_ip_form_address() {
+        let v = from_dokodemo(&map(json!({"rewriteAddress": "1.2.3.4"}))).unwrap();
+        assert_eq!(v["address"], json!("1.2.3.4"));
+        let v6 = from_dokodemo(&map(
+            json!({"rewriteAddress": {"ip": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]}}),
+        ))
+        .unwrap();
+        assert_eq!(v6["address"], json!("::1"));
+    }
+}
