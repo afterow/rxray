@@ -225,9 +225,81 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsStream<S> {
     }
 }
 
+/// 数据面双向拷贝的缓冲区大小。
+///
+/// tokio 的 `copy_bidirectional` 固定用 8 KiB，意味着每 8 KiB 就要一次 read +
+/// 一次 write 系统调用；这里取 32 KiB，与 Go `io.Copy` 的默认缓冲一致，系统调用
+/// 次数降到 1/4，同时单连接内存占用和官方实现保持同一量级（每个方向一块）。
+/// 缓冲区按连接各自分配，不共享。
+pub(crate) const RELAY_BUF: usize = 32 * 1024;
+
+/// 双向拷贝，两个方向都用 `RELAY_BUF`，返回 `(a→b 字节, b→a 字节)`。
+///
+/// 与 `tokio::io::copy_bidirectional` 的语义完全一致（包括关闭语义与半关闭处理），
+/// 只是换了缓冲尺寸；统计口径不变，调用方仍按返回的字节数记账。
+pub(crate) async fn copy_both<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::io::copy_bidirectional_with_sizes(a, b, RELAY_BUF, RELAY_BUF).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// 双向拷贝把两侧数据原样搬到对端，并如实返回两个方向的字节数。
+    #[tokio::test]
+    async fn copy_both_moves_data_both_ways_and_counts_bytes() {
+        // 上行故意超过一个缓冲区，覆盖跨块搬运。
+        let up: Vec<u8> = (0..RELAY_BUF + 1234).map(|i| (i % 251) as u8).collect();
+        let down: Vec<u8> = (0..4096u32).map(|i| (i % 97) as u8).collect();
+        let up_len = up.len() as u64;
+        let down_len = down.len() as u64;
+
+        let (mut a_app, mut a_node) = tokio::io::duplex(RELAY_BUF * 4);
+        let (mut b_app, mut b_node) = tokio::io::duplex(RELAY_BUF * 4);
+
+        let app = async move {
+            a_app.write_all(&up).await.unwrap();
+            a_app.shutdown().await.unwrap();
+            b_app.write_all(&down).await.unwrap();
+            let mut got_by_b = vec![0u8; up.len()];
+            b_app.read_exact(&mut got_by_b).await.unwrap();
+            let mut got_by_a = vec![0u8; down.len()];
+            a_app.read_exact(&mut got_by_a).await.unwrap();
+            b_app.shutdown().await.unwrap();
+            (got_by_a, got_by_b)
+        };
+        let relay = async { copy_both(&mut a_node, &mut b_node).await };
+
+        let ((got_by_a, got_by_b), relay_res) = tokio::join!(app, relay);
+        let (up_bytes, down_bytes) = relay_res.unwrap();
+
+        assert_eq!(up_bytes, up_len, "a→b 字节数");
+        assert_eq!(down_bytes, down_len, "b→a 字节数");
+        assert!(got_by_b
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == (i % 251) as u8));
+        assert!(got_by_a
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == (i % 97) as u8));
+    }
+
+    /// 一侧直接关闭（没有数据）时，拷贝以 0/0 正常结束，不报错。
+    #[tokio::test]
+    async fn copy_both_empty_close_is_not_an_error() {
+        let (mut a_app, mut a_node) = tokio::io::duplex(RELAY_BUF);
+        let (mut b_app, mut b_node) = tokio::io::duplex(RELAY_BUF);
+        let relay = tokio::spawn(async move { copy_both(&mut a_node, &mut b_node).await });
+        a_app.shutdown().await.unwrap();
+        b_app.shutdown().await.unwrap();
+        assert_eq!(relay.await.unwrap().unwrap(), (0, 0));
+    }
 
     fn is_legacy(m: &SsMethod) -> bool {
         matches!(m, SsMethod::Legacy(_))

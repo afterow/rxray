@@ -437,7 +437,7 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
             use tokio::io::AsyncWriteExt as _;
             frag_up.write_all(prelude).await?;
         }
-        let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut frag_up).await?;
+        let (up_bytes, down_bytes) = crate::app::stream::copy_both(client, &mut frag_up).await?;
         stats::add_inbound(inbound_tag, up_bytes, down_bytes);
         stats::add_outbound(outbound_tag, up_bytes, down_bytes);
         return Ok(());
@@ -456,12 +456,12 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
             },
             sid,
         );
-        let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut down).await?;
+        let (up_bytes, down_bytes) = crate::app::stream::copy_both(client, &mut down).await?;
         stats::add_inbound(inbound_tag, up_bytes, down_bytes);
         stats::add_outbound(outbound_tag, up_bytes, down_bytes);
         return Ok(());
     }
-    let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut up).await?;
+    let (up_bytes, down_bytes) = crate::app::stream::copy_both(client, &mut up).await?;
     stats::add_inbound(inbound_tag, up_bytes, down_bytes);
     stats::add_outbound(outbound_tag, up_bytes, down_bytes);
     Ok(())
