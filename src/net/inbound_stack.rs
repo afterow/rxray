@@ -1467,3 +1467,128 @@ mod tests {
         assert_eq!(pl6, b"hello");
     }
 }
+
+#[cfg(test)]
+mod icmp_reply_tests {
+    use super::*;
+
+    /// 造一个 v4 ICMP 报文（校验和留 0：`icmp_reply` 只算不验）。
+    fn v4_icmp(kind: u8, code: u8, id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+        let mut icmp = vec![kind, code, 0, 0];
+        icmp.extend_from_slice(&id.to_be_bytes());
+        icmp.extend_from_slice(&seq.to_be_bytes());
+        icmp.extend_from_slice(payload);
+        let total = 20 + icmp.len();
+        let mut pkt = vec![0u8; 20];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 1;
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        pkt.extend_from_slice(&icmp);
+        pkt
+    }
+
+    /// 造一个 v6 ICMPv6 报文（40 字节固定头 + ICMPv6）。
+    fn v6_icmp(kind: u8, code: u8, payload: &[u8]) -> Vec<u8> {
+        let mut icmp = vec![kind, code, 0, 0, 0x12, 0x34, 0x00, 0x01];
+        icmp.extend_from_slice(payload);
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(icmp.len() as u16).to_be_bytes());
+        pkt[6] = 58;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        pkt[24..40].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        pkt.extend_from_slice(&icmp);
+        pkt
+    }
+
+    #[test]
+    fn v4_echo_becomes_echo_reply() {
+        let pkt = v4_icmp(8, 0, 0x1234, 0x0007, b"hello");
+        let out = icmp_reply(&pkt, 1500).expect("应当回包");
+        assert_eq!(out.len(), 20 + 8 + 5);
+        assert_eq!(out[0], 0x45);
+        assert_eq!(out[8], 64);
+        assert_eq!(out[9], 1);
+        // 源/目的互换。
+        assert_eq!(&out[12..16], &pkt[16..20]);
+        assert_eq!(&out[16..20], &pkt[12..16]);
+        // IP 与 ICMP 校验和自洽（含校验和字段再算为 0）。
+        assert_eq!(inet_csum(&out[..20]), 0);
+        assert_eq!(inet_csum(&out[20..]), 0);
+        assert_eq!(out[20], 0);
+        assert_eq!(&out[24..28], &pkt[24..28]);
+        assert_eq!(&out[28..], b"hello");
+    }
+
+    #[test]
+    fn v4_non_echo_becomes_port_unreachable() {
+        // 非 echo 请求（如 UDP 触发的 icmp 回包）走目的不可达 code 4。
+        let pkt = v4_icmp(3, 1, 0, 0, &[0u8; 6]);
+        let out = icmp_reply(&pkt, 1500).expect("应当回包");
+        assert_eq!(out.len(), 20 + 8 + 20 + 8);
+        assert_eq!(out[20], 3);
+        assert_eq!(out[21], 4);
+        assert_eq!(inet_csum(&out[..20]), 0);
+        assert_eq!(inet_csum(&out[20..]), 0);
+        // 内嵌原 IP 头与 8 字节负载。
+        assert_eq!(&out[28..48], &pkt[..20]);
+        assert_eq!(&out[48..], &pkt[20..28]);
+    }
+
+    #[test]
+    fn v4_returns_none_when_it_does_not_fit_or_not_icmp() {
+        let pkt = v4_icmp(8, 0, 1, 1, b"0123456789");
+        // 需要 20 + 8 + 10 = 38 字节，MTU 37 放不下。
+        assert!(icmp_reply(&pkt, 37).is_none());
+        assert!(icmp_reply(&pkt, 38).is_some());
+        // 非 ICMP 协议号、过短包、非 IP 版本都直接放弃。
+        let mut tcp_like = pkt.clone();
+        tcp_like[9] = 6;
+        assert!(icmp_reply(&tcp_like, 1500).is_none());
+        assert!(icmp_reply(&pkt[..27], 1500).is_none());
+        let mut bad_ihl = pkt.clone();
+        bad_ihl[0] = 0x44; // ihl = 16 → 64 > total
+        assert!(icmp_reply(&bad_ihl, 1500).is_none());
+    }
+
+    #[test]
+    fn v6_echo_becomes_echo_reply_with_pseudo_header_checksum() {
+        let pkt = v6_icmp(128, 0, b"abc");
+        let out = icmp_reply(&pkt, 1500).expect("应当回包");
+        assert_eq!(out.len(), 40 + 8 + 3);
+        assert_eq!(out[0], 0x60);
+        assert_eq!(out[6], 58);
+        assert_eq!(out[7], 64);
+        // 地址互换。
+        assert_eq!(&out[8..24], &pkt[24..40]);
+        assert_eq!(&out[24..40], &pkt[8..24]);
+        assert_eq!(out[40], 129);
+        assert_eq!(&out[44..48], &pkt[44..48]);
+        assert_eq!(&out[48..], b"abc");
+        // 伪首部 + ICMPv6 再算校验和应为 0。
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&out[8..24]);
+        buf.extend_from_slice(&out[24..40]);
+        buf.extend_from_slice(&((out.len() - 40) as u32).to_be_bytes());
+        buf.extend_from_slice(&[0, 0, 0, 58]);
+        buf.extend_from_slice(&out[40..]);
+        assert_eq!(inet_csum(&buf), 0);
+    }
+
+    #[test]
+    fn v6_non_echo_becomes_port_unreachable() {
+        let pkt = v6_icmp(1, 4, &[0u8; 4]);
+        let out = icmp_reply(&pkt, 1500).expect("应当回包");
+        assert_eq!(out.len(), 40 + 8 + 40 + 8);
+        assert_eq!(out[40], 1);
+        assert_eq!(out[41], 4);
+        assert_eq!(&out[48..88], &pkt[..40]);
+        assert_eq!(&out[88..], &pkt[40..48]);
+        // MTU 不足时放弃。
+        assert!(icmp_reply(&pkt, out.len() - 1).is_none());
+    }
+}
