@@ -30119,3 +30119,145 @@ mod tun_and_stats_build_gap_tests {
         assert_eq!(out.as_object().unwrap().len(), 1);
     }
 }
+
+// ================================================================ http client / client endpoint（AZ-2）
+
+#[cfg(test)]
+mod http_client_build_gap_tests {
+    use super::*;
+
+    const HTTP_CLIENT: &str = "xray.proxy.http.ClientConfig";
+    const HTTP_ACCOUNT: &str = "xray.proxy.http.Account";
+
+    #[test]
+    fn hc_non_object_errors() {
+        let err = build_http_client(&json!("x")).unwrap_err();
+        assert!(err.contains("should have one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn hc_simplified_basic() {
+        let out = build_http_client(&json!({"address": "1.2.3.4", "port": 8080})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(HTTP_CLIENT));
+        assert_eq!(out["server"]["address"].as_str(), Some("1.2.3.4"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(8080));
+        assert!(!out["server"].as_object().unwrap().contains_key("user"));
+    }
+
+    #[test]
+    fn hc_simplified_empty_address_errors() {
+        let err = build_http_client(&json!({"address": ""})).unwrap_err();
+        assert!(err.contains("address 为空"), "{err}");
+    }
+
+    #[test]
+    fn hc_simplified_port_zero_omitted() {
+        let out = build_http_client(&json!({"address": "a.com"})).unwrap();
+        assert!(!out["server"].as_object().unwrap().contains_key("port"));
+    }
+
+    #[test]
+    fn hc_simplified_user_with_pass_level_email() {
+        let out = build_http_client(&json!({
+            "address": "a.com",
+            "port": 1,
+            "user": "u",
+            "pass": "p",
+            "level": 2,
+            "email": "e@x.com"
+        }))
+        .unwrap();
+        let user = &out["server"]["user"];
+        assert_eq!(user["level"].as_u64(), Some(2));
+        assert_eq!(user["email"].as_str(), Some("e@x.com"));
+        assert_eq!(
+            user["account"]["_TypedMessage_"].as_str(),
+            Some(HTTP_ACCOUNT)
+        );
+        assert_eq!(user["account"]["username"].as_str(), Some("u"));
+        assert_eq!(user["account"]["password"].as_str(), Some("p"));
+    }
+
+    #[test]
+    fn hc_simplified_user_without_pass_omits_password() {
+        let out = build_http_client(&json!({"address": "a.com", "user": "u"})).unwrap();
+        let account = &out["server"]["user"]["account"];
+        assert_eq!(account["username"].as_str(), Some("u"));
+        assert!(!account.as_object().unwrap().contains_key("password"));
+    }
+
+    #[test]
+    fn hc_servers_form() {
+        let out = build_http_client(&json!({
+            "servers": [{
+                "address": "1.1.1.1",
+                "port": 80,
+                "users": [{"user": "su", "pass": "sp"}]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("1.1.1.1"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(80));
+        assert_eq!(
+            out["server"]["user"]["account"]["username"].as_str(),
+            Some("su")
+        );
+    }
+
+    #[test]
+    fn hc_servers_two_members_errors() {
+        let err = build_http_client(&json!({
+            "servers": [{"address": "a"}, {"address": "b"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("one and only one member"), "{err}");
+    }
+
+    #[test]
+    fn hc_servers_two_users_errors() {
+        let err = build_http_client(&json!({
+            "servers": [{"address": "a", "users": [{"user": "u1"}, {"user": "u2"}]}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("should have one member at most"), "{err}");
+    }
+
+    #[test]
+    fn hc_headers_written_as_typed_list() {
+        let out = build_http_client(&json!({
+            "address": "a.com",
+            "headers": {"X-A": "1", "X-B": ""}
+        }))
+        .unwrap();
+        let header = out["header"].as_array().unwrap();
+        assert_eq!(header.len(), 2);
+        for item in header {
+            assert_eq!(
+                item["_TypedMessage_"].as_str(),
+                Some("xray.proxy.http.Header")
+            );
+        }
+        let with_value = header
+            .iter()
+            .find(|h| h["key"].as_str() == Some("X-A"))
+            .unwrap();
+        assert_eq!(with_value["value"].as_str(), Some("1"));
+        let without_value = header
+            .iter()
+            .find(|h| h["key"].as_str() == Some("X-B"))
+            .unwrap();
+        assert!(!without_value.as_object().unwrap().contains_key("value"));
+    }
+
+    #[test]
+    fn hc_headers_non_object_errors() {
+        let err = build_http_client(&json!({"address": "a.com", "headers": "x"})).unwrap_err();
+        assert!(err.contains("http settings.headers 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn hc_unknown_key_errors() {
+        let err = build_http_client(&json!({"address": "a.com", "bogus": 1})).unwrap_err();
+        assert!(err.contains("http settings"), "{err}");
+    }
+}
