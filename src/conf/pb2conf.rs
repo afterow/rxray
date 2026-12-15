@@ -5381,8 +5381,11 @@ mod pb2conf_dispatch_router_gap_tests {
 
     #[test]
     fn proxy_out_dispatch_returns_protocol_names() {
-        let cases: [(&str, &str); 14] = [
-            ("xray.proxy.socks.ClientConfig", "socks"),
+        // socks 出站要求 server，空体只会走到参数校验；dispatch 是否命中用报错文案验证。
+        let socks = from_proxy_out("xray.proxy.socks.ClientConfig", &json!({})).unwrap_err();
+        assert_eq!(socks, "socks 出站缺少 server");
+
+        let cases: [(&str, &str); 13] = [
             ("xray.proxy.http.ClientConfig", "http"),
             ("xray.proxy.vless.outbound.Config", "vless"),
             ("xray.proxy.vmess.outbound.Config", "vmess"),
@@ -5975,7 +5978,8 @@ mod pb2conf_app_sections_gap_tests {
         let def = from_log(&Map::new()).unwrap();
         assert_eq!(def["loglevel"], json!("warning"));
         assert!(def.get("error").is_none());
-        assert!(def.get("access").is_none());
+        // accessLogType 缺省就是 None，反向落成 "none"。
+        assert_eq!(def["access"], json!("none"));
 
         for (pb, expect) in [
             ("Debug", "debug"),
