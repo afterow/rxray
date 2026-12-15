@@ -628,6 +628,46 @@ pub(crate) fn check_uuid_official(raw: &str) -> Result<(), String> {
 }
 
 /// 官方 `Address.Build()` 前的 domain strategy 白名单（`OutboundDetourConfig` 与 freedom 共用）。
+/// `sockopt.domainStrategy` 的入站侧校验（官方 `transport_sockopt.go`，先于
+/// `addressPortStrategy`；错误链比出站少一层 `failed to build stream settings`）。
+fn check_sockopt_domain_in(tag: &str, ss: &config::StreamSettings) -> Result<(), String> {
+    let Some(v) = ss
+        .sockopt
+        .as_ref()
+        .and_then(|s| s.domain_strategy.as_deref())
+    else {
+        return Ok(());
+    };
+    if is_domain_strategy(v) {
+        return Ok(());
+    }
+    Err(format!(
+        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: Failed to build sockopt. > \
+infra/conf: unsupported domain strategy: {v}"
+    ))
+}
+
+/// `sockopt.domainStrategy` 的出站侧校验（错误链多一层 `failed to build stream settings`）。
+fn check_sockopt_domain_out(tag: &str, ss: &config::StreamSettings) -> Result<(), String> {
+    let Some(v) = ss
+        .sockopt
+        .as_ref()
+        .and_then(|s| s.domain_strategy.as_deref())
+    else {
+        return Ok(());
+    };
+    if is_domain_strategy(v) {
+        return Ok(());
+    }
+    Err(format!(
+        "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build sockopt. > \
+infra/conf: unsupported domain strategy: {v}"
+    ))
+}
+
 pub(crate) fn is_domain_strategy(v: &str) -> bool {
     matches!(
         v.to_ascii_lowercase().as_str(),
@@ -1830,6 +1870,11 @@ infra/conf: unknown config id: {}",
                 i.protocol
             ));
         }
+        // 官方 `transport_sockopt.go` 先校验 `domainStrategy` 再校验 `addressPortStrategy`：
+        // 两者都填错时先报 domain（实测），错误链比出站少一层。
+        if let Some(ss) = i.stream_settings.as_ref() {
+            check_sockopt_domain_in(&i.tag.clone().unwrap_or_default(), ss)?;
+        }
         // 官方同样校验入站的 `sockopt.addressPortStrategy`，错误链比出站少一层
         // （`failed to build inbound config with tag X > infra/conf: Failed to build sockopt. > ...`）。
         if let Some(v) = i
@@ -2089,13 +2134,9 @@ infra/conf: Failed to build Hysteria config. > infra/conf: UdpIdleTimeout must b
                 ));
             }
         }
-        // `tun` 的 MTU 是「结构上就能判定」的错，放在 `-test` 里报，和起核时一致。
+        // `tun` 的 MTU 不做区间校验：官方 `TunConfig.Build` 原样透传（实测 0/40/65536
+        // 都过 `-test`），越界在起核建 TUN 设备时才由系统报错。
         if i.protocol == "tun" {
-            if let Some(mtu) = i.settings.as_ref().and_then(|s| s.mtu) {
-                if mtu != 0 && !(68..=65535).contains(&mtu) {
-                    return Err(format!("tun inbound: invalid MTU {mtu}"));
-                }
-            }
             // 官方 `TunConfig.Build` 的默认值/平台约束/WFP 展开都在入站构建期执行。
             let settings = i.settings.clone().unwrap_or_default();
             if let Err(e) = config::TunInbound::from_settings(&settings) {
@@ -2170,6 +2211,11 @@ infra/conf: the masque transport can only be used by the masque inbound"
         // streamSettings → mux → protocol。
         validate_out_detour(o)?;
 
+        // 官方 `transport_sockopt.go` 先校验 `domainStrategy`（大小写不敏感，空值放行），
+        // 再校验 `addressPortStrategy`；两者都错时先报 domain（实测）。
+        if let Some(ss) = o.stream_settings.as_ref() {
+            check_sockopt_domain_out(&o.tag.clone().unwrap_or_default(), ss)?;
+        }
         // 官方 `infra/conf/transport_sockopt.go`：`addressPortStrategy` 只认这七个值
         // （大小写不敏感），其余报 `unsupported address and port strategy: <原值>`；
         // 另外 `infra/conf/xray.go` 额外禁止 freedom 出站使用它。
@@ -2743,6 +2789,33 @@ mod tests {
             check_uuid_official("01234567-89ab-cdef-0123-456789abcde").unwrap_err(),
             "common/uuid: invalid UUID: 01234567-89ab-cdef-0123-456789abcde"
         );
+    }
+
+    #[test]
+    fn sockopt_domain_strategy_rejected_both_directions() {
+        let ss: config::StreamSettings =
+            serde_json::from_value(json!({"sockopt": {"domainStrategy": "nope"}})).unwrap();
+        let e = check_sockopt_domain_in("in", &ss).unwrap_err();
+        assert_eq!(
+            e,
+            "infra/conf: failed to build inbound config with tag in > \
+infra/conf: Failed to build sockopt. > infra/conf: unsupported domain strategy: nope"
+        );
+        let e = check_sockopt_domain_out("", &ss).unwrap_err();
+        assert_eq!(
+            e,
+            "infra/conf: failed to build outbound config with tag  > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build sockopt. > infra/conf: unsupported domain strategy: nope"
+        );
+
+        // 大小写不敏感、空值放行，与官方一致。
+        for ok in ["", "AsIs", "UseIPv4v6", "forceipv6"] {
+            let ss: config::StreamSettings =
+                serde_json::from_value(json!({"sockopt": {"domainStrategy": ok}})).unwrap();
+            assert!(check_sockopt_domain_in("in", &ss).is_ok(), "{ok}");
+            assert!(check_sockopt_domain_out("out", &ss).is_ok(), "{ok}");
+        }
     }
 
     #[test]
