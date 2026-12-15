@@ -5170,3 +5170,156 @@ mod pb2conf_text_formatters_gap_tests {
         assert!(mlkem_outbound_encryption(&m, "K").is_err());
     }
 }
+
+// ================================================================ pb→JSON 出站转换片段（BD-5）
+
+#[cfg(test)]
+mod pb2conf_outbound_fragments_gap_tests {
+    use super::*;
+
+    #[test]
+    fn sniffing_defaults_and_overrides() {
+        let empty = from_sniffing(&json!({})).unwrap();
+        assert_eq!(empty, json!({"enabled": false}));
+
+        let full = from_sniffing(&json!({
+            "enabled": true,
+            "destinationOverride": ["http", "tls"],
+            "metadataOnly": true,
+            "routeOnly": true,
+            "domainsExcluded": [{"Value": {"Custom": {"type": "Domain", "value": "a.com"}}}],
+            "ipsExcluded": [{"Value": {"Custom": {"cidr": {"ip": [10, 0, 0, 0], "prefix": 8}}}}]
+        }))
+        .unwrap();
+        assert_eq!(full["enabled"], json!(true));
+        assert_eq!(full["destOverride"], json!(["http", "tls"]));
+        assert_eq!(full["metadataOnly"], json!(true));
+        assert_eq!(full["routeOnly"], json!(true));
+        assert_eq!(full["domainsExcluded"], json!(["domain:a.com"]));
+        assert_eq!(full["ipsExcluded"], json!(["10.0.0.0/8"]));
+
+        assert!(from_sniffing(&json!("x")).is_err());
+    }
+
+    #[test]
+    fn mux_zero_values_omitted() {
+        assert_eq!(from_mux(&json!({})).unwrap(), json!({"enabled": false}));
+        let m = from_mux(&json!({
+            "enabled": true, "concurrency": 8, "xudpConcurrency": 16,
+            "xudpProxyUDP443": "reject"
+        }))
+        .unwrap();
+        assert_eq!(m["concurrency"], json!(8));
+        assert_eq!(m["xudpConcurrency"], json!(16));
+        assert_eq!(m["xudpProxyUDP443"], json!("reject"));
+
+        let zero =
+            from_mux(&json!({"concurrency": 0, "xudpConcurrency": 0, "xudpProxyUDP443": ""}))
+                .unwrap();
+        assert!(zero.get("concurrency").is_none());
+        assert!(zero.get("xudpConcurrency").is_none());
+        assert!(zero.get("xudpProxyUDP443").is_none());
+    }
+
+    #[test]
+    fn loopback_keeps_tag_and_sniffing() {
+        assert_eq!(from_loopback(&Map::new()).unwrap(), json!({}));
+        let v = from_loopback(
+            &json!({"inboundTag": "t", "sniffing": {"enabled": true}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(v["inboundTag"], json!("t"));
+        assert_eq!(v["sniffing"]["enabled"], json!(true));
+    }
+
+    #[test]
+    fn blackhole_response_type_defaults_to_none() {
+        assert_eq!(from_blackhole(&Map::new()).unwrap(), json!({}));
+        let v = from_blackhole(
+            &json!({"response": {"type": "http", "customResponseData": [104, 105]}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(v["response"]["type"], json!("http"));
+        assert_eq!(v["response"]["customResponseData"], json!("aGk="));
+
+        let empty_type = from_blackhole(
+            &json!({"response": {"customResponseData": []}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(empty_type["response"]["type"], json!("none"));
+        assert!(empty_type["response"].get("customResponseData").is_none());
+    }
+
+    #[test]
+    fn freedom_domain_strategy_mapping() {
+        for (pb, json_text) in [
+            ("USE_IP", "UseIP"),
+            ("USE_IP4", "UseIPv4"),
+            ("USE_IP6", "UseIPv6"),
+            ("USE_IP46", "UseIP4v6"),
+            ("USE_IP64", "UseIP6v4"),
+            ("FORCE_IP", "ForceIP"),
+            ("FORCE_IP4", "ForceIPv4"),
+            ("FORCE_IP6", "ForceIPv6"),
+            ("FORCE_IP46", "ForceIP4v6"),
+            ("FORCE_IP64", "ForceIP6v4"),
+            ("WEIRD", "WEIRD"),
+        ] {
+            let v =
+                from_freedom(&json!({"domainStrategy": pb}).as_object().unwrap().clone()).unwrap();
+            assert_eq!(v["domainStrategy"], json!(json_text), "pb={pb}");
+        }
+    }
+
+    #[test]
+    fn freedom_levels_and_redirect() {
+        let v = from_freedom(
+            &json!({"userLevel": 2, "proxyProtocol": 1})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(v["userLevel"], json!(2));
+        assert_eq!(v["proxyProtocol"], json!(1));
+
+        let zero = from_freedom(&Map::new()).unwrap();
+        assert!(zero.get("userLevel").is_none());
+        assert!(zero.get("proxyProtocol").is_none());
+
+        let redirect = from_freedom(
+            &json!({"destinationOverride": {"server": {"address": "example.com", "port": 443}}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(redirect["redirect"], json!("example.com:443"));
+
+        let v6 = from_freedom(
+            &json!({"destinationOverride": {"server": {"address": "[::1]", "port": 80}}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(v6["redirect"], json!("[::1]:80"));
+
+        let bad = from_freedom(
+            &json!({"destinationOverride": {"server": {"port": 80}}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert_eq!(bad.unwrap_err(), "freedom destinationOverride 缺少地址");
+    }
+}
