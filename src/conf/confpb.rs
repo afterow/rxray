@@ -29978,3 +29978,144 @@ mod finalmask_filter_fragment_sudoku_gap_tests {
         );
     }
 }
+
+// ================================================================ tun / stats（AZ-1）
+
+#[cfg(test)]
+mod tun_and_stats_build_gap_tests {
+    use super::*;
+
+    const TUN: &str = "xray.proxy.tun.Config";
+
+    fn s(v: Value) -> Value {
+        v
+    }
+
+    #[test]
+    fn tn_non_object_errors() {
+        let err = build_tun(&s(json!("x"))).unwrap_err();
+        assert!(err.contains("tun settings 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn tn_missing_name_errors() {
+        let err = build_tun(&s(json!({}))).unwrap_err();
+        assert!(err.contains("请显式配置 name"), "{err}");
+    }
+
+    #[test]
+    fn tn_defaults() {
+        let out = build_tun(&s(json!({"name": "tun0"}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(TUN));
+        assert_eq!(out["name"].as_str(), Some("tun0"));
+        assert_eq!(out["desc"].as_str(), Some("Wintun"));
+        assert_eq!(out["MTU"].as_u64(), Some(1500));
+    }
+
+    #[test]
+    fn tn_custom_desc_and_mtu() {
+        let out = build_tun(&s(json!({"name": "tun0", "desc": "MyTun", "mtu": 9000}))).unwrap();
+        assert_eq!(out["desc"].as_str(), Some("MyTun"));
+        assert_eq!(out["MTU"].as_u64(), Some(9000));
+    }
+
+    #[test]
+    fn tn_gateway_and_dns_lists() {
+        let out = build_tun(&s(json!({
+            "name": "tun0",
+            "gateway": "10.0.0.1,10.0.0.2",
+            "dns": ["1.1.1.1"]
+        })))
+        .unwrap();
+        assert_eq!(out["gateway"].as_array().unwrap().len(), 2);
+        assert_eq!(out["DNS"].as_array().unwrap()[0].as_str(), Some("1.1.1.1"));
+    }
+
+    #[test]
+    fn tn_user_level_non_zero_written() {
+        let out = build_tun(&s(json!({"name": "tun0", "userLevel": 5}))).unwrap();
+        assert_eq!(out["userLevel"].as_u64(), Some(5));
+    }
+
+    #[test]
+    fn tn_user_level_zero_omitted() {
+        let out = build_tun(&s(json!({"name": "tun0", "userLevel": 0}))).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("userLevel"));
+    }
+
+    #[test]
+    fn tn_routing_table_defaults_interface_to_auto() {
+        let out = build_tun(&s(json!({
+            "name": "tun0",
+            "autoSystemRoutingTable": ["0.0.0.0/0"]
+        })))
+        .unwrap();
+        assert_eq!(
+            out["autoSystemRoutingTable"].as_array().unwrap()[0].as_str(),
+            Some("0.0.0.0/0")
+        );
+        assert_eq!(out["autoOutboundsInterface"].as_str(), Some("auto"));
+    }
+
+    #[test]
+    fn tn_explicit_interface_overrides_auto() {
+        let out = build_tun(&s(json!({
+            "name": "tun0",
+            "autoSystemRoutingTable": ["0.0.0.0/0"],
+            "autoOutboundsInterface": "eth0"
+        })))
+        .unwrap();
+        assert_eq!(out["autoOutboundsInterface"].as_str(), Some("eth0"));
+    }
+
+    #[test]
+    fn tn_unknown_key_errors() {
+        let err = build_tun(&s(json!({"name": "tun0", "bogus": 1}))).unwrap_err();
+        assert!(err.contains("tun settings"), "{err}");
+    }
+
+    #[test]
+    fn tn_unknown_leak_value_errors() {
+        let err = build_tun(&s(json!({
+            "name": "tun0",
+            "autoSystemRoutingTable": ["0.0.0.0/0"],
+            "autoSystemWfpBlockLeak": ["bogus"]
+        })))
+        .unwrap_err();
+        assert!(
+            err.contains("unknown autoSystemWfpBlockLeak value"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn tn_dns_to_gateway_requires_gateway() {
+        let err = build_tun(&s(json!({
+            "name": "tun0",
+            "autoSystemDnsToGateway": true
+        })))
+        .unwrap_err();
+        assert!(err.contains("needs gateway to be set"), "{err}");
+    }
+
+    #[test]
+    fn tn_dns_to_gateway_with_gateway_ok() {
+        let out = build_tun(&s(json!({
+            "name": "tun0",
+            "gateway": ["10.0.0.1"],
+            "autoSystemDnsToGateway": true
+        })))
+        .unwrap();
+        assert_eq!(out["autoSystemDnsToGateway"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn st_stats_config_is_empty_typed_message() {
+        let out = build_stats();
+        assert_eq!(
+            out["_TypedMessage_"].as_str(),
+            Some("xray.app.stats.Config")
+        );
+        assert_eq!(out.as_object().unwrap().len(), 1);
+    }
+}
