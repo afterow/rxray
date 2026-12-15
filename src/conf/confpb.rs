@@ -29417,3 +29417,177 @@ mod mask_builders_simple_gap_tests {
         assert_eq!(out["remotePorts"].as_array().unwrap().len(), 1);
     }
 }
+
+// ================================================================ realm finalmask（AY-3）
+
+#[cfg(test)]
+mod realm_mask_build_gap_tests {
+    use super::*;
+
+    const REALM: &str = "xray.transport.internet.finalmask.realm.Config";
+
+    fn m(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn basic(url: &str) -> Map<String, Value> {
+        m(json!({"url": url, "stunServers": ["stun.example.com:3478"]}))
+    }
+
+    #[test]
+    fn rm_missing_scheme_errors() {
+        let err = build_realm_mask(&basic("example.com/tok/id")).unwrap_err();
+        assert!(err.contains("missing protocol scheme"), "{err}");
+    }
+
+    #[test]
+    fn rm_empty_settings_errors() {
+        let err = build_realm_mask(&m(json!({}))).unwrap_err();
+        assert!(err.contains("missing protocol scheme"), "{err}");
+    }
+
+    #[test]
+    fn rm_unknown_scheme_errors() {
+        let err = build_realm_mask(&basic("realm+ftp://tok@example.com/id")).unwrap_err();
+        assert!(err.contains("invalid scheme realm+ftp"), "{err}");
+    }
+
+    #[test]
+    fn rm_https_scheme_and_default_port() {
+        let out = build_realm_mask(&basic("realm://tok@example.com/id1")).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(REALM));
+        assert_eq!(out["scheme"].as_str(), Some("https"));
+        assert_eq!(out["host"].as_str(), Some("example.com"));
+        assert_eq!(out["port"].as_str(), Some("443"));
+        assert_eq!(out["token"].as_str(), Some("tok"));
+        assert_eq!(out["ID"].as_str(), Some("id1"));
+    }
+
+    #[test]
+    fn rm_http_scheme_default_port_80() {
+        let out = build_realm_mask(&basic("realm+http://tok@example.com/id1")).unwrap();
+        assert_eq!(out["scheme"].as_str(), Some("http"));
+        assert_eq!(out["port"].as_str(), Some("80"));
+    }
+
+    #[test]
+    fn rm_explicit_port_kept() {
+        let out = build_realm_mask(&basic("realm://tok@example.com:8443/id1")).unwrap();
+        assert_eq!(out["port"].as_str(), Some("8443"));
+        assert_eq!(out["host"].as_str(), Some("example.com"));
+    }
+
+    #[test]
+    fn rm_ipv6_host_unbracketed() {
+        let out = build_realm_mask(&basic("realm://tok@[::1]:9443/id1")).unwrap();
+        assert_eq!(out["host"].as_str(), Some("::1"));
+        assert_eq!(out["port"].as_str(), Some("9443"));
+    }
+
+    #[test]
+    fn rm_empty_host_errors() {
+        let err = build_realm_mask(&basic("realm://tok@/id1")).unwrap_err();
+        assert!(err.contains("invalid host"), "{err}");
+    }
+
+    #[test]
+    fn rm_missing_token_errors() {
+        let err = build_realm_mask(&basic("realm://example.com/id1")).unwrap_err();
+        assert!(err.contains("invalid token"), "{err}");
+    }
+
+    #[test]
+    fn rm_token_percent_40_decoded() {
+        let out = build_realm_mask(&basic("realm://a%40b@example.com/id1")).unwrap();
+        assert_eq!(out["token"].as_str(), Some("a@b"));
+    }
+
+    #[test]
+    fn rm_missing_id_errors() {
+        let err = build_realm_mask(&basic("realm://tok@example.com")).unwrap_err();
+        assert!(err.contains("invalid id"), "{err}");
+    }
+
+    #[test]
+    fn rm_id_url_decoded() {
+        let out = build_realm_mask(&basic("realm://tok@example.com/id%2F1")).unwrap();
+        assert_eq!(out["ID"].as_str(), Some("id/1"));
+    }
+
+    #[test]
+    fn rm_empty_stun_errors() {
+        let err = build_realm_mask(&m(json!({"url": "realm://tok@example.com/id1"}))).unwrap_err();
+        assert!(err.contains("empty stunServers"), "{err}");
+    }
+
+    #[test]
+    fn rm_stun_without_port_errors() {
+        let err = build_realm_mask(&m(json!({
+            "url": "realm://tok@example.com/id1",
+            "stunServers": ["stun.example.com"]
+        })))
+        .unwrap_err();
+        assert!(err.contains("missing port in address"), "{err}");
+    }
+
+    #[test]
+    fn rm_stun_non_array_errors() {
+        let err = build_realm_mask(&m(json!({
+            "url": "realm://tok@example.com/id1",
+            "stunServers": "stun:3478"
+        })))
+        .unwrap_err();
+        assert!(
+            err.contains("cannot unmarshal value into Go value"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rm_ip_mode_lowercased() {
+        let out = build_realm_mask(&m(json!({
+            "url": "realm://tok@example.com/id1",
+            "stunServers": ["s:3478"],
+            "ipMode": "PRIVATE"
+        })))
+        .unwrap();
+        assert_eq!(out["IPMode"].as_str(), Some("private"));
+    }
+
+    #[test]
+    fn rm_ip_mode_absent_by_default() {
+        let out = build_realm_mask(&basic("realm://tok@example.com/id1")).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("IPMode"));
+        assert!(!out.as_object().unwrap().contains_key("tlsConfig"));
+        assert!(!out.as_object().unwrap().contains_key("portMapping"));
+    }
+
+    #[test]
+    fn rm_port_mapping_filters_zero_fields() {
+        let out = build_realm_mask(&m(json!({
+            "url": "realm://tok@example.com/id1",
+            "stunServers": ["s:3478"],
+            "portMapping": {"enabled": true, "timeout": 30, "lifetime": 0}
+        })))
+        .unwrap();
+        let pm = &out["portMapping"];
+        assert_eq!(
+            pm["_TypedMessage_"].as_str(),
+            Some("xray.transport.internet.finalmask.realm.PortMapping")
+        );
+        assert_eq!(pm["enabled"].as_bool(), Some(true));
+        assert_eq!(pm["timeout"].as_i64(), Some(30));
+        assert!(!pm.as_object().unwrap().contains_key("lifetime"));
+    }
+
+    #[test]
+    fn rm_port_mapping_non_object_errors() {
+        let err = build_realm_mask(&m(json!({
+            "url": "realm://tok@example.com/id1",
+            "stunServers": ["s:3478"],
+            "portMapping": 5
+        })))
+        .unwrap_err();
+        assert!(err.contains("type realm.PortMapping"), "{err}");
+    }
+}
