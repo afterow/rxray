@@ -6714,3 +6714,230 @@ mod pb2conf_freedom_parts_gap_tests {
         );
     }
 }
+
+// ================================================================ pb→JSON vless/vmess/trojan 出站（BF-4）
+
+#[cfg(test)]
+mod pb2conf_outbound_protocols_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn vless_out_basic_and_defaults() {
+        let v = from_vless_out(&map(json!({
+            "vnext": {
+                "address": "1.2.3.4",
+                "port": 443,
+                "user": {"level": 1, "account": {"id": "uuid-1"}}
+            }
+        })))
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"vnext": [{
+                "address": "1.2.3.4",
+                "port": 443,
+                "users": [{"level": 1, "id": "uuid-1", "encryption": "none"}]
+            }]})
+        );
+
+        // 没有 user 时 users 里是空对象。
+        let no_user = from_vless_out(&map(json!({"vnext": {"address": "a.com"}}))).unwrap();
+        assert_eq!(no_user["vnext"][0]["users"], json!([{}]));
+    }
+
+    #[test]
+    fn vless_out_requires_vnext_and_id() {
+        assert_eq!(
+            from_vless_out(&Map::new()).unwrap_err(),
+            "vless 出站缺少 vnext"
+        );
+        assert_eq!(
+            from_vless_out(&map(json!({"vnext": {"user": {"level": 1}}}))).unwrap_err(),
+            "vless 用户缺少 id"
+        );
+    }
+
+    #[test]
+    fn vless_out_flow_and_test_fields() {
+        let v = from_vless_out(&map(json!({
+            "vnext": {
+                "address": "a.com",
+                "port": 443,
+                "user": {
+                    "account": {
+                        "id": "u",
+                        "flow": "xtls-rprx-vision",
+                        "testpre": 8,
+                        "testseed": [1, 2]
+                    }
+                }
+            }
+        })))
+        .unwrap();
+        let user = &v["vnext"][0]["users"][0];
+        assert_eq!(user["flow"], json!("xtls-rprx-vision"));
+        assert_eq!(user["testpre"], json!(8));
+        assert_eq!(user["testseed"], json!([1, 2]));
+
+        // 空 flow 不写；testpre 0 与空 testseed 都不写。
+        let none = from_vless_out(&map(json!({
+            "vnext": {"user": {"account": {"id": "u", "flow": "", "testpre": 0, "testseed": []}}}
+        })))
+        .unwrap();
+        let u2 = &none["vnext"][0]["users"][0];
+        assert!(u2.get("flow").is_none());
+        assert!(u2.get("testpre").is_none());
+        assert!(u2.get("testseed").is_none());
+    }
+
+    #[test]
+    fn vless_out_mlkem_encryption_text() {
+        let v = from_vless_out(&map(json!({
+            "vnext": {"user": {"account": {"id": "u", "encryption": "TAIL"}}}
+        })))
+        .unwrap();
+        assert_eq!(
+            v["vnext"][0]["users"][0]["encryption"],
+            json!("mlkem768x25519plus.native.1rtt.TAIL")
+        );
+
+        let full = from_vless_out(&map(json!({
+            "vnext": {"user": {"account": {
+                "id": "u",
+                "encryption": "TAIL",
+                "xorMode": 2,
+                "seconds": 5,
+                "padding": "p"
+            }}}
+        })))
+        .unwrap();
+        assert_eq!(
+            full["vnext"][0]["users"][0]["encryption"],
+            json!("mlkem768x25519plus.random.0rtt.p.TAIL")
+        );
+
+        let bad = from_vless_out(&map(json!({
+            "vnext": {"user": {"account": {"id": "u", "encryption": "T", "xorMode": 9}}}
+        })))
+        .unwrap_err();
+        assert_eq!(bad, "VLESS xorMode=9 暂不支持运行期转换");
+    }
+
+    #[test]
+    fn vless_out_reverse_switches_to_flat_shape() {
+        let v = from_vless_out(&map(json!({
+            "vnext": {
+                "address": "a.com",
+                "port": 443,
+                "user": {"account": {
+                    "id": "u",
+                    "reverse": {"tag": "rv", "sniffing": {"enabled": true}},
+                    "testpre": 3,
+                    "testseed": [7]
+                }}
+            }
+        })))
+        .unwrap();
+        assert_eq!(v["address"], json!("a.com"));
+        assert_eq!(v["port"], json!(443));
+        assert_eq!(v["id"], json!("u"));
+        assert_eq!(v["reverse"]["tag"], json!("rv"));
+        assert_eq!(v["reverse"]["sniffing"]["enabled"], json!(true));
+        assert_eq!(v["testpre"], json!(3));
+        assert_eq!(v["testseed"], json!([7]));
+        assert!(v.get("vnext").is_none(), "reverse 走扁平写法");
+    }
+
+    #[test]
+    fn vmess_out_requires_receiver_and_maps_user() {
+        assert_eq!(
+            from_vmess_out(&Map::new()).unwrap_err(),
+            "vmess 出站缺少 Receiver"
+        );
+
+        let v = from_vmess_out(&map(json!({
+            "Receiver": {
+                "address": "1.2.3.4",
+                "port": 8443,
+                "user": {"level": 1, "account": {"id": "uuid", "securitySettings": {"type": "AES128_GCM"}}}
+            }
+        })))
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"vnext": [{
+                "address": "1.2.3.4",
+                "port": 8443,
+                "users": [{"level": 1, "id": "uuid", "security": "aes-128-gcm"}]
+            }]})
+        );
+
+        let no_user = from_vmess_out(&map(json!({"Receiver": {"address": "a.com"}}))).unwrap();
+        assert_eq!(no_user["vnext"][0]["users"], json!([{}]));
+    }
+
+    #[test]
+    fn trojan_out_requires_server_and_maps_user() {
+        assert_eq!(
+            from_trojan_out(&Map::new()).unwrap_err(),
+            "trojan 出站缺少 server"
+        );
+
+        let v = from_trojan_out(&map(json!({
+            "server": {
+                "address": "t.example.com",
+                "port": 443,
+                "user": {"level": 2, "email": "a@b.c", "account": {"password": "pw"}}
+            }
+        })))
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"servers": [{
+                "address": "t.example.com",
+                "port": 443,
+                "level": 2,
+                "email": "a@b.c",
+                "password": "pw"
+            }]})
+        );
+
+        let minimal = from_trojan_out(&map(json!({"server": {"port": 1}}))).unwrap();
+        assert_eq!(minimal, json!({"servers": [{"port": 1}]}));
+    }
+
+    #[test]
+    fn fallback_text_fields_and_serve_omission() {
+        let full = from_fallback(&json!({
+            "name": "fb",
+            "alpn": "h2",
+            "path": "/p",
+            "dest": "8080",
+            "type": "unix",
+            "xver": 1
+        }))
+        .unwrap();
+        assert_eq!(
+            full,
+            json!({"name": "fb", "alpn": "h2", "path": "/p", "dest": "8080", "type": "unix", "xver": 1})
+        );
+
+        let serve = from_fallback(&json!({"dest": "serve-ws-none", "type": "serve"})).unwrap();
+        assert_eq!(serve, json!({"dest": "serve-ws-none"}), "serve 不写 type");
+
+        let empty = from_fallback(&json!({
+            "name": "",
+            "alpn": "",
+            "path": "",
+            "dest": "",
+            "type": "",
+            "xver": 0
+        }))
+        .unwrap();
+        assert_eq!(empty, json!({}));
+    }
+}
