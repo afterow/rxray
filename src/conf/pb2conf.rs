@@ -7905,3 +7905,168 @@ mod pb2conf_wireguard_gap_tests {
         assert_eq!(e2, "wireguard user 必须是对象");
     }
 }
+
+// ================================================================ pb→JSON 入站/出站编排（BH-2）
+
+#[cfg(test)]
+mod pb2conf_inbound_outbound_gap_tests {
+    use super::*;
+
+    #[test]
+    fn inbound_full_shape() {
+        let v = from_inbound(&json!({
+            "tag": "in-1",
+            "receiverSettings": {
+                "listen": {"ip": [127, 0, 0, 1]},
+                "portList": 1080,
+                "sniffingSettings": {"enabled": true, "destinationOverride": ["http", "tls"]}
+            },
+            "proxySettings": {
+                "_TypedMessage_": "xray.proxy.dokodemo.Config",
+                "rewriteAddress": "example.com",
+                "rewritePort": 80
+            }
+        }))
+        .unwrap();
+        assert_eq!(v["tag"], json!("in-1"));
+        assert_eq!(v["listen"], json!("127.0.0.1"), "IP 字节反向成点分");
+        assert_eq!(v["port"], json!(1080));
+        assert_eq!(v["sniffing"]["enabled"], json!(true));
+        assert_eq!(v["sniffing"]["destOverride"], json!(["http", "tls"]));
+        assert_eq!(v["protocol"], json!("dokodemo-door"));
+        assert_eq!(v["settings"]["address"], json!("example.com"));
+        assert_eq!(v["settings"]["port"], json!(80));
+    }
+
+    #[test]
+    fn inbound_multi_port_list_and_stream() {
+        let v = from_inbound(&json!({
+            "receiverSettings": {
+                "portList": "1080-1090,2000",
+                "streamSettings": {"protocolName": "websocket"}
+            },
+            "proxySettings": {"_TypedMessage_": "xray.proxy.dokodemo.Config"}
+        }))
+        .unwrap();
+        assert_eq!(v["port"], json!("1080-1090,2000"));
+        assert_eq!(v["streamSettings"]["network"], json!("ws"));
+        assert_eq!(v["protocol"], json!("dokodemo-door"));
+        assert_eq!(v["settings"], json!({}), "空 dokodemo 配置给空 settings");
+    }
+
+    #[test]
+    fn inbound_requires_proxy_settings() {
+        assert_eq!(
+            from_inbound(&json!({"tag": "x"})).unwrap_err(),
+            "缺少 proxySettings（无法确定入站协议）"
+        );
+        // tag 单独存在也只写 tag。
+        let only_tag = from_inbound(&json!({"tag": "x", "receiverSettings": {}}));
+        assert!(only_tag.is_err());
+    }
+
+    #[test]
+    fn inbound_unknown_protocol_reports_supported_list() {
+        let e = from_inbound(&json!({
+            "proxySettings": {"_TypedMessage_": "xray.proxy.nope.ServerConfig"}
+        }))
+        .unwrap_err();
+        assert!(
+            e.starts_with("xray.proxy.nope.ServerConfig: 该入站协议的 pb 配置暂不支持"),
+            "{e}"
+        );
+        assert!(
+            e.contains("当前支持 socks / http / vless / vmess / trojan / shadowsocks"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn outbound_full_shape() {
+        let v = from_outbound(&json!({
+            "tag": "out-1",
+            "senderSettings": {
+                "streamSettings": {"protocolName": "splithttp", "address": "c.com", "port": 443},
+                "multiplexSettings": {"enabled": true, "concurrency": 8, "xudpProxyUDP443": "reject"}
+            },
+            "proxySettings": {"_TypedMessage_": "xray.proxy.freedom.Config"}
+        }))
+        .unwrap();
+        assert_eq!(v["tag"], json!("out-1"));
+        assert_eq!(
+            v["streamSettings"]["network"],
+            json!("xhttp"),
+            "splithttp 别名成 xhttp"
+        );
+        assert_eq!(v["mux"]["enabled"], json!(true));
+        assert_eq!(v["mux"]["concurrency"], json!(8));
+        assert_eq!(v["mux"]["xudpProxyUDP443"], json!("reject"));
+        assert_eq!(v["protocol"], json!("freedom"));
+        assert_eq!(v["settings"], json!({}));
+    }
+
+    #[test]
+    fn outbound_requires_proxy_settings() {
+        assert_eq!(
+            from_outbound(&json!({"tag": "x"})).unwrap_err(),
+            "缺少 proxySettings（无法确定出站协议）"
+        );
+    }
+
+    #[test]
+    fn outbound_unknown_protocol_message() {
+        let e = from_outbound(&json!({
+            "proxySettings": {"_TypedMessage_": "xray.proxy.nope.ClientConfig"}
+        }))
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "xray.proxy.nope.ClientConfig: 该出站协议的 pb 配置暂不支持运行期转换（当前支持 socks / http / vless / vmess / trojan / shadowsocks / freedom / blackhole / loopback / wireguard / masque / hysteria / dns）"
+        );
+    }
+
+    #[test]
+    fn sniffing_excluded_rules_and_flags() {
+        let v = from_sniffing(&json!({
+            "enabled": false,
+            "metadataOnly": true,
+            "routeOnly": true,
+            "domainsExcluded": [{"Value": {"Custom": {"type": "Domain", "value": "a.com"}}}],
+            "ipsExcluded": [{"Value": {"Geoip": {"code": "cn"}}}]
+        }))
+        .unwrap();
+        assert_eq!(v["enabled"], json!(false), "enabled 恒写出");
+        assert_eq!(v["metadataOnly"], json!(true));
+        assert_eq!(v["routeOnly"], json!(true));
+        assert_eq!(v["domainsExcluded"], json!(["domain:a.com"]));
+        assert_eq!(v["ipsExcluded"], json!(["geoip:cn"]));
+
+        let bare = from_sniffing(&json!({})).unwrap();
+        assert_eq!(bare, json!({"enabled": false}));
+    }
+
+    #[test]
+    fn mux_zero_and_text_fields() {
+        let bare = from_mux(&json!({})).unwrap();
+        assert_eq!(bare, json!({"enabled": false}));
+        let zero = from_mux(&json!({
+            "enabled": false,
+            "concurrency": 0,
+            "xudpConcurrency": 0,
+            "xudpProxyUDP443": ""
+        }))
+        .unwrap();
+        assert_eq!(zero, json!({"enabled": false}));
+        let full = from_mux(&json!({
+            "enabled": true,
+            "concurrency": -1,
+            "xudpConcurrency": 16,
+            "xudpProxyUDP443": "skip"
+        }))
+        .unwrap();
+        assert_eq!(
+            full,
+            json!({"enabled": true, "concurrency": -1, "xudpConcurrency": 16, "xudpProxyUDP443": "skip"})
+        );
+    }
+}
