@@ -2287,3 +2287,75 @@ mod norm_util_tests {
         assert_eq!(norm_custom_sockopt(&json!("x")), json!("x"));
     }
 }
+
+// ================================================================ dump 归一化：查找与列表（BK-2）
+
+#[cfg(test)]
+mod dumpnorm_lookup_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn map(v: Value) -> Map<String, Value> {
+        match v {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn find_matches_exact_then_case_insensitive() {
+        let m = map(json!({"logLevel": "warn", "Tag": "t", "nil": null}));
+        assert_eq!(find(&m, "logLevel"), Some(&json!("warn")));
+        assert_eq!(find(&m, "loglevel"), Some(&json!("warn")), "大小写不敏感");
+        assert_eq!(find(&m, "TAG"), Some(&json!("t")));
+        assert_eq!(find(&m, "nil"), None, "null 当作缺失");
+        assert_eq!(find(&m, "NIL"), None);
+        assert_eq!(find(&m, "missing"), None);
+    }
+
+    #[test]
+    fn apply_list_keeps_or_fills_null_items() {
+        let input = json!([{"serverName": "a.com"}, null]);
+        let keep = apply_list(&input, REALITY, true);
+        assert_eq!(keep[0]["serverName"], json!("a.com"));
+        assert_eq!(keep[1], Value::Null, "keep_null 时 null 原样保留");
+
+        let fill = apply_list(&input, REALITY, false);
+        assert_eq!(fill[0]["serverName"], json!("a.com"));
+        assert!(fill[1].is_object(), "不保留 null 时按零值对象展开");
+        assert_eq!(fill[1]["serverName"], json!(""));
+        assert_eq!(fill[1]["show"], json!(false));
+
+        // 非数组输入原样返回。
+        let scalar = json!({"a": 1});
+        assert_eq!(apply_list(&scalar, REALITY, true), scalar);
+        assert_eq!(apply_list(&json!(null), REALITY, false), Value::Null);
+    }
+
+    #[test]
+    fn normalize_dns_wraps_hosts() {
+        let out = normalize_dns(&json!({
+            "servers": ["1.1.1.1"],
+            "hosts": {"a.com": "1.2.3.4", "b.com": ["5.6.7.8"], "nil.com": null},
+            "bogus": 1
+        }));
+        let hosts = &out["hosts"];
+        assert!(hosts.get("Hosts").is_some(), "输出 HostsWrapper 外壳");
+        let inner = &hosts["Hosts"];
+        assert_eq!(
+            inner["a.com"],
+            json!({}),
+            "字符串地址落 cnet.Address 空对象"
+        );
+        assert_eq!(inner["b.com"], json!({}), "数组地址同理");
+        assert!(inner.get("nil.com").is_none(), "nil HostAddress 整条丢弃");
+        assert!(out.get("bogus").is_none(), "未知键被 schema 丢弃");
+
+        // 没有 hosts 段时不加外壳。
+        let plain = normalize_dns(&json!({"servers": ["1.1.1.1"]}));
+        assert!(
+            plain.get("hosts").and_then(|h| h.get("Hosts")).is_none(),
+            "输入没有 hosts 段时不加 HostsWrapper 外壳"
+        );
+    }
+}
