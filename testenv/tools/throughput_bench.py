@@ -830,6 +830,8 @@ def main() -> int:
     ap.add_argument("--binary", default=RXRAY)
     ap.add_argument("--label", default="rxray")
     ap.add_argument("--both", action="store_true", help="同时跑 rxray 与官方对比")
+    ap.add_argument("--against", default="", metavar="PATH",
+                    help="与指定二进制交替对比（配合 --interleave，用于改前/改后自我对照）")
     ap.add_argument("--interleave", type=int, default=0, metavar="N",
                     help="交替对比：两版各起 N 次进程、样本合并。回环测量受缓存/抢占影响大，"
                          "判断「谁快」优先用它，而不是 --both 的先后顺序")
@@ -912,8 +914,11 @@ def main() -> int:
             if args.direct:
                 results.append(run_direct(args.size_mb, args.rounds, args.latency_n, http_port, d))
             if args.interleave > 0:
+                pairs = ([("rxray", RXRAY), ("official", OFFICIAL)]
+                         if not args.against
+                         else [(args.label, args.binary), ("against", args.against)])
                 results.extend(run_interleaved(
-                    [("rxray", RXRAY), ("official", OFFICIAL)],
+                    pairs,
                     args.size_mb, args.rounds, args.latency_n, http_port, 28200, d,
                     args.interleave))
             elif args.both:
