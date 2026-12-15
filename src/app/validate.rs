@@ -1126,20 +1126,6 @@ pub(crate) fn is_private_domain(raw: &str) -> bool {
 pub(crate) fn validate_out_protocol(o: &config::Outbound) -> Result<(), String> {
     let st = o.settings.clone().unwrap_or_default();
     let tag = o.tag.clone().unwrap_or_default();
-    // 官方 `infra/conf` 的 xdrive transport 前置条件（批次 299）：只允许 VLESS、必须带
-    // 真实 `encryption`（`xray vlessenc` 生成）、必须启用 mux。这一组在协议 handler
-    // 之前完成，错误链因此只有 `failed to build outbound config with tag <tag>`。
-    if o.stream_settings
-        .as_ref()
-        .and_then(|ss| ss.network.as_deref())
-        == Some("xdrive")
-    {
-        if let Err(e) = check_xdrive_transport_out(o, &st) {
-            return Err(format!(
-                "infra/conf: failed to build outbound config with tag {tag} > infra/conf: {e}"
-            ));
-        }
-    }
     let wrap = |e: String| {
         let head = format!(
             "infra/conf: failed to build outbound config with tag {tag} > \
@@ -1182,6 +1168,21 @@ infra/conf: failed to build stream settings for outbound detour > {e}"
             return Err(format!(
                 "infra/conf: failed to build outbound config with tag {tag} > \
 infra/conf: failed to build stream settings for outbound detour > {e}"
+            ));
+        }
+    }
+    // 官方 `infra/conf` 的 xdrive transport 前置条件（批次 299）：只允许 VLESS、必须带
+    // 真实 `encryption`（`xray vlessenc` 生成）、必须启用 mux。这一组属 handler 层，
+    // 必须排在 stream settings（含 xdrive 自身的 Build 校验）之后——否则配置里
+    // `xdriveSettings` 本身非法时，两边会各报一条不同的错（批次 302 对拍抓到）。
+    if o.stream_settings
+        .as_ref()
+        .and_then(|ss| ss.network.as_deref())
+        == Some("xdrive")
+    {
+        if let Err(e) = check_xdrive_transport_out(o, &st) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > infra/conf: {e}"
             ));
         }
     }
@@ -2309,6 +2310,23 @@ infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
                 .map_err(wrap)?;
             hysteria::HysteriaOutbound::new(cfg).map_err(wrap)?;
         }
+        // 官方 `proxy/hysteria.NewClient`（`client.go:35-37`）与 `proxy/masque.NewClient`
+        // （`client.go:60-64`）在建 server 期先看 stream settings 里的 `ProtocolSettings`
+        // 是不是同协议传输：不是就报 `not <协议> transport`。也就是说这两个出站**必须**
+        // 配 `streamSettings.network` 且与该协议同名，缺省或不匹配都算错。
+        if matches!(o.protocol.as_str(), "hysteria" | "masque") {
+            let want = o.protocol.as_str();
+            let net = o
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .map(|n| n.to_ascii_lowercase());
+            if net.as_deref() != Some(want) {
+                return Err(format!(
+                    "CREATE_RAW:main: failed to create server > proxy/{want}: not {want} transport"
+                ));
+            }
+        }
         // 官方 masque：address/port 必填（handler 层），传输/path/headers/warp（stream 层）。
         if o.protocol == "masque" {
             let st = o.settings.clone().unwrap_or_default();
@@ -2359,23 +2377,6 @@ infra/conf: Failed to build MASQUE config. > infra/conf: {e}"
                 })?;
             if cfg.path.is_empty() {
                 return Err("masque outbound: empty path".to_string());
-            }
-        }
-        // 官方 `proxy/hysteria.NewClient`（`client.go:35-37`）与 `proxy/masque.NewClient`
-        // （`client.go:60-64`）在建 server 期先看 stream settings 里的 `ProtocolSettings`
-        // 是不是同协议传输：不是就报 `not <协议> transport`。也就是说这两个出站**必须**
-        // 配 `streamSettings.network` 且与该协议同名，缺省或不匹配都算错。
-        if matches!(o.protocol.as_str(), "hysteria" | "masque") {
-            let want = o.protocol.as_str();
-            let net = o
-                .stream_settings
-                .as_ref()
-                .and_then(|s| s.network.as_deref())
-                .map(|n| n.to_ascii_lowercase());
-            if net.as_deref() != Some(want) {
-                return Err(format!(
-                    "CREATE_RAW:main: failed to create server > proxy/{want}: not {want} transport"
-                ));
             }
         }
         // 官方 `buildFinalRule` 对仍在用 `blockDelay` 的规则逐条提示迁移到 `delay`。
