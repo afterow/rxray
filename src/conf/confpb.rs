@@ -31364,3 +31364,101 @@ mod socks_and_outbound_security_gap_tests {
         .is_ok());
     }
 }
+
+// ================================================================ xdrive 出站校验（BB-1）
+
+#[cfg(test)]
+mod xdrive_outbound_validation_gap_tests {
+    use super::*;
+
+    const ENC: &str = "mlkem768x25519plus.native.1rtt";
+
+    fn vless(extra: Value) -> Value {
+        let mut base = json!({"address": "example.com", "encryption": ENC});
+        if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
+            for (k, v) in e {
+                b.insert(k.clone(), v.clone());
+            }
+        }
+        base
+    }
+
+    fn good_mux() -> Value {
+        json!({"enabled": true, "concurrency": 8, "xudpConcurrency": 16})
+    }
+
+    #[test]
+    fn xd_non_vless_errors() {
+        let err = validate_xdrive_outbound("vmess", &json!({}), Some(&good_mux())).unwrap_err();
+        assert!(err.contains("only be used by VLESS"), "{err}");
+    }
+
+    #[test]
+    fn xd_non_object_settings_errors() {
+        let err = validate_xdrive_outbound("vless", &json!("x"), Some(&good_mux())).unwrap_err();
+        assert!(err.contains("VLESS settings 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn xd_flow_not_supported_errors() {
+        let settings = vless(json!({"flow": "xtls-rprx-vision"}));
+        let err = validate_xdrive_outbound("vless", &settings, Some(&good_mux())).unwrap_err();
+        assert!(err.contains("doesn't support VLESS"), "{err}");
+    }
+
+    #[test]
+    fn xd_none_encryption_errors() {
+        let settings = vless(json!({"encryption": "none"}));
+        let err = validate_xdrive_outbound("vless", &settings, Some(&good_mux())).unwrap_err();
+        assert!(err.contains("needs VLESS"), "{err}");
+    }
+
+    #[test]
+    fn xd_empty_encryption_errors() {
+        let settings = vless(json!({"encryption": ""}));
+        let err = validate_xdrive_outbound("vless", &settings, Some(&good_mux())).unwrap_err();
+        assert!(err.contains("needs VLESS"), "{err}");
+    }
+
+    #[test]
+    fn xd_missing_mux_errors() {
+        let settings = vless(json!({}));
+        let err = validate_xdrive_outbound("vless", &settings, None).unwrap_err();
+        assert!(err.contains("\"mux\" enabled"), "{err}");
+    }
+
+    #[test]
+    fn xd_disabled_mux_errors() {
+        let settings = vless(json!({}));
+        let mux = json!({"enabled": false});
+        let err = validate_xdrive_outbound("vless", &settings, Some(&mux)).unwrap_err();
+        assert!(err.contains("\"mux\" enabled"), "{err}");
+    }
+
+    #[test]
+    fn xd_mux_skip_udp443_errors() {
+        let settings = vless(json!({}));
+        let mux = json!({"enabled": true, "xudpProxyUDP443": "skip"});
+        let err = validate_xdrive_outbound("vless", &settings, Some(&mux)).unwrap_err();
+        assert!(err.contains("\"mux\" enabled"), "{err}");
+    }
+
+    #[test]
+    fn xd_good_mux_passes() {
+        let settings = vless(json!({}));
+        assert!(validate_xdrive_outbound("vless", &settings, Some(&good_mux())).is_ok());
+    }
+
+    #[test]
+    fn xd_reverse_bypasses_mux_requirement() {
+        let settings = vless(json!({"reverse": {"tag": "t"}}));
+        assert!(validate_xdrive_outbound("vless", &settings, None).is_ok());
+    }
+
+    #[test]
+    fn xd_testpre_not_supported_errors() {
+        let settings = vless(json!({"testpre": 5}));
+        let err = validate_xdrive_outbound("vless", &settings, Some(&good_mux())).unwrap_err();
+        assert!(err.contains("testpre"), "{err}");
+    }
+}
