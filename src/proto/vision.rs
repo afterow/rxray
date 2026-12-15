@@ -706,3 +706,145 @@ mod tests {
         assert_eq!(d.number_of_packet_to_filter, 8);
     }
 }
+
+#[cfg(test)]
+mod vision_block_scan_tests {
+    use super::*;
+
+    fn uuid() -> [u8; 16] {
+        let mut u = [0u8; 16];
+        for (i, b) in u.iter_mut().enumerate() {
+            *b = (i as u8) + 1;
+        }
+        u
+    }
+
+    fn block(command: u8, content: &[u8], padding: usize) -> Vec<u8> {
+        let mut out = vec![command];
+        out.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(padding as u16).to_be_bytes());
+        out.extend_from_slice(content);
+        out.resize(out.len() + padding, 0);
+        out
+    }
+
+    #[test]
+    fn direct_block_with_and_without_uuid_prefix() {
+        let u = uuid();
+        // 首块带 UUID 前缀，第二块是 CMD_DIRECT。
+        let mut with_prefix = u.to_vec();
+        with_prefix.extend_from_slice(&block(CMD_CONTINUE, b"ab", 2));
+        with_prefix.extend_from_slice(&block(CMD_DIRECT, b"", 0));
+        assert!(payload_has_direct(&with_prefix, Some(&u)));
+        // 不带 UUID 前缀（后续载荷）同样能扫到。
+        let tail = block(CMD_DIRECT, b"", 0);
+        assert!(payload_has_direct(&tail, Some(&u)));
+        // UUID 不匹配时不认前缀：首字节（UUID 低字节）当 command 解析，链走不通。
+        let mut other = u;
+        other[0] ^= 0xFF;
+        assert!(!payload_has_direct(&with_prefix, Some(&other)));
+    }
+
+    #[test]
+    fn direct_must_follow_full_continue_chain() {
+        let u = uuid();
+        let mut good = Vec::new();
+        good.extend_from_slice(&block(CMD_CONTINUE, b"x", 1));
+        good.extend_from_slice(&block(CMD_CONTINUE, b"yy", 0));
+        good.extend_from_slice(&block(CMD_DIRECT, b"", 0));
+        assert!(payload_has_direct(&good, Some(&u)));
+
+        // 中间块长度超出载荷 → 不认。
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&[CMD_CONTINUE, 0x00, 0x40, 0x00, 0x00, 1, 2]);
+        assert!(!payload_has_direct(&truncated, Some(&u)));
+
+        // 未知命令（CMD_END）遇到底就停止扫描。
+        let stopped = block(CMD_END, b"", 0);
+        assert!(!payload_has_direct(&stopped, Some(&u)));
+    }
+
+    #[test]
+    fn empty_or_short_payload_is_false() {
+        let u = uuid();
+        assert!(!payload_has_direct(b"", Some(&u)));
+        assert!(!payload_has_direct(&[CMD_DIRECT, 0, 0], Some(&u)));
+        assert!(!payload_has_direct(&block(CMD_CONTINUE, b"", 0), Some(&u)));
+        assert!(!payload_has_direct(&block(CMD_DIRECT, b"", 0), None));
+    }
+
+    fn server_hello(cipher: u16, supported_versions: Option<usize>) -> Vec<u8> {
+        // 记录长度 0x004A → remaining_server_hello = 74 + 5 = 79。
+        let mut chunk = vec![0u8; 79];
+        chunk[0] = 0x16;
+        chunk[1] = 0x03;
+        chunk[2] = 0x03;
+        chunk[3] = 0x00;
+        chunk[4] = 0x4A;
+        chunk[5] = 0x02; // ServerHello
+        chunk[43] = 0; // session id 长度
+        chunk[44] = (cipher >> 8) as u8;
+        chunk[45] = cipher as u8;
+        if let Some(off) = supported_versions {
+            chunk[off..off + TLS13_SUPPORTED_VERSIONS.len()]
+                .copy_from_slice(&TLS13_SUPPORTED_VERSIONS);
+        }
+        chunk
+    }
+
+    #[test]
+    fn filter_tls_stops_after_eight_chunks() {
+        let mut st = VisionState::new();
+        assert_eq!(st.number_of_packet_to_filter, 8);
+        for _ in 0..8 {
+            assert!(!st.filter_tls(b"not a tls record at all"));
+        }
+        assert_eq!(st.number_of_packet_to_filter, 0);
+        // 预算用尽后即使来了真 TLS1.3 ServerHello 也不再翻转。
+        let hello = server_hello(0x1301, Some(60));
+        assert!(!st.filter_tls(&hello));
+        assert!(!st.enable_xtls);
+        assert!(!st.is_tls);
+    }
+
+    #[test]
+    fn server_hello_split_across_chunks_still_detects_tls13() {
+        let mut st = VisionState::new();
+        let hello = server_hello(0x1301, Some(60));
+        // 先喂前 10 字节：认到 ServerHello 头，剩余长度递减。
+        assert!(!st.filter_tls(&hello[..10]));
+        assert!(st.is_tls);
+        assert!(st.is_tls12_or_above);
+        assert_eq!(st.remaining_server_hello, 69);
+        // 再喂一段带 supported_versions 的载荷 → 翻转 XTLS。
+        let mut rest = vec![0u8; 16];
+        rest[..6].copy_from_slice(&TLS13_SUPPORTED_VERSIONS);
+        assert!(st.filter_tls(&rest));
+        assert!(st.enable_xtls);
+        assert_eq!(st.number_of_packet_to_filter, 0);
+    }
+
+    #[test]
+    fn server_hello_without_tls13_stops_filtering_quietly() {
+        let mut st = VisionState::new();
+        let hello = server_hello(0xC02F, None);
+        assert!(!st.filter_tls(&hello));
+        assert!(st.is_tls);
+        assert!(!st.enable_xtls);
+        // 79 字节一次吃完，剩余长度归零 → 之后不再过滤。
+        assert_eq!(st.remaining_server_hello, 0);
+        assert_eq!(st.number_of_packet_to_filter, 0);
+        assert_eq!(st.cipher_name(), "old cipher 0xc02f");
+    }
+
+    #[test]
+    fn short_server_hello_does_not_read_cipher() {
+        let mut st = VisionState::new();
+        // 记录长度字段声明 79，但实际只给 40 字节 → 不读 cipher。
+        let mut chunk = vec![0x16, 0x03, 0x03, 0x00, 0x4A, 0x02];
+        chunk.resize(40, 0);
+        assert!(!st.filter_tls(&chunk));
+        assert_eq!(st.cipher, 0);
+        assert_eq!(st.remaining_server_hello, 79 - 40);
+    }
+}
