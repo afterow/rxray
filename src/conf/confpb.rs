@@ -28164,3 +28164,163 @@ mod masque_outbound_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("remoteDns"));
     }
 }
+
+// ================================================================ hysteria 入站（AX-3）
+
+#[cfg(test)]
+mod hysteria_inbound_build_gap_tests {
+    use super::*;
+
+    const SERVER_MARKER: &str = "xray.proxy.hysteria.ServerConfig";
+    const ACCOUNT_MARKER: &str = "xray.proxy.hysteria.account.Account";
+
+    #[test]
+    fn hi_non_object_rejected() {
+        let err = build_hysteria_inbound(&json!([])).unwrap_err();
+        assert!(err.contains("hysteria settings 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn hi_strict_unknown_key_errors() {
+        let err = build_hysteria_inbound(&json!({"version": 2, "bogus": 1})).unwrap_err();
+        assert!(err.contains("hysteria settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn hi_strict_rejects_address_key() {
+        let err = build_hysteria_inbound(&json!({"version": 2, "address": "1.2.3.4"})).unwrap_err();
+        assert!(err.contains("hysteria settings.address"), "{err}");
+    }
+
+    #[test]
+    fn hi_missing_version_errors() {
+        let err = build_hysteria_inbound(&json!({})).unwrap_err();
+        assert_eq!(err, "version != 2");
+    }
+
+    #[test]
+    fn hi_version_one_errors() {
+        let err = build_hysteria_inbound(&json!({"version": 1})).unwrap_err();
+        assert_eq!(err, "version != 2");
+    }
+
+    #[test]
+    fn hi_version_string_not_numeric_errors() {
+        // as_i64 对字符串返回 None，回退 0，仍不满足 != 2 判定。
+        let err = build_hysteria_inbound(&json!({"version": "2"})).unwrap_err();
+        assert_eq!(err, "version != 2");
+    }
+
+    #[test]
+    fn hi_no_users_outputs_marker_only() {
+        let out = build_hysteria_inbound(&json!({"version": 2})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SERVER_MARKER));
+        assert!(!out.as_object().unwrap().contains_key("users"));
+    }
+
+    #[test]
+    fn hi_empty_users_omitted() {
+        let out = build_hysteria_inbound(&json!({"version": 2, "users": []})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("users"));
+    }
+
+    #[test]
+    fn hi_user_with_auth_shape() {
+        let out = build_hysteria_inbound(&json!({
+            "version": 2,
+            "users": [{"auth": "secret", "email": "a@b.c", "level": 3}]
+        }))
+        .unwrap();
+        let u = &out["users"][0];
+        assert_eq!(u["email"].as_str(), Some("a@b.c"));
+        assert_eq!(u["level"].as_u64(), Some(3));
+        assert_eq!(
+            u["account"]["_TypedMessage_"].as_str(),
+            Some(ACCOUNT_MARKER)
+        );
+        assert_eq!(u["account"]["auth"].as_str(), Some("secret"));
+    }
+
+    #[test]
+    fn hi_user_without_auth_has_empty_account() {
+        let out = build_hysteria_inbound(&json!({
+            "version": 2, "users": [{"email": "a@b.c"}]
+        }))
+        .unwrap();
+        let acct = out["users"][0]["account"].as_object().unwrap();
+        assert_eq!(acct.len(), 1);
+        assert!(acct.contains_key("_TypedMessage_"));
+    }
+
+    #[test]
+    fn hi_user_empty_email_omitted() {
+        let out = build_hysteria_inbound(&json!({
+            "version": 2, "users": [{"auth": "k", "email": ""}]
+        }))
+        .unwrap();
+        assert!(!out["users"][0].as_object().unwrap().contains_key("email"));
+    }
+
+    #[test]
+    fn hi_user_level_zero_omitted() {
+        let out = build_hysteria_inbound(&json!({
+            "version": 2, "users": [{"auth": "k", "level": 0}]
+        }))
+        .unwrap();
+        assert!(!out["users"][0].as_object().unwrap().contains_key("level"));
+    }
+
+    #[test]
+    fn hi_user_non_object_rejected() {
+        let err = build_hysteria_inbound(&json!({"version": 2, "users": [1]})).unwrap_err();
+        assert!(err.contains("invalid user"), "{err}");
+    }
+
+    #[test]
+    fn hi_multiple_users() {
+        let out = build_hysteria_inbound(&json!({
+            "version": 2,
+            "users": [{"auth": "a"}, {"auth": "b"}]
+        }))
+        .unwrap();
+        assert_eq!(out["users"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn hi_clients_preferred_over_users() {
+        let out = build_hysteria_inbound(&json!({
+            "version": 2,
+            "users": [{"auth": "from-users"}],
+            "clients": [{"auth": "from-clients"}]
+        }))
+        .unwrap();
+        let list = out["users"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["account"]["auth"].as_str(), Some("from-clients"));
+    }
+
+    #[test]
+    fn hi_empty_clients_do_not_fall_back() {
+        let out = build_hysteria_inbound(&json!({
+            "version": 2,
+            "users": [{"auth": "from-users"}],
+            "clients": []
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("users"));
+    }
+
+    #[test]
+    fn hi_non_array_clients_fall_back_to_users() {
+        let out = build_hysteria_inbound(&json!({
+            "version": 2,
+            "users": [{"auth": "from-users"}],
+            "clients": "not-an-array"
+        }))
+        .unwrap();
+        assert_eq!(
+            out["users"][0]["account"]["auth"].as_str(),
+            Some("from-users")
+        );
+    }
+}
