@@ -6311,3 +6311,195 @@ mod pb2conf_ws_dokodemo_gap_tests {
         assert_eq!(v6["address"], json!("::1"));
     }
 }
+
+// ================================================================ pb→JSON 账号 / 出站端点（BF-2）
+
+#[cfg(test)]
+mod pb2conf_accounts_endpoints_gap_tests {
+    use super::*;
+
+    #[test]
+    fn account_settings_socks_and_http() {
+        for name in ["xray.proxy.socks.Account", "xray.proxy.http.Account"] {
+            let v = json!({"_TypedMessage_": name, "username": "u", "password": "p"});
+            let (kind, acc) = account_settings(&v).unwrap().unwrap();
+            assert_eq!(kind, "");
+            let acc = acc.unwrap();
+            assert_eq!(acc["username"], json!("u"));
+            assert_eq!(acc["password"], json!("p"));
+        }
+    }
+
+    #[test]
+    fn account_settings_defaults_and_empty_password() {
+        let v = json!({"_TypedMessage_": "xray.proxy.socks.Account", "password": ""});
+        let (_, acc) = account_settings(&v).unwrap().unwrap();
+        let acc = acc.unwrap();
+        assert_eq!(acc["username"], json!(""), "username 缺省写空串");
+        assert!(acc.get("password").is_none(), "空密码不写出");
+    }
+
+    #[test]
+    fn account_settings_rejects_unknown_type_and_non_object() {
+        let e =
+            account_settings(&json!({"_TypedMessage_": "xray.proxy.vless.Account"})).unwrap_err();
+        assert_eq!(
+            e,
+            "xray.proxy.vless.Account: 该账号类型的 pb 配置暂不支持运行期转换"
+        );
+
+        let e2 = account_settings(&json!({"username": "u"})).unwrap_err();
+        assert_eq!(e2, ": 该账号类型的 pb 配置暂不支持运行期转换");
+
+        let e3 = account_settings(&json!("x")).unwrap_err();
+        assert_eq!(e3, "account 必须是对象");
+    }
+
+    #[test]
+    fn endpoint_address_port_and_users() {
+        let plain = from_endpoint(&json!({"address": "a.com", "port": 8080}), "ep").unwrap();
+        assert_eq!(plain, json!({"address": "a.com", "port": 8080}));
+
+        // port 不做零值过滤，0 会照写。
+        let zero = from_endpoint(&json!({"port": 0}), "ep").unwrap();
+        assert_eq!(zero, json!({"port": 0}));
+
+        let with_user = from_endpoint(
+            &json!({
+                "address": "1.2.3.4",
+                "user": {
+                    "level": 1,
+                    "email": "a@b.c",
+                    "account": {
+                        "_TypedMessage_": "xray.proxy.socks.Account",
+                        "username": "u",
+                        "password": "p"
+                    }
+                }
+            }),
+            "ep",
+        )
+        .unwrap();
+        assert_eq!(
+            with_user,
+            json!({
+                "address": "1.2.3.4",
+                "users": [{"level": 1, "email": "a@b.c", "user": "u", "pass": "p"}]
+            })
+        );
+    }
+
+    #[test]
+    fn endpoint_skips_empty_user_and_bad_ip() {
+        let empty_user = from_endpoint(&json!({"user": {}}), "ep").unwrap();
+        assert_eq!(empty_user, json!({}), "空用户不产生 users");
+
+        let level_zero = from_endpoint(&json!({"user": {"level": 0}}), "ep").unwrap();
+        assert_eq!(level_zero, json!({}));
+
+        let e = from_endpoint(&json!({"address": {"ip": [1, 2, 3]}}), "socks.server").unwrap_err();
+        assert_eq!(e, "socks.server: IP 字节长度非法（3）");
+    }
+
+    #[test]
+    fn socks_client_requires_server() {
+        assert_eq!(
+            from_socks_client(&Map::new()).unwrap_err(),
+            "socks 出站缺少 server"
+        );
+        let v = from_socks_client(
+            &json!({"server": {"address": "1.2.3.4", "port": 1080}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"servers": [{"address": "1.2.3.4", "port": 1080}]})
+        );
+    }
+
+    #[test]
+    fn http_client_requires_server_and_maps_headers() {
+        assert_eq!(
+            from_http_client(&Map::new()).unwrap_err(),
+            "http 出站缺少 server"
+        );
+
+        let v = from_http_client(
+            &json!({
+                "server": {"address": "p.example.com", "port": 8080},
+                "header": [
+                    {"key": "X-A", "value": "1"},
+                    {"key": "", "value": "dropped"}
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"servers": [{
+                "address": "p.example.com",
+                "port": 8080,
+                "headers": {"X-A": "1"}
+            }]})
+        );
+
+        let no_header =
+            from_http_client(&json!({"server": {"port": 1}}).as_object().unwrap().clone()).unwrap();
+        assert_eq!(no_header, json!({"servers": [{"port": 1}]}));
+    }
+
+    #[test]
+    fn vmess_user_maps_security_and_experiments() {
+        let v = from_vmess_user(&json!({
+            "level": 2,
+            "account": {
+                "id": "uuid-1",
+                "securitySettings": {"type": "AES128_GCM"},
+                "testsEnabled": "http"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"level": 2, "id": "uuid-1", "security": "aes-128-gcm", "experiments": "http"})
+        );
+
+        for (kind, expect) in [
+            ("CHACHA20_POLY1305", "chacha20-poly1305"),
+            ("AUTO", "auto"),
+            ("WEIRD", "auto"),
+        ] {
+            let v = from_vmess_user(&json!({
+                "account": {"id": "u", "securitySettings": {"type": kind}}
+            }))
+            .unwrap();
+            assert_eq!(v["security"], json!(expect), "kind={kind}");
+        }
+
+        let no_sec = from_vmess_user(&json!({"account": {"id": "u"}})).unwrap();
+        assert!(
+            no_sec.get("security").is_none(),
+            "无 securitySettings 不写 security"
+        );
+        let no_exp = from_vmess_user(&json!({"account": {"id": "u", "testsEnabled": ""}})).unwrap();
+        assert!(no_exp.get("experiments").is_none());
+    }
+
+    #[test]
+    fn vmess_user_requires_id() {
+        assert_eq!(
+            from_vmess_user(&json!({"level": 1})).unwrap_err(),
+            "vmess 用户缺少 id"
+        );
+        assert_eq!(
+            from_vmess_user(&json!({"account": {"id": 5}})).unwrap_err(),
+            "vmess 用户缺少 id"
+        );
+    }
+}
