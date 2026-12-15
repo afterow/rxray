@@ -606,3 +606,38 @@ feature `rustls-aws-lc-rs = ["rustls/aws-lc-rs"]` 启用 aws-lc-rs provider，�
   `conn.negotiated_key_exchange_group()` 为 0x0019 且 `protocol_version()==TLSv1_3`。
 - CI gates（`.github/workflows/ci.yml`）在 aws 步骤后新增 `cargo test (feature rustls-p521, p521)`
   （`cargo test --features rustls-p521 --bin rxray p521`）；默认发版产物不带该 feature，默认 ring 零回归。
+
+## 配置口径对拍：`testenv/tools/config_diff.py`（2026-12-16 建）
+
+单测能锁住「本仓自己认为对」的形状，但锁不住「和官方口径一致」。`config_diff.py` 补的正是这一层：
+同一份配置分别喂 `rxray -test -c` 与官方 `testenv/bin/xray -test -c`，把输出归一化后逐行比对，
+退出码也要一致（成功 0 / 配置错 23）。
+
+用法：
+
+```bash
+python3 testenv/tools/config_diff.py                      # 内置 48 条用例，全量扫
+python3 testenv/tools/config_diff.py -k wireguard          # 只跑名字含关键词的
+python3 testenv/tools/config_diff.py --show-ok             # 连一致的也打印
+python3 testenv/tools/config_diff.py --rxray target/debug/rxray   # 本地 dev 产物（默认是 release）
+```
+
+归一化只做三件事：去时间戳、临时目录换 `<tmp>`、丢版本横幅与 `[Info]` 行。`[Info]` 必须丢，
+因为两边把 Info 写不同流（stdout/stderr），合并收集时顺序会抖动，制造假 DIFF。
+用例可用 `known` 标注已知差异（只记录、不算失败），当前只有一条：JSON 语法错的报错文案
+（serde 带行列号，Go 带非法字符）。
+
+首轮扫出的真差异（都已修）：
+
+| 差异 | 官方行为 | 本仓原行为 | 修法 |
+| --- | --- | --- | --- |
+| 客户端 peer 缺 `endpoint` | `-test` 报 `peer without endpoint`，rc=23 | `Configuration OK.` rc=0 | 校验前移到 `build_wireguard` 与 `validate.rs` 建 server 期 |
+| 出站 wireguard 未写 `IsClient` | 按客户端处理（`NewClient`） | 按服务端产出 `users` | 出站恒为客户端语义（`build_wireguard_dir`） |
+| `hysteria` 出站缺 `version` | 先报 `version != 2`（load 链） | 先报 `not hysteria transport`（create 链） | 传输绑定检查挪到协议构建之后 |
+| `sockopt.domainStrategy` 非法 | 报 `unsupported domain strategy: x` | 放行 | 入站/出站各加一条校验，顺序先于 `addressPortStrategy` |
+| `tun` 的 `mtu: 40` | 放行（Build 原样透传） | 报 `invalid MTU 40` | 删掉自造的 68..=65535 区间校验 |
+
+一条方法论备注：`-test` 与 `run` 的输出**不是同一套可见性**。wireguard 的
+`Using built-in TCP/IP stack` 在 `-test` 里官方会打（Build 期），`run` 里打在
+`core: Xray … started` 之前；本仓原先只在 `-test` 排这条（create 期队列只在成功路径 flush），
+`run` 里反而看不到。`run` 路径因此补了一次 `flush_create_phase_warnings()`。
