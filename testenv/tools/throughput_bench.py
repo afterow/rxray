@@ -17,6 +17,7 @@
 
 用法：
   python3 testenv/tools/throughput_bench.py --both --size-mb 64 --rounds 3
+  python3 testenv/tools/throughput_bench.py --interleave 4 --size-mb 32 --rounds 1
   python3 testenv/tools/throughput_bench.py --binary target/release/rxray --label rxray
   python3 testenv/tools/throughput_bench.py --direct            # 不经代理的裸回环基线
   python3 testenv/tools/throughput_bench.py --udp --both         # UDP 数据面基线
@@ -173,6 +174,65 @@ def run_one(label: str, binary: str, size_mb: int, rounds: int, latency_n: int,
         except subprocess.TimeoutExpired:
             p.kill()
         logf.close()
+
+
+def run_one_raw(label: str, binary: str, size_mb: int, rounds: int, latency_n: int,
+                http_port: int, socks_port: int, d: str) -> tuple[list[float], list[float]]:
+    """起一次进程量一组样本（速度、延迟），供交替测量合并使用。"""
+    if not os.path.exists(binary):
+        raise RuntimeError(f"二进制不存在: {binary}")
+    cfg = os.path.join(d, f"cfg-{label}-{socks_port}.json")
+    write_proxy_config(cfg, socks_port)
+    logf = open(os.path.join(d, f"proxy-{label}-{socks_port}.log"), "wb")
+    p = subprocess.Popen([binary, "run", "-c", cfg], stdout=logf, stderr=subprocess.STDOUT)
+    try:
+        if not wait_tcp_listen(socks_port, timeout=20.0):
+            raise RuntimeError(f"{label} socks 端口未监听，见 proxy-{label}-{socks_port}.log")
+        curl_download(socks_port, http_port, 1, size_mb)  # 预热
+        speeds = curl_download(socks_port, http_port, rounds, size_mb)
+        lat = curl_latency(socks_port, http_port, latency_n)
+        return speeds, lat
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        logf.close()
+
+
+def run_interleaved(pairs: list[tuple[str, str]], size_mb: int, rounds: int, latency_n: int,
+                    http_port: int, port_base: int, d: str, times: int) -> list[dict]:
+    """交替测量：每轮按同一顺序把每个二进制各起一次，最后合并全部样本。
+
+    为什么需要它：`--both` 是「先跑完 rxray 再跑完 official」，先后顺序会碰上页面缓存
+    预热和 CPU 抢占的不同时刻，回环数字能差出 2 倍以上（实测官方版在同一个
+    `--both` 里出现过 1697 与 3757 MB/s）。交替把顺序偏差平摊到两边，比单跑取中位可靠。
+    """
+    samples: dict[str, dict[str, list[float]]] = {
+        label: {"speed": [], "lat": []} for label, _ in pairs
+    }
+    for _ in range(times):
+        for label, binary in pairs:
+            speeds, lat = run_one_raw(label, binary, size_mb, rounds, latency_n,
+                                      http_port, free_port(port_base), d)
+            samples[label]["speed"].extend(speeds)
+            samples[label]["lat"].extend(lat)
+    results = []
+    for label, _ in pairs:
+        speeds = samples[label]["speed"]
+        lat = samples[label]["lat"]
+        results.append({
+            "label": label,
+            "runs": times,
+            "samples": len(speeds),
+            "speed_median_mbps": statistics.median(speeds),
+            "speed_min_mbps": min(speeds),
+            "speed_max_mbps": max(speeds),
+            "latency_median_ms": statistics.median(lat),
+            "latency_p95_ms": sorted(lat)[int(len(lat) * 0.95) - 1],
+        })
+    return results
 
 
 def run_direct(size_mb: int, rounds: int, latency_n: int, http_port: int, d: str) -> dict:
@@ -770,6 +830,9 @@ def main() -> int:
     ap.add_argument("--binary", default=RXRAY)
     ap.add_argument("--label", default="rxray")
     ap.add_argument("--both", action="store_true", help="同时跑 rxray 与官方对比")
+    ap.add_argument("--interleave", type=int, default=0, metavar="N",
+                    help="交替对比：两版各起 N 次进程、样本合并。回环测量受缓存/抢占影响大，"
+                         "判断「谁快」优先用它，而不是 --both 的先后顺序")
     ap.add_argument("--direct", action="store_true", help="加跑裸回环基线")
     ap.add_argument("--chain", action="store_true", help="加跑 vmess 加密链（client→server）")
     ap.add_argument("--size-mb", type=int, default=64)
@@ -848,7 +911,12 @@ def main() -> int:
         try:
             if args.direct:
                 results.append(run_direct(args.size_mb, args.rounds, args.latency_n, http_port, d))
-            if args.both:
+            if args.interleave > 0:
+                results.extend(run_interleaved(
+                    [("rxray", RXRAY), ("official", OFFICIAL)],
+                    args.size_mb, args.rounds, args.latency_n, http_port, 28200, d,
+                    args.interleave))
+            elif args.both:
                 results.append(run_one("rxray", RXRAY, args.size_mb, args.rounds,
                                       args.latency_n, http_port, free_port(28200), d))
                 results.append(run_one("official", OFFICIAL, args.size_mb, args.rounds,
@@ -898,6 +966,13 @@ def main() -> int:
         conc = [r for r in results if "agg_mbps" in r]
         if conc:
             print_conc_table(conc)
+        inter = [r for r in results if "runs" in r]
+        if len(inter) == 2:
+            mine, theirs = inter[0], inter[1]
+            print(f"\n交替 {theirs['runs']} 轮（每版 {mine['samples']} 个吞吐样本，顺序偏差已平摊）")
+            print(f"  吞吐中位  {mine['speed_median_mbps']:.1f} / {theirs['speed_median_mbps']:.1f}"
+                  f" = {mine['speed_median_mbps'] / theirs['speed_median_mbps']:.2f}x")
+            print(f"  延迟中位  {mine['latency_median_ms']:.2f} / {theirs['latency_median_ms']:.2f} ms")
         print(f"\n临时目录（含代理日志）: {d}")
         return 0
     finally:
