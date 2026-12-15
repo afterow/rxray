@@ -864,3 +864,92 @@ mod tests {
         assert_eq!(dedup.len(), REGISTERED.len(), "REGISTERED 存在重复类型");
     }
 }
+
+// ================================================================ pb 配置 stream 校验（BK-3）
+
+#[cfg(test)]
+mod pbconfig_stream_check_tests {
+    use super::*;
+
+    fn typed(id: &str) -> Typed {
+        Typed {
+            id: id.to_string(),
+            value: Vec::new(),
+        }
+    }
+
+    fn handler(transports: Vec<Typed>, security_type: &str) -> Handler {
+        Handler {
+            proxy: typed(""),
+            stream: Stream {
+                transports,
+                security_type: security_type.to_string(),
+                security: Vec::new(),
+            },
+        }
+    }
+
+    fn create_msg(err: PbError) -> String {
+        match err {
+            PbError::Create(m) => m,
+            PbError::Decode => panic!("期望 Create 错误，实际 Decode"),
+        }
+    }
+
+    #[test]
+    fn empty_stream_passes() {
+        assert!(check_stream(&handler(Vec::new(), ""), "inbound[0]").is_ok());
+    }
+
+    #[test]
+    fn known_transport_and_security_pass() {
+        assert!(
+            crate::pbjson::schema_has("xray.transport.internet.tcp.Config"),
+            "tcp 传输必须在内嵌 schema 里"
+        );
+        assert!(crate::pbjson::schema_has(
+            "xray.transport.internet.tls.Config"
+        ));
+        assert!(check_stream(
+            &handler(
+                vec![typed("xray.transport.internet.tcp.Config")],
+                "xray.transport.internet.tls.Config"
+            ),
+            "inbound[0]"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn unknown_transport_reports_create_error() {
+        let msg = create_msg(
+            check_stream(
+                &handler(vec![typed("xray.transport.internet.bogus.Config")], ""),
+                "inbound[0]",
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(msg, format!("inbound[0] > {NOT_FOUND}"));
+    }
+
+    #[test]
+    fn unknown_security_type_reports_create_error() {
+        let msg = create_msg(
+            check_stream(
+                &handler(
+                    vec![typed("xray.transport.internet.tcp.Config")],
+                    "xray.transport.internet.bogus.Security",
+                ),
+                "outbound[1]",
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(msg, format!("outbound[1] > {NOT_FOUND}"));
+    }
+
+    #[test]
+    fn empty_transport_id_is_skipped() {
+        // 空 id 不参与校验（官方 TypedMessage 缺 type 时按零值跳过）。
+        assert!(check_stream(&handler(vec![typed("")], ""), "inbound[0]").is_ok());
+    }
+}
