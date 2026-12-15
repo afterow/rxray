@@ -8248,3 +8248,118 @@ mod pb2conf_app_dispatch_gap_tests {
         assert_eq!(e, "app 必须是对象");
     }
 }
+
+// ================================================================ pb→JSON socks/http 入站（BH-4）
+
+#[cfg(test)]
+mod pb2conf_socks_http_server_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn socks_server_empty_and_auth_type() {
+        assert_eq!(from_socks_server(&Map::new()).unwrap(), json!({}));
+
+        let password = from_socks_server(&map(json!({"authType": "PASSWORD"}))).unwrap();
+        assert_eq!(password, json!({"auth": "password"}));
+
+        let no_auth = from_socks_server(&map(json!({"authType": "NO_AUTH"}))).unwrap();
+        assert_eq!(no_auth, json!({}), "NO_AUTH 不写 auth");
+
+        let other = from_socks_server(&map(json!({"authType": "WHATEVER"}))).unwrap();
+        assert!(other.get("auth").is_none());
+    }
+
+    #[test]
+    fn socks_server_accounts_object_form() {
+        let v = from_socks_server(&map(json!({
+            "accounts": {"alice": "p1", "bob": ""}
+        })))
+        .unwrap();
+        let list = v["accounts"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        let mut pairs: Vec<(String, String)> = list
+            .iter()
+            .map(|x| {
+                (
+                    x["user"].as_str().unwrap_or("").to_string(),
+                    x["pass"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                ("alice".to_string(), "p1".to_string()),
+                ("bob".to_string(), "".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn socks_server_accounts_array_form() {
+        let v = from_socks_server(&map(json!({
+            "accounts": [{"key": "u1", "value": "p1"}, {"key": "u2"}]
+        })))
+        .unwrap();
+        assert_eq!(
+            v["accounts"],
+            json!([{"user": "u1", "pass": "p1"}, {"user": "u2", "pass": ""}])
+        );
+
+        let empty = from_socks_server(&map(json!({"accounts": {"a": "b"}}))).unwrap();
+        assert!(empty.get("accounts").is_some());
+        let empty_obj = from_socks_server(&map(json!({"accounts": {}}))).unwrap();
+        assert!(empty_obj.get("accounts").is_none(), "空 map 不写出");
+    }
+
+    #[test]
+    fn socks_server_address_udp_and_level() {
+        let v = from_socks_server(&map(json!({
+            "address": {"ip": [127, 0, 0, 1]},
+            "udpEnabled": true,
+            "userLevel": 3
+        })))
+        .unwrap();
+        assert_eq!(v["ip"], json!("127.0.0.1"), "address 反向成 ip");
+        assert_eq!(v["udp"], json!(true), "udpEnabled 反向成 udp");
+        assert_eq!(v["userLevel"], json!(3));
+
+        let zeros = from_socks_server(&map(json!({
+            "udpEnabled": false,
+            "userLevel": 0
+        })))
+        .unwrap();
+        assert_eq!(zeros, json!({}));
+    }
+
+    #[test]
+    fn http_server_accounts_and_flags() {
+        assert_eq!(from_http_server(&Map::new()).unwrap(), json!({}));
+
+        let v = from_http_server(&map(json!({
+            "accounts": {"u": "p"},
+            "allowTransparent": true,
+            "userLevel": 1
+        })))
+        .unwrap();
+        assert_eq!(v["accounts"], json!([{"user": "u", "pass": "p"}]));
+        assert_eq!(v["allowTransparent"], json!(true));
+        assert_eq!(v["userLevel"], json!(1));
+
+        let arr =
+            from_http_server(&map(json!({"accounts": [{"key": "k", "value": "v"}]}))).unwrap();
+        assert_eq!(arr["accounts"], json!([{"user": "k", "pass": "v"}]));
+
+        let zeros = from_http_server(&map(json!({
+            "allowTransparent": false,
+            "userLevel": 0
+        })))
+        .unwrap();
+        assert_eq!(zeros, json!({}));
+    }
+}
