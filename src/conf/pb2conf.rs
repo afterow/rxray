@@ -6941,3 +6941,161 @@ mod pb2conf_outbound_protocols_gap_tests {
         assert_eq!(empty, json!({}));
     }
 }
+
+// ================================================================ pb→JSON shadowsocks 全套（BF-5）
+
+#[cfg(test)]
+mod pb2conf_shadowsocks_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn ss_cipher_name_maps_known_enums() {
+        assert_eq!(ss_cipher_name("AES_128_GCM"), "aes-128-gcm");
+        assert_eq!(ss_cipher_name("AES_256_GCM"), "aes-256-gcm");
+        assert_eq!(ss_cipher_name("CHACHA20_POLY1305"), "chacha20-poly1305");
+        assert_eq!(ss_cipher_name("XCHACHA20_POLY1305"), "xchacha20-poly1305");
+        assert_eq!(ss_cipher_name("NONE"), "none");
+        assert_eq!(ss_cipher_name("aes-128-gcm"), "aes-128-gcm");
+    }
+
+    #[test]
+    fn ss_in_maps_clients_and_network() {
+        let v = from_ss_in(&map(json!({
+            "users": [
+                {"level": 1, "account": {"password": "pw", "cipherType": "AES_256_GCM"}},
+                {"account": {"password": "pw2", "cipherType": "CHACHA20_POLY1305"}}
+            ],
+            "network": ["TCP", "UDP"]
+        })))
+        .unwrap();
+        assert_eq!(
+            v["clients"],
+            json!([
+                {"level": 1, "password": "pw", "method": "aes-256-gcm"},
+                {"password": "pw2", "method": "chacha20-poly1305"}
+            ])
+        );
+        assert_eq!(v["network"], json!(["tcp", "udp"]));
+
+        assert_eq!(from_ss_in(&Map::new()).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn ss_in_rejects_iv_check() {
+        let e = from_ss_in(&map(json!({
+            "users": [{"account": {"password": "pw", "ivCheck": true}}]
+        })))
+        .unwrap_err();
+        assert_eq!(e, "shadowsocks 账号字段 ivCheck 暂不支持运行期转换");
+    }
+
+    #[test]
+    fn ss_out_requires_server_and_maps_cipher() {
+        assert_eq!(
+            from_ss_out(&Map::new()).unwrap_err(),
+            "shadowsocks 出站缺少 server"
+        );
+
+        let v = from_ss_out(&map(json!({
+            "server": {
+                "address": "1.2.3.4",
+                "port": 8388,
+                "user": {"level": 1, "email": "a@b.c", "account": {"password": "pw", "cipherType": "AES_128_GCM"}}
+            }
+        })))
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"servers": [{
+                "address": "1.2.3.4",
+                "port": 8388,
+                "level": 1,
+                "email": "a@b.c",
+                "password": "pw",
+                "method": "aes-128-gcm"
+            }]})
+        );
+
+        let minimal = from_ss_out(&map(json!({"server": {"port": 1}}))).unwrap();
+        assert_eq!(minimal, json!({"servers": [{"port": 1}]}));
+    }
+
+    #[test]
+    fn ss2022_in_top_level_fields() {
+        let v = from_ss2022_in(&map(json!({
+            "method": "2022-blake3-aes-128-gcm",
+            "key": "k",
+            "email": "",
+            "level": 0,
+            "network": ["TCP"]
+        })))
+        .unwrap();
+        assert_eq!(v["method"], json!("2022-blake3-aes-128-gcm"));
+        assert_eq!(v["password"], json!("k"));
+        assert!(v.get("email").is_none(), "空 email 不写");
+        assert!(v.get("level").is_none(), "level 0 不写");
+        assert_eq!(v["network"], json!(["tcp"]));
+
+        assert_eq!(from_ss2022_in(&Map::new()).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn ss2022_multi_users_require_key() {
+        let v = from_ss2022_multi(&map(json!({
+            "method": "m",
+            "key": "top",
+            "users": [
+                {"level": 1, "email": "a@b.c", "account": {"key": "k1"}},
+                {"account": {"key": "k2"}}
+            ]
+        })))
+        .unwrap();
+        assert_eq!(v["method"], json!("m"));
+        assert_eq!(v["password"], json!("top"));
+        assert_eq!(
+            v["users"],
+            json!([
+                {"level": 1, "password": "k1", "email": "a@b.c"},
+                {"password": "k2"}
+            ])
+        );
+
+        let e = from_ss2022_multi(&map(json!({"users": [{"account": {}}]}))).unwrap_err();
+        assert_eq!(e, "SS-2022 用户缺少 key");
+        // 空 users 不写。
+        let none = from_ss2022_multi(&map(json!({"users": []}))).unwrap();
+        assert!(none.get("users").is_none());
+    }
+
+    #[test]
+    fn ss2022_relay_destinations() {
+        let v = from_ss2022_relay(&map(json!({
+            "method": "m",
+            "key": "top",
+            "destinations": [
+                {"key": "k1", "address": "a.com", "port": 443, "email": "a@b.c", "level": 2},
+                {"address": {"domain": "b.com"}, "port": 0, "email": "", "level": 0}
+            ]
+        })))
+        .unwrap();
+        assert_eq!(v["password"], json!("top"));
+        assert_eq!(
+            v["users"],
+            json!([
+                {"password": "k1", "address": "a.com", "port": 443, "email": "a@b.c", "level": 2},
+                {"address": "b.com"}
+            ])
+        );
+
+        let e = from_ss2022_relay(&map(json!({"destinations": [{"address": {"ip": [1, 2]}}]})))
+            .unwrap_err();
+        assert_eq!(e, "ss2022 中继地址: IP 字节长度非法（2）");
+
+        let none = from_ss2022_relay(&map(json!({"destinations": []}))).unwrap();
+        assert!(none.get("users").is_none());
+    }
+}
