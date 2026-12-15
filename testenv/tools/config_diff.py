@@ -192,6 +192,55 @@ def builtin_cases() -> list[dict]:
             "streamSettings": {"network": "xhttp", "xhttpSettings": {"xPaddingBytes": "200-100"}},
         }],
     })
+
+    # ---- 各协议 settings 的字段口径 ----
+    vless_out = lambda **ss: {
+        "inbounds": [socks_in],
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{
+                "address": "127.0.0.1", "port": 443,
+                "users": [{"id": "b2f3d4c5-1111-2222-3333-444455556666", "encryption": "none"}],
+            }]},
+            "streamSettings": ss,
+        }],
+    }
+    add("socks 口令冒号分隔", {
+        "inbounds": [{"protocol": "socks", "port": 10800, "settings": {"auth": "user", "accounts": [{"user": "u", "pass": "p"}]}}],
+        "outbounds": [freedom],
+    })
+    add("vless flow 非法值", vless_out(security="none", network="tcp"))
+    add("grpc multiMode 与 serviceName 同时给", vless_out(
+        network="grpc", grpcSettings={"serviceName": "svc", "multiMode": True}))
+    add("reality 缺 privateKey", vless_out(
+        security="reality", realitySettings={"serverName": "x.com", "shortId": "ab"}))
+    add("reality shortId 过长", vless_out(
+        security="reality",
+        realitySettings={"serverName": "x.com", "shortId": "0011223344556677", "publicKey": "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"}))
+    add("kcp rto 上限", vless_out(
+        network="kcp", kcpSettings={"mtu": 1350, "tti": 20, "rto": 10000, "congestion": False}))
+    add("hysteria 缺 version", {
+        "inbounds": [socks_in],
+        "outbounds": [{
+            "protocol": "hysteria",
+            "settings": {"address": "127.0.0.1", "port": 443},
+        }],
+    })
+    add("dns 服务器非法地址", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "dns": {"servers": ["1.1.1.1:5353"]},
+    })
+    add("routing 规则无目标", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "routing": {"rules": [{"domain": ["x.com"]}]},
+    })
+    add("observatory 缺 probeURL", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "observatory": {"subjectSelector": ["proxy"]},
+    })
     return cases
 
 
