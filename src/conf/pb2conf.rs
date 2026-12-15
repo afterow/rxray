@@ -5328,3 +5328,187 @@ mod pb2conf_outbound_fragments_gap_tests {
         assert_eq!(bad.unwrap_err(), "freedom destinationOverride 缺少地址");
     }
 }
+
+// ================================================================ pb→JSON 协议分发与路由汇总（BE-1）
+
+#[cfg(test)]
+mod pb2conf_dispatch_router_gap_tests {
+    use super::*;
+
+    #[test]
+    fn proxy_in_unknown_type_errors() {
+        let v = json!({"_TypedMessage_": "xray.proxy.unknown.Config", "x": 1});
+        let e = from_proxy_in("xray.proxy.unknown.Config", &v).unwrap_err();
+        assert!(e.starts_with("xray.proxy.unknown.Config: "), "{e}");
+        assert!(e.contains("暂不支持运行期转换"), "{e}");
+    }
+
+    #[test]
+    fn proxy_in_dispatch_returns_protocol_names() {
+        let cases: [(&str, &str); 13] = [
+            ("xray.proxy.socks.ServerConfig", "socks"),
+            ("xray.proxy.http.ServerConfig", "http"),
+            ("xray.proxy.vless.inbound.Config", "vless"),
+            ("xray.proxy.vmess.inbound.Config", "vmess"),
+            ("xray.proxy.trojan.ServerConfig", "trojan"),
+            ("xray.proxy.shadowsocks.ServerConfig", "shadowsocks"),
+            ("xray.proxy.shadowsocks_2022.ServerConfig", "shadowsocks"),
+            (
+                "xray.proxy.shadowsocks_2022.MultiUserServerConfig",
+                "shadowsocks",
+            ),
+            (
+                "xray.proxy.shadowsocks_2022.RelayServerConfig",
+                "shadowsocks",
+            ),
+            ("xray.proxy.dokodemo.Config", "dokodemo-door"),
+            ("xray.proxy.tun.Config", "tun"),
+            ("xray.proxy.wireguard.DeviceConfig", "wireguard"),
+            ("xray.proxy.masque.ServerConfig", "masque"),
+        ];
+        for (name, expect) in cases {
+            let v = json!({"_TypedMessage_": name});
+            let (proto, _) = from_proxy_in(name, &v).expect(name);
+            assert_eq!(proto, expect, "{name}");
+        }
+    }
+
+    #[test]
+    fn proxy_out_unknown_type_errors() {
+        let e = from_proxy_out("xray.proxy.nope.ClientConfig", &json!({})).unwrap_err();
+        assert!(e.contains("暂不支持运行期转换"), "{e}");
+    }
+
+    #[test]
+    fn proxy_out_dispatch_returns_protocol_names() {
+        let cases: [(&str, &str); 14] = [
+            ("xray.proxy.socks.ClientConfig", "socks"),
+            ("xray.proxy.http.ClientConfig", "http"),
+            ("xray.proxy.vless.outbound.Config", "vless"),
+            ("xray.proxy.vmess.outbound.Config", "vmess"),
+            ("xray.proxy.trojan.ClientConfig", "trojan"),
+            ("xray.proxy.shadowsocks.ClientConfig", "shadowsocks"),
+            ("xray.proxy.loopback.Config", "loopback"),
+            ("xray.proxy.shadowsocks_2022.ClientConfig", "shadowsocks"),
+            ("xray.proxy.freedom.Config", "freedom"),
+            ("xray.proxy.blackhole.Config", "blackhole"),
+            ("xray.proxy.wireguard.DeviceConfig", "wireguard"),
+            ("xray.proxy.masque.ClientConfig", "masque"),
+            ("xray.proxy.hysteria.ClientConfig", "hysteria"),
+            ("xray.proxy.dns.Config", "dns"),
+        ];
+        for (name, expect) in cases {
+            let v = json!({"_TypedMessage_": name});
+            let (proto, _) = from_proxy_out(name, &v).expect(name);
+            assert_eq!(proto, expect, "{name}");
+        }
+    }
+
+    #[test]
+    fn router_strategy_and_script() {
+        assert_eq!(from_router(&Map::new()).unwrap(), json!({}));
+
+        for (pb, expect) in [
+            ("AsIs", "AsIs"),
+            ("IpIfNonMatch", "IPIfNonMatch"),
+            ("IpOnDemand", "IPOnDemand"),
+            ("Anything", "AsIs"),
+        ] {
+            let v =
+                from_router(&json!({"domainStrategy": pb}).as_object().unwrap().clone()).unwrap();
+            assert_eq!(v["domainStrategy"], json!(expect), "pb={pb}");
+        }
+
+        let s = from_router(&json!({"script": "return 1"}).as_object().unwrap().clone()).unwrap();
+        assert_eq!(s["script"], json!("return 1"));
+
+        let empty = from_router(&json!({"script": ""}).as_object().unwrap().clone()).unwrap();
+        assert!(empty.get("script").is_none());
+    }
+
+    #[test]
+    fn balancer_requires_tag_and_selector() {
+        assert_eq!(from_balancer(&json!({})).unwrap_err(), "balancer 缺少 tag");
+        assert_eq!(
+            from_balancer(&json!({"tag": "b1"})).unwrap_err(),
+            "balancer b1 缺少 outboundSelector"
+        );
+        assert_eq!(
+            from_balancer(&json!({"tag": "b1", "outboundSelector": []})).unwrap_err(),
+            "balancer b1 缺少 outboundSelector"
+        );
+    }
+
+    #[test]
+    fn balancer_random_default_and_fallback() {
+        let v = from_balancer(
+            &json!({"tag": "b1", "outboundSelector": ["o1", "o2"], "fallbackTag": "f"}),
+        )
+        .unwrap();
+        assert_eq!(v["tag"], json!("b1"));
+        assert_eq!(v["selector"], json!(["o1", "o2"]));
+        assert_eq!(v["strategy"]["type"], json!("random"));
+        assert_eq!(v["fallbackTag"], json!("f"));
+
+        let no_fb = from_balancer(
+            &json!({"tag": "b2", "outboundSelector": ["o"], "strategy": "RoundRobin"}),
+        )
+        .unwrap();
+        assert_eq!(no_fb["strategy"]["type"], json!("roundrobin"));
+        assert!(no_fb.get("fallbackTag").is_none());
+    }
+
+    #[test]
+    fn balancer_leastload_settings() {
+        let v = from_balancer(&json!({
+            "tag": "b1",
+            "outboundSelector": ["o"],
+            "strategy": "leastload",
+            "strategySettings": {
+                "_TypedMessage_": "xray.routing.StrategyLeastLoadConfig",
+                "costs": [
+                    {"regexp": true, "match": "^a", "value": 0.5},
+                    {"match": "", "value": 0.0}
+                ],
+                "baselines": [100, 0, -5],
+                "expected": 200,
+                "maxRTT": 0,
+                "tolerance": 0.3
+            }
+        }))
+        .unwrap();
+        let st = &v["strategy"];
+        assert_eq!(st["type"], json!("leastload"));
+        let s = &st["settings"];
+        assert_eq!(
+            s["costs"],
+            json!([{"regexp": true, "match": "^a", "value": 0.5}])
+        );
+        assert_eq!(s["baselines"], json!([100]));
+        assert_eq!(s["expected"], json!(200));
+        assert!(s.get("maxRTT").is_none(), "0 值不写出");
+        assert_eq!(s["tolerance"], json!(0.3));
+    }
+
+    #[test]
+    fn balancer_leastload_wrong_settings_type_errors() {
+        let e = from_balancer(&json!({
+            "tag": "b1",
+            "outboundSelector": ["o"],
+            "strategy": "leastload",
+            "strategySettings": {"_TypedMessage_": "xray.other.Config"}
+        }))
+        .unwrap_err();
+        assert!(e.contains("strategySettings 类型"), "{e}");
+        assert!(e.contains("暂不支持"), "{e}");
+    }
+
+    #[test]
+    fn balancer_leastload_without_settings_still_emits_empty_settings() {
+        let v = from_balancer(
+            &json!({"tag": "b1", "outboundSelector": ["o"], "strategy": "leastload"}),
+        )
+        .unwrap();
+        assert_eq!(v["strategy"]["settings"], json!({}));
+    }
+}
