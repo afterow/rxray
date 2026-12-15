@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""配置差分对拍：同一份配置分别喂给 rxray 与官方二进制，比较 `-test` 的结论与文案。
+
+为什么要它：`cargo test` 覆盖的是「我们自己认为的语义」，而文案、默认值、报错口径
+这类东西的真值在官方二进制里。手工 `-test` 一个个试很慢，这个工具把「跑两边 + 归一化
++ 逐行 diff」包成一条命令，改配置层后扫一遍就知道有没有把既有口径改歪。
+
+用法：
+
+    python3 testenv/tools/config_diff.py                      # 跑内置用例集
+    python3 testenv/tools/config_diff.py -f cases.jsonl        # 跑外部用例文件
+    python3 testenv/tools/config_diff.py -k udphop             # 只跑名字含关键词的用例
+    python3 testenv/tools/config_diff.py --rxray target/release/rxray --show-ok
+
+用例文件格式：JSON Lines，每行一个对象：
+
+    {"name": "udphop 缺 mode", "config": { ... 完整配置 ... }}
+    {"name": "多文件", "files": {"0.json": {...}, "1.json": {...}}, "args": ["-c", "0.json", "-c", "1.json"]}
+
+不写 `args` 时默认 `-c <单个文件>`；写 `files` 时按字典顺序落盘。
+归一化只做三件事：去掉时间戳、把临时目录路径换成 `<tmp>`、丢掉版本横幅行。
+除此之外任何差异都算不一致（包括尾随空格），因为日志文案是 e2e 断言的一部分。
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_RXRAY = os.path.join(ROOT, "..", "target", "release", "rxray")
+DEFAULT_OFFICIAL = os.path.join(ROOT, "bin", "xray")
+
+TS_RE = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s?")
+
+
+def normalize(text: str, tmpdir: str) -> list[str]:
+    """把一次 `-test` 的输出压成可比对的若干行。"""
+    out: list[str] = []
+    for raw in text.splitlines():
+        line = raw.rstrip("\r")
+        line = TS_RE.sub("", line)
+        if tmpdir:
+            line = line.replace(tmpdir, "<tmp>")
+        # 版本横幅两边必然不同（rxray-0.1.0 / 提交号），不参与比较。
+        if line.startswith("Xray ") or line.startswith("A unified platform"):
+            continue
+        if not line.strip():
+            continue
+        out.append(line)
+    return out
+
+
+def run(binary: str, config_path: str, extra: list[str], tmpdir: str) -> tuple[int, list[str]]:
+    cmd = [binary, "-test", *extra]
+    # stderr 合到 stdout：两边把 Info 写不同流，分开收集会把顺序搞乱、制造假 DIFF。
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, timeout=60, cwd=tmpdir)
+    return proc.returncode, normalize(proc.stdout or "", tmpdir)
+
+
+def run_case(binary: str, case: dict, workroot: str) -> tuple[int, list[str]]:
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", case["name"])[:40]
+    d = tempfile.mkdtemp(prefix=f"cfgdiff-{name}-", dir=workroot)
+    if "files" in case:
+        for fname, body in case["files"].items():
+            with open(os.path.join(d, fname), "w", encoding="utf-8") as f:
+                f.write(body if isinstance(body, str) else json.dumps(body))
+        extra = case.get("args", [])
+    else:
+        cfg = os.path.join(d, "config.json")
+        body = case["config"]
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write(body if isinstance(body, str) else json.dumps(body))
+        extra = case.get("args", ["-c", cfg])
+    return run(binary, "", extra, d)
+
+
+def builtin_cases() -> list[dict]:
+    """内置用例：都是「口径容易写歪」的点，改配置层后必扫。"""
+    socks_in = {"protocol": "socks", "port": 10800, "settings": {"udp": True}}
+    freedom = {"protocol": "freedom", "settings": {}}
+
+    def with_mask(mask: dict, proto: str = "freedom", extra_ob: dict | None = None) -> dict:
+        ob = {"tag": "proxy", "protocol": proto, "settings": {}, "streamSettings": {
+            "finalMask": {"udp": [mask]}
+        }}
+        if extra_ob:
+            ob.update(extra_ob)
+        return {"inbounds": [socks_in], "outbounds": [ob]}
+
+    cases: list[dict] = []
+
+    def add(name: str, config) -> None:
+        cases.append({"name": name, "config": config})
+
+    # ---- 基线：最小可用配置与几种常见错误 ----
+    add("最小 socks+freedom", {"inbounds": [socks_in], "outbounds": [freedom]})
+    add("空配置", {})
+    add("非法端口字符串", {"inbounds": [{"port": "x"}], "outbounds": [freedom]})
+    add("未知协议", {"inbounds": [socks_in], "outbounds": [{"protocol": "nope", "settings": {}}]})
+    add("JSON 语法错", '{"inbounds": [}')
+
+    # ---- udphop ----
+    add("udphop 缺 mode", with_mask({"type": "udphop", "settings": {"interval": 30, "remotePorts": "53"}}))
+    add("udphop 非法 mode", with_mask({"type": "udphop", "settings": {"mode": "bogus", "interval": 30}}))
+    add("udphop 缺 settings", with_mask({"type": "udphop", "settings": {}}))
+    add("udphop interval 太小", with_mask({"type": "udphop", "settings": {"mode": "intervallocal", "interval": 4}}))
+    add("udphop interval 区间", with_mask({"type": "udphop", "settings": {"mode": "intervallocal", "interval": "10-20"}}))
+    add("udphop remoteIPs 非法", with_mask({"type": "udphop", "settings": {"mode": "intervalremote", "remoteIPs": ["nope"]}}))
+
+    # ---- 时长 / 数值口径 ----
+    add("dns queryTimeout 裸 0", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "dns": {"servers": [{"address": "1.1.1.1", "queryTimeout": "0"}]},
+    })
+    add("policy handshake 裸 0", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "policy": {"levels": {"0": {"handshake": "0"}}},
+    })
+    add("policy handshake 负数", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "policy": {"levels": {"0": {"handshake": "-1"}}},
+    })
+
+    # ---- wireguard 密钥长度 ----
+    add("wireguard 短密钥", {
+        "inbounds": [socks_in],
+        "outbounds": [{
+            "protocol": "wireguard",
+            "settings": {"secretKey": "AAAA", "address": ["10.0.0.2/32"], "peers": [{"publicKey": "AAAA"}]},
+        }],
+    })
+
+    # ---- xhttp / finalmask 常见错 ----
+    add("xhttp downloadSettings 在 stream-one", {
+        "inbounds": [socks_in],
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{"id": "b2f3d4c5-1111-2222-3333-444455556666"}]}]},
+            "streamSettings": {"network": "xhttp", "xhttpSettings": {"mode": "stream-one", "downloadSettings": {"network": "tcp"}}},
+        }],
+    })
+    add("xhttp xPaddingBytes 区间反序", {
+        "inbounds": [socks_in],
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{"id": "b2f3d4c5-1111-2222-3333-444455556666"}]}]},
+            "streamSettings": {"network": "xhttp", "xhttpSettings": {"xPaddingBytes": "200-100"}},
+        }],
+    })
+    return cases
+
+
+def load_cases(path: str) -> list[dict]:
+    cases = []
+    with open(path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                cases.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                raise SystemExit(f"{path}:{lineno} 不是合法 JSON：{e}")
+    return cases
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-f", "--file", help="用例文件（JSON Lines）；缺省用内置用例集")
+    ap.add_argument("-k", "--keyword", default="", help="只跑名字含该关键词的用例")
+    ap.add_argument("--rxray", default=DEFAULT_RXRAY)
+    ap.add_argument("--official", default=DEFAULT_OFFICIAL)
+    ap.add_argument("--show-ok", action="store_true", help="也打印一致的用例")
+    args = ap.parse_args()
+
+    for p in (args.rxray, args.official):
+        if not os.path.exists(p):
+            raise SystemExit(f"二进制不存在：{p}")
+
+    cases = load_cases(args.file) if args.file else builtin_cases()
+    if args.keyword:
+        cases = [c for c in cases if args.keyword in c["name"]]
+    if not cases:
+        raise SystemExit("没有可跑的用例")
+
+    with tempfile.TemporaryDirectory(prefix="cfgdiff-root-") as workroot:
+        same = diff = 0
+        for case in cases:
+            try:
+                rc_a, out_a = run_case(args.rxray, case, workroot)
+                rc_b, out_b = run_case(args.official, case, workroot)
+            except subprocess.TimeoutExpired:
+                print(f"TIMEOUT {case['name']}")
+                diff += 1
+                continue
+            if rc_a == rc_b and out_a == out_b:
+                same += 1
+                if args.show_ok:
+                    print(f"OK   {case['name']} (rc={rc_a})")
+                continue
+            diff += 1
+            print(f"DIFF {case['name']}  rxray rc={rc_a} / official rc={rc_b}")
+            for i in range(max(len(out_a), len(out_b))):
+                a = out_a[i] if i < len(out_a) else "<无>"
+                b = out_b[i] if i < len(out_b) else "<无>"
+                if a != b:
+                    print(f"  rxray   : {a}")
+                    print(f"  official: {b}")
+
+    print(f"\n一致 {same} / 不一致 {diff} / 共 {len(cases)}")
+    return 0 if diff == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
