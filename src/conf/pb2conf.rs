@@ -9081,7 +9081,7 @@ mod pb2conf_noise_custom_header_gap_tests {
             s["noise"],
             json!([
                 {"type": "exp", "packet": "<b 0x01ff><r 1-2><t><c><n>"},
-                {"rand": "2-4", "packet": [9, 9], "delay": "1"}
+                {"rand": "2-4", "randRange": "0", "packet": [9, 9], "delay": "1"}
             ])
         );
 
@@ -9104,7 +9104,7 @@ mod pb2conf_noise_custom_header_gap_tests {
                 {"sequence": [{"delayMin": 1, "delayMax": 2, "rand": 3, "packet": [1], "save": "c", "var": "v"}]},
                 {"sequence": []}
             ],
-            "errors": [{"sequence": [{"randRangeMin": 1, "randRangeMax": 2}]}]
+            "errors": [{"sequence": [{"randMin": 1, "randMax": 2}]}]
         })))
         .unwrap();
         assert_eq!(v["type"], json!("header-custom"));
