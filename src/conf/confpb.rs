@@ -29781,3 +29781,200 @@ mod xdns_mask_build_gap_tests {
         assert!(!out.as_object().unwrap().contains_key("extraPoll"));
     }
 }
+
+// ================================================================ filter / fragment / sudoku finalmask（AY-5）
+
+#[cfg(test)]
+mod finalmask_filter_fragment_sudoku_gap_tests {
+    use super::*;
+
+    const FILTER: &str = "xray.transport.internet.finalmask.filter.Config";
+    const FRAGMENT: &str = "xray.transport.internet.finalmask.fragment.Config";
+    const SUDOKU: &str = "xray.transport.internet.finalmask.sudoku.Config";
+
+    fn m(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    // ---- filter ----
+
+    #[test]
+    fn fl_empty_gives_empty_config() {
+        let out = build_filter_mask(&m(json!({}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(FILTER));
+        let o = out.as_object().unwrap();
+        assert!(!o.contains_key("blockedSourceIps"));
+        assert!(!o.contains_key("allowedSourceIps"));
+    }
+
+    #[test]
+    fn fl_blocked_and_allowed_present() {
+        let out = build_filter_mask(&m(json!({
+            "blockedSourceIPs": ["10.0.0.0/8"],
+            "allowedSourceIPs": ["192.168.1.0/24"]
+        })))
+        .unwrap();
+        assert_eq!(out["blockedSourceIps"].as_array().unwrap().len(), 1);
+        assert_eq!(out["allowedSourceIps"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fl_invalid_blocked_prefixes_error() {
+        let err = build_filter_mask(&m(json!({"blockedSourceIPs": ["bogus"]}))).unwrap_err();
+        assert!(err.contains("blockedSourceIPs"), "{err}");
+    }
+
+    #[test]
+    fn fl_invalid_allowed_prefixes_error() {
+        let err = build_filter_mask(&m(json!({"allowedSourceIPs": ["bogus"]}))).unwrap_err();
+        assert!(err.contains("allowedSourceIPs"), "{err}");
+    }
+
+    // ---- fragment ----
+
+    #[test]
+    fn fr_empty_errors_on_zero_length() {
+        let err = build_fragment_mask(&m(json!({}))).unwrap_err();
+        assert!(err.contains("last lengths entry min can't be 0"), "{err}");
+    }
+
+    #[test]
+    fn fr_tlshello_packets() {
+        let out = build_fragment_mask(&m(json!({"packets": "tlshello", "length": "1-3"}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(FRAGMENT));
+        assert_eq!(out["packetsFrom"].as_i64(), Some(0));
+        assert_eq!(out["packetsTo"].as_i64(), Some(1));
+        assert_eq!(out["lengthsMin"].as_array().unwrap()[0].as_i64(), Some(1));
+        assert_eq!(out["lengthsMax"].as_array().unwrap()[0].as_i64(), Some(3));
+    }
+
+    #[test]
+    fn fr_custom_packets_range() {
+        let out = build_fragment_mask(&m(json!({"packets": "3-5", "length": "1-3"}))).unwrap();
+        assert_eq!(out["packetsFrom"].as_i64(), Some(3));
+        assert_eq!(out["packetsTo"].as_i64(), Some(5));
+    }
+
+    #[test]
+    fn fr_packets_from_zero_errors() {
+        let err = build_fragment_mask(&m(json!({"packets": "0-3", "length": "1-3"}))).unwrap_err();
+        assert!(err.contains("PacketsFrom can't be 0"), "{err}");
+    }
+
+    #[test]
+    fn fr_invalid_packets_errors() {
+        let err = build_fragment_mask(&m(json!({"packets": "abc", "length": "1-3"}))).unwrap_err();
+        assert!(err.contains("Invalid PacketsFrom"), "{err}");
+    }
+
+    #[test]
+    fn fr_packets_non_string_errors() {
+        let err = build_fragment_mask(&m(json!({"packets": 5, "length": "1-3"}))).unwrap_err();
+        assert!(
+            err.contains("cannot unmarshal value into Go value"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn fr_lengths_array_used_when_present() {
+        let out = build_fragment_mask(&m(json!({
+            "lengths": ["1-2", "3-4"],
+            "length": "9-9"
+        })))
+        .unwrap();
+        let mins = out["lengthsMin"].as_array().unwrap();
+        assert_eq!(mins.len(), 2);
+        assert_eq!(mins[1].as_i64(), Some(3));
+        assert_eq!(out["lengthsMax"].as_array().unwrap()[1].as_i64(), Some(4));
+    }
+
+    #[test]
+    fn fr_last_lengths_min_zero_errors() {
+        let err = build_fragment_mask(&m(json!({"lengths": ["1-2", "0-4"]}))).unwrap_err();
+        assert!(err.contains("last lengths entry min can't be 0"), "{err}");
+    }
+
+    #[test]
+    fn fr_delays_array() {
+        let out =
+            build_fragment_mask(&m(json!({"length": "1-1", "delays": ["1-2", "5-6"]}))).unwrap();
+        let dmin = out["delaysMin"].as_array().unwrap();
+        assert_eq!(dmin.len(), 2);
+        assert_eq!(dmin[1].as_i64(), Some(5));
+        assert_eq!(out["delaysMax"].as_array().unwrap()[1].as_i64(), Some(6));
+    }
+
+    #[test]
+    fn fr_max_split_written_when_non_zero() {
+        let out = build_fragment_mask(&m(json!({"length": "1-1", "maxSplit": "2-4"}))).unwrap();
+        assert_eq!(out["maxSplitMin"].as_i64(), Some(2));
+        assert_eq!(out["maxSplitMax"].as_i64(), Some(4));
+    }
+
+    #[test]
+    fn fr_max_split_zero_omitted() {
+        let out = build_fragment_mask(&m(json!({"length": "1-1"}))).unwrap();
+        let o = out.as_object().unwrap();
+        assert!(!o.contains_key("maxSplitMin"));
+        assert!(!o.contains_key("maxSplitMax"));
+        assert_eq!(out["delaysMin"].as_array().unwrap()[0].as_i64(), Some(0));
+    }
+
+    // ---- sudoku ----
+
+    #[test]
+    fn sd_empty_gives_empty_config() {
+        let out = build_sudoku_mask(&m(json!({}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SUDOKU));
+        assert_eq!(out.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sd_password_and_ascii() {
+        let out = build_sudoku_mask(&m(json!({"password": "pw", "ascii": "abc"}))).unwrap();
+        assert_eq!(out["password"].as_str(), Some("pw"));
+        assert_eq!(out["ascii"].as_str(), Some("abc"));
+    }
+
+    #[test]
+    fn sd_custom_table_camel_case() {
+        let out = build_sudoku_mask(&m(json!({"customTable": "xy"}))).unwrap();
+        assert_eq!(out["customTable"].as_str(), Some("xy"));
+    }
+
+    #[test]
+    fn sd_custom_table_snake_case_fallback() {
+        let out = build_sudoku_mask(&m(json!({"custom_table": "zw"}))).unwrap();
+        assert_eq!(out["customTable"].as_str(), Some("zw"));
+    }
+
+    #[test]
+    fn sd_custom_tables_snake_case_fallback() {
+        let out = build_sudoku_mask(&m(json!({"custom_tables": ["a", "b"]}))).unwrap();
+        assert_eq!(out["customTables"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sd_padding_camel_case() {
+        let out = build_sudoku_mask(&m(json!({"paddingMin": 2, "paddingMax": 5}))).unwrap();
+        assert_eq!(out["paddingMin"].as_u64(), Some(2));
+        assert_eq!(out["paddingMax"].as_u64(), Some(5));
+    }
+
+    #[test]
+    fn sd_padding_snake_case_fallback() {
+        let out = build_sudoku_mask(&m(json!({"padding_min": 3, "padding_max": 7}))).unwrap();
+        assert_eq!(out["paddingMin"].as_u64(), Some(3));
+        assert_eq!(out["paddingMax"].as_u64(), Some(7));
+    }
+
+    #[test]
+    fn sd_custom_tables_non_array_errors() {
+        let err = build_sudoku_mask(&m(json!({"customTables": "ab"}))).unwrap_err();
+        assert!(
+            err.contains("cannot unmarshal value into Go value"),
+            "{err}"
+        );
+    }
+}
