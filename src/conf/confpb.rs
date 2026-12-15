@@ -30781,3 +30781,234 @@ mod ip_rule_build_gap_tests {
         assert_eq!(out["Value"]["Geoip"]["reverseMatch"].as_bool(), Some(true));
     }
 }
+
+// ================================================================ vless account（BA-2）
+
+#[cfg(test)]
+mod vless_account_build_gap_tests {
+    use super::*;
+
+    const ACCOUNT: &str = "xray.proxy.vless.Account";
+    const UUID: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    fn obj(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn va_missing_id_errors() {
+        let err = build_vless_account(&obj(json!({})), "", &[], true).unwrap_err();
+        assert!(err.contains("missing id"), "{err}");
+    }
+
+    #[test]
+    fn va_invalid_uuid_errors() {
+        let err = build_vless_account(
+            &obj(json!({"id": "x", "encryption": "none"})),
+            "",
+            &[],
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid UUID"), "{err}");
+    }
+
+    #[test]
+    fn va_outbound_reverse_not_allowed() {
+        let err = build_vless_account(
+            &obj(json!({"id": UUID, "encryption": "none", "reverse": {"tag": "t"}})),
+            "",
+            &[],
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("simplified outbound"), "{err}");
+    }
+
+    #[test]
+    fn va_outbound_requires_encryption() {
+        let err = build_vless_account(&obj(json!({"id": UUID})), "", &[], true).unwrap_err();
+        assert!(err.contains("please add/set"), "{err}");
+    }
+
+    #[test]
+    fn va_outbound_unsupported_encryption_errors() {
+        let err = build_vless_account(
+            &obj(json!({"id": UUID, "encryption": "aes"})),
+            "",
+            &[],
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("unsupported"), "{err}");
+    }
+
+    #[test]
+    fn va_outbound_none_encryption_kept() {
+        let out = build_vless_account(
+            &obj(json!({"id": UUID, "encryption": "none"})),
+            "",
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(ACCOUNT));
+        assert_eq!(out["id"].as_str(), Some(UUID));
+        assert_eq!(out["encryption"].as_str(), Some("none"));
+        assert!(!out.as_object().unwrap().contains_key("flow"));
+    }
+
+    #[test]
+    fn va_outbound_flow_vision_allowed() {
+        let out = build_vless_account(
+            &obj(json!({"id": UUID, "encryption": "none", "flow": "xtls-rprx-vision"})),
+            "",
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(out["flow"].as_str(), Some("xtls-rprx-vision"));
+    }
+
+    #[test]
+    fn va_outbound_unknown_flow_errors() {
+        let err = build_vless_account(
+            &obj(json!({"id": UUID, "encryption": "none", "flow": "bogus"})),
+            "",
+            &[],
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("doesn't support"), "{err}");
+    }
+
+    #[test]
+    fn va_outbound_mlkem_1rtt_clears_encryption() {
+        let out = build_vless_account(
+            &obj(json!({"id": UUID, "encryption": "mlkem768x25519plus.native.1rtt"})),
+            "",
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("encryption"));
+        assert!(!out.as_object().unwrap().contains_key("xorMode"));
+        assert!(!out.as_object().unwrap().contains_key("seconds"));
+    }
+
+    #[test]
+    fn va_outbound_mlkem_0rtt_xorpub_sets_mode_and_seconds() {
+        let out = build_vless_account(
+            &obj(json!({"id": UUID, "encryption": "mlkem768x25519plus.xorpub.0rtt"})),
+            "",
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(out["xorMode"].as_u64(), Some(1));
+        assert_eq!(out["seconds"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn va_inbound_rejects_encryption() {
+        let err = build_vless_account(
+            &obj(json!({"id": UUID, "encryption": "none"})),
+            "",
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("should not be in inbound settings"), "{err}");
+    }
+
+    #[test]
+    fn va_inbound_inherits_flow() {
+        let out =
+            build_vless_account(&obj(json!({"id": UUID})), "xtls-rprx-vision", &[], false).unwrap();
+        assert_eq!(out["flow"].as_str(), Some("xtls-rprx-vision"));
+    }
+
+    #[test]
+    fn va_inbound_reverse_tag_written() {
+        let out = build_vless_account(
+            &obj(json!({"id": UUID, "reverse": {"tag": "rev"}})),
+            "",
+            &[],
+            false,
+        )
+        .unwrap();
+        let rv = &out["reverse"];
+        assert_eq!(
+            rv["_TypedMessage_"].as_str(),
+            Some("xray.proxy.vless.Reverse")
+        );
+        assert_eq!(rv["tag"].as_str(), Some("rev"));
+    }
+
+    #[test]
+    fn va_inbound_reverse_empty_tag_errors() {
+        let err = build_vless_account(
+            &obj(json!({"id": UUID, "reverse": {"tag": ""}})),
+            "",
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("tag"), "{err}");
+    }
+
+    #[test]
+    fn va_inbound_reverse_sniffing_errors() {
+        let err = build_vless_account(
+            &obj(json!({"id": UUID, "reverse": {"tag": "t", "sniffing": {}}})),
+            "",
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("sniffing"), "{err}");
+    }
+
+    #[test]
+    fn va_inbound_reverse_non_object_errors() {
+        let err = build_vless_account(&obj(json!({"id": UUID, "reverse": 5})), "", &[], false)
+            .unwrap_err();
+        assert!(err.contains("invalid user"), "{err}");
+    }
+
+    #[test]
+    fn va_testseed_defaults_when_user_seed_too_short() {
+        let out = build_vless_account(
+            &obj(json!({"id": UUID, "testseed": [1, 2]})),
+            "",
+            &[7, 8, 9, 10],
+            false,
+        )
+        .unwrap();
+        assert_eq!(out["testseed"].as_array().unwrap().len(), 4);
+        assert_eq!(out["testseed"][0].as_u64(), Some(7));
+    }
+
+    #[test]
+    fn va_testseed_user_value_when_four() {
+        let out = build_vless_account(
+            &obj(json!({"id": UUID, "testseed": [1, 2, 3, 4]})),
+            "",
+            &[7, 8, 9, 10],
+            false,
+        )
+        .unwrap();
+        assert_eq!(out["testseed"][0].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn va_testpre_written_only_when_positive() {
+        let out =
+            build_vless_account(&obj(json!({"id": UUID, "testpre": 5})), "", &[], false).unwrap();
+        assert_eq!(out["testpre"].as_u64(), Some(5));
+
+        let out0 =
+            build_vless_account(&obj(json!({"id": UUID, "testpre": 0})), "", &[], false).unwrap();
+        assert!(!out0.as_object().unwrap().contains_key("testpre"));
+    }
+}
