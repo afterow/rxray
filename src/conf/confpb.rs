@@ -30883,30 +30883,26 @@ mod vless_account_build_gap_tests {
     }
 
     #[test]
-    fn va_outbound_mlkem_1rtt_clears_encryption() {
-        let out = build_vless_account(
-            &obj(json!({"id": UUID, "encryption": "mlkem768x25519plus.native.1rtt"})),
-            "",
-            &[],
-            true,
-        )
-        .unwrap();
-        assert!(!out.as_object().unwrap().contains_key("encryption"));
+    fn va_outbound_mlkem_1rtt_tail_becomes_encryption() {
+        // 出站 mlkem 串至少四段：算法.native/xorpub/random.1rtt/0rtt.密钥材料。
+        let key = "A".repeat(43);
+        let enc = format!("mlkem768x25519plus.native.1rtt.{key}");
+        let out = build_vless_account(&obj(json!({"id": UUID, "encryption": enc})), "", &[], true)
+            .unwrap();
+        assert_eq!(out["encryption"].as_str(), Some(key.as_str()));
         assert!(!out.as_object().unwrap().contains_key("xorMode"));
         assert!(!out.as_object().unwrap().contains_key("seconds"));
     }
 
     #[test]
     fn va_outbound_mlkem_0rtt_xorpub_sets_mode_and_seconds() {
-        let out = build_vless_account(
-            &obj(json!({"id": UUID, "encryption": "mlkem768x25519plus.xorpub.0rtt"})),
-            "",
-            &[],
-            true,
-        )
-        .unwrap();
+        let key = "A".repeat(43);
+        let enc = format!("mlkem768x25519plus.xorpub.0rtt.{key}");
+        let out = build_vless_account(&obj(json!({"id": UUID, "encryption": enc})), "", &[], true)
+            .unwrap();
         assert_eq!(out["xorMode"].as_u64(), Some(1));
         assert_eq!(out["seconds"].as_u64(), Some(1));
+        assert_eq!(out["encryption"].as_str(), Some(key.as_str()));
     }
 
     #[test]
@@ -31243,7 +31239,8 @@ mod socks_and_outbound_security_gap_tests {
 
     #[test]
     fn sc_unknown_key_errors() {
-        let err = socks_client_settings(&json!({"address": "a.com", "headers": {}})).unwrap_err();
+        let err = socks_client_settings(&json!({"address": "a.com", "headers": {"X-A": "1"}}))
+            .unwrap_err();
         assert!(err.contains("socks settings"), "{err}");
     }
 
@@ -31371,7 +31368,7 @@ mod socks_and_outbound_security_gap_tests {
 mod xdrive_outbound_validation_gap_tests {
     use super::*;
 
-    const ENC: &str = "mlkem768x25519plus.native.1rtt";
+    const ENC: &str = "mlkem768x25519plus.native.1rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     fn vless(extra: Value) -> Value {
         let mut base = json!({"address": "example.com", "encryption": ENC});
