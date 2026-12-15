@@ -9097,7 +9097,11 @@ mod pb2conf_noise_custom_header_gap_tests {
         );
         // `segments` 不是数组时按「没有 segments」处理，走随机字节分支。
         let no_seg = from_noise_mask(&map(json!({"items": [{"segments": 1}]}))).unwrap();
-        assert_eq!(no_seg["settings"]["noise"], json!([{}]));
+        assert_eq!(
+            no_seg["settings"]["noise"],
+            json!([{"randRange": "0"}]),
+            "缺 randRangeMax 时按 0 与 255 比较，仍写出 0"
+        );
     }
 
     #[test]

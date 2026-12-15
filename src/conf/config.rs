@@ -3941,8 +3941,8 @@ mod lenient_list_port_tests {
         );
         assert!(parse::<StrList>(r#"{"v":null}"#).v.is_empty());
         assert!(
-            parse::<StrList>(r#"{"v":1}"#).v.is_empty(),
-            "非字符串非数组丢掉"
+            serde_json::from_str::<StrList>(r#"{"v":1}"#).is_err(),
+            "标量既不是字符串也不是数组时直接报错，由 jsonspan 给官方文案"
         );
     }
 
