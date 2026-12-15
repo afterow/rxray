@@ -30449,3 +30449,90 @@ mod custom_transform_and_fallback_gap_tests {
         assert_eq!(out["xver"].as_u64(), Some(2));
     }
 }
+
+// ================================================================ http header list（AZ-4）
+
+#[cfg(test)]
+mod http_header_list_gap_tests {
+    use super::*;
+
+    const HEADER: &str = "xray.transport.internet.headers.http.Header";
+
+    fn defaults() -> Vec<(&'static str, Vec<&'static str>)> {
+        vec![
+            ("Accept", vec!["text/plain", "text/html"]),
+            ("Host", vec!["a.com"]),
+        ]
+    }
+
+    #[test]
+    fn hl_none_falls_back_to_defaults() {
+        let out = build_http_header_list(None, "tcpSettings.header.request", defaults()).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["_TypedMessage_"].as_str(), Some(HEADER));
+        assert_eq!(out[0]["name"].as_str(), Some("Accept"));
+        assert_eq!(out[0]["value"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn hl_null_falls_back_to_defaults() {
+        let out =
+            build_http_header_list(Some(&Value::Null), "tcpSettings.header.request", defaults())
+                .unwrap();
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn hl_empty_object_falls_back_to_defaults() {
+        let raw = json!({});
+        let out = build_http_header_list(Some(&raw), "ctx", defaults()).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1]["name"].as_str(), Some("Host"));
+    }
+
+    #[test]
+    fn hl_non_object_errors() {
+        let raw = json!("x");
+        let err = build_http_header_list(Some(&raw), "ctx", Vec::new()).unwrap_err();
+        assert!(err.contains("ctx.headers 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn hl_custom_keys_sorted() {
+        let raw = json!({"B-Key": "2", "A-Key": "1"});
+        let out = build_http_header_list(Some(&raw), "ctx", Vec::new()).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["name"].as_str(), Some("A-Key"));
+        assert_eq!(out[1]["name"].as_str(), Some("B-Key"));
+    }
+
+    #[test]
+    fn hl_string_value_split_by_comma() {
+        let raw = json!({"Accept": "text/plain, text/html"});
+        let out = build_http_header_list(Some(&raw), "ctx", Vec::new()).unwrap();
+        let values = out[0]["value"].as_array().unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0].as_str(), Some("text/plain"));
+    }
+
+    #[test]
+    fn hl_array_value_kept() {
+        let raw = json!({"Accept": ["a", "b", "c"]});
+        let out = build_http_header_list(Some(&raw), "ctx", Vec::new()).unwrap();
+        assert_eq!(out[0]["value"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn hl_null_value_errors() {
+        let raw = json!({"Accept": null});
+        let err = build_http_header_list(Some(&raw), "ctx", Vec::new()).unwrap_err();
+        assert!(err.contains("empty HTTP header value: Accept"), "{err}");
+    }
+
+    #[test]
+    fn hl_array_non_string_element_errors() {
+        let raw = json!({"Accept": [1]});
+        let err = build_http_header_list(Some(&raw), "ctx", Vec::new()).unwrap_err();
+        assert!(err.contains("ctx.headers.Accept"), "{err}");
+    }
+}
