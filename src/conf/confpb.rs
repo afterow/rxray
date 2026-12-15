@@ -32106,7 +32106,7 @@ mod xmc_rsa_der_gap_tests {
             ),
             "应包含 rsaEncryption AlgorithmIdentifier"
         );
-        assert!(der.iter().any(|b| *b == 0x03), "应包含 BIT STRING");
+        assert!(der.contains(&0x03), "应包含 BIT STRING");
     }
 }
 
