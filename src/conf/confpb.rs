@@ -32241,3 +32241,78 @@ mod geo_file_hosts_gap_tests {
         }
     }
 }
+
+// ============================================ xhttp 传输设置（补充分支：下载设置/单值区间）
+
+#[cfg(test)]
+mod xhttp_settings_branch_gap_tests {
+    use super::*;
+
+    #[test]
+    fn xs_download_settings_absent_by_default() {
+        let out = build_xhttp_settings(&json!({})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("downloadSettings"));
+    }
+
+    /// stream-up 模式下 downloadSettings 走 build_stream_settings，产出嵌套的 stream 配置。
+    #[test]
+    fn xs_download_settings_serialized_in_stream_up() {
+        let out = build_xhttp_settings(&json!({
+            "mode": "stream-up",
+            "downloadSettings": {"network": "tcp"}
+        }))
+        .unwrap();
+        let ds = out["downloadSettings"].as_object().unwrap();
+        assert_eq!(ds["network"].as_str(), Some("tcp"), "{ds:?}");
+    }
+
+    /// 单值（非区间）写法：from 与 to 相同。
+    #[test]
+    fn xs_padding_bytes_single_value_pairs_from_to() {
+        let out = build_xhttp_settings(&json!({"xPaddingBytes": "123"})).unwrap();
+        assert_eq!(out["xPaddingBytes"]["from"].as_i64(), Some(123));
+        assert_eq!(out["xPaddingBytes"]["to"].as_i64(), Some(123));
+    }
+
+    /// 不配 sessionIDTable 时 sessionIDLength 仍按单值成对写出，且不落 table 键。
+    #[test]
+    fn xs_session_length_single_without_table() {
+        let out = build_xhttp_settings(&json!({"sessionIDLength": "8"})).unwrap();
+        assert_eq!(out["sessionIDLength"]["from"].as_i64(), Some(8));
+        assert_eq!(out["sessionIDLength"]["to"].as_i64(), Some(8));
+        assert!(!out.as_object().unwrap().contains_key("sessionIDTable"));
+    }
+
+    /// host / path 只在非空时写出（空串视为未配置）。
+    #[test]
+    fn xs_host_path_written_only_when_non_empty() {
+        let out = build_xhttp_settings(&json!({"host": "", "path": ""})).unwrap();
+        let obj = out.as_object().unwrap();
+        assert!(!obj.contains_key("host"));
+        assert!(!obj.contains_key("path"));
+
+        let out = build_xhttp_settings(&json!({"host": "h.com", "path": "/p"})).unwrap();
+        assert_eq!(out["host"].as_str(), Some("h.com"));
+        assert_eq!(out["path"].as_str(), Some("/p"));
+    }
+
+    /// extra 里再嵌一层 extra：合并后被置 null，不再递归展开，也不报错。
+    #[test]
+    fn xs_extra_nested_extra_nulled() {
+        let out = build_xhttp_settings(&json!({
+            "extra": {"extra": {"path": "/inner"}, "xPaddingKey": "pk"}
+        }))
+        .unwrap();
+        let obj = out.as_object().unwrap();
+        assert!(!obj.contains_key("extra"));
+        assert!(!obj.contains_key("path"));
+        assert_eq!(out["xPaddingKey"].as_str(), Some("pk"));
+    }
+
+    /// h2Params 显式 null 与缺省等价：不写键。
+    #[test]
+    fn xs_h2_params_null_omitted() {
+        let out = build_xhttp_settings(&json!({"h2Params": null})).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("h2Params"));
+    }
+}
