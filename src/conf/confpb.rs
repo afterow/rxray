@@ -29341,12 +29341,19 @@ mod mask_builders_simple_gap_tests {
     // ---- udphop ----
 
     #[test]
+    fn uh_empty_settings_errors_invalid_mode() {
+        // mode 缺省时按逗号切分会得到一个空串，实现直接报 invalid mode（与官方一致）。
+        let err = build_udphop_mask(&m(json!({}))).unwrap_err();
+        assert!(err.contains("invalid mode"), "{err}");
+    }
+
+    #[test]
     fn uh_default_interval_30() {
-        let out = build_udphop_mask(&m(json!({}))).unwrap();
+        let out = build_udphop_mask(&m(json!({"mode": "intervallocal"}))).unwrap();
         assert_eq!(out["_TypedMessage_"].as_str(), Some(UDPHOP));
         assert_eq!(out["intervalMin"].as_i64(), Some(30));
         assert_eq!(out["intervalMax"].as_i64(), Some(30));
-        assert!(!out.as_object().unwrap().contains_key("local"));
+        assert_eq!(out["local"].as_bool(), Some(true));
     }
 
     #[test]
@@ -29371,20 +29378,25 @@ mod mask_builders_simple_gap_tests {
 
     #[test]
     fn uh_interval_range() {
-        let out = build_udphop_mask(&m(json!({"interval": "10-20"}))).unwrap();
+        let out =
+            build_udphop_mask(&m(json!({"mode": "intervallocal", "interval": "10-20"}))).unwrap();
         assert_eq!(out["intervalMin"].as_i64(), Some(10));
         assert_eq!(out["intervalMax"].as_i64(), Some(20));
     }
 
     #[test]
     fn uh_interval_below_five_errors() {
-        let err = build_udphop_mask(&m(json!({"interval": "4"}))).unwrap_err();
+        let err =
+            build_udphop_mask(&m(json!({"mode": "intervallocal", "interval": "4"}))).unwrap_err();
         assert!(err.contains("interval must be at least 5"), "{err}");
     }
 
     #[test]
     fn uh_remote_ips_normalized_with_prefix() {
-        let out = build_udphop_mask(&m(json!({"remoteIPs": ["1.2.3.4", "::1"]}))).unwrap();
+        let out = build_udphop_mask(&m(
+            json!({"mode": "intervallocal", "remoteIPs": ["1.2.3.4", "::1"]}),
+        ))
+        .unwrap();
         let ips = out["remoteIPs"].as_array().unwrap();
         assert_eq!(ips[0].as_str(), Some("1.2.3.4/32"));
         assert_eq!(ips[1].as_str(), Some("::1/128"));
@@ -29392,7 +29404,10 @@ mod mask_builders_simple_gap_tests {
 
     #[test]
     fn uh_remote_ips_keeps_given_prefix() {
-        let out = build_udphop_mask(&m(json!({"remoteIPs": ["1.2.3.0/24"]}))).unwrap();
+        let out = build_udphop_mask(&m(
+            json!({"mode": "intervallocal", "remoteIPs": ["1.2.3.0/24"]}),
+        ))
+        .unwrap();
         assert_eq!(
             out["remoteIPs"].as_array().unwrap()[0].as_str(),
             Some("1.2.3.0/24")
@@ -29401,19 +29416,26 @@ mod mask_builders_simple_gap_tests {
 
     #[test]
     fn uh_remote_ips_prefix_too_large_errors() {
-        let err = build_udphop_mask(&m(json!({"remoteIPs": ["1.2.3.0/33"]}))).unwrap_err();
+        let err = build_udphop_mask(&m(
+            json!({"mode": "intervallocal", "remoteIPs": ["1.2.3.0/33"]}),
+        ))
+        .unwrap_err();
         assert!(err.contains("invalid ip 1.2.3.0/33"), "{err}");
     }
 
     #[test]
     fn uh_remote_ips_invalid_errors() {
-        let err = build_udphop_mask(&m(json!({"remoteIPs": ["nope"]}))).unwrap_err();
+        let err = build_udphop_mask(&m(json!({"mode": "intervallocal", "remoteIPs": ["nope"]})))
+            .unwrap_err();
         assert!(err.contains("invalid ip nope"), "{err}");
     }
 
     #[test]
     fn uh_remote_ports_expanded() {
-        let out = build_udphop_mask(&m(json!({"remotePorts": "100-102"}))).unwrap();
+        let out = build_udphop_mask(&m(
+            json!({"mode": "intervallocal", "remotePorts": "100-102"}),
+        ))
+        .unwrap();
         let ports = out["remotePorts"].as_array().unwrap();
         assert_eq!(ports.len(), 3);
         assert_eq!(ports[2].as_u64(), Some(102));
@@ -29421,7 +29443,8 @@ mod mask_builders_simple_gap_tests {
 
     #[test]
     fn uh_remote_ports_single_number() {
-        let out = build_udphop_mask(&m(json!({"remotePorts": "443"}))).unwrap();
+        let out =
+            build_udphop_mask(&m(json!({"mode": "intervallocal", "remotePorts": "443"}))).unwrap();
         assert_eq!(out["remotePorts"].as_array().unwrap().len(), 1);
     }
 }
