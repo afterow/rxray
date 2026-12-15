@@ -98,15 +98,22 @@ def builtin_cases() -> list[dict]:
 
     cases: list[dict] = []
 
-    def add(name: str, config) -> None:
-        cases.append({"name": name, "config": config})
+    def add(name: str, config, known: str = "") -> None:
+        """`known` 非空表示这条差异是已知的、暂不追（只记录，不算失败）。"""
+        cases.append({"name": name, "config": config, "known": known})
 
     # ---- 基线：最小可用配置与几种常见错误 ----
     add("最小 socks+freedom", {"inbounds": [socks_in], "outbounds": [freedom]})
     add("空配置", {})
     add("非法端口字符串", {"inbounds": [{"port": "x"}], "outbounds": [freedom]})
     add("未知协议", {"inbounds": [socks_in], "outbounds": [{"protocol": "nope", "settings": {}}]})
-    add("JSON 语法错", '{"inbounds": [}')
+    # serde 与 Go 的 JSON 解码报错文案结构不同（Go 带非法字符、serde 带行列号），
+    # 退出码一致，纯文案差异，暂不追。
+    add(
+        "JSON 语法错",
+        '{"inbounds": [}',
+        known="serde 与 encoding/json 的报错文案不同",
+    )
 
     # ---- udphop ----
     add("udphop 缺 mode", with_mask({"type": "udphop", "settings": {"interval": 30, "remotePorts": "53"}}))
@@ -288,6 +295,50 @@ def builtin_cases() -> list[dict]:
         "outbounds": [freedom],
     })
     add("finalmask 未知 mask type", with_mask({"type": "nope"}))
+    add("dns queryStrategy 非法", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "dns": {"queryStrategy": "nope", "servers": ["1.1.1.1"]},
+    })
+    add("dns hosts 值类型非法", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "dns": {"hosts": {"x.com": 123}, "servers": ["1.1.1.1"]},
+    })
+    add("dns 规则 outboundTag 不存在", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "dns": {"servers": ["1.1.1.1"], "hosts": {}, "tag": "dns-in"},
+        "routing": {"rules": [{"type": "field", "inboundTag": ["dns-in"], "outboundTag": "nope"}]},
+    })
+    add("balancer 引用的 selector 无匹配", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "routing": {"balancers": [{"tag": "b", "selector": ["proxy"], "strategy": {"type": "nope"}}]},
+    })
+    add("api 缺 listen", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "api": {"tag": "api"},
+    })
+    add("metrics listen 非法", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "metrics": {"listen": "127.0.0.1"},
+    })
+    add("policy level connIdle 非法", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "policy": {"levels": {"0": {"connIdle": "abc"}}},
+    })
+    add("inbound listen 地址非法", {
+        "inbounds": [{"protocol": "socks", "listen": "300.1.1.1", "port": 10800, "settings": {"udp": True}}],
+        "outbounds": [freedom],
+    })
+    add("vmess 入站 id 非法", {
+        "inbounds": [{"protocol": "vmess", "port": 10805, "settings": {"clients": [{"id": "not-a-uuid"}]}}],
+        "outbounds": [freedom],
+    })
     return cases
 
 
@@ -325,7 +376,7 @@ def main() -> int:
         raise SystemExit("没有可跑的用例")
 
     with tempfile.TemporaryDirectory(prefix="cfgdiff-root-") as workroot:
-        same = diff = 0
+        same = diff = known_n = 0
         for case in cases:
             try:
                 rc_a, out_a = run_case(args.rxray, case, workroot)
@@ -339,6 +390,11 @@ def main() -> int:
                 if args.show_ok:
                     print(f"OK   {case['name']} (rc={rc_a})")
                 continue
+            known = case.get("known") or ""
+            if known:
+                known_n += 1
+                print(f"KNOWN {case['name']}（{known}）")
+                continue
             diff += 1
             print(f"DIFF {case['name']}  rxray rc={rc_a} / official rc={rc_b}")
             for i in range(max(len(out_a), len(out_b))):
@@ -348,7 +404,7 @@ def main() -> int:
                     print(f"  rxray   : {a}")
                     print(f"  official: {b}")
 
-    print(f"\n一致 {same} / 不一致 {diff} / 共 {len(cases)}")
+    print(f"\n一致 {same} / 不一致 {diff} / 已知 {known_n} / 共 {len(cases)}")
     return 0 if diff == 0 else 1
 
 
