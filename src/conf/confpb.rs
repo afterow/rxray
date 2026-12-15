@@ -31850,3 +31850,95 @@ mod xdns_domain_address_gap_tests {
         assert!(trojan_address(&json!("x")).is_none());
     }
 }
+
+// ================================================================ 私有地址判定（BB-5）
+
+#[cfg(test)]
+mod private_address_gap_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn ipri_v4_ranges() {
+        for s in [
+            "10.0.0.1",
+            "192.168.1.1",
+            "172.16.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+        ] {
+            assert!(is_private_ip(&ip(s)), "{s} 应视为私有");
+        }
+        for s in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "11.0.0.1"] {
+            assert!(!is_private_ip(&ip(s)), "{s} 应视为公网");
+        }
+    }
+
+    #[test]
+    fn ipri_v6_ranges() {
+        for s in ["::1", "fc00::1", "fd12:3456::1", "fe80::1"] {
+            assert!(is_private_ip(&ip(s)), "{s} 应视为私有");
+        }
+        for s in ["2001:db8::1", "2400:3200::1"] {
+            assert!(!is_private_ip(&ip(s)), "{s} 应视为公网");
+        }
+    }
+
+    #[test]
+    fn pdom_reserved_suffixes() {
+        for s in [
+            "lan",
+            "foo.lan",
+            "LOCALHOST",
+            "x.internal",
+            "home.arpa",
+            "test",
+            "a.test",
+            "localdomain",
+            "example",
+            "invalid",
+        ] {
+            assert!(is_private_domain(s), "{s} 应视为私有域");
+        }
+        assert!(!is_private_domain("example.com"));
+        assert!(!is_private_domain("localhost."));
+    }
+
+    #[test]
+    fn pdom_single_label_rules() {
+        assert!(is_private_domain("my-host"));
+        assert!(is_private_domain("a1"));
+        assert!(!is_private_domain("-abc"));
+        assert!(!is_private_domain("abc-"));
+        assert!(!is_private_domain("a_b"));
+        assert!(!is_private_domain(""));
+        assert!(!is_private_domain(&"a".repeat(64)));
+        assert!(is_private_domain(&"a".repeat(63)));
+    }
+
+    #[test]
+    fn rts_public_targets_need_security() {
+        assert!(requires_transport_security("8.8.8.8"));
+        assert!(requires_transport_security("2001:db8::1"));
+        assert!(requires_transport_security("example.com"));
+    }
+
+    #[test]
+    fn rts_private_targets_skip_security() {
+        assert!(!requires_transport_security("10.0.0.1"));
+        assert!(!requires_transport_security("127.0.0.1"));
+        assert!(!requires_transport_security("::1"));
+        assert!(!requires_transport_security("router.lan"));
+        assert!(!requires_transport_security("localhost"));
+    }
+
+    #[test]
+    fn rts_trims_trailing_dot_before_classifying() {
+        assert!(!requires_transport_security("myhost."));
+        assert!(requires_transport_security("example.com"));
+    }
+}
