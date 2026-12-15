@@ -30284,3 +30284,168 @@ mod http_client_build_gap_tests {
         assert!(err.contains("http settings"), "{err}");
     }
 }
+
+// ================================================================ custom transform / fallback（AZ-3）
+
+#[cfg(test)]
+mod custom_transform_and_fallback_gap_tests {
+    use super::*;
+
+    const EXPR: &str = "xray.transport.internet.finalmask.header.custom.Expr";
+
+    #[test]
+    fn ct_non_object_errors() {
+        let err = build_custom_transform(&json!("x")).unwrap_err();
+        assert!(err.contains("type conf.CustomTransform"), "{err}");
+    }
+
+    #[test]
+    fn ct_missing_op_errors() {
+        let err = build_custom_transform(&json!({"args": [{"u64": 1}]})).unwrap_err();
+        assert!(err.contains("transform op is required"), "{err}");
+    }
+
+    #[test]
+    fn ct_missing_args_errors() {
+        let err = build_custom_transform(&json!({"op": "x"})).unwrap_err();
+        assert!(err.contains("transform args are required"), "{err}");
+    }
+
+    #[test]
+    fn ct_args_non_array_errors() {
+        let err = build_custom_transform(&json!({"op": "x", "args": "y"})).unwrap_err();
+        assert!(err.contains("[]conf.CustomTransformArg"), "{err}");
+    }
+
+    #[test]
+    fn ct_basic_expr_with_u64_arg() {
+        let out = build_custom_transform(&json!({"op": "x", "args": [{"u64": 1}]})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(EXPR));
+        assert_eq!(out["op"].as_str(), Some("x"));
+        assert_eq!(out["args"][0]["Value"]["U64"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn ct_metadata_arg() {
+        let out =
+            build_custom_transform(&json!({"op": "x", "args": [{"metadata": "md"}]})).unwrap();
+        assert_eq!(out["args"][0]["Value"]["Metadata"].as_str(), Some("md"));
+    }
+
+    #[test]
+    fn ct_nested_transform_arg() {
+        let out = build_custom_transform(&json!({
+            "op": "x",
+            "args": [{"transform": {"op": "y", "args": [{"u64": 2}]}}]
+        }))
+        .unwrap();
+        let inner = &out["args"][0]["Value"]["Expr"];
+        assert_eq!(inner["_TypedMessage_"].as_str(), Some(EXPR));
+        assert_eq!(inner["op"].as_str(), Some("y"));
+    }
+
+    #[test]
+    fn ct_arg_with_two_values_errors() {
+        let err = build_custom_transform(&json!({
+            "op": "x",
+            "args": [{"u64": 1, "metadata": "md"}]
+        }))
+        .unwrap_err();
+        assert!(err.contains("exactly one value"), "{err}");
+    }
+
+    // ---- fallback ----
+
+    #[test]
+    fn fb_non_object_errors() {
+        let err = build_fallback(&json!("x"), "tls settings").unwrap_err();
+        assert!(err.contains("fallback 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn fb_path_must_start_with_slash() {
+        let err = build_fallback(&json!({"path": "x", "dest": 80}), "tls settings").unwrap_err();
+        assert!(err.contains("must be empty or start with"), "{err}");
+    }
+
+    #[test]
+    fn fb_numeric_dest_becomes_localhost_tcp() {
+        let out = build_fallback(&json!({"dest": 80}), "tls settings").unwrap();
+        assert_eq!(out["dest"].as_str(), Some("localhost:80"));
+        assert_eq!(out["type"].as_str(), Some("tcp"));
+    }
+
+    #[test]
+    fn fb_host_port_dest_is_tcp() {
+        let out = build_fallback(&json!({"dest": "example.com:443"}), "ctx").unwrap();
+        assert_eq!(out["type"].as_str(), Some("tcp"));
+    }
+
+    #[test]
+    fn fb_serve_ws_none_is_serve() {
+        let out = build_fallback(&json!({"dest": "serve-ws-none"}), "ctx").unwrap();
+        assert_eq!(out["type"].as_str(), Some("serve"));
+    }
+
+    #[test]
+    fn fb_unix_path_dest() {
+        let out = build_fallback(&json!({"dest": "/tmp/x.sock"}), "ctx").unwrap();
+        assert_eq!(out["type"].as_str(), Some("unix"));
+    }
+
+    #[test]
+    fn fb_abstract_socket_dest() {
+        let out = build_fallback(&json!({"dest": "@name"}), "ctx").unwrap();
+        assert_eq!(out["type"].as_str(), Some("unix"));
+    }
+
+    #[test]
+    fn fb_explicit_type_kept() {
+        let out =
+            build_fallback(&json!({"dest": "serve-ws-none", "type": "serve"}), "ctx").unwrap();
+        assert_eq!(out["type"].as_str(), Some("serve"));
+    }
+
+    #[test]
+    fn fb_empty_dest_errors() {
+        let err = build_fallback(&json!({}), "ctx").unwrap_err();
+        assert!(err.contains("please fill in a valid value"), "{err}");
+    }
+
+    #[test]
+    fn fb_dest_without_port_errors() {
+        let err = build_fallback(&json!({"dest": "example.com"}), "ctx").unwrap_err();
+        assert!(err.contains("please fill in a valid value"), "{err}");
+    }
+
+    #[test]
+    fn fb_name_alpn_path_written() {
+        let out = build_fallback(
+            &json!({"name": "n", "alpn": "h2", "path": "/p", "dest": 443}),
+            "ctx",
+        )
+        .unwrap();
+        assert_eq!(out["name"].as_str(), Some("n"));
+        assert_eq!(out["alpn"].as_str(), Some("h2"));
+        assert_eq!(out["path"].as_str(), Some("/p"));
+        assert_eq!(out["dest"].as_str(), Some("localhost:443"));
+    }
+
+    #[test]
+    fn fb_xver_out_of_range_errors() {
+        let err = build_fallback(&json!({"dest": 80, "xver": 3}), "ctx").unwrap_err();
+        assert!(err.contains("only accepts 0, 1, 2"), "{err}");
+    }
+
+    #[test]
+    fn fb_xver_zero_omitted() {
+        let out = build_fallback(&json!({"dest": 80, "xver": 0}), "ctx").unwrap();
+        assert!(!out.as_object().unwrap().contains_key("xver"));
+    }
+
+    #[test]
+    fn fb_xver_two_written() {
+        let out = build_fallback(&json!({"dest": 80, "xver": 2}), "ctx").unwrap();
+        assert_eq!(out["xver"].as_u64(), Some(2));
+    }
+}
