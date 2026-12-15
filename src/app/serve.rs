@@ -332,7 +332,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         let (mut sr, mut sw) = tokio::io::split(tcp);
         let up = async move {
             use tokio::io::AsyncWriteExt as _;
-            let mut buf = vec![0u8; 8192];
+            let mut buf = vec![0u8; crate::app::stream::RELAY_BUF];
             if !prelude.is_empty() {
                 up_writer.write_chunk(&mut sw, &prelude).await?;
                 sw.flush().await?;
@@ -355,7 +355,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             // 而不是等头部到齐后再上传。
             crate::vmess::read_response_header(&mut sr, &keys).await?;
             let mut total = 0u64;
-            let mut buf = Vec::with_capacity(8192);
+            let mut buf = Vec::with_capacity(crate::app::stream::RELAY_BUF);
             loop {
                 buf.clear();
                 let more = down_reader.read_chunk(&mut sr, &mut buf).await?;
@@ -444,7 +444,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             };
             let up = tokio::io::copy(&mut cr, &mut sw2);
             let down = async {
-                let mut buf = vec![0u8; 16 * 1024];
+                let mut buf = vec![0u8; crate::app::stream::RELAY_BUF];
                 let mut total = 0u64;
                 use tokio::io::AsyncReadExt as _;
                 loop {
@@ -606,7 +606,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     let up_tag = outbound_tag.to_string();
     let up = async {
         use tokio::io::AsyncWriteExt as _;
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; crate::app::stream::RELAY_BUF];
         loop {
             let n = cr.read(&mut buf).await?;
             if n == 0 {
@@ -622,7 +622,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     // 而是把它放在首个下行载荷前面；这里把它剥掉。
     let down = async {
         let mut hdr_left = 2usize;
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; crate::app::stream::RELAY_BUF];
         let mut total = 0u64;
         loop {
             let n = sr.read(&mut buf).await?;
