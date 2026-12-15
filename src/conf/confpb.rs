@@ -31942,3 +31942,53 @@ mod private_address_gap_tests {
         assert!(requires_transport_security("example.com"));
     }
 }
+
+// ================================================================ 传输配置包装 / 基础解析小工具（BC-1）
+
+#[cfg(test)]
+mod transport_config_small_helpers_gap_tests {
+    use super::*;
+
+    #[test]
+    fn tc_wraps_protocol_and_settings() {
+        let v = transport_config("xray.transport.internet.tcp.Config", json!({"a": 1}));
+        assert_eq!(
+            v["protocolName"].as_str(),
+            Some("xray.transport.internet.tcp.Config")
+        );
+        assert_eq!(v["settings"]["a"].as_u64(), Some(1));
+        assert_eq!(v.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn tc_keeps_null_settings() {
+        let v = transport_config("p", Value::Null);
+        assert!(v["settings"].is_null());
+    }
+
+    #[test]
+    fn b64s_decodes_standard_alphabet() {
+        assert_eq!(b64_std("aGVsbG8=").unwrap(), b"hello".to_vec());
+        assert_eq!(b64_std("").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn b64s_rejects_invalid() {
+        assert!(b64_std("aGVsbG8").is_none());
+        assert!(b64_std("!!!").is_none());
+    }
+
+    #[test]
+    fn prp_parses_pairs() {
+        assert_eq!(parse_range_pair("1", "2"), Some((1, 2)));
+        assert_eq!(parse_range_pair("-5", "5"), Some((-5, 5)));
+        assert_eq!(parse_range_pair("x", "2"), None);
+        assert_eq!(parse_range_pair("1", ""), None);
+    }
+
+    #[test]
+    fn iod_wraps_text_as_string() {
+        assert_eq!(ip_or_domain("a.com"), json!("a.com"));
+        assert_eq!(ip_or_domain("1.2.3.4"), json!("1.2.3.4"));
+    }
+}
