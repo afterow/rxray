@@ -241,6 +241,53 @@ def builtin_cases() -> list[dict]:
         "outbounds": [freedom],
         "observatory": {"subjectSelector": ["proxy"]},
     })
+    add("log loglevel 非法值", {
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+        "log": {"loglevel": "verbose"},
+    })
+    add("shadowsocks 未知 method", {
+        "inbounds": [socks_in],
+        "outbounds": [{
+            "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": 8388, "method": "nope", "password": "p"}]},
+        }],
+    })
+    add("vmess security 非法", {
+        "inbounds": [socks_in],
+        "outbounds": [{
+            "protocol": "vmess",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": 443,
+                                    "users": [{"id": "b2f3d4c5-1111-2222-3333-444455556666", "security": "rc4"}]}]},
+        }],
+    })
+    add("vless encryption 非法", {
+        "inbounds": [socks_in],
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": 443,
+                                    "users": [{"id": "b2f3d4c5-1111-2222-3333-444455556666", "encryption": "bogus"}]}]},
+        }],
+    })
+    add("sniffing destOverride 非法", {
+        "inbounds": [dict(socks_in, sniffing={"enabled": True, "destOverride": ["nope"]})],
+        "outbounds": [freedom],
+    })
+    add("端口区间反序", {
+        "inbounds": [{"protocol": "socks", "port": "2000-1000", "settings": {"udp": True}}],
+        "outbounds": [freedom],
+    })
+    add("sockopt domainStrategy 非法", vless_out(
+        network="tcp", sockopt={"domainStrategy": "nope"}))
+    add("freedom 未知 domainStrategy", {
+        "inbounds": [socks_in],
+        "outbounds": [{"protocol": "freedom", "settings": {"domainStrategy": "nope"}}],
+    })
+    add("tun MTU 越界（官方不校验）", {
+        "inbounds": [{"protocol": "tun", "port": 0, "settings": {"name": "t0", "mtu": 40}}],
+        "outbounds": [freedom],
+    })
+    add("finalmask 未知 mask type", with_mask({"type": "nope"}))
     return cases
 
 
