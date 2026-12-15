@@ -98,12 +98,22 @@ def main():
     p = run_test(write_cfg(tun_custom))
     check("tun 自定义 name/MTU/userLevel 通过 -test", p.returncode == 0, p.stderr.strip()[:120])
 
-    tun_bad_mtu = {
+    # 官方 `TunConfig.Build` 对 MTU 只做类型转换、不校验区间（实测 0/40/67/68/65535/65536
+    # 全是 `Configuration OK.`，越界要到起核建 TUN 设备时才由系统报错），这里对齐同一口径。
+    tun_odd_mtu = {
         "inbounds": [{"protocol": "tun", "settings": {"MTU": 40}}],
         "outbounds": [{"protocol": "freedom"}],
     }
-    p = run_test(write_cfg(tun_bad_mtu))
-    check("tun 非法 MTU 被拒", p.returncode != 0 or "invalid MTU" in p.stderr, p.stderr.strip()[:120])
+    p = run_test(write_cfg(tun_odd_mtu))
+    check("tun MTU 越界不拦（与官方一致）", p.returncode == 0, p.stderr.strip()[:120])
+
+    # 类型错仍要拦：`MTU` 不是整数时在 JSON 解码期就报。
+    tun_bad_type = {
+        "inbounds": [{"protocol": "tun", "settings": {"MTU": "40x"}}],
+        "outbounds": [{"protocol": "freedom"}],
+    }
+    p = run_test(write_cfg(tun_bad_type))
+    check("tun MTU 类型错被拒", p.returncode != 0, p.stderr.strip()[:120])
 
     print("== 2. tunnel 别名 ==")
     tcfg = {

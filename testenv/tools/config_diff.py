@@ -335,6 +335,71 @@ def builtin_cases() -> list[dict]:
         "inbounds": [{"protocol": "socks", "listen": "300.1.1.1", "port": 10800, "settings": {"udp": True}}],
         "outbounds": [freedom],
     })
+    # ---- finalmask 各 type 的正向路径（空 settings 也算一次完整 Build） ----
+    for _t, _arr in (
+        ("filter", "udp"), ("filter", "tcp"), ("header-custom", "tcp"), ("header-custom", "udp"),
+        ("fragment", "tcp"), ("sudoku", "tcp"), ("sudoku", "udp"), ("xmc", "tcp"),
+        ("mkcp-legacy", "udp"), ("salamander", "udp"), ("xdns", "udp"), ("xicmp", "udp"), ("realm", "udp"),
+    ):
+        add(f"finalmask {_t} 空 settings（{_arr}）", {"inbounds": [socks_in], "outbounds": [{
+            "protocol": "freedom", "settings": {},
+            "streamSettings": {"finalMask": {_arr: [{"type": _t, "settings": {}}]}}}]})
+    add("finalmask salamander 带 password", {
+        "inbounds": [socks_in], "outbounds": [{"protocol": "freedom", "settings": {}, "streamSettings": {
+            "finalMask": {"udp": [{"type": "salamander", "settings": {"password": "abcd"}}]}}}]})
+    add("finalmask xdns 带地址", {
+        "inbounds": [socks_in], "outbounds": [{"protocol": "freedom", "settings": {}, "streamSettings": {
+            "finalMask": {"udp": [{"type": "xdns", "settings": {"server": "1.1.1.1:53"}}]}}}]})
+    add("finalmask realm 带 host", {
+        "inbounds": [socks_in], "outbounds": [{"protocol": "freedom", "settings": {}, "streamSettings": {
+            "finalMask": {"udp": [{"type": "realm", "settings": {"host": "example.com"}}]}}}]})
+    # 只能跑 tcp 的 type 塞进 udp（反之亦然）：两边都应是「未知/不适用」类错误。
+    add("finalmask fragment 塞进 udp", with_mask({"type": "fragment", "settings": {}}))
+    # tcp 与 udp 同时给：官方按两条链各自 Build。
+    add("finalmask tcp+udp 同给", {
+        "inbounds": [socks_in], "outbounds": [{"protocol": "freedom", "settings": {}, "streamSettings": {
+            "finalMask": {"tcp": [{"type": "fragment", "settings": {}}],
+                          "udp": [{"type": "salamander", "settings": {"password": "abcd"}}]}}}]})
+
+    # ---- xdrive transport：service 分派与 handler 层前置条件的先后 ----
+    def vless_out(ss: dict) -> dict:
+        return {"inbounds": [socks_in], "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "1.2.3.4", "port": 443, "users": [
+                {"id": "5783a3e7-e373-51cd-8642-c83782b807c5", "encryption": "none"}]}]},
+            "streamSettings": ss}]}
+
+    add("xdrive 缺 service", vless_out({"network": "xdrive", "xdriveSettings": {}}))
+    add("xdrive service local", vless_out({"network": "xdrive", "xdriveSettings": {"service": "local"}}))
+    add("xdrive service s3 缺 s3 对象", vless_out({"network": "xdrive", "xdriveSettings": {"service": "s3"}}))
+    add("xdrive service s3 endpoint 带凭据", vless_out({"network": "xdrive", "xdriveSettings": {
+        "service": "s3", "secrets": ["a", "b"],
+        "s3": {"endpoint": "https://u:p@h", "bucket": "b"}}}))
+    # legacy 写法：官方先打弃用提示，再按 google-drive 校验（需要 3 个 secret）。
+    add(
+        "xdrive service Google Drive 原样字符串",
+        vless_out({"network": "xdrive", "xdriveSettings": {"service": "Google Drive"}}),
+        known="官方弃用提示走异步 logger，-test 失败退出时偶发丢失/换序",
+    )
+    add("xdrive network 与 settings 不匹配", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"network": "xdrive"}, "settings": {}}]})
+
+    # ---- policy 各字段 ----
+    add("policy levels 各字段", {"inbounds": [socks_in], "outbounds": [freedom], "policy": {"levels": {
+        "0": {"handshake": 4, "connIdle": 300, "uplinkOnly": 2, "downlinkOnly": 5,
+              "statsUserUplink": True, "statsUserDownlink": False, "bufferSize": 512}}}})
+    add("policy levels bufferSize 0", {"inbounds": [socks_in], "outbounds": [freedom], "policy": {
+        "levels": {"0": {"bufferSize": 0}}}})
+    add("policy system 各字段", {"inbounds": [socks_in], "outbounds": [freedom], "policy": {"system": {
+        "statsInboundUplink": True, "statsInboundDownlink": True,
+        "statsOutboundUplink": True, "statsOutboundDownlink": False}}})
+    add("policy 未知 level 号", {"inbounds": [socks_in], "outbounds": [freedom], "policy": {
+        "levels": {"7": {"handshake": 1}}}})
+    add("policy level 键非数字", {"inbounds": [socks_in], "outbounds": [freedom], "policy": {
+        "levels": {"x": {"handshake": 1}}}})
+    add("policy connIdle 负数", {"inbounds": [socks_in], "outbounds": [freedom], "policy": {
+        "levels": {"0": {"connIdle": -1}}}})
+
     # ---- 反向/回环/黑洞出站、路由规则、其它口径 ----
     add("reverse 出站缺 settings", {"inbounds": [socks_in], "outbounds": [{"protocol": "reverse", "settings": {}}]})
     add("reverse 出站 portals 缺 domain", {"inbounds": [socks_in], "outbounds": [
