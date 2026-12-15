@@ -1408,11 +1408,13 @@ mod xmc_padding_turn_bounds_tests {
             variant(vec![100], vec![]),
         ];
         assert_eq!(turn_bounds(&turn(0, 0, vs)).unwrap(), (5, 100));
-        // 单个 variant 过长时直接报错（校验在求 min/max 之前逐个做）。
-        let huge = MAX_PADDING_TURN_LENGTH;
+        // 单个 variant 总长越过 8MB 上界时报错：每块都合法（≤48KB）但块数多。
+        let many = vec![MAX_PADDING_CHUNK_LENGTH; 171];
+        let total: usize = many.iter().sum();
+        assert!(total > MAX_PADDING_TURN_LENGTH);
         assert_eq!(
-            turn_bounds(&turn(0, 0, vec![variant(vec![huge, 1], vec![])])).unwrap_err(),
-            format!("variant 0 is too long: {}", huge + 1)
+            turn_bounds(&turn(0, 0, vec![variant(many, vec![])])).unwrap_err(),
+            format!("variant 0 is too long: {total}")
         );
     }
 
