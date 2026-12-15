@@ -32109,3 +32109,59 @@ mod xmc_rsa_der_gap_tests {
         assert!(der.iter().any(|b| *b == 0x03), "应包含 BIT STRING");
     }
 }
+
+// ================================================================ noise 脚本编译校验（BC-4）
+
+#[cfg(test)]
+mod noise_script_gap_tests {
+    use super::*;
+
+    #[test]
+    fn cns_inline_encodings_unavailable() {
+        assert_eq!(
+            compile_noise_script("base64:AAAA").unwrap_err(),
+            "currently unavailable".to_string()
+        );
+        assert_eq!(
+            compile_noise_script("base64+gzip:AAAA").unwrap_err(),
+            "currently unavailable".to_string()
+        );
+    }
+
+    #[test]
+    fn cns_requires_lua_extension() {
+        assert_eq!(
+            compile_noise_script("noise.txt").unwrap_err(),
+            "Lua file extension must be .lua".to_string()
+        );
+        assert_eq!(
+            compile_noise_script("noise").unwrap_err(),
+            "Lua file extension must be .lua".to_string()
+        );
+    }
+
+    #[test]
+    fn cns_absolute_existing_ok_and_missing_fails() {
+        let dir = std::env::temp_dir().join("rxray-noise-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.lua");
+        std::fs::write(&path, b"function x() end").unwrap();
+        assert!(compile_noise_script(&path.to_string_lossy()).is_ok());
+        let upper = dir.join("B.LUA");
+        std::fs::write(&upper, b"x").unwrap();
+        assert!(compile_noise_script(&upper.to_string_lossy()).is_ok());
+        let missing = dir.join("missing.lua");
+        assert_eq!(
+            compile_noise_script(&missing.to_string_lossy()).unwrap_err(),
+            "file does not exist".to_string()
+        );
+    }
+
+    #[test]
+    fn cns_relative_missing_fails() {
+        assert_eq!(
+            compile_noise_script("definitely-missing-noise-xyz.lua").unwrap_err(),
+            "file does not exist".to_string()
+        );
+    }
+}
