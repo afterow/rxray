@@ -990,3 +990,83 @@ mod tests {
         assert!(from_mask_chain(&chain2).is_none());
     }
 }
+
+#[cfg(test)]
+mod sudoku_helpers_tests {
+    use super::*;
+
+    #[test]
+    fn ascii_mode_normalization() {
+        // 空串与 entropy 系列落到 prefer_entropy。
+        for m in ["", "  ", "entropy", "Entropy", " prefer_entropy "] {
+            assert_eq!(normalize_ascii(m).unwrap(), "prefer_entropy", "{m:?}");
+        }
+        for m in ["ascii", "ASCII", "Prefer_ASCII"] {
+            assert_eq!(normalize_ascii(m).unwrap(), "prefer_ascii", "{m:?}");
+        }
+        // 未知值报小写化后的原文。
+        assert_eq!(
+            normalize_ascii("Binary").unwrap_err(),
+            "invalid sudoku ascii mode: binary"
+        );
+    }
+
+    #[test]
+    fn custom_table_normalization_and_validation() {
+        // 大小写、首尾空白、内部空格都被归一。
+        assert_eq!(
+            normalize_custom_table("  XpVvXpVV ").unwrap(),
+            "xpvvxpvv".to_string()
+        );
+        assert_eq!(
+            normalize_custom_table("xxxxvvvv").unwrap_err(),
+            "customTable must contain exactly 2 x, 2 p and 4 v"
+        );
+        assert_eq!(
+            normalize_custom_table("xpvvxpv").unwrap_err(),
+            "customTable must be 8 chars, got 7"
+        );
+        let err = normalize_custom_table("xpvvxpvz").unwrap_err();
+        assert!(err.starts_with("customTable has invalid char"), "{err}");
+    }
+
+    #[test]
+    fn pack_key_is_big_endian_fold() {
+        assert_eq!(pack_key([0, 0, 0, 0]), 0);
+        assert_eq!(pack_key([1, 0, 0, 0]), 0x0100_0000);
+        assert_eq!(pack_key([0, 0, 0, 1]), 1);
+        assert_eq!(pack_key([0x12, 0x34, 0x56, 0x78]), 0x1234_5678);
+        // 全 0xFF 不溢出（4 字节恰满 u32）。
+        assert_eq!(pack_key([0xFF; 4]), u32::MAX);
+    }
+
+    #[test]
+    fn sort4_matches_full_sort() {
+        let cases: [[u8; 4]; 8] = [
+            [0, 0, 0, 0],
+            [4, 3, 2, 1],
+            [1, 2, 3, 4],
+            [2, 1, 4, 3],
+            [9, 1, 9, 1],
+            [255, 0, 128, 7],
+            [3, 3, 1, 1],
+            [0, 255, 0, 255],
+        ];
+        for c in cases {
+            let mut want = c;
+            want.sort_unstable();
+            assert_eq!(sort4(c), want, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn clue_group_packs_row_and_position() {
+        // 值从 1 起编号，所以 1 → 行 0；位置取低 4 位。
+        let mut g = [1u8; 16];
+        g[3] = 4;
+        assert_eq!(clue_group(&g, 0), 0x00);
+        assert_eq!(clue_group(&g, 3), 0x33);
+        g[15] = 2;
+        assert_eq!(clue_group(&g, 15), 0x1F);
+    }
+}
