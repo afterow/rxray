@@ -4034,3 +4034,90 @@ mod lenient_list_port_tests {
         assert!(parse::<Servers>(r#"{"v":null}"#).v.is_empty());
     }
 }
+
+// ================================================================ 宽松解码：杂项辅助（BJ-4）
+
+#[cfg(test)]
+mod lenient_misc_tests {
+    use super::*;
+
+    #[derive(serde::Deserialize, Debug)]
+    struct StrOrEmpty {
+        #[serde(default, deserialize_with = "de_string_or_empty")]
+        v: String,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct OptStrLenient {
+        #[serde(default, deserialize_with = "de_opt_string_lenient")]
+        v: Option<String>,
+    }
+
+    #[test]
+    fn string_or_empty_folds_null() {
+        let s: StrOrEmpty = serde_json::from_str(r#"{"v":null}"#).unwrap();
+        assert_eq!(s.v, "");
+        let s: StrOrEmpty = serde_json::from_str(r#"{"v":"x"}"#).unwrap();
+        assert_eq!(s.v, "x");
+        let s: StrOrEmpty = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.v, "");
+        assert!(
+            serde_json::from_str::<StrOrEmpty>(r#"{"v":5}"#).is_err(),
+            "非字符串不兜底"
+        );
+    }
+
+    #[test]
+    fn opt_string_lenient_accepts_any_shape() {
+        let s: OptStrLenient = serde_json::from_str(r#"{"v":"q"}"#).unwrap();
+        assert_eq!(s.v.as_deref(), Some("q"));
+        let s: OptStrLenient = serde_json::from_str(r#"{"v":5}"#).unwrap();
+        assert!(s.v.is_none(), "非字符串（数字/bool）一律 None，不报错");
+        let s: OptStrLenient = serde_json::from_str(r#"{"v":null}"#).unwrap();
+        assert!(s.v.is_none());
+        let s: OptStrLenient = serde_json::from_str(r#"{"v":{"a":1}}"#).unwrap();
+        assert!(s.v.is_none());
+    }
+
+    #[test]
+    fn range_from_json_forms() {
+        use serde_json::json;
+        assert_eq!(range_from_json(&json!("10-20")), Some((10, 20)));
+        assert_eq!(range_from_json(&json!("42")), Some((42, 42)));
+        assert_eq!(range_from_json(&json!(7)), Some((7, 7)));
+        assert_eq!(range_from_json(&json!("abc")), None);
+        assert_eq!(range_from_json(&json!(null)), None);
+        assert_eq!(range_from_json(&json!(1.5)), None);
+        assert_eq!(range_from_json(&json!([1, 2])), None);
+    }
+
+    #[test]
+    fn available_tun_name_stays_in_range_and_unused() {
+        let Some(name) = available_tun_name() else {
+            return; // 无 /sys/class/net 的环境下直接给 None 也是合法行为。
+        };
+        let digits = name.strip_prefix("utun").expect("Linux 侧前缀是 utun");
+        let idx: usize = digits.parse().unwrap();
+        assert!((10..=1024).contains(&idx), "下标在 10..=1024：{name}");
+        let used: Vec<String> = std::fs::read_dir("/sys/class/net")
+            .map(|it| {
+                it.filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(!used.contains(&name), "不得与已有网卡重名：{name}");
+    }
+
+    #[test]
+    fn inbound_port_build_only_filters_other_prefixes() {
+        // 端口串非法时 jsonspan 给的是 `infra/conf: invalid port: ...`，
+        // 并非 Build 期文案，因此这里必须返回 None。
+        let bad =
+            r#"{"inbounds":[{"port":"70000","protocol":"socks","settings":{}}],"outbounds":[]}"#;
+        assert_eq!(inbound_port_build_only(bad), None);
+        let ok = r#"{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[]}"#;
+        assert_eq!(inbound_port_build_only(ok), None);
+        assert_eq!(inbound_port_build_only("not json"), None);
+    }
+}
