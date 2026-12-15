@@ -6547,7 +6547,7 @@ mod pb2conf_freedom_parts_gap_tests {
             "action": "Block",
             "networks": ["TCP", "", "UNKNOWN", "udp"],
             "portList": "80,443",
-            "ip": [{"Value": {"Custom": {"cidr": "1.2.3.0/24"}}}],
+            "ip": [{"Value": {"Custom": {"cidr": {"ip": [1, 2, 3, 0], "prefix": 24}}}}],
             "delay": {"min": 10, "max": 40}
         }))
         .unwrap();
