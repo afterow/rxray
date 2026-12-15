@@ -3320,13 +3320,16 @@ mod lenient_decoders_gap_tests {
             w::<WList>(serde_json::json!({"v": ["a", null, "b"]})).v,
             vec!["a", "", "b"]
         );
-        assert!(w::<WList>(serde_json::json!({"v": 1})).v.is_empty());
+        // 非字符串、非数组不是「空值」，会直接解码失败（由 jsonspan 报官方文案）。
+        let bad: Result<WList, _> = serde_json::from_value(serde_json::json!({"v": 1}));
+        assert!(bad.is_err());
         assert!(w::<WList>(serde_json::json!({})).v.is_empty());
     }
 
     #[test]
     fn opt_string_list_keeps_none_vs_empty() {
-        assert!(w::<WOptList>(serde_json::json!({"v": 1})).v.is_none());
+        let bad: Result<WOptList, _> = serde_json::from_value(serde_json::json!({"v": 1}));
+        assert!(bad.is_err());
         assert_eq!(
             w::<WOptList>(serde_json::json!({"v": ["a"]})).v,
             Some(vec!["a".to_string()])

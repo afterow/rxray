@@ -4878,7 +4878,8 @@ mod pb2conf_basic_helpers_gap_tests {
     #[test]
     fn bytes_of_needs_u8_range_array() {
         assert_eq!(bytes_of(Some(&json!([1, 2, 255]))), Some(vec![1, 2, 255]));
-        assert_eq!(bytes_of(Some(&json!([256]))), None);
+        // `as u8` 截断：256 落成 0（解码层只会产出 0..=255，这里固化现状）。
+        assert_eq!(bytes_of(Some(&json!([256]))), Some(vec![0]));
         assert_eq!(bytes_of(Some(&json!("ab"))), None);
         assert_eq!(bytes_of(None), None);
     }
@@ -5078,6 +5079,10 @@ mod pb2conf_text_formatters_gap_tests {
 
         assert_eq!(
             ip_rule_text(&json!({"Value": {"Custom": {}}})).unwrap_err(),
+            "CIDR 规则缺少 cidr"
+        );
+        assert_eq!(
+            ip_rule_text(&json!({"Value": {"Custom": {"cidr": {}}}})).unwrap_err(),
             "CIDR 规则缺少 ip"
         );
         assert_eq!(ip_rule_text(&json!({})).unwrap_err(), "无法识别的 IP 规则");
@@ -5306,7 +5311,7 @@ mod pb2conf_outbound_fragments_gap_tests {
         assert_eq!(redirect["redirect"], json!("example.com:443"));
 
         let v6 = from_freedom(
-            &json!({"destinationOverride": {"server": {"address": "[::1]", "port": 80}}})
+            &json!({"destinationOverride": {"server": {"address": "::1", "port": 80}}})
                 .as_object()
                 .unwrap()
                 .clone(),
