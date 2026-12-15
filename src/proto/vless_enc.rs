@@ -2148,3 +2148,88 @@ mod invalid_header_err_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod vless_enc_padding_tests {
+    use super::*;
+
+    #[test]
+    fn parse_padding_empty_and_basic_groups() {
+        assert_eq!(parse_padding("").unwrap(), (Vec::new(), Vec::new()));
+        let (lens, gaps) = parse_padding("100-111-1111").unwrap();
+        assert_eq!(lens, vec![[100, 111, 1111]]);
+        assert!(gaps.is_empty());
+        // 偶段是长度组、奇段是间隙组。
+        let (lens, gaps) = parse_padding("100-111-1111.75-0-111").unwrap();
+        assert_eq!(lens, vec![[100, 111, 1111]]);
+        assert_eq!(gaps, vec![[75, 0, 111]]);
+    }
+
+    #[test]
+    fn parse_padding_first_group_needs_35() {
+        // 首个长度组的后两段下限是 18 + 17 = 35。
+        assert!(parse_padding("100-35-35").is_ok());
+        for bad in ["100-34-35", "100-35-34", "99-35-35"] {
+            assert_eq!(
+                parse_padding(bad).unwrap_err(),
+                "first padding length must not be smaller than 35",
+                "{bad}"
+            );
+        }
+        // 非首组的同位置没有 35 的下限。
+        assert!(parse_padding("100-35-35.0-1-1").is_ok());
+    }
+
+    #[test]
+    fn parse_padding_rejects_malformed_segments() {
+        for bad in ["100-111", "100--111", "100-111-", "abc-1-1", "100-111-x"] {
+            let err = parse_padding(bad).unwrap_err();
+            assert!(
+                err.starts_with("invalid padding lent/gap parameter: "),
+                "{bad} => {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_padding_caps_total_length() {
+        // 只有长度组累加；三组各 30000 → 90000 超过 65535 + 18。
+        let err =
+            parse_padding("100-30000-30000.0-1-1.0-30000-30000.0-1-1.0-30000-30000").unwrap_err();
+        assert_eq!(err, "total padding length must not be larger than 65535");
+        // 两组各 30000 = 60000 仍在界内。
+        assert!(parse_padding("100-30000-30000.0-1-1.0-30000-30000").is_ok());
+    }
+
+    #[test]
+    fn decode_header_bounds_and_error_text() {
+        // 合法范围 17..=16640。
+        assert_eq!(decode_header(&[23, 3, 3, 0, 17]).unwrap(), 17);
+        assert_eq!(decode_header(&[23, 3, 3, 0x41, 0x00]).unwrap(), 16640);
+        assert_eq!(
+            decode_header(&[23, 3, 3, 0, 16]).unwrap_err(),
+            "invalid header: [23 3 3 0 16]"
+        );
+        assert_eq!(
+            decode_header(&[23, 3, 3, 0x41, 0x01]).unwrap_err(),
+            "invalid header: [23 3 3 65 1]"
+        );
+        // 记录类型/版本不对时长度清零，错误文案仍打印原始前 5 字节。
+        assert_eq!(
+            decode_header(&[22, 3, 3, 0, 100]).unwrap_err(),
+            "invalid header: [22 3 3 0 100]"
+        );
+    }
+
+    #[test]
+    fn rand_between_is_half_open_and_handles_empty_range() {
+        assert_eq!(rand_between(5, 5), 5);
+        assert_eq!(rand_between(-3, -3), -3);
+        for _ in 0..200 {
+            let v = rand_between(10, 12);
+            assert!((10..12).contains(&v), "越界: {v}");
+            let n = rand_between(-2, 0);
+            assert!((-2..0).contains(&n), "越界: {n}");
+        }
+    }
+}
