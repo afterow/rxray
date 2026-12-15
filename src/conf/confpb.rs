@@ -31012,3 +31012,86 @@ mod vless_account_build_gap_tests {
         assert!(!out0.as_object().unwrap().contains_key("testpre"));
     }
 }
+
+// ================================================================ vmess account（BA-3）
+
+#[cfg(test)]
+mod vmess_account_build_gap_tests {
+    use super::*;
+
+    const ACCOUNT: &str = "xray.proxy.vmess.Account";
+    const UUID: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    fn obj(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn vm_missing_id_errors() {
+        let err = build_vmess_account(&obj(json!({})), false).unwrap_err();
+        assert!(err.contains("missing id"), "{err}");
+    }
+
+    #[test]
+    fn vm_invalid_uuid_errors() {
+        let err = build_vmess_account(&obj(json!({"id": "zzz"})), false).unwrap_err();
+        assert!(err.contains("invalid UUID"), "{err}");
+    }
+
+    #[test]
+    fn vm_empty_security_defaults_to_auto() {
+        let out = build_vmess_account(&obj(json!({"id": UUID})), false).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(ACCOUNT));
+        assert_eq!(out["id"].as_str(), Some(UUID));
+        assert_eq!(out["securitySettings"]["type"].as_str(), Some("AUTO"));
+        assert!(!out.as_object().unwrap().contains_key("testsEnabled"));
+    }
+
+    #[test]
+    fn vm_aes128gcm_mapping() {
+        let out = build_vmess_account(&obj(json!({"id": UUID, "security": "aes-128-gcm"})), false)
+            .unwrap();
+        assert_eq!(out["securitySettings"]["type"].as_str(), Some("AES128_GCM"));
+    }
+
+    #[test]
+    fn vm_chacha20_case_insensitive() {
+        let out = build_vmess_account(
+            &obj(json!({"id": UUID, "security": "CHACHA20-POLY1305"})),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            out["securitySettings"]["type"].as_str(),
+            Some("CHACHA20_POLY1305")
+        );
+    }
+
+    #[test]
+    fn vm_unknown_security_falls_back_to_auto() {
+        let out =
+            build_vmess_account(&obj(json!({"id": UUID, "security": "none"})), false).unwrap();
+        assert_eq!(out["securitySettings"]["type"].as_str(), Some("AUTO"));
+    }
+
+    #[test]
+    fn vm_experiments_written_as_tests_enabled() {
+        let out =
+            build_vmess_account(&obj(json!({"id": UUID, "experiments": "a,b"})), false).unwrap();
+        assert_eq!(out["testsEnabled"].as_str(), Some("a,b"));
+    }
+
+    #[test]
+    fn vm_uuid_normalized_to_lowercase() {
+        let upper = UUID.to_uppercase();
+        let out = build_vmess_account(&obj(json!({"id": upper})), false).unwrap();
+        assert_eq!(out["id"].as_str(), Some(UUID));
+    }
+
+    #[test]
+    fn vm_uuid_without_dashes_accepted() {
+        let compact = UUID.replace('-', "");
+        let out = build_vmess_account(&obj(json!({"id": compact})), true).unwrap();
+        assert_eq!(out["id"].as_str(), Some(UUID));
+    }
+}
