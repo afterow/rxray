@@ -8626,3 +8626,205 @@ mod pb2conf_vless_vmess_in_gap_tests {
         assert_eq!(e, "vmess 用户缺少 id");
     }
 }
+
+// ================================================================ pb→JSON finalmask 基础类型（BI-2）
+
+#[cfg(test)]
+mod pb2conf_finalmask_basic_gap_tests {
+    use super::*;
+
+    #[test]
+    fn mask_json_wraps_type_and_settings() {
+        assert_eq!(mask_json("none", Map::new()), json!({"type": "none"}));
+        let mut s = Map::new();
+        s.insert("password".into(), json!("p"));
+        assert_eq!(
+            mask_json("salamander", s),
+            json!({"type": "salamander", "settings": {"password": "p"}})
+        );
+    }
+
+    #[test]
+    fn i64_arr_reads_numbers_and_defaults_to_zero() {
+        let v = json!({"lengthsMin": [1, 2, "x", null], "other": [3]});
+        assert_eq!(i64_arr(&v, "lengthsMin"), vec![1, 2, 0, 0]);
+        assert_eq!(i64_arr(&json!({"a": [1, 2]}), "a"), vec![1, 2]);
+        assert_eq!(i64_arr(&json!({}), "a"), Vec::<i64>::new());
+        assert_eq!(i64_arr(&json!({"a": "not-array"}), "a"), Vec::<i64>::new());
+        // 非数字元素落 0。
+        assert_eq!(i64_arr(&json!({"a": [1, "x", null]}), "a"), vec![1, 0, 0]);
+    }
+
+    #[test]
+    fn mask_type_name_reads_marker() {
+        assert_eq!(mask_type_name(&json!({"_TypedMessage_": "a.b.C"})), "a.b.C");
+        assert_eq!(mask_type_name(&json!({})), "");
+    }
+
+    #[test]
+    fn final_mask_filter_rules() {
+        let v = from_final_mask_one(
+            &json!({
+                "_TypedMessage_": "xray.transport.internet.finalmask.filter.Config",
+                "blockedSourceIps": [{"Value": {"Custom": {"cidr": {"ip": [1, 2, 3, 0], "prefix": 24}}}}],
+                "allowedSourceIps": [{"Value": {"Geoip": {"code": "CN"}}}]
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(v["type"], json!("filter"));
+        assert_eq!(v["settings"]["blockedSourceIPs"], json!(["1.2.3.0/24"]));
+        assert_eq!(v["settings"]["allowedSourceIPs"], json!(["geoip:cn"]));
+
+        let bare = from_final_mask_one(
+            &json!({"_TypedMessage_": "xray.transport.internet.finalmask.filter.Config"}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(bare, json!({"type": "filter"}));
+    }
+
+    #[test]
+    fn final_mask_fragment_ranges() {
+        let tls = from_final_mask_one(
+            &json!({
+                "_TypedMessage_": "xray.transport.internet.finalmask.fragment.Config",
+                "packetsTo": 1,
+                "lengthsMin": [1, 5],
+                "lengthsMax": [3, 5],
+                "delaysMin": [0, 10],
+                "delaysMax": [0, 20],
+                "maxSplitMin": 4,
+                "maxSplitMax": 8
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(tls["type"], json!("fragment"));
+        assert_eq!(tls["settings"]["packets"], json!("tlshello"));
+        assert_eq!(tls["settings"]["lengths"], json!(["1-3", "5"]));
+        assert_eq!(tls["settings"]["delays"], json!(["0", "10-20"]));
+        assert_eq!(tls["settings"]["maxSplit"], json!("4-8"));
+
+        let zero = from_final_mask_one(
+            &json!({"_TypedMessage_": "xray.transport.internet.finalmask.fragment.Config"}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(zero, json!({"type": "fragment"}), "全零时 settings 为空");
+
+        let custom = from_final_mask_one(
+            &json!({
+                "_TypedMessage_": "xray.transport.internet.finalmask.fragment.Config",
+                "packetsFrom": 2,
+                "packetsTo": 6
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(custom["settings"]["packets"], json!("2-6"));
+    }
+
+    #[test]
+    fn final_mask_salamander_and_mkcp() {
+        let sal = from_final_mask_one(
+            &json!({
+                "_TypedMessage_": "xray.transport.internet.finalmask.salamander.Config",
+                "password": "pw"
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            sal,
+            json!({"type": "salamander", "settings": {"password": "pw"}})
+        );
+
+        let gecko = from_final_mask_one(
+            &json!({
+                "_TypedMessage_": "xray.transport.internet.finalmask.salamander.GeckoConfig",
+                "password": "pw",
+                "MinPacketSize": 1,
+                "MaxPacketSize": 3
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            gecko["settings"],
+            json!({"password": "pw", "packetSize": "1-3"})
+        );
+
+        let orig = from_final_mask_one(
+            &json!({"_TypedMessage_": "xray.transport.internet.finalmask.mkcp.original.Config"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(orig, json!({"type": "mkcp-legacy"}));
+
+        let aes = from_final_mask_one(
+            &json!({
+                "_TypedMessage_": "xray.transport.internet.finalmask.mkcp.aes128gcm.Config",
+                "password": "k"
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(aes["settings"]["value"], json!("k"));
+
+        for (id, header) in [
+            (0, "dns"),
+            (1, "dtls"),
+            (2, "srtp"),
+            (3, "utp"),
+            (4, "wechat"),
+            (5, "wireguard"),
+        ] {
+            let v = from_final_mask_one(
+                &json!({
+                    "_TypedMessage_": "xray.transport.internet.finalmask.mkcp.header.Config",
+                    "ID": id,
+                    "domain": "d.com"
+                }),
+                false,
+            )
+            .unwrap();
+            assert_eq!(v["settings"]["header"], json!(header), "id={id}");
+            assert_eq!(v["settings"]["value"], json!("d.com"));
+        }
+
+        let bad = from_final_mask_one(
+            &json!({
+                "_TypedMessage_": "xray.transport.internet.finalmask.mkcp.header.Config",
+                "ID": 9
+            }),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(bad, "mkcp header ID 9 不认识");
+    }
+
+    #[test]
+    fn final_mask_sudoku_fields() {
+        let v = from_final_mask_one(
+            &json!({
+                "_TypedMessage_": "xray.transport.internet.finalmask.sudoku.Config",
+                "password": "pw",
+                "ascii": "a",
+                "customTable": "t",
+                "customTables": ["t1", "t2"],
+                "paddingMin": 2,
+                "paddingMax": 0
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(v["type"], json!("sudoku"));
+        assert_eq!(v["settings"]["password"], json!("pw"));
+        assert_eq!(v["settings"]["ascii"], json!("a"));
+        assert_eq!(v["settings"]["customTable"], json!("t"));
+        assert_eq!(v["settings"]["customTables"], json!(["t1", "t2"]));
+        assert_eq!(v["settings"]["paddingMin"], json!(2));
+        assert!(v["settings"].get("paddingMax").is_none(), "0 不写出");
+    }
+}
