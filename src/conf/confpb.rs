@@ -31462,3 +31462,151 @@ mod xdrive_outbound_validation_gap_tests {
         assert!(err.contains("testpre"), "{err}");
     }
 }
+
+// ================================================================ custom item 解析与校验（BB-2）
+
+#[cfg(test)]
+mod custom_item_parse_validate_gap_tests {
+    use super::*;
+
+    fn raw<'a>(
+        capture: &str,
+        reuse: &str,
+        typ: &str,
+        rand: i32,
+        packet: Option<&'a Value>,
+        transform: Option<&'a Value>,
+    ) -> CustomItemRaw<'a> {
+        CustomItemRaw {
+            delay: (0, 0),
+            rand,
+            rand_range: None,
+            capture: capture.to_string(),
+            typ: typ.to_string(),
+            reuse: reuse.to_string(),
+            packet,
+            transform,
+        }
+    }
+
+    #[test]
+    fn pci_non_object_errors() {
+        let err = parse_custom_item(&json!("x"), true)
+            .err()
+            .expect("应当报错");
+        assert!(
+            err.contains("cannot unmarshal value into Go value"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn pci_delay_parsed_only_for_tcp() {
+        let v = json!({"delay": "1-2"});
+        let tcp = parse_custom_item(&v, true).ok().expect("tcp 应成功");
+        assert_eq!(tcp.delay, (1, 2));
+        let udp = parse_custom_item(&v, false).ok().expect("udp 应成功");
+        assert_eq!(udp.delay, (0, 0));
+    }
+
+    #[test]
+    fn pci_rand_non_number_errors() {
+        let v = json!({"rand": "x"});
+        let err = parse_custom_item(&v, false).err().expect("应当报错");
+        assert!(err.contains("type int32"), "{err}");
+    }
+
+    #[test]
+    fn pci_rand_out_of_range_errors() {
+        let v = json!({"rand": 4294967296i64});
+        let err = parse_custom_item(&v, false).err().expect("应当报错");
+        assert!(err.contains("type int32"), "{err}");
+    }
+
+    #[test]
+    fn pci_rand_range_kept() {
+        let v = json!({"randRange": "3-7"});
+        let item = parse_custom_item(&v, false).ok().expect("应成功");
+        assert_eq!(item.rand_range, Some((3, 7)));
+    }
+
+    #[test]
+    fn pci_string_fields() {
+        let v = json!({"capture": "cap", "type": "type", "reuse": "re"});
+        let item = parse_custom_item(&v, false).ok().expect("应成功");
+        assert_eq!(item.capture, "cap");
+        assert_eq!(item.typ, "type");
+        assert_eq!(item.reuse, "re");
+    }
+
+    #[test]
+    fn pci_packet_and_transform_kept() {
+        let v = json!({"packet": {"a": 1}, "transform": {"op": "x"}});
+        let item = parse_custom_item(&v, false).ok().expect("应成功");
+        assert!(item.packet.is_some());
+        assert!(item.transform.is_some());
+    }
+
+    #[test]
+    fn vcis_empty_spec_ok() {
+        assert!(validate_custom_item_spec(&raw("", "", "", 0, None, None)).is_ok());
+    }
+
+    #[test]
+    fn vcis_invalid_capture_errors() {
+        let err = validate_custom_item_spec(&raw("1bad", "", "", 0, None, None))
+            .err()
+            .expect("应当报错");
+        assert!(err.contains("invalid variable name"), "{err}");
+    }
+
+    #[test]
+    fn vcis_invalid_reuse_errors() {
+        let err = validate_custom_item_spec(&raw("", "bad-name", "", 0, None, None))
+            .err()
+            .expect("应当报错");
+        assert!(err.contains("invalid variable name"), "{err}");
+    }
+
+    #[test]
+    fn vcis_type_without_packet_errors() {
+        let err = validate_custom_item_spec(&raw("", "", "raw", 0, None, None))
+            .err()
+            .expect("应当报错");
+        assert!(err.contains("unexpected end of JSON input"), "{err}");
+    }
+
+    #[test]
+    fn vcis_two_kinds_errors() {
+        let pkt = json!({});
+        let err = validate_custom_item_spec(&raw("", "", "", 1, Some(&pkt), None))
+            .err()
+            .expect("应当报错");
+        assert!(err.contains("exactly one item kind"), "{err}");
+    }
+
+    #[test]
+    fn vcis_capture_without_kind_errors() {
+        let err = validate_custom_item_spec(&raw("cap", "", "", 0, None, None))
+            .err()
+            .expect("应当报错");
+        assert!(err.contains("exactly one item kind"), "{err}");
+    }
+
+    #[test]
+    fn vcis_reuse_only_ok() {
+        assert!(validate_custom_item_spec(&raw("", "reuse", "", 0, None, None)).is_ok());
+    }
+
+    #[test]
+    fn vcis_transform_only_ok() {
+        let tr = json!({"op": "x"});
+        assert!(validate_custom_item_spec(&raw("", "", "", 0, None, Some(&tr))).is_ok());
+    }
+
+    #[test]
+    fn vcis_capture_with_packet_ok() {
+        let pkt = json!({});
+        assert!(validate_custom_item_spec(&raw("cap", "", "", 0, Some(&pkt), None)).is_ok());
+    }
+}
