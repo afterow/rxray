@@ -5512,3 +5512,204 @@ mod pb2conf_dispatch_router_gap_tests {
         assert_eq!(v["strategy"]["settings"], json!({}));
     }
 }
+
+// ================================================================ pb→JSON 传输层转换（BE-2）
+
+#[cfg(test)]
+mod pb2conf_stream_transport_gap_tests {
+    use super::*;
+
+    fn stream(v: serde_json::Value) -> Result<Value, String> {
+        from_stream(&v)
+    }
+
+    #[test]
+    fn stream_network_alias_mapping() {
+        for (pb, expect) in [
+            ("tcp", "raw"),
+            ("", "raw"),
+            ("websocket", "ws"),
+            ("splithttp", "xhttp"),
+            ("mkcp", "kcp"),
+            ("grpc", "grpc"),
+        ] {
+            let v = stream(json!({"protocolName": pb})).unwrap();
+            assert_eq!(v["network"], json!(expect), "pb={pb}");
+        }
+        // 缺省协议名按 tcp 处理。
+        assert_eq!(stream(json!({})).unwrap()["network"], json!("raw"));
+    }
+
+    #[test]
+    fn stream_address_port_and_sockopt() {
+        let v = stream(json!({
+            "address": "example.com",
+            "port": 443,
+            "socketSettings": {"mark": 5, "tfo": 256}
+        }))
+        .unwrap();
+        assert_eq!(v["address"], json!("example.com"));
+        assert_eq!(v["port"], json!(443));
+        assert_eq!(v["sockopt"]["mark"], json!(5));
+        assert_eq!(v["sockopt"]["tcpFastOpen"], json!(true));
+
+        let zero = stream(json!({"port": 0})).unwrap();
+        assert!(zero.get("port").is_none());
+    }
+
+    #[test]
+    fn stream_tls_and_reality_security() {
+        let tls = stream(json!({
+            "securityType": "xray.transport.internet.tls.Config",
+            "securitySettings": [{"serverName": "a.com"}]
+        }))
+        .unwrap();
+        assert_eq!(tls["security"], json!("tls"));
+        assert_eq!(tls["tlsSettings"]["serverName"], json!("a.com"));
+
+        let reality = stream(json!({
+            "securityType": "xray.transport.internet.reality.Config",
+            "securitySettings": [{"serverName": "b.com", "fingerprint": "chrome"}]
+        }))
+        .unwrap();
+        assert_eq!(reality["security"], json!("reality"));
+        assert_eq!(reality["realitySettings"]["fingerprint"], json!("chrome"));
+    }
+
+    #[test]
+    fn stream_unknown_security_and_missing_settings_error() {
+        let e = stream(json!({
+            "securityType": "xray.transport.internet.mtls.Config",
+            "securitySettings": [{}]
+        }))
+        .unwrap_err();
+        assert!(e.contains("暂不支持运行期转换"), "{e}");
+        assert!(e.contains("tls / reality"), "{e}");
+
+        let e2 = stream(json!({"securityType": "xray.transport.internet.tls.Config"})).unwrap_err();
+        assert_eq!(e2, "securityType 存在但 securitySettings 为空");
+    }
+
+    #[test]
+    fn transport_requires_settings_and_known_type() {
+        let mut out = Map::new();
+        let e = apply_transport(&json!({}), &mut out).unwrap_err();
+        assert_eq!(e, "transportSettings 缺少 settings");
+
+        let bad = json!({"settings": {"_TypedMessage_": "xray.transport.internet.quic.Config"}});
+        let e2 = apply_transport(&bad, &mut out).unwrap_err();
+        assert!(
+            e2.starts_with("[xray.transport.internet.quic.Config]"),
+            "{e2}"
+        );
+        assert!(e2.contains("当前支持 tcp / ws"), "{e2}");
+    }
+
+    #[test]
+    fn transport_tcp_and_websocket_settings() {
+        let mut out = Map::new();
+        apply_transport(
+            &json!({"settings": {
+                "_TypedMessage_": "xray.transport.internet.tcp.Config",
+                "acceptProxyProtocol": true
+            }}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out["tcpSettings"]["acceptProxyProtocol"], json!(true));
+
+        let mut out2 = Map::new();
+        apply_transport(
+            &json!({"settings": {
+                "_TypedMessage_": "xray.transport.internet.websocket.Config",
+                "path": "/ws",
+                "host": "h.com"
+            }}),
+            &mut out2,
+        )
+        .unwrap();
+        assert_eq!(out2["wsSettings"]["path"], json!("/ws"));
+        assert_eq!(out2["wsSettings"]["host"], json!("h.com"));
+    }
+
+    #[test]
+    fn transport_tcp_header_kinds() {
+        let mut out = Map::new();
+        apply_transport(
+            &json!({"settings": {
+                "_TypedMessage_": "xray.transport.internet.tcp.Config",
+                "headerSettings": {"_TypedMessage_": "xray.transport.internet.headers.noop.ConnectionConfig"}
+            }}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out["tcpSettings"]["header"], json!({"type": "none"}));
+
+        let mut bad = Map::new();
+        let e = apply_transport(
+            &json!({"settings": {
+                "_TypedMessage_": "xray.transport.internet.tcp.Config",
+                "headerSettings": {"_TypedMessage_": "xray.transport.internet.headers.srtp.Config"}
+            }}),
+            &mut bad,
+        )
+        .unwrap_err();
+        assert!(e.contains("TCP 混淆头暂不支持"), "{e}");
+    }
+
+    #[test]
+    fn sockopt_marks_tfo_tproxy_and_strategy() {
+        let v = from_sockopt(&json!({
+            "mark": 255,
+            "tfo": -1,
+            "tproxy": "TProxy",
+            "domainStrategy": "USE_IP4",
+            "tcpCongestion": "bbr",
+            "tcpKeepAliveIdle": 30,
+            "acceptProxyProtocol": true,
+            "v6only": true
+        }))
+        .unwrap();
+        assert_eq!(v["mark"], json!(255));
+        assert_eq!(v["tcpFastOpen"], json!(false));
+        assert_eq!(v["tproxy"], json!("tproxy"));
+        assert_eq!(v["domainStrategy"], json!("UseIPv4"));
+        assert_eq!(v["tcpCongestion"], json!("bbr"));
+        assert_eq!(v["tcpKeepAliveIdle"], json!(30));
+        assert_eq!(v["acceptProxyProtocol"], json!(true));
+        assert_eq!(v["v6only"], json!(true));
+    }
+
+    #[test]
+    fn sockopt_zero_and_default_values_omitted() {
+        let v = from_sockopt(&json!({
+            "mark": 0, "tfo": 0, "tproxy": "Off", "domainStrategy": "AS_IS",
+            "tcpKeepAliveIdle": 0, "acceptProxyProtocol": false
+        }))
+        .unwrap();
+        assert_eq!(v, json!({}));
+
+        let redirect = from_sockopt(&json!({"tproxy": "Redirect"})).unwrap();
+        assert_eq!(redirect["tproxy"], json!("redirect"));
+
+        let custom_tfo = from_sockopt(&json!({"tfo": 10})).unwrap();
+        assert_eq!(custom_tfo["tcpFastOpen"], json!(10));
+    }
+
+    #[test]
+    fn sockopt_custom_entries_keep_strings_only() {
+        let v = from_sockopt(&json!({
+            "customSockopt": [
+                {"system": "linux", "network": "tcp", "level": "6", "opt": "1", "value": "3", "type": "int"},
+                {"system": "", "opt": "9"}
+            ]
+        }))
+        .unwrap();
+        let list = v["customSockopt"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["level"], json!("6"));
+        assert_eq!(list[0]["type"], json!("int"));
+        assert_eq!(list[1]["opt"], json!("9"));
+        assert!(list[1].get("system").is_none());
+    }
+}
