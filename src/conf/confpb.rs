@@ -29599,3 +29599,185 @@ mod realm_mask_build_gap_tests {
         assert!(err.contains("type realm.PortMapping"), "{err}");
     }
 }
+
+// ================================================================ xdns finalmask（AY-4）
+
+#[cfg(test)]
+mod xdns_mask_build_gap_tests {
+    use super::*;
+
+    const XDNS: &str = "xray.transport.internet.finalmask.xdns.Config";
+    const DOMAIN: &str = "xray.transport.internet.finalmask.xdns.DomainProto";
+    const RESOLVER: &str = "xray.transport.internet.finalmask.xdns.ResolverProto";
+
+    fn m(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn xd_empty_gives_empty_config() {
+        let out = build_xdns_mask(&m(json!({}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(XDNS));
+        let o = out.as_object().unwrap();
+        assert!(!o.contains_key("domains"));
+        assert!(!o.contains_key("resolvers"));
+        assert!(!o.contains_key("extraPoll"));
+    }
+
+    #[test]
+    fn xd_domain_defaults() {
+        let out = build_xdns_mask(&m(json!({"domains": [{"names": ["a.com"]}]}))).unwrap();
+        let d = &out["domains"][0];
+        assert_eq!(d["_TypedMessage_"].as_str(), Some(DOMAIN));
+        assert_eq!(d["name"].as_str(), Some("a.com"));
+        assert_eq!(d["lenLimit"].as_i64(), Some(255));
+        assert_eq!(d["labelLimit"].as_i64(), Some(63));
+        let o = d.as_object().unwrap();
+        assert!(!o.contains_key("types"));
+        assert!(!o.contains_key("edns0"));
+    }
+
+    #[test]
+    fn xd_domain_custom_limits_and_types() {
+        let out = build_xdns_mask(&m(json!({"domains": [{
+            "names": ["a.com"],
+            "lenLimit": 200,
+            "labelLimit": 40,
+            "types": [1, 28],
+            "edns0": 1232
+        }]})))
+        .unwrap();
+        let d = &out["domains"][0];
+        assert_eq!(d["lenLimit"].as_i64(), Some(200));
+        assert_eq!(d["labelLimit"].as_i64(), Some(40));
+        assert_eq!(d["types"].as_array().unwrap().len(), 2);
+        assert_eq!(d["edns0"].as_i64(), Some(1232));
+    }
+
+    #[test]
+    fn xd_domain_non_object_errors() {
+        let err = build_xdns_mask(&m(json!({"domains": [5]}))).unwrap_err();
+        assert!(err.contains("type conf.XDNSDomain"), "{err}");
+    }
+
+    #[test]
+    fn xd_domain_double_dot_errors() {
+        let err = build_xdns_mask(&m(json!({"domains": [{"names": ["a..b"]}]}))).unwrap_err();
+        assert!(err.contains("invalid domain"), "{err}");
+    }
+
+    #[test]
+    fn xd_domain_len_limit_out_of_range_errors() {
+        let err = build_xdns_mask(&m(
+            json!({"domains": [{"names": ["a.com"], "lenLimit": 300}]}),
+        ))
+        .unwrap_err();
+        assert!(err.contains("lenLimit < 0 || lenLimit > 255"), "{err}");
+    }
+
+    #[test]
+    fn xd_domain_len_limit_too_small_errors() {
+        let err = build_xdns_mask(&m(
+            json!({"domains": [{"names": ["a.com"], "lenLimit": 5}]}),
+        ))
+        .unwrap_err();
+        assert!(err.contains("lenLimit < int(name.Length)+1"), "{err}");
+    }
+
+    #[test]
+    fn xd_domain_label_limit_out_of_range_errors() {
+        let err = build_xdns_mask(&m(
+            json!({"domains": [{"names": ["a.com"], "labelLimit": 64}]}),
+        ))
+        .unwrap_err();
+        assert!(err.contains("labelLimit < 0 || labelLimit > 63"), "{err}");
+    }
+
+    #[test]
+    fn xd_domain_edns0_out_of_range_errors() {
+        let err = build_xdns_mask(&m(json!({"domains": [{"names": ["a.com"], "edns0": 100}]})))
+            .unwrap_err();
+        assert!(err.contains("edns0 != 0"), "{err}");
+    }
+
+    #[test]
+    fn xd_resolver_defaults_udp_and_port_and_worker() {
+        let out = build_xdns_mask(&m(json!({"resolvers": [{"addrs": ["1.2.3.4"]}]}))).unwrap();
+        let r = &out["resolvers"][0];
+        assert_eq!(r["_TypedMessage_"].as_str(), Some(RESOLVER));
+        assert_eq!(r["type"].as_str(), Some("udp"));
+        assert_eq!(r["addr"].as_str(), Some("1.2.3.4:53"));
+        assert_eq!(r["worker"].as_i64(), Some(32));
+    }
+
+    #[test]
+    fn xd_resolver_tcp_with_explicit_port() {
+        let out = build_xdns_mask(&m(json!({"resolvers": [{
+            "addrs": ["tcp://1.2.3.4:5353"],
+            "worker": 8
+        }]})))
+        .unwrap();
+        let r = &out["resolvers"][0];
+        assert_eq!(r["type"].as_str(), Some("tcp"));
+        assert_eq!(r["addr"].as_str(), Some("1.2.3.4:5353"));
+        assert_eq!(r["worker"].as_i64(), Some(8));
+    }
+
+    #[test]
+    fn xd_resolver_ipv6_bracketed() {
+        let out =
+            build_xdns_mask(&m(json!({"resolvers": [{"addrs": ["udp://::1:5353"]}]}))).unwrap();
+        assert_eq!(out["resolvers"][0]["addr"].as_str(), Some("[::1]:5353"));
+    }
+
+    #[test]
+    fn xd_resolver_https_passthrough() {
+        let out = build_xdns_mask(&m(json!({"resolvers": [{
+            "addrs": ["https://dns.example.com/dns-query"]
+        }]})))
+        .unwrap();
+        let r = &out["resolvers"][0];
+        assert_eq!(r["type"].as_str(), Some("https"));
+        assert_eq!(
+            r["addr"].as_str(),
+            Some("https://dns.example.com/dns-query")
+        );
+    }
+
+    #[test]
+    fn xd_resolver_invalid_protocol_errors() {
+        let err =
+            build_xdns_mask(&m(json!({"resolvers": [{"addrs": ["ftp://1.2.3.4"]}]}))).unwrap_err();
+        assert!(err.contains("invalid protocol"), "{err}");
+    }
+
+    #[test]
+    fn xd_resolver_empty_host_errors() {
+        let err = build_xdns_mask(&m(json!({"resolvers": [{"addrs": ["tcp://"]}]}))).unwrap_err();
+        assert!(err.contains("invalid address"), "{err}");
+    }
+
+    #[test]
+    fn xd_resolver_non_object_errors() {
+        let err = build_xdns_mask(&m(json!({"resolvers": [5]}))).unwrap_err();
+        assert!(err.contains("type conf.XDNSResolver"), "{err}");
+    }
+
+    #[test]
+    fn xd_extra_poll_upper_bound_ok() {
+        let out = build_xdns_mask(&m(json!({"extraPoll": 3}))).unwrap();
+        assert_eq!(out["extraPoll"].as_i64(), Some(3));
+    }
+
+    #[test]
+    fn xd_extra_poll_out_of_range_errors() {
+        let err = build_xdns_mask(&m(json!({"extraPoll": 4}))).unwrap_err();
+        assert!(err.contains("ExtraPoll"), "{err}");
+    }
+
+    #[test]
+    fn xd_extra_poll_zero_omitted() {
+        let out = build_xdns_mask(&m(json!({"extraPoll": 0}))).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("extraPoll"));
+    }
+}
