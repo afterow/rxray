@@ -8363,3 +8363,142 @@ mod pb2conf_socks_http_server_gap_tests {
         assert_eq!(zeros, json!({}));
     }
 }
+
+// ================================================================ pb→JSON DNS app 段（BH-5）
+
+#[cfg(test)]
+mod pb2conf_dns_app_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn dns_app_empty_and_switches() {
+        assert_eq!(from_dns_app(&Map::new()).unwrap(), json!({}));
+
+        let v = from_dns_app(&map(json!({
+            "disableCache": true,
+            "serveStale": true,
+            "disableFallback": true,
+            "disableFallbackIfMatch": true,
+            "enableParallelQuery": true,
+            "serveExpiredTTL": 3600
+        })))
+        .unwrap();
+        assert_eq!(v["disableCache"], json!(true));
+        assert_eq!(v["serveStale"], json!(true));
+        assert_eq!(v["disableFallback"], json!(true));
+        assert_eq!(v["disableFallbackIfMatch"], json!(true));
+        assert_eq!(v["enableParallelQuery"], json!(true));
+        assert_eq!(v["serveExpiredTTL"], json!(3600));
+
+        let zeros = from_dns_app(&map(json!({
+            "disableCache": false,
+            "serveExpiredTTL": 0
+        })))
+        .unwrap();
+        assert_eq!(zeros, json!({}), "false 与 0 都不写出");
+    }
+
+    #[test]
+    fn dns_app_query_strategy_tag_script_client_ip() {
+        let v = from_dns_app(&map(json!({
+            "queryStrategy": "USE_IP4",
+            "tag": "dns-in",
+            "script": "dns.lua",
+            "clientIp": [9, 9, 9, 9]
+        })))
+        .unwrap();
+        assert_eq!(v["queryStrategy"], json!("UseIPv4"));
+        assert_eq!(v["tag"], json!("dns-in"));
+        assert_eq!(v["script"], json!("dns.lua"));
+        assert_eq!(v["clientIp"], json!("9.9.9.9"));
+
+        // USE_IP 是缺省值，不写出；空串字段也不写。
+        let none = from_dns_app(&map(json!({
+            "queryStrategy": "USE_IP",
+            "tag": "",
+            "script": "",
+            "clientIp": [1, 2, 3]
+        })))
+        .unwrap();
+        assert_eq!(none, json!({}), "非法 IP 长度也不写 clientIp");
+    }
+
+    #[test]
+    fn dns_app_static_hosts_domain_rules() {
+        let v = from_dns_app(&map(json!({
+            "staticHosts": [
+                {"domain": {"Value": {"Custom": {"type": "Domain", "value": "a.com"}}}, "ip": [[1, 1, 1, 1]]},
+                {"domain": {"Value": {"Custom": {"type": "Full", "value": "b.com"}}}, "ip": [[1, 0, 0, 1], [8, 8, 8, 8]]},
+                {"domain": {"Value": {"Custom": {"value": "c"}}}, "proxiedDomain": "proxy.local"}
+            ]
+        })))
+        .unwrap();
+        let hosts = v["hosts"].as_object().unwrap();
+        assert_eq!(hosts["domain:a.com"], json!("1.1.1.1"), "单个 IP 给字符串");
+        assert_eq!(
+            hosts["full:b.com"],
+            json!(["1.0.0.1", "8.8.8.8"]),
+            "多个 IP 给数组"
+        );
+        assert_eq!(hosts["c"], json!("proxy.local"));
+    }
+
+    #[test]
+    fn dns_app_static_hosts_errors() {
+        assert_eq!(
+            from_dns_app(&map(json!({"staticHosts": [{"ip": [[1, 1, 1, 1]]}]}))).unwrap_err(),
+            "dns.staticHosts 缺少 domain"
+        );
+        assert_eq!(
+            from_dns_app(&map(json!({
+                "staticHosts": [{"domain": {"Value": {"Custom": {"value": "d"}}}, "proxiedDomain": ""}]
+            })))
+            .unwrap_err(),
+            "dns.staticHosts.proxiedDomain 为空"
+        );
+        assert_eq!(
+            from_dns_app(&map(json!({
+                "staticHosts": [{"domain": {"Value": {"Custom": {"value": "e"}}}}]
+            })))
+            .unwrap_err(),
+            "dns.staticHosts 既没有 ip 也没有 proxiedDomain"
+        );
+        assert_eq!(
+            from_dns_app(&map(json!({
+                "staticHosts": [{"domain": {"Value": {"Custom": {"value": "f"}}}, "ip": [[1, 2, 3]]}]
+            })))
+            .unwrap_err(),
+            "dns.staticHosts.ip 不是合法 IP"
+        );
+    }
+
+    #[test]
+    fn dns_app_nameservers_and_empty_lists() {
+        let v = from_dns_app(&map(json!({
+            "nameServer": [
+                {"address": {"address": "1.1.1.1", "network": "UDP", "port": 5353}, "tag": "cf"}
+            ]
+        })))
+        .unwrap();
+        assert_eq!(v["servers"][0]["address"], json!("1.1.1.1"));
+        assert_eq!(v["servers"][0]["port"], json!(5353));
+        assert_eq!(v["servers"][0]["tag"], json!("cf"));
+
+        let empty = from_dns_app(&map(json!({
+            "staticHosts": [],
+            "nameServer": []
+        })))
+        .unwrap();
+        assert_eq!(empty, json!({}), "空数组不写出 hosts/servers");
+
+        let bad = from_dns_app(&map(json!({
+            "nameServer": [{"address": {"address": "1.1.1.1", "network": "TCP"}}]
+        })))
+        .unwrap_err();
+        assert_eq!(bad, "dns.nameServer.address.network=TCP 暂不支持运行期转换");
+    }
+}
