@@ -3849,3 +3849,188 @@ mod lenient_container_tests {
         assert!(parse::<SockoptVec>(r#"{"v":null}"#).v.is_empty());
     }
 }
+
+// ================================================================ 宽松解码：列表与端口（BJ-3）
+
+#[cfg(test)]
+mod lenient_list_port_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(serde::Deserialize, Debug)]
+    struct StrList {
+        #[serde(default, deserialize_with = "de_string_list")]
+        v: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct PortRange {
+        #[serde(default, deserialize_with = "de_port_range")]
+        v: Option<String>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct InboundPort {
+        #[serde(default, deserialize_with = "de_opt_inbound_port")]
+        v: Option<u16>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct FbDest {
+        #[serde(default, deserialize_with = "de_fallback_dest")]
+        v: String,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct Attrs {
+        #[serde(default, deserialize_with = "de_attrs")]
+        v: BTreeMap<String, Option<String>>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct Levels {
+        #[serde(default, deserialize_with = "de_nullable_levels")]
+        v: HashMap<String, LevelPolicySettings>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct Inbounds {
+        #[serde(default, deserialize_with = "de_null_vec_inbounds")]
+        v: Vec<Inbound>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct Outbounds {
+        #[serde(default, deserialize_with = "de_null_vec_outbounds")]
+        v: Vec<Outbound>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct Rules {
+        #[serde(default, deserialize_with = "de_null_vec_rules")]
+        v: Vec<RoutingRule>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct Users {
+        #[serde(default, deserialize_with = "de_null_vec_users")]
+        v: Vec<User>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct Servers {
+        #[serde(default, deserialize_with = "de_null_vec_servers")]
+        v: Vec<serde_json::Value>,
+    }
+
+    fn parse<T: serde::de::DeserializeOwned>(s: &str) -> T {
+        serde_json::from_str(s).unwrap()
+    }
+
+    fn err_of<T: serde::de::DeserializeOwned + std::fmt::Debug>(s: &str) -> String {
+        serde_json::from_str::<T>(s).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn string_list_accepts_single_and_array() {
+        assert_eq!(parse::<StrList>(r#"{"v":"a"}"#).v, vec!["a"]);
+        assert_eq!(
+            parse::<StrList>(r#"{"v":["a",null,"b"]}"#).v,
+            vec!["a", "", "b"],
+            "null 元素按空串"
+        );
+        assert!(parse::<StrList>(r#"{"v":null}"#).v.is_empty());
+        assert!(
+            parse::<StrList>(r#"{"v":1}"#).v.is_empty(),
+            "非字符串非数组丢掉"
+        );
+    }
+
+    #[test]
+    fn port_range_stringifies_numbers() {
+        assert_eq!(parse::<PortRange>(r#"{"v":8080}"#).v, Some("8080".into()));
+        assert_eq!(
+            parse::<PortRange>(r#"{"v":"1000-2000"}"#).v,
+            Some("1000-2000".into())
+        );
+        assert_eq!(parse::<PortRange>(r#"{"v":null}"#).v, None);
+        assert_eq!(parse::<PortRange>(r#"{"v":true}"#).v, None);
+    }
+
+    #[test]
+    fn inbound_port_takes_first_segment() {
+        assert_eq!(parse::<InboundPort>(r#"{"v":1080}"#).v, Some(1080));
+        assert_eq!(
+            parse::<InboundPort>(r#"{"v":70000}"#).v,
+            Some(65535),
+            "数字按 65535 封顶"
+        );
+        assert_eq!(
+            parse::<InboundPort>(r#"{"v":"1080-1090,2000"}"#).v,
+            Some(1080),
+            "串只取第一段"
+        );
+        assert_eq!(parse::<InboundPort>(r#"{"v":"abc"}"#).v, Some(0));
+        assert_eq!(parse::<InboundPort>(r#"{"v":null}"#).v, None);
+        assert_eq!(parse::<InboundPort>(r#"{"v":{}}"#).v, None);
+    }
+
+    #[test]
+    fn fallback_dest_normalizes_ports() {
+        assert_eq!(
+            parse::<FbDest>(r#"{"v":8080}"#).v,
+            "localhost:8080",
+            "纯端口补 localhost"
+        );
+        assert_eq!(parse::<FbDest>(r#"{"v":"127.0.0.1:80"}"#).v, "127.0.0.1:80");
+        assert!(err_of::<FbDest>(r#"{"v":70000}"#).contains("invalid dest port"));
+        assert!(err_of::<FbDest>(r#"{"v":{}}"#)
+            .contains("dest must be a port number or an address string"));
+        assert!(err_of::<FbDest>(r#"{"v":-1}"#).contains("invalid dest port"));
+    }
+
+    #[test]
+    fn attrs_keep_null_values() {
+        let a = parse::<Attrs>(r#"{"v":{"a":"1","b":null}}"#).v;
+        assert_eq!(a.get("a"), Some(&Some("1".to_string())));
+        assert_eq!(a.get("b"), Some(&None));
+        assert!(parse::<Attrs>(r#"{"v":null}"#).v.is_empty());
+    }
+
+    #[test]
+    fn nullable_levels_fill_defaults() {
+        let l = parse::<Levels>(r#"{"v":{"0":null,"1":{"statsUserUplink":true}}}"#).v;
+        assert_eq!(l.len(), 2);
+        assert!(!l["0"].stats_user_uplink, "null 级别填默认值");
+        assert!(l["1"].stats_user_uplink);
+        assert!(parse::<Levels>(r#"{"v":null}"#).v.is_empty());
+    }
+
+    #[test]
+    fn null_vecs_tolerate_null_entries() {
+        assert_eq!(parse::<Inbounds>(r#"{"v":[null,null]}"#).v.len(), 2);
+        assert!(parse::<Inbounds>(r#"{"v":null}"#).v.is_empty());
+        assert_eq!(
+            parse::<Outbounds>(r#"{"v":[{"protocol":"freedom"},null]}"#)
+                .v
+                .len(),
+            2
+        );
+        assert!(parse::<Outbounds>(r#"{}"#).v.is_empty());
+        assert!(parse::<Rules>(r#"{"v":null}"#).v.is_empty());
+        assert_eq!(
+            parse::<Users>(r#"{"v":[null,{"email":"a@b"}]}"#).v.len(),
+            1,
+            "null 用户被丢弃"
+        );
+        assert!(parse::<Users>(r#"{"v":null}"#).v.is_empty());
+        assert_eq!(
+            parse::<Servers>(r#"{"v":[null,{"address":"1.1.1.1"}]}"#)
+                .v
+                .len(),
+            2,
+            "servers 保留原始 JSON，null 不丢"
+        );
+        assert!(parse::<Servers>(r#"{"v":null}"#).v.is_empty());
+    }
+}
