@@ -1658,3 +1658,57 @@ mod tests {
         assert_eq!(arr, json!([1]));
     }
 }
+
+// ================================================================ pbjson 小工具（BK-5）
+
+#[cfg(test)]
+mod pbjson_helpers_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn enum_number_passes_numbers_through() {
+        assert_eq!(enum_number("xray.unknown.Type", &json!(7)), Some(7));
+        assert_eq!(enum_number("xray.unknown.Type", &json!(-1)), Some(-1));
+        assert_eq!(enum_number("xray.unknown.Type", &json!(true)), None);
+        assert_eq!(enum_number("xray.unknown.Type", &json!(null)), None);
+        assert_eq!(
+            enum_number("xray.unknown.Type", &json!("native")),
+            None,
+            "未注册的枚举名查不到映射"
+        );
+    }
+
+    #[test]
+    fn go_json_error_maps_eof() {
+        let e = serde_json::from_str::<serde_json::Value>("").unwrap_err();
+        assert_eq!(go_json_error(&e), "unexpected end of JSON input");
+
+        let e = serde_json::from_str::<serde_json::Value>("x").unwrap_err();
+        let text = go_json_error(&e);
+        assert_ne!(text, "unexpected end of JSON input");
+        assert!(text.contains("expected"), "{text}");
+    }
+
+    #[test]
+    fn flag_value_prefers_inline_then_next_arg() {
+        let argv: Vec<String> = vec!["-o".into(), "out.pb".into()];
+        let mut i = 0usize;
+        assert_eq!(
+            flag_value(&argv, &mut i, Some("inline".into()), "-o").unwrap(),
+            "inline"
+        );
+        assert_eq!(i, 0, "走 inline 时不推进下标");
+
+        let mut i = 0usize;
+        assert_eq!(flag_value(&argv, &mut i, None, "-o").unwrap(), "out.pb");
+        assert_eq!(i, 1, "缺 inline 时取下一个参数并推进下标");
+
+        let mut i = 1usize;
+        assert_eq!(
+            flag_value(&argv, &mut i, None, "-o").unwrap_err(),
+            "flag needs an argument: -o",
+            "越界时报缺参"
+        );
+    }
+}
