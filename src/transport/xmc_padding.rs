@@ -1308,3 +1308,178 @@ mod tests {
         assert!(!accepts_length(&t, 10));
     }
 }
+
+#[cfg(test)]
+mod xmc_padding_turn_bounds_tests {
+    use super::*;
+
+    fn turn(min: usize, max: usize, variants: Vec<PaddingVariant>) -> PaddingTurn {
+        PaddingTurn {
+            direction: Direction::ClientToServer,
+            min_length: min,
+            max_length: max,
+            variants,
+            start_delay: DelayRange::ms(0, 0),
+            chunk_delay: DelayRange::ms(0, 0),
+            write_chunk_min_length: 0,
+            write_chunk_length: 0,
+            send_min_length: 0,
+            send_max_length: 0,
+            send_variants: Vec::new(),
+        }
+    }
+
+    fn variant(chunks: Vec<usize>, delays: Vec<DelayRange>) -> PaddingVariant {
+        PaddingVariant { chunks, delays }
+    }
+
+    #[test]
+    fn plain_range_checks_bounds() {
+        assert_eq!(turn_bounds(&turn(1, 100, vec![])).unwrap(), (1, 100));
+        assert_eq!(
+            turn_bounds(&turn(0, 100, vec![])).unwrap_err(),
+            "invalid range: 0-100"
+        );
+        assert_eq!(
+            turn_bounds(&turn(10, 5, vec![])).unwrap_err(),
+            "invalid range: 10-5"
+        );
+        let too_big = MAX_PADDING_TURN_LENGTH + 1;
+        assert_eq!(
+            turn_bounds(&turn(1, too_big, vec![])).unwrap_err(),
+            format!("invalid range: 1-{too_big}")
+        );
+        // 边界值合法。
+        assert_eq!(
+            turn_bounds(&turn(1, MAX_PADDING_TURN_LENGTH, vec![])).unwrap(),
+            (1, MAX_PADDING_TURN_LENGTH)
+        );
+    }
+
+    #[test]
+    fn variants_cannot_mix_with_range() {
+        let v = variant(vec![10], vec![]);
+        assert_eq!(
+            turn_bounds(&turn(1, 0, vec![v])).unwrap_err(),
+            "variants cannot be combined with a length range"
+        );
+    }
+
+    #[test]
+    fn variant_chunk_and_delay_shape_errors() {
+        assert_eq!(
+            turn_bounds(&turn(0, 0, vec![variant(vec![], vec![])])).unwrap_err(),
+            "variant 0 has no chunks"
+        );
+        assert_eq!(
+            turn_bounds(&turn(
+                0,
+                0,
+                vec![variant(vec![1, 2], vec![DelayRange::ms(0, 0)])]
+            ))
+            .unwrap_err(),
+            "variant 0 has 2 chunks and 1 delays"
+        );
+        assert_eq!(
+            turn_bounds(&turn(0, 0, vec![variant(vec![1, 0], vec![]),])).unwrap_err(),
+            "variant 0 chunk 1 has invalid length: 0"
+        );
+        let too_long = MAX_PADDING_CHUNK_LENGTH + 1;
+        assert_eq!(
+            turn_bounds(&turn(0, 0, vec![variant(vec![1, too_long], vec![])])).unwrap_err(),
+            format!("variant 0 chunk 1 has invalid length: {too_long}")
+        );
+        assert_eq!(
+            turn_bounds(&turn(
+                0,
+                0,
+                vec![variant(vec![1], vec![DelayRange::ms(5, 1)])]
+            ))
+            .unwrap_err(),
+            "variant 0 chunk 0 has an invalid delay: 5-1"
+        );
+    }
+
+    #[test]
+    fn variant_totals_drive_min_and_max() {
+        let vs = vec![
+            variant(vec![10, 20], vec![]),
+            variant(vec![5], vec![]),
+            variant(vec![100], vec![]),
+        ];
+        assert_eq!(turn_bounds(&turn(0, 0, vs)).unwrap(), (5, 100));
+        // 单个 variant 过长时直接报错（校验在求 min/max 之前逐个做）。
+        let huge = MAX_PADDING_TURN_LENGTH;
+        assert_eq!(
+            turn_bounds(&turn(0, 0, vec![variant(vec![huge, 1], vec![])])).unwrap_err(),
+            format!("variant 0 is too long: {}", huge + 1)
+        );
+    }
+
+    #[test]
+    fn send_variant_index_is_checked() {
+        let vs = vec![variant(vec![10], vec![])];
+        let mut t = turn(0, 0, vs.clone());
+        t.send_variants = vec![0];
+        assert_eq!(turn_bounds(&t).unwrap(), (10, 10));
+        t.send_variants = vec![1];
+        assert_eq!(
+            turn_bounds(&t).unwrap_err(),
+            "invalid send variant index: 1"
+        );
+    }
+
+    #[test]
+    fn built_in_schedules_keep_shape() {
+        // 客户端 3 个 burst 只挑一个放大，其余走 regular。
+        let sched = client_schedule().expect("客户端 schedule");
+        assert_eq!(sched.len(), full_schedule().len());
+        let base = full_schedule();
+        let touched: Vec<(usize, (usize, usize))> = CLIENT_PLAY_BURSTS
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                (
+                    i,
+                    (
+                        sched[startup_len() + b.play_index].send_min_length,
+                        sched[startup_len() + b.play_index].send_max_length,
+                    ),
+                )
+            })
+            .collect();
+        let mut burst_hits = 0;
+        for (i, got) in &touched {
+            let b = &CLIENT_PLAY_BURSTS[*i];
+            if *got == b.burst {
+                burst_hits += 1;
+            } else {
+                assert_eq!(*got, b.regular, "burst {i} 既不是 burst 也不是 regular");
+            }
+        }
+        assert_eq!(burst_hits, 1, "恰好一个 burst 被放大");
+        // 其它 turn 的 send 区间保持原样。
+        for (i, turn) in sched.iter().enumerate() {
+            if i < startup_len() {
+                assert_eq!(
+                    (turn.send_min_length, turn.send_max_length),
+                    (base[i].send_min_length, base[i].send_max_length)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn server_schedule_picks_one_branch_per_mask_bit() {
+        let sched = server_schedule().expect("服务端 schedule");
+        assert_eq!(sched.len(), full_schedule().len());
+        for (i, branches) in SERVER_PLAY_BRANCHES.iter().enumerate() {
+            let t = &sched[startup_len() + 1 + i * 2];
+            let got = (t.send_min_length, t.send_max_length);
+            assert!(
+                got == branches.small || got == branches.large,
+                "第 {i} 组既不是 small 也不是 large: {got:?}"
+            );
+        }
+    }
+}
