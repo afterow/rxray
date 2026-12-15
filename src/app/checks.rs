@@ -249,7 +249,19 @@ pub(crate) fn check_xdrive_build(ss: &config::StreamSettings) -> Result<(), Stri
         return Ok(());
     };
     let head = "infra/conf: Failed to build XDRIVE config. > ";
-    match x.service.as_deref().unwrap_or("") {
+    // 官方仍接受 legacy 写法 `"service": "Google Drive"`：先打弃用提示，再按
+    // `google-drive` 同一套规则校验（批次 302 对拍抓到——本仓原先当成未知 service）。
+    let raw_service = x.service.as_deref().unwrap_or("");
+    let service = if raw_service == "Google Drive" {
+        deprecated_feature_before_removal(
+            "\"service\": \"Google Drive\"",
+            "\"service\": \"google-drive\"",
+        );
+        "google-drive"
+    } else {
+        raw_service
+    };
+    match service {
         "google-drive" => {
             if x.secrets.len() != 3 {
                 return Err(format!(
@@ -981,6 +993,18 @@ mod tests {
     #[test]
     fn check_xdrive_none_settings_ok() {
         assert!(check_xdrive_build(&xdrive_ss(None)).is_ok());
+    }
+
+    #[test]
+    fn check_xdrive_google_drive_legacy_alias() {
+        // legacy 写法归一成 google-drive 后按「需要 3 个 secret」校验，而不是报未知 service。
+        let legacy = xdrive_cfg(Some("Google Drive"), vec![], None, None, None);
+        let err = check_xdrive_build(&xdrive_ss(Some(legacy))).unwrap_err();
+        assert!(err.contains("Google Drive needs 3 secrets"), "{err}");
+        assert!(!err.contains("unknown \"service\""), "{err}");
+        // 补齐三个 secret 后通过（与 google-drive 完全一致）。
+        let ok = xdrive_cfg(Some("Google Drive"), vec!["a", "b", "c"], None, None, None);
+        assert!(check_xdrive_build(&xdrive_ss(Some(ok))).is_ok());
     }
 
     #[test]
