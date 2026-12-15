@@ -2592,6 +2592,8 @@ impl Config {
         // 官方 `encoding/json` 的键名大小写不敏感（批次 354）：把结构体位置的键规范成
         // 官方标签后再进 serde，`PROTOCOL`/`RULES`/`PORT` 这类写法才有和官方一致的结果。
         crate::jsonspan::normalize_struct_keys(&mut value);
+        // `xhttpSettings` 与 `splithttpSettings` 是同一个字段的两个入口，同时写不该报重复键。
+        crate::jsonspan::dedupe_xhttp_alias(&mut value);
         // 官方在 `serial.LoadConfig` 反序列化阶段就会撞上 `duration.Duration` 的
         // `UnmarshalJSON`（observatory / burstObservatory 的 interval 类字段），
         // 报错链是 `failed to decode config: &{Name:x Format:json} > failed to read config file > …`。

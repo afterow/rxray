@@ -253,6 +253,28 @@ fn as_obj(v: &mut serde_json::Value) -> Option<&mut serde_json::Map<String, serd
 /// 批次 354：把「Go 结构体」位置的键名规范成官方标签（大小写不敏感匹配）。
 /// `settings`/`streamSettings`/`hosts`/`env` 的 map 值、`routing.rules` 元素内的键都不动，
 /// 它们的键是用户数据或另有独立的解码路径。
+/// 官方 `StreamConfig` 把 `xhttpSettings` / `splithttpSettings` 当同一个字段的两个入口，
+/// 两者同时出现时不报错（我们这边是 serde 的 alias，会撞 `duplicate field`）。
+/// 统一在解码前只保留 `xhttpSettings`（新名），丢掉的 `splithttpSettings` 视为同一份配置。
+pub fn dedupe_xhttp_alias(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for val in m.values_mut() {
+                dedupe_xhttp_alias(val);
+            }
+            if m.contains_key("xhttpSettings") {
+                m.remove("splithttpSettings");
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for it in items {
+                dedupe_xhttp_alias(it);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn normalize_struct_keys(v: &mut serde_json::Value) {
     const CONFIG: &[&str] = &[
         "transport",
@@ -1377,6 +1399,7 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
                             .filter(|x| !is_null(&x.value))
                         {
                             // `[]string` 里的 `null` 解成空串（批次 319/320）
+                            // 官方 `StringList.UnmarshalJSON` 同时接受裸字符串（当单元素列表）
                             let ok = matches!(se.value.kind, Kind::Leaf("string"))
                                 || matches!(&se.value.kind, Kind::Array(it)
                                     if it
@@ -1547,8 +1570,10 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                         }
                         for k in ["destOverride", "domainsExcluded", "ipsExcluded"] {
                             if let Some(f) = field(v, k).filter(|f| !is_null(f)) {
-                                let ok = matches!(&f.kind, Kind::Array(items)
-                                    if items.iter().all(|x| matches!(x.kind, Kind::Leaf("string"))));
+                                // 同上：裸字符串等价于单元素列表。
+                                let ok = matches!(f.kind, Kind::Leaf("string"))
+                                    || matches!(&f.kind, Kind::Array(items)
+                                        if items.iter().all(|x| matches!(x.kind, Kind::Leaf("string"))));
                                 if !ok {
                                     errs.push((
                                         err_offset(f),
@@ -2457,6 +2482,8 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     // `alpn` 走官方 `parseStringList`，错误文案不带 `at`/`Config` 路径。
                     if *expect == "list" {
                         let ok = match &f.value.kind {
+                            // 官方 `StringList.UnmarshalJSON` 接受裸字符串（当单元素列表）。
+                            Kind::Leaf("string") => true,
                             // `[]string` 里的 null 按空串处理（官方 `parseStringList`，批次 324）
                             Kind::Array(items) => items
                                 .iter()
