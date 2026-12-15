@@ -2264,10 +2264,18 @@ fn build_wireguard(settings: &Value) -> Result<Value, String> {
                 peer.insert("preSharedKey".into(), json!(v));
             }
         }
+        let mut has_endpoint = false;
         if let Some(ep) = pobj.get("endpoint").and_then(|v| v.as_str()) {
             if !ep.is_empty() {
                 peer.insert("endpoint".into(), json!(ep));
+                has_endpoint = true;
             }
+        }
+        // 官方 `proxy/wireguard` 的客户端在 create server 阶段就要求每个 peer 有 endpoint
+        // （报 `proxy/wireguard: peer without endpoint`），没有 endpoint 的 peer 无法主动握手。
+        // 本仓的 `-test` 不跑 handler 创建，故把这条校验前移到配置构建，结论与官方一致。
+        if is_client && !has_endpoint {
+            return Err("proxy/wireguard: peer without endpoint".to_string());
         }
         if let Some(ka) = pobj.get("keepAlive").and_then(|v| v.as_u64()) {
             if ka != 0 {
@@ -28728,6 +28736,45 @@ mod build_wireguard_gap_tests {
     fn wg_remote_dns_absent_omitted() {
         let out = build_wireguard(&base(json!({}))).unwrap();
         assert!(!out.as_object().unwrap().contains_key("DNS"));
+    }
+
+    #[test]
+    fn wg_client_peer_without_endpoint_rejected() {
+        // 官方客户端在建 handler 时要求每个 peer 有 endpoint，本仓前移到配置构建。
+        let v = base(json!({"IsClient": true, "peers": [{"publicKey": HEX64}]}));
+        let err = build_wireguard(&v).unwrap_err();
+        assert_eq!(err, "proxy/wireguard: peer without endpoint");
+    }
+
+    #[test]
+    fn wg_client_peer_empty_endpoint_rejected() {
+        let v = base(json!({"IsClient": true, "peers": [{"publicKey": HEX64, "endpoint": ""}]}));
+        let err = build_wireguard(&v).unwrap_err();
+        assert_eq!(err, "proxy/wireguard: peer without endpoint");
+    }
+
+    #[test]
+    fn wg_client_peer_with_endpoint_kept() {
+        let v = base(json!({
+            "IsClient": true,
+            "peers": [{"publicKey": HEX64, "endpoint": "1.1.1.1:51820"}]
+        }));
+        let out = build_wireguard(&v).unwrap();
+        let peer = &out["peers"][0];
+        assert_eq!(peer["endpoint"].as_str(), Some("1.1.1.1:51820"));
+    }
+
+    #[test]
+    fn wg_server_peer_without_endpoint_allowed() {
+        // 服务端侧的 peer 是被动等待入站，不需要 endpoint。
+        let v = base(json!({"peers": [{"publicKey": HEX64}]}));
+        let out = build_wireguard(&v).unwrap();
+        let user = &out["users"][0];
+        assert_eq!(
+            user["account"]["_TypedMessage_"].as_str(),
+            Some(PEER_MARKER)
+        );
+        assert!(user["account"].get("endpoint").is_none());
     }
 }
 
