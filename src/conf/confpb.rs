@@ -29150,3 +29150,270 @@ mod xhttp_settings_build_gap_tests {
         assert_eq!(out["_TypedMessage_"].as_str(), Some(MARKER));
     }
 }
+
+// ================================================================ finalmask 简单构建器族（AY-2）
+
+#[cfg(test)]
+mod mask_builders_simple_gap_tests {
+    use super::*;
+
+    fn m(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    const SALAMANDER: &str = "xray.transport.internet.finalmask.salamander.Config";
+    const GECKO: &str = "xray.transport.internet.finalmask.salamander.GeckoConfig";
+    const MKCP_ORIGINAL: &str = "xray.transport.internet.finalmask.mkcp.original.Config";
+    const MKCP_AES: &str = "xray.transport.internet.finalmask.mkcp.aes128gcm.Config";
+    const MKCP_HEADER: &str = "xray.transport.internet.finalmask.mkcp.header.Config";
+    const XICMP: &str = "xray.transport.internet.finalmask.xicmp.Config";
+    const UDPHOP: &str = "xray.transport.internet.finalmask.udphop.Config";
+
+    // ---- salamander ----
+
+    #[test]
+    fn sa_empty_gives_base_config() {
+        let out = build_salamander_mask(&m(json!({}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SALAMANDER));
+        assert!(!out.as_object().unwrap().contains_key("password"));
+    }
+
+    #[test]
+    fn sa_password_only_keeps_base_config() {
+        let out = build_salamander_mask(&m(json!({"password": "pw"}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SALAMANDER));
+        assert_eq!(out["password"].as_str(), Some("pw"));
+    }
+
+    #[test]
+    fn sa_packet_size_switches_to_gecko() {
+        let out =
+            build_salamander_mask(&m(json!({"password": "pw", "packetSize": "100-200"}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(GECKO));
+        assert_eq!(out["MinPacketSize"].as_i64(), Some(100));
+        assert_eq!(out["MaxPacketSize"].as_i64(), Some(200));
+    }
+
+    #[test]
+    fn sa_packet_size_reversed_range_normalized() {
+        let out = build_salamander_mask(&m(json!({"packetSize": "200-100"}))).unwrap();
+        assert_eq!(out["MinPacketSize"].as_i64(), Some(100));
+    }
+
+    #[test]
+    fn sa_packet_size_zero_keeps_base() {
+        let out = build_salamander_mask(&m(json!({"packetSize": 0}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(SALAMANDER));
+    }
+
+    #[test]
+    fn sa_packet_size_from_zero_errors() {
+        let err = build_salamander_mask(&m(json!({"packetSize": "0-100"}))).unwrap_err();
+        assert!(err.contains("invalid min/max packet size"), "{err}");
+    }
+
+    #[test]
+    fn sa_packet_size_too_large_errors() {
+        let err = build_salamander_mask(&m(json!({"packetSize": "100-4096"}))).unwrap_err();
+        assert!(err.contains("invalid min/max packet size"), "{err}");
+    }
+
+    #[test]
+    fn sa_invalid_packet_size_errors() {
+        let err = build_salamander_mask(&m(json!({"packetSize": "abc"}))).unwrap_err();
+        assert!(err.contains("Invalid integer range"), "{err}");
+    }
+
+    // ---- mkcp legacy ----
+
+    #[test]
+    fn mk_empty_gives_original() {
+        let out = build_mkcp_legacy_mask(&m(json!({}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MKCP_ORIGINAL));
+        assert_eq!(out.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mk_value_only_gives_aes128gcm() {
+        let out = build_mkcp_legacy_mask(&m(json!({"value": "pw"}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MKCP_AES));
+        assert_eq!(out["password"].as_str(), Some("pw"));
+    }
+
+    #[test]
+    fn mk_dns_default_domain() {
+        let out = build_mkcp_legacy_mask(&m(json!({"header": "dns"}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(MKCP_HEADER));
+        assert_eq!(out["domain"].as_str(), Some("www.baidu.com"));
+        assert!(!out.as_object().unwrap().contains_key("ID"));
+    }
+
+    #[test]
+    fn mk_dns_custom_domain() {
+        let out = build_mkcp_legacy_mask(&m(json!({"header": "dns", "value": "a.com"}))).unwrap();
+        assert_eq!(out["domain"].as_str(), Some("a.com"));
+    }
+
+    #[test]
+    fn mk_dtls_id_one_without_domain() {
+        let out = build_mkcp_legacy_mask(&m(json!({"header": "dtls"}))).unwrap();
+        assert_eq!(out["ID"].as_i64(), Some(1));
+        assert!(!out.as_object().unwrap().contains_key("domain"));
+    }
+
+    #[test]
+    fn mk_header_case_insensitive() {
+        let out = build_mkcp_legacy_mask(&m(json!({"header": "WeChat"}))).unwrap();
+        assert_eq!(out["ID"].as_i64(), Some(4));
+    }
+
+    #[test]
+    fn mk_wireguard_id_five() {
+        let out = build_mkcp_legacy_mask(&m(json!({"header": "wireguard"}))).unwrap();
+        assert_eq!(out["ID"].as_i64(), Some(5));
+    }
+
+    #[test]
+    fn mk_non_dns_value_ignored() {
+        let out = build_mkcp_legacy_mask(&m(json!({"header": "srtp", "value": "x"}))).unwrap();
+        assert_eq!(out["ID"].as_i64(), Some(2));
+        assert!(!out.as_object().unwrap().contains_key("domain"));
+    }
+
+    #[test]
+    fn mk_invalid_header_errors() {
+        let err = build_mkcp_legacy_mask(&m(json!({"header": "bogus"}))).unwrap_err();
+        assert!(err.contains("invalid header bogus"), "{err}");
+    }
+
+    // ---- xicmp ----
+
+    #[test]
+    fn xi_empty_gives_empty_config() {
+        let out = build_xicmp_mask(&m(json!({}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(XICMP));
+        assert_eq!(out.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn xi_dgram_flag() {
+        let out = build_xicmp_mask(&m(json!({"dgram": true}))).unwrap();
+        assert_eq!(out["DGRAM"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn xi_ips_passthrough() {
+        let out = build_xicmp_mask(&m(json!({"ips": ["1.2.3.4", "::1"]}))).unwrap();
+        let ips = out["IPs"].as_array().unwrap();
+        assert_eq!(ips.len(), 2);
+        assert_eq!(ips[1].as_str(), Some("::1"));
+    }
+
+    #[test]
+    fn xi_invalid_ip_errors() {
+        let err = build_xicmp_mask(&m(json!({"ips": ["nope"]}))).unwrap_err();
+        assert!(err.contains("invalid IP address: nope"), "{err}");
+    }
+
+    #[test]
+    fn xi_ips_non_array_errors() {
+        let err = build_xicmp_mask(&m(json!({"ips": "1.2.3.4"}))).unwrap_err();
+        assert!(
+            err.contains("cannot unmarshal value into Go value"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn xi_ips_non_string_element_errors() {
+        let err = build_xicmp_mask(&m(json!({"ips": [1]}))).unwrap_err();
+        assert!(err.contains("non-string into Go value"), "{err}");
+    }
+
+    // ---- udphop ----
+
+    #[test]
+    fn uh_default_interval_30() {
+        let out = build_udphop_mask(&m(json!({}))).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(UDPHOP));
+        assert_eq!(out["intervalMin"].as_i64(), Some(30));
+        assert_eq!(out["intervalMax"].as_i64(), Some(30));
+        assert!(!out.as_object().unwrap().contains_key("local"));
+    }
+
+    #[test]
+    fn uh_mode_flags() {
+        let out = build_udphop_mask(&m(json!({"mode": "intervallocal,perconnremote"}))).unwrap();
+        assert_eq!(out["local"].as_bool(), Some(true));
+        assert_eq!(out["remoteOnce"].as_bool(), Some(true));
+        assert!(!out.as_object().unwrap().contains_key("remote"));
+    }
+
+    #[test]
+    fn uh_mode_intervalremote() {
+        let out = build_udphop_mask(&m(json!({"mode": "IntervalRemote"}))).unwrap();
+        assert_eq!(out["remote"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn uh_mode_invalid_errors() {
+        let err = build_udphop_mask(&m(json!({"mode": "nope"}))).unwrap_err();
+        assert!(err.contains("invalid mode nope"), "{err}");
+    }
+
+    #[test]
+    fn uh_interval_range() {
+        let out = build_udphop_mask(&m(json!({"interval": "10-20"}))).unwrap();
+        assert_eq!(out["intervalMin"].as_i64(), Some(10));
+        assert_eq!(out["intervalMax"].as_i64(), Some(20));
+    }
+
+    #[test]
+    fn uh_interval_below_five_errors() {
+        let err = build_udphop_mask(&m(json!({"interval": "4"}))).unwrap_err();
+        assert!(err.contains("interval must be at least 5"), "{err}");
+    }
+
+    #[test]
+    fn uh_remote_ips_normalized_with_prefix() {
+        let out = build_udphop_mask(&m(json!({"remoteIPs": ["1.2.3.4", "::1"]}))).unwrap();
+        let ips = out["remoteIPs"].as_array().unwrap();
+        assert_eq!(ips[0].as_str(), Some("1.2.3.4/32"));
+        assert_eq!(ips[1].as_str(), Some("::1/128"));
+    }
+
+    #[test]
+    fn uh_remote_ips_keeps_given_prefix() {
+        let out = build_udphop_mask(&m(json!({"remoteIPs": ["1.2.3.0/24"]}))).unwrap();
+        assert_eq!(
+            out["remoteIPs"].as_array().unwrap()[0].as_str(),
+            Some("1.2.3.0/24")
+        );
+    }
+
+    #[test]
+    fn uh_remote_ips_prefix_too_large_errors() {
+        let err = build_udphop_mask(&m(json!({"remoteIPs": ["1.2.3.0/33"]}))).unwrap_err();
+        assert!(err.contains("invalid ip 1.2.3.0/33"), "{err}");
+    }
+
+    #[test]
+    fn uh_remote_ips_invalid_errors() {
+        let err = build_udphop_mask(&m(json!({"remoteIPs": ["nope"]}))).unwrap_err();
+        assert!(err.contains("invalid ip nope"), "{err}");
+    }
+
+    #[test]
+    fn uh_remote_ports_expanded() {
+        let out = build_udphop_mask(&m(json!({"remotePorts": "100-102"}))).unwrap();
+        let ports = out["remotePorts"].as_array().unwrap();
+        assert_eq!(ports.len(), 3);
+        assert_eq!(ports[2].as_u64(), Some(102));
+    }
+
+    #[test]
+    fn uh_remote_ports_single_number() {
+        let out = build_udphop_mask(&m(json!({"remotePorts": "443"}))).unwrap();
+        assert_eq!(out["remotePorts"].as_array().unwrap().len(), 1);
+    }
+}
