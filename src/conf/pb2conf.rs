@@ -7576,3 +7576,198 @@ mod pb2conf_tun_masque_wg_gap_tests {
         assert_eq!(empty_ips, json!({"allowedIPs": []}));
     }
 }
+
+// ================================================================ pb→JSON 传输扩展：hysteria/masque/xdrive（BG-4）
+
+#[cfg(test)]
+mod pb2conf_transport_ext_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn hysteria_transport_defaults() {
+        let v = from_hysteria_transport(&Map::new()).unwrap();
+        assert_eq!(v["version"], json!(2), "始终写 version 2");
+        assert_eq!(v["udpIdleTimeout"], json!(60), "缺省 60 秒");
+        assert!(v.get("auth").is_none());
+        assert!(v.get("masquerade").is_none());
+    }
+
+    #[test]
+    fn hysteria_transport_auth_and_timeout() {
+        let v =
+            from_hysteria_transport(&map(json!({"auth": "pw", "udpIdleTimeout": 120}))).unwrap();
+        assert_eq!(v["auth"], json!("pw"));
+        assert_eq!(v["udpIdleTimeout"], json!(120));
+
+        let empty_auth =
+            from_hysteria_transport(&map(json!({"auth": "", "udpIdleTimeout": 0}))).unwrap();
+        assert!(empty_auth.get("auth").is_none());
+        assert_eq!(
+            empty_auth["udpIdleTimeout"],
+            json!(0),
+            "0 照写，不做零值过滤"
+        );
+    }
+
+    #[test]
+    fn hysteria_transport_masquerade_variants() {
+        let string = from_hysteria_transport(&map(json!({
+            "masqType": "string",
+            "masqString": "<html></html>",
+            "masqStringHeaders": {"X-A": "1"},
+            "masqStringStatusCode": 404
+        })))
+        .unwrap();
+        assert_eq!(string["masquerade"]["type"], json!("string"));
+        assert_eq!(string["masquerade"]["content"], json!("<html></html>"));
+        assert_eq!(string["masquerade"]["headers"], json!({"X-A": "1"}));
+        assert_eq!(string["masquerade"]["statusCode"], json!(404));
+
+        let url = from_hysteria_transport(&map(json!({
+            "masqType": "url",
+            "masqUrl": "https://a.com",
+            "masqUrlRewriteHost": true,
+            "masqUrlXForwarded": true,
+            "masqUrlInsecure": true
+        })))
+        .unwrap();
+        assert_eq!(url["masquerade"]["url"], json!("https://a.com"));
+        assert_eq!(url["masquerade"]["rewriteHost"], json!(true));
+        assert_eq!(url["masquerade"]["xForwarded"], json!(true));
+        assert_eq!(url["masquerade"]["insecure"], json!(true));
+
+        let file = from_hysteria_transport(&map(json!({
+            "masqType": "file",
+            "masqFile": "/srv/www"
+        })))
+        .unwrap();
+        assert_eq!(
+            file["masquerade"]["dir"],
+            json!("/srv/www"),
+            "masqFile 映射成 dir"
+        );
+    }
+
+    #[test]
+    fn masque_transport_warp_keys_and_default_host_path() {
+        let v = from_masque_transport(&map(json!({
+            "privateKey": [],
+            "warp": {
+                "privateKey": [1, 2, 3],
+                "publicKey": [4, 5],
+                "address": ["172.16.0.2/32"]
+            },
+            "host": "cloudflareaccess.com",
+            "path": "/"
+        })))
+        .unwrap();
+        assert_eq!(v["warp"]["privateKey"], json!("AQID"));
+        assert_eq!(v["warp"]["publicKey"], json!("BAU"));
+        assert_eq!(v["warp"]["address"], json!(["172.16.0.2/32"]));
+        assert!(v.get("host").is_none(), "启用 warp 时默认 host 省略");
+        assert!(v.get("path").is_none(), "启用 warp 时默认 path 省略");
+        assert!(v.get("privateKey").is_none(), "顶层 privateKey 不参与反向");
+    }
+
+    #[test]
+    fn masque_transport_host_path_headers_and_xmux() {
+        let v = from_masque_transport(&map(json!({
+            "host": "cdn.example.com",
+            "path": "/mq",
+            "headers": {"X-A": "1"},
+            "xmux": {"maxConcurrency": {"From": 8, "To": 16}, "maxConnections": 4}
+        })))
+        .unwrap();
+        assert_eq!(v["host"], json!("cdn.example.com"));
+        assert_eq!(v["path"], json!("/mq"));
+        assert_eq!(v["headers"], json!({"X-A": "1"}));
+        assert_eq!(v["xmux"]["maxConcurrency"], json!("8-16"));
+        assert_eq!(v["xmux"]["maxConnections"], json!(4));
+
+        assert_eq!(from_masque_transport(&Map::new()).unwrap(), json!({}));
+
+        // warp 存在但 host/path 非默认值时照样写出。
+        let custom = from_masque_transport(&map(json!({
+            "warp": {"address": ["172.16.0.2/32"]},
+            "host": "x.com",
+            "path": "/p"
+        })))
+        .unwrap();
+        assert_eq!(custom["host"], json!("x.com"));
+        assert_eq!(custom["path"], json!("/p"));
+    }
+
+    #[test]
+    fn masque_transport_empty_warp_is_dropped() {
+        let v = from_masque_transport(&map(json!({
+            "warp": {"privateKey": [], "publicKey": [], "address": []},
+            "host": "cloudflareaccess.com"
+        })))
+        .unwrap();
+        assert!(v.get("warp").is_none(), "空 warp 不写出");
+        assert_eq!(
+            v["host"],
+            json!("cloudflareaccess.com"),
+            "无 warp 时 host 保留"
+        );
+    }
+
+    #[test]
+    fn xdrive_transport_scalars_and_secrets() {
+        let v = from_xdrive_transport(&map(json!({
+            "remoteFolder": "/rx",
+            "service": "google-drive",
+            "secrets": ["s1", "s2"],
+            "segmentBytes": 1_048_576,
+            "flushIntervalMs": 0,
+            "concurrency": 8
+        })))
+        .unwrap();
+        assert_eq!(v["remoteFolder"], json!("/rx"));
+        assert_eq!(v["service"], json!("google-drive"));
+        assert_eq!(v["secrets"], json!(["s1", "s2"]));
+        assert_eq!(v["segmentBytes"], json!(1_048_576));
+        assert!(v.get("flushIntervalMs").is_none(), "0 不写出");
+        assert_eq!(v["concurrency"], json!(8));
+
+        assert_eq!(from_xdrive_transport(&Map::new()).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn xdrive_transport_template_and_s3() {
+        let v = from_xdrive_transport(&map(json!({
+            "template": "{\"a\":1}",
+            "s3": {"endpoint": "https://s3.example.com", "region": "us-east-1", "bucket": "b", "pathStyle": false}
+        })))
+        .unwrap();
+        assert_eq!(v["template"], json!({"a": 1}));
+        assert_eq!(v["s3"]["endpoint"], json!("https://s3.example.com"));
+        assert_eq!(v["s3"]["region"], json!("us-east-1"));
+        assert_eq!(v["s3"]["bucket"], json!("b"));
+        assert_eq!(v["s3"]["pathStyle"], json!(false), "pathStyle 总是写出");
+
+        let bad = from_xdrive_transport(&map(json!({"template": "{oops"}))).unwrap_err();
+        assert!(bad.starts_with("xdrive template 不是合法 JSON: "), "{bad}");
+
+        // 空 s3 对象也会写出来，只有 pathStyle。
+        let empty_s3 = from_xdrive_transport(&map(json!({"s3": {}}))).unwrap();
+        assert_eq!(empty_s3["s3"], json!({"pathStyle": false}));
+    }
+
+    #[test]
+    fn xdrive_transport_xmux_ranges() {
+        let v = from_xdrive_transport(&map(json!({
+            "xmux": {"maxConcurrency": {"From": 32, "To": 64}, "hKeepAlivePeriod": 0}
+        })))
+        .unwrap();
+        assert_eq!(v["xmux"]["maxConcurrency"], json!("32-64"));
+        assert_eq!(v["xmux"]["hKeepAlivePeriod"], json!(0));
+
+        let none = from_xdrive_transport(&map(json!({"xmux": {}}))).unwrap();
+        assert!(none.get("xmux").is_none());
+    }
+}
