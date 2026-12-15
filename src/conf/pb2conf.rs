@@ -9092,9 +9092,12 @@ mod pb2conf_noise_custom_header_gap_tests {
         assert_eq!(bad, "noise segment kind WHAT 不认识");
 
         assert_eq!(
-            from_noise_mask(&map(json!({"items": [{"segments": 1}]}))).unwrap_err(),
+            from_noise_mask(&map(json!({"items": [1]}))).unwrap_err(),
             "noise item 必须是对象"
         );
+        // `segments` 不是数组时按「没有 segments」处理，走随机字节分支。
+        let no_seg = from_noise_mask(&map(json!({"items": [{"segments": 1}]}))).unwrap();
+        assert_eq!(no_seg["settings"]["noise"], json!([{}]));
     }
 
     #[test]

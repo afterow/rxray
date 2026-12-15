@@ -3769,8 +3769,8 @@ mod lenient_container_tests {
         );
         assert_eq!(
             parse::<AnyOpt>(r#"{"v":null}"#).v,
-            None,
-            "Option 会把 null 折成 None"
+            Some(serde_json::Value::Null),
+            "带 deserialize_with 时 null 也会进解码器，保留成 Null"
         );
         assert_eq!(
             parse::<PresentOpt>(r#"{"v":null}"#).v,
