@@ -5885,3 +5885,152 @@ mod pb2conf_dns_gap_tests {
         assert_eq!(v, json!({}), "未知网络与零值都不写出");
     }
 }
+
+// ================================================================ pb→JSON app 段转换（BE-4）
+
+#[cfg(test)]
+mod pb2conf_app_sections_gap_tests {
+    use super::*;
+
+    #[test]
+    fn observatory_fields_and_duration_text() {
+        assert_eq!(from_observatory(&Map::new()).unwrap(), json!({}));
+        let v = from_observatory(
+            &json!({
+                "subjectSelector": ["out-1"],
+                "probeUrl": "https://example.com",
+                "probeInterval": 10_000_000_000i64,
+                "enableConcurrency": true
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(v["subjectSelector"], json!(["out-1"]));
+        assert_eq!(v["probeURL"], json!("https://example.com"));
+        assert_eq!(v["probeInterval"], json!("10s"));
+        assert_eq!(v["enableConcurrency"], json!(true));
+
+        let zero = from_observatory(
+            &json!({"subjectSelector": [], "probeUrl": "", "probeInterval": 0})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(zero, json!({}), "空值与零值都不写出");
+    }
+
+    #[test]
+    fn burst_observatory_requires_ping_config() {
+        assert_eq!(
+            from_burst_observatory(&Map::new()).unwrap_err(),
+            "burstObservatory 缺少 pingConfig"
+        );
+        let v = from_burst_observatory(
+            &json!({
+                "subjectSelector": ["o"],
+                "pingConfig": {
+                    "destination": "https://cp.cloudflare.com",
+                    "connectivity": "http://x",
+                    "interval": 60_000_000_000i64,
+                    "timeout": 5_000_000_000i64,
+                    "samplingCount": 4,
+                    "httpMethod": "GET"
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        let pc = &v["pingConfig"];
+        assert_eq!(pc["destination"], json!("https://cp.cloudflare.com"));
+        assert_eq!(pc["connectivity"], json!("http://x"));
+        assert_eq!(pc["interval"], json!("60s"));
+        assert_eq!(pc["timeout"], json!("5s"));
+        assert_eq!(pc["sampling"], json!(4));
+        assert_eq!(pc["httpMethod"], json!("GET"));
+    }
+
+    #[test]
+    fn burst_observatory_defaults_and_empty_method() {
+        let v = from_burst_observatory(
+            &json!({"pingConfig": {"httpMethod": ""}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(v["pingConfig"]["httpMethod"], json!("HEAD"));
+        assert!(v.get("subjectSelector").is_none());
+        let v2 = from_burst_observatory(&json!({"pingConfig": {}}).as_object().unwrap().clone())
+            .unwrap();
+        assert_eq!(v2["pingConfig"], json!({}));
+    }
+
+    #[test]
+    fn log_levels_and_targets() {
+        let def = from_log(&Map::new()).unwrap();
+        assert_eq!(def["loglevel"], json!("warning"));
+        assert!(def.get("error").is_none());
+        assert!(def.get("access").is_none());
+
+        for (pb, expect) in [
+            ("Debug", "debug"),
+            ("Info", "info"),
+            ("Warning", "warning"),
+            ("Error", "error"),
+            ("Weird", "warning"),
+        ] {
+            let v = from_log(&json!({"errorLogLevel": pb}).as_object().unwrap().clone()).unwrap();
+            assert_eq!(v["loglevel"], json!(expect), "pb={pb}");
+        }
+    }
+
+    #[test]
+    fn log_error_and_access_targets() {
+        let none = from_log(
+            &json!({"errorLogType": "None", "accessLogType": "None"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(none["error"], json!("none"));
+        assert_eq!(none["access"], json!("none"));
+
+        let files = from_log(
+            &json!({
+                "errorLogType": "File", "errorLogPath": "/var/log/e.log",
+                "accessLogType": "File", "accessLogPath": "/var/log/a.log",
+                "enableDnsLog": true, "maskAddress": "1.2.3.x"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(files["error"], json!("/var/log/e.log"));
+        assert_eq!(files["access"], json!("/var/log/a.log"));
+        assert_eq!(files["dnsLog"], json!(true));
+        assert_eq!(files["maskAddress"], json!("1.2.3.x"));
+
+        // File 但路径缺失：写空串（官方零值行为）。
+        let missing =
+            from_log(&json!({"errorLogType": "File"}).as_object().unwrap().clone()).unwrap();
+        assert_eq!(missing["error"], json!(""));
+
+        // 未知类型不写 error/access。
+        let other = from_log(
+            &json!({"errorLogType": "Weird", "accessLogType": "Weird"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert!(other.get("error").is_none());
+        assert!(other.get("access").is_none());
+    }
+}
