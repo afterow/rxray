@@ -1701,3 +1701,106 @@ mod configfmt_yaml_node_gap_tests {
         assert_eq!(v["items"][0], Value::Null);
     }
 }
+
+// ================================================================ TOML → JSON 转换（BJ-5）
+
+#[cfg(test)]
+mod toml_to_json_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn toml_doc(text: &str) -> toml_edit::DocumentMut {
+        text.parse::<toml_edit::DocumentMut>().unwrap()
+    }
+
+    #[test]
+    fn scalar_collections_and_tables() {
+        let doc = toml_doc(
+            "s = \"x\"\n\
+             i = 7\n\
+             neg = -3\n\
+             f = 1.5\n\
+             b = true\n\
+             arr = [1, 2]\n\
+             inline = { a = 1 }\n\
+             [sub]\n\
+             k = \"v\"\n\
+             [[tab]]\n\
+             n = 1\n\
+             [[tab]]\n\
+             n = 2\n",
+        );
+        let v = toml_table_to_json(doc.as_table());
+        assert_eq!(
+            v,
+            json!({
+                "s": "x",
+                "i": 7,
+                "neg": -3,
+                "f": 1.5,
+                "b": true,
+                "arr": [1, 2],
+                "inline": {"a": 1},
+                "sub": {"k": "v"},
+                "tab": [{"n": 1}, {"n": 2}]
+            }),
+            "标量、数组、内联表、子表、表数组都要落到对应 JSON 形态"
+        );
+    }
+
+    #[test]
+    fn datetime_becomes_rfc3339_string() {
+        let doc = toml_doc("dt = 1979-05-27T07:32:00Z\n");
+        let v = toml_table_to_json(doc.as_table());
+        let text = v["dt"].as_str().expect("时间必须是字符串");
+        assert!(text.starts_with("1979-05-27"), "{text}");
+        assert!(text.contains("07:32:00"), "{text}");
+    }
+
+    #[test]
+    fn nested_arrays_keep_shape() {
+        let doc = toml_doc("m = [[1, 2], [3]]\n");
+        let v = toml_table_to_json(doc.as_table());
+        assert_eq!(v["m"], json!([[1, 2], [3]]));
+    }
+
+    #[test]
+    fn empty_table_is_empty_object() {
+        let doc = toml_doc("[empty]\n");
+        let v = toml_table_to_json(doc.as_table());
+        assert_eq!(v, json!({"empty": {}}));
+    }
+
+    #[test]
+    fn get_ci_is_case_insensitive() {
+        let m = match json!({"LogLevel": "warn", "Tag": "t"}) {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            get_ci(&m, "logLevel").and_then(|v| v.as_str()),
+            Some("warn")
+        );
+        assert_eq!(
+            get_ci(&m, "LOGLEVEL").and_then(|v| v.as_str()),
+            Some("warn")
+        );
+        assert_eq!(get_ci(&m, "tag").and_then(|v| v.as_str()), Some("t"));
+        assert!(get_ci(&m, "missing").is_none());
+        // 精确命中的键优先于大小写匹配。
+        let m2 = match json!({"a": 1, "A": 2}) {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        assert_eq!(get_ci(&m2, "a"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn tag_of_reads_case_insensitive_string_tag() {
+        assert_eq!(tag_of(&json!({"tag": "out-1"})), "out-1");
+        assert_eq!(tag_of(&json!({"TAG": "out-2"})), "out-2");
+        assert_eq!(tag_of(&json!({"tag": 7})), "", "非字符串给空串");
+        assert_eq!(tag_of(&json!({})), "");
+        assert_eq!(tag_of(&json!(1)), "");
+    }
+}
