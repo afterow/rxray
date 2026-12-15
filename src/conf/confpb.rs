@@ -31209,3 +31209,158 @@ mod client_endpoint_build_gap_tests {
         assert!(!account.as_object().unwrap().contains_key("password"));
     }
 }
+
+// ================================================================ socks client / host 校验 / 出站 TLS 校验（BA-5）
+
+#[cfg(test)]
+mod socks_and_outbound_security_gap_tests {
+    use super::*;
+
+    #[test]
+    fn sc_simplified_form() {
+        let out = socks_client_settings(&json!({"address": "1.2.3.4", "port": 1080})).unwrap();
+        assert_eq!(
+            out["_TypedMessage_"].as_str(),
+            Some("xray.proxy.socks.ClientConfig")
+        );
+        assert_eq!(out["server"]["address"].as_str(), Some("1.2.3.4"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(1080));
+    }
+
+    #[test]
+    fn sc_servers_form_with_user() {
+        let out = socks_client_settings(&json!({
+            "servers": [{"address": "a.com", "port": 1080, "users": [{"user": "u", "pass": "p"}]}]
+        }))
+        .unwrap();
+        let account = &out["server"]["user"]["account"];
+        assert_eq!(
+            account["_TypedMessage_"].as_str(),
+            Some("xray.proxy.socks.Account")
+        );
+        assert_eq!(account["username"].as_str(), Some("u"));
+    }
+
+    #[test]
+    fn sc_unknown_key_errors() {
+        let err = socks_client_settings(&json!({"address": "a.com", "headers": {}})).unwrap_err();
+        assert!(err.contains("socks settings"), "{err}");
+    }
+
+    #[test]
+    fn sc_missing_servers_errors_with_socks_label() {
+        let err = socks_client_settings(&json!({})).unwrap_err();
+        assert!(err.contains("SOCKS settings"), "{err}");
+    }
+
+    #[test]
+    fn vmh_basic_names() {
+        assert!(valid_masque_host("example.com"));
+        assert!(valid_masque_host("example.com:8443"));
+        assert!(valid_masque_host("1.2.3.4"));
+        assert!(valid_masque_host("localhost"));
+    }
+
+    #[test]
+    fn vmh_rejects_empty_and_forbidden_chars() {
+        assert!(!valid_masque_host(""));
+        assert!(!valid_masque_host("a/b"));
+        assert!(!valid_masque_host("a?b"));
+        assert!(!valid_masque_host("a#b"));
+        assert!(!valid_masque_host("a@b"));
+        assert!(!valid_masque_host("a b"));
+        assert!(!valid_masque_host("a\tb"));
+    }
+
+    #[test]
+    fn vmh_port_rules() {
+        assert!(!valid_masque_host("example.com:0"));
+        assert!(!valid_masque_host("example.com:abc"));
+        assert!(!valid_masque_host(":8443"));
+    }
+
+    #[test]
+    fn vmh_ipv6_bracketed() {
+        assert!(valid_masque_host("[::1]"));
+        assert!(valid_masque_host("[::1]:8443"));
+        assert!(!valid_masque_host("[::1]:0"));
+        assert!(!valid_masque_host("[::1]:x"));
+        assert!(!valid_masque_host("[not-ip]"));
+        assert!(!valid_masque_host("[::1"));
+    }
+
+    #[test]
+    fn vots_has_security_always_ok() {
+        assert!(validate_outbound_transport_security(
+            "vless",
+            &json!({"address": "1.2.3.4"}),
+            true
+        )
+        .is_ok());
+        assert!(validate_outbound_transport_security(
+            "trojan",
+            &json!({"address": "1.2.3.4"}),
+            true
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn vots_vless_public_address_without_tls_errors() {
+        let err = validate_outbound_transport_security(
+            "vless",
+            &json!({"address": "1.2.3.4", "encryption": "none"}),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("vless without TLS"), "{err}");
+    }
+
+    #[test]
+    fn vots_vless_private_address_ok() {
+        assert!(validate_outbound_transport_security(
+            "vless",
+            &json!({"address": "10.0.0.1", "encryption": "none"}),
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn vots_vless_with_encryption_ok() {
+        assert!(validate_outbound_transport_security(
+            "vless",
+            &json!({"address": "1.2.3.4", "encryption": "mlkem768x25519plus.native.1rtt"}),
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn vots_trojan_public_address_without_tls_errors() {
+        let err =
+            validate_outbound_transport_security("trojan", &json!({"address": "1.2.3.4"}), false)
+                .unwrap_err();
+        assert!(err.contains("trojan without TLS"), "{err}");
+    }
+
+    #[test]
+    fn vots_trojan_private_address_ok() {
+        assert!(validate_outbound_transport_security(
+            "trojan",
+            &json!({"address": "192.168.1.1"}),
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn vots_other_protocol_ignored() {
+        assert!(validate_outbound_transport_security(
+            "vmess",
+            &json!({"address": "1.2.3.4"}),
+            false
+        )
+        .is_ok());
+    }
+}
