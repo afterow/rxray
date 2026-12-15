@@ -7771,3 +7771,137 @@ mod pb2conf_transport_ext_gap_tests {
         assert!(none.get("xmux").is_none());
     }
 }
+
+// ================================================================ pb→JSON wireguard 出入站（BH-1）
+
+#[cfg(test)]
+mod pb2conf_wireguard_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn wireguard_client_minimal_marks_is_client() {
+        let v = from_wireguard(&Map::new(), true).unwrap();
+        assert_eq!(v, json!({"IsClient": true}), "客户端形态恒写 IsClient");
+
+        let server = from_wireguard(&Map::new(), false).unwrap();
+        assert_eq!(server, json!({}), "服务端不写 IsClient");
+    }
+
+    #[test]
+    fn wireguard_client_keys_endpoint_and_peers() {
+        let v = from_wireguard(
+            &map(json!({
+                "secretKey": "c2VjcmV0",
+                "endpoint": ["engage.cloudflareclient.com:2408"],
+                "peers": [{
+                    "publicKey": "pub",
+                    "endpoint": "1.1.1.1:51820",
+                    "keepAlive": "25",
+                    "allowedIps": ["0.0.0.0/0"]
+                }],
+                "mtu": 1420,
+                "reserved": [0, 0, 0],
+                "noKernelTun": true,
+                "DNS": ["1.1.1.1"]
+            })),
+            true,
+        )
+        .unwrap();
+        assert_eq!(v["secretKey"], json!("c2VjcmV0"));
+        assert_eq!(v["address"], json!(["engage.cloudflareclient.com:2408"]));
+        assert_eq!(
+            v["peers"],
+            json!([{
+                "publicKey": "pub",
+                "endpoint": "1.1.1.1:51820",
+                "keepAlive": 25,
+                "allowedIPs": ["0.0.0.0/0"]
+            }])
+        );
+        assert_eq!(v["mtu"], json!(1420));
+        assert_eq!(v["reserved"], json!([0, 0, 0]));
+        assert_eq!(v["noKernelTun"], json!(true));
+        assert_eq!(
+            v["remoteDNS"],
+            json!(["1.1.1.1"]),
+            "proto 名 DNS 映射成 remoteDNS"
+        );
+        assert_eq!(v["IsClient"], json!(true));
+    }
+
+    #[test]
+    fn wireguard_client_skips_empty_lists_and_zeros() {
+        let v = from_wireguard(
+            &map(json!({
+                "secretKey": "",
+                "endpoint": [],
+                "peers": [],
+                "mtu": 0,
+                "reserved": [],
+                "noKernelTun": false,
+                "DNS": []
+            })),
+            true,
+        )
+        .unwrap();
+        assert_eq!(v, json!({"IsClient": true}), "空值与零值都不写出");
+    }
+
+    #[test]
+    fn wireguard_server_users_become_peers_with_email_level() {
+        let v = from_wireguard(
+            &map(json!({
+                "secretKey": "srv",
+                "users": [
+                    {
+                        "email": "a@b.c",
+                        "level": 2,
+                        "account": {
+                            "publicKey": "pk1",
+                            "allowedIps": ["10.0.0.2/32"],
+                            "keepAlive": "0"
+                        }
+                    },
+                    {"account": {"publicKey": "pk2"}}
+                ]
+            })),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            v["peers"],
+            json!([
+                {"publicKey": "pk1", "allowedIPs": ["10.0.0.2/32"], "email": "a@b.c", "level": 2},
+                {"publicKey": "pk2"}
+            ])
+        );
+        assert!(v.get("IsClient").is_none());
+    }
+
+    #[test]
+    fn wireguard_server_ignores_client_peers_field() {
+        // 服务端读 users，不读 peers；客户端读 peers，不读 users。
+        let server =
+            from_wireguard(&map(json!({"peers": [{"publicKey": "ignored"}]})), false).unwrap();
+        assert!(server.get("peers").is_none(), "{server}");
+
+        let client = from_wireguard(
+            &map(json!({"users": [{"account": {"publicKey": "ignored"}}]})),
+            true,
+        )
+        .unwrap();
+        assert_eq!(client, json!({"IsClient": true}));
+    }
+
+    #[test]
+    fn wireguard_peer_requires_object() {
+        let e = from_wireguard(&map(json!({"peers": ["not-an-object"]})), true).unwrap_err();
+        assert_eq!(e, "wireguard peer 必须是对象");
+        let e2 = from_wireguard(&map(json!({"users": ["x"]})), false).unwrap_err();
+        assert_eq!(e2, "wireguard user 必须是对象");
+    }
+}
