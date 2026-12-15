@@ -1757,8 +1757,11 @@ mod pbjson_codec_tests {
 
     #[test]
     fn port_list_body_variants() {
-        // 单个端口：range 内 from/to 都写。
-        assert_eq!(port_list_body(&json!(80)).unwrap(), vec![0x0A, 2, 0x08, 80]);
+        // 单个端口：range 内 from/to 都非 0，两个字段都写。
+        assert_eq!(
+            port_list_body(&json!(80)).unwrap(),
+            vec![0x0A, 4, 0x08, 80, 0x10, 80]
+        );
         // 逗号串：两个 range。
         let two = port_list_body(&json!("10-20,30")).unwrap();
         assert_eq!(two[0], 0x0A);
@@ -1813,11 +1816,9 @@ mod pbjson_codec_tests {
     fn dump_api_typed_message_is_sorted_and_untyped_at_top() {
         let inner = ip_or_domain_body(&json!("1.2.3.4")).unwrap();
         let buf = typed_message("xray.common.net.IPOrDomain", &inner);
+        // TypedMessage 在 dump 侧被「拆封」：直接给内层值，不套 (type, value) 外壳。
         let v = dump_message_for_api("xray.common.serial.TypedMessage", &buf).unwrap();
-        assert_eq!(
-            v,
-            json!({"type": "xray.common.net.IPOrDomain", "value": "1.2.3.4"})
-        );
+        assert_eq!(v, json!("1.2.3.4"));
         // 未知类型与坏字节都返回 None。
         assert!(dump_message_for_api("xray.nope.Nope", &buf).is_none());
         assert!(dump_message_for_api("xray.common.serial.TypedMessage", &[0xFF, 0xFF]).is_none());
@@ -1825,14 +1826,13 @@ mod pbjson_codec_tests {
 
     #[test]
     fn dump_typed_message_injects_inner_type_name() {
-        // 内层是标量时不会注入 `_TypedMessage_`，外层仍是 (type, value) 两键。
+        // TypedMessage 拆封后只有内层值；内层是标量时 `_TypedMessage_` 注入不下。
         let buf = typed_message(
             "xray.common.net.PortList",
             &port_list_body(&json!(80)).unwrap(),
         );
         let v = dump_typed_message("xray.common.serial.TypedMessage", &buf, true).unwrap();
-        assert_eq!(v, json!({"type": "xray.common.net.PortList", "value": 80}));
-        // 外层永远是 (type, value) 两键，类型名不会出现在顶层对象里。
+        assert_eq!(v, json!(80));
         assert!(v.get("_TypedMessage_").is_none());
     }
 }
