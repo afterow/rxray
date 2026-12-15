@@ -12039,3 +12039,84 @@ mod dns_build_gap_tests {
         assert!(ok(body));
     }
 }
+
+// ================================================================ 宽松校验谓词与类型错误文案（BK-4）
+
+#[cfg(test)]
+mod jsonspan_predicates_tests {
+    use super::*;
+
+    fn value_node(raw: &str) -> Node {
+        let root = parse(raw).expect("合法 JSON");
+        match root.kind {
+            Kind::Object(fields) => fields
+                .into_iter()
+                .find(|f| f.key == "v")
+                .map(|f| f.value)
+                .expect("测试输入必须有 v 键"),
+            _ => panic!("测试输入必须是对象"),
+        }
+    }
+
+    #[test]
+    fn addr_char_counts_literal_width_for_leaves() {
+        let raw = r#"{"v":123}"#;
+        assert_eq!(addr_char(raw, &value_node(raw)), 3);
+        let raw = r#"{"v":"ab"}"#;
+        assert_eq!(addr_char(raw, &value_node(raw)), 4, "含引号按字面宽度算");
+        let raw = r#"{"v":{}}"#;
+        assert_eq!(addr_char(raw, &value_node(raw)), 1, "容器固定 1");
+        let raw = r#"{"v":[1,2]}"#;
+        assert_eq!(addr_char(raw, &value_node(raw)), 1);
+    }
+
+    #[test]
+    fn range_ok_accepts_int_and_range_string() {
+        let raw = r#"{"v":5}"#;
+        assert!(range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":5.5}"#;
+        assert!(!range_ok(raw, &value_node(raw)), "浮点不是整型范围");
+        let raw = r#"{"v":"10-20"}"#;
+        assert!(range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":"42"}"#;
+        assert!(range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":"abc"}"#;
+        assert!(!range_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":true}"#;
+        assert!(!range_ok(raw, &value_node(raw)));
+    }
+
+    #[test]
+    fn string_list_ok_allows_scalar_null_and_string_arrays() {
+        let raw = r#"{"v":"a"}"#;
+        assert!(string_list_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":null}"#;
+        assert!(string_list_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":["a",null]}"#;
+        assert!(string_list_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":["a",1]}"#;
+        assert!(!string_list_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":{}}"#;
+        assert!(!string_list_ok(raw, &value_node(raw)));
+        let raw = r#"{"v":1}"#;
+        assert!(!string_list_ok(raw, &value_node(raw)));
+    }
+
+    #[test]
+    fn type_err_formats_struct_and_plain_paths() {
+        let raw = r#"{"v":42}"#;
+        let n = value_node(raw);
+        let (off, msg) = type_err(&n, "Config.routing.RULES", "[]jsontext.Value", true);
+        assert_eq!(off, n.end, "叶子偏移取值末尾");
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal number into Go struct field Config.routing.RULES of type []jsontext.Value"
+        );
+
+        let (_, plain) = type_err(&n, "Config.inbounds.PORT", "uint32", false);
+        assert_eq!(
+            plain,
+            "json: cannot unmarshal number into Config.inbounds.PORT of type uint32"
+        );
+    }
+}
