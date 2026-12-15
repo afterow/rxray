@@ -32255,6 +32255,9 @@ mod xhttp_settings_branch_gap_tests {
     }
 
     /// stream-up 模式下 downloadSettings 走 build_stream_settings，产出嵌套的 stream 配置。
+    ///
+    /// 内层是完整的 stream 配置结构：传输协议落在 `protocolName` 上（`raw`/`tcp`
+    /// 统一归一成 `tcp`），没有顶层 `network` 键。
     #[test]
     fn xs_download_settings_serialized_in_stream_up() {
         let out = build_xhttp_settings(&json!({
@@ -32263,7 +32266,8 @@ mod xhttp_settings_branch_gap_tests {
         }))
         .unwrap();
         let ds = out["downloadSettings"].as_object().unwrap();
-        assert_eq!(ds["network"].as_str(), Some("tcp"), "{ds:?}");
+        assert_eq!(ds["protocolName"].as_str(), Some("tcp"), "{ds:?}");
+        assert!(!ds.contains_key("network"), "内层不应写 network 键: {ds:?}");
     }
 
     /// 单值（非区间）写法：from 与 to 相同。
