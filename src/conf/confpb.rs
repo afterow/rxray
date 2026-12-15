@@ -31992,3 +31992,47 @@ mod transport_config_small_helpers_gap_tests {
         assert_eq!(ip_or_domain("1.2.3.4"), json!("1.2.3.4"));
     }
 }
+
+// ================================================================ Chrome client hint 生成（BC-2）
+
+#[cfg(test)]
+mod chrome_ua_ch_gap_tests {
+    use super::*;
+
+    #[test]
+    fn chuach_version_144_exact() {
+        assert_eq!(
+            chrome_ua_ch(144),
+            "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\""
+        );
+    }
+
+    #[test]
+    fn chuach_grease_and_order_follow_seed() {
+        let v = chrome_ua_ch(145);
+        assert!(v.starts_with("\"Not:A-Brand\";v=\"99\""), "{v}");
+        assert!(v.contains("\"Chromium\";v=\"145\""), "{v}");
+        assert!(v.contains("\"Google Chrome\";v=\"145\""), "{v}");
+        // 145 % 6 == 1 → 顺序 [0,2,1]，Google Chrome 排在 Chromium 之前。
+        let chrome = v.find("\"Google Chrome\"").unwrap();
+        let chromium = v.find("\"Chromium\"").unwrap();
+        assert!(chrome < chromium, "{v}");
+    }
+
+    #[test]
+    fn chuach_always_three_segments() {
+        for ver in [140i64, 141, 142, 143, 146, 150] {
+            let v = chrome_ua_ch(ver);
+            assert_eq!(v.split(", ").count(), 3, "{v}");
+            assert!(v.contains(&format!("\"Chromium\";v=\"{ver}\"")), "{v}");
+            assert!(v.contains(&format!("\"Google Chrome\";v=\"{ver}\"")), "{v}");
+            assert!(v.starts_with("\"Not"), "{v}");
+        }
+    }
+
+    #[test]
+    fn chuach_is_deterministic() {
+        assert_eq!(chrome_ua_ch(144), chrome_ua_ch(144));
+        assert_ne!(chrome_ua_ch(144), chrome_ua_ch(145));
+    }
+}
