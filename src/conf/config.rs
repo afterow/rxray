@@ -3701,3 +3701,151 @@ mod lenient_scalar_tests {
         assert_eq!(parse::<U16Zero>(r#"{"v":-1}"#).v, 0);
     }
 }
+
+// ================================================================ 宽松解码：容器与子结构（BJ-2）
+
+#[cfg(test)]
+mod lenient_container_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct AnyOpt {
+        #[serde(default, deserialize_with = "de_lenient_any")]
+        v: Option<serde_json::Value>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct PresentOpt {
+        #[serde(default, deserialize_with = "de_present_value")]
+        v: Option<serde_json::Value>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct StrMap {
+        #[serde(default, deserialize_with = "de_lenient_map")]
+        v: HashMap<String, String>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct StrMapOpt {
+        #[serde(default, deserialize_with = "de_lenient_str_map")]
+        v: Option<HashMap<String, String>>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct BufferOpt {
+        #[serde(default, deserialize_with = "de_lenient_buffer")]
+        v: Option<KcpBufferSize>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct HappyOpt {
+        #[serde(default, deserialize_with = "de_lenient_happy")]
+        v: Option<HappyEyeballs>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct WarpOpt {
+        #[serde(default, deserialize_with = "de_lenient_warp")]
+        v: Option<MasqueWarpSettings>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct SockoptVec {
+        #[serde(default, deserialize_with = "de_lenient_custom_vec")]
+        v: Vec<CustomSockopt>,
+    }
+
+    fn parse<T: serde::de::DeserializeOwned>(s: &str) -> T {
+        serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn any_and_present_value_keep_raw() {
+        assert_eq!(
+            parse::<AnyOpt>(r#"{"v":{"a":1}}"#).v,
+            Some(serde_json::json!({"a": 1}))
+        );
+        assert_eq!(
+            parse::<AnyOpt>(r#"{"v":null}"#).v,
+            None,
+            "Option 会把 null 折成 None"
+        );
+        assert_eq!(
+            parse::<PresentOpt>(r#"{"v":null}"#).v,
+            Some(serde_json::Value::Null),
+            "present_value 保留 null"
+        );
+        assert_eq!(
+            parse::<PresentOpt>(r#"{"v":"s"}"#).v,
+            Some(serde_json::json!("s"))
+        );
+    }
+
+    #[test]
+    fn str_map_families() {
+        let m = parse::<StrMap>(r#"{"v":{"a":"1","b":2,"c":null}}"#).v;
+        assert_eq!(m.get("a").map(String::as_str), Some("1"));
+        assert!(!m.contains_key("b"), "非字符串值跳过");
+        assert!(!m.contains_key("c"));
+        assert!(parse::<StrMap>(r#"{"v":[]}"#).v.is_empty());
+        assert!(parse::<StrMap>(r#"{}"#).v.is_empty());
+
+        let o = parse::<StrMapOpt>(r#"{"v":{"a":"1","b":null}}"#).v.unwrap();
+        assert_eq!(o.get("b").map(String::as_str), Some(""), "null 值按空串");
+        assert_eq!(parse::<StrMapOpt>(r#"{"v":null}"#).v, None);
+        assert!(
+            serde_json::from_str::<StrMapOpt>(r#"{"v":{"a":1}}"#).is_err(),
+            "非字符串值直接报错"
+        );
+    }
+
+    #[test]
+    fn buffer_only_accepts_objects() {
+        let b = parse::<BufferOpt>(r#"{"v":{"size":1024}}"#).v.unwrap();
+        assert_eq!(b.size, 1024);
+        assert!(
+            parse::<BufferOpt>(r#"{"v":1024}"#).v.is_none(),
+            "非对象丢弃"
+        );
+        assert!(parse::<BufferOpt>(r#"{"v":null}"#).v.is_none());
+        assert!(parse::<BufferOpt>(r#"{}"#).v.is_none());
+    }
+
+    #[test]
+    fn happy_and_warp_reject_bad_shapes() {
+        let h = parse::<HappyOpt>(r#"{"v":{"interleave":2,"maxConcurrentTry":3}}"#)
+            .v
+            .unwrap();
+        assert_eq!(h.interleave, 2);
+        assert_eq!(h.max_concurrent_try, 3);
+        assert!(
+            parse::<HappyOpt>(r#"{"v":{"interleave":"x"}}"#).v.is_none(),
+            "解析失败静默丢弃，交给 jsonspan 报文案"
+        );
+        assert!(parse::<HappyOpt>(r#"{"v":1}"#).v.is_none());
+
+        let w = parse::<WarpOpt>(r#"{"v":{"privateKey":"a","publicKey":"b"}}"#)
+            .v
+            .unwrap();
+        assert_eq!(w.private_key.as_deref(), Some("a"));
+        assert!(parse::<WarpOpt>(r#"{"v":{"address":"x"}}"#).v.is_none());
+        assert!(parse::<WarpOpt>(r#"{"v":[]}"#).v.is_none());
+    }
+
+    #[test]
+    fn custom_vec_normalizes_keys() {
+        let list = parse::<SockoptVec>(
+            r#"{"v":[{"TYPE":"int","OPT":"SO_KEEPALIVE","VALUE":"1"},{"opt": 5},3]}"#,
+        )
+        .v;
+        assert_eq!(list.len(), 1, "对象解析失败与非对象元素都跳过");
+        assert_eq!(list[0].kind, "int");
+        assert_eq!(list[0].opt, "SO_KEEPALIVE");
+        assert_eq!(list[0].value, "1");
+
+        assert!(parse::<SockoptVec>(r#"{"v":{}}"#).v.is_empty());
+        assert!(parse::<SockoptVec>(r#"{"v":null}"#).v.is_empty());
+    }
+}
