@@ -433,7 +433,7 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
     let mut up = TcpStream::connect(&addr).await?;
     let mut stream = crate::stats::meter(stream, email, level);
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut up).await;
+    let _ = crate::app::stream::copy_both(&mut stream, &mut up).await;
     Ok(())
 }
 

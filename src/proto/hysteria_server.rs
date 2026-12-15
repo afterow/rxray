@@ -3716,7 +3716,7 @@ mod proxy_tests {
             .await
             .unwrap();
             let mut up = tokio::net::TcpStream::connect(up_addr).await.unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut up).await;
+            let _ = crate::app::stream::copy_both(&mut tcp, &mut up).await;
         });
 
         let m = crate::config::Masquerade {

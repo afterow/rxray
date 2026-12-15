@@ -561,7 +561,7 @@ async fn fallback<S: AsyncRead + AsyncWrite + Unpin>(
     let mut target = TcpStream::connect(dest).await?;
     target.write_all(replayed).await?;
     target.flush().await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+    let _ = crate::app::stream::copy_both(&mut client, &mut target).await;
     Ok(())
 }
 

@@ -1408,7 +1408,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 t.write_all(prelude).await?;
                 t.flush().await?;
             }
-            let _ = tokio::io::copy_bidirectional(client, &mut t).await;
+            let _ = crate::app::stream::copy_both(client, &mut t).await;
             Ok(())
         }
         MiscOutbound::Masque(ob) => {
@@ -1439,7 +1439,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 t.write_all(prelude).await?;
                 t.flush().await?;
             }
-            let _ = tokio::io::copy_bidirectional(client, &mut t).await;
+            let _ = crate::app::stream::copy_both(client, &mut t).await;
             Ok(())
         }
         MiscOutbound::Hysteria(ob) => {
@@ -1481,7 +1481,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 t.write_all(prelude).await?;
                 t.flush().await?;
             }
-            let _ = tokio::io::copy_bidirectional(client, &mut t).await;
+            let _ = crate::app::stream::copy_both(client, &mut t).await;
             Ok(())
         }
         MiscOutbound::Dns(d) => {
@@ -1542,7 +1542,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 tcp.write_all(prelude).await?;
                 tcp.flush().await?;
             }
-            let _ = tokio::io::copy_bidirectional(client, &mut tcp).await;
+            let _ = crate::app::stream::copy_both(client, &mut tcp).await;
             Ok(())
         }
         MiscOutbound::Http { addr, user, pass } => {
@@ -1616,7 +1616,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 tcp.write_all(prelude).await?;
                 tcp.flush().await?;
             }
-            let _ = tokio::io::copy_bidirectional(client, &mut tcp).await;
+            let _ = crate::app::stream::copy_both(client, &mut tcp).await;
             Ok(())
         }
     }
