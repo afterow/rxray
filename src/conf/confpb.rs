@@ -28324,3 +28324,103 @@ mod hysteria_inbound_build_gap_tests {
         );
     }
 }
+
+// ================================================================ hysteria 出站（AX-4）
+
+#[cfg(test)]
+mod hysteria_outbound_build_gap_tests {
+    use super::*;
+
+    const CLIENT_MARKER: &str = "xray.proxy.hysteria.ClientConfig";
+    const ENDPOINT_MARKER: &str = "xray.common.protocol.ServerEndpoint";
+
+    #[test]
+    fn ho_non_object_rejected() {
+        let err = build_hysteria_outbound(&json!(1)).unwrap_err();
+        assert!(err.contains("hysteria settings 必须是对象"), "{err}");
+    }
+
+    #[test]
+    fn ho_strict_unknown_key_errors() {
+        let err = build_hysteria_outbound(&json!({"version": 2, "bogus": 1})).unwrap_err();
+        assert!(err.contains("hysteria settings.bogus"), "{err}");
+    }
+
+    #[test]
+    fn ho_strict_rejects_users_key() {
+        let err =
+            build_hysteria_outbound(&json!({"version": 2, "users": [{"auth": "k"}]})).unwrap_err();
+        assert!(err.contains("hysteria settings.users"), "{err}");
+    }
+
+    #[test]
+    fn ho_missing_version_errors() {
+        let err = build_hysteria_outbound(&json!({"address": "1.2.3.4"})).unwrap_err();
+        assert_eq!(err, "version != 2");
+    }
+
+    #[test]
+    fn ho_version_three_errors() {
+        let err = build_hysteria_outbound(&json!({"version": 3})).unwrap_err();
+        assert_eq!(err, "version != 2");
+    }
+
+    #[test]
+    fn ho_missing_address_omits_field() {
+        let out = build_hysteria_outbound(&json!({"version": 2, "port": 443})).unwrap();
+        assert_eq!(out["_TypedMessage_"].as_str(), Some(CLIENT_MARKER));
+        let server = out["server"].as_object().unwrap();
+        assert!(!server.contains_key("address"));
+        assert_eq!(server["port"].as_u64(), Some(443));
+    }
+
+    #[test]
+    fn ho_null_address_omits_field() {
+        let out = build_hysteria_outbound(&json!({"version": 2, "address": null})).unwrap();
+        assert!(!out["server"].as_object().unwrap().contains_key("address"));
+    }
+
+    #[test]
+    fn ho_address_object_form_ok() {
+        let out = build_hysteria_outbound(&json!({
+            "version": 2, "address": {"address": "example.com"}, "port": 8443
+        }))
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some("example.com"));
+        assert_eq!(out["server"]["port"].as_u64(), Some(8443));
+    }
+
+    #[test]
+    fn ho_address_object_missing_field_errors() {
+        let err = build_hysteria_outbound(&json!({"version": 2, "address": {"x": 1}})).unwrap_err();
+        assert!(err.contains("缺失"), "{err}");
+    }
+
+    #[test]
+    fn ho_address_bool_errors() {
+        let err = build_hysteria_outbound(&json!({"version": 2, "address": true})).unwrap_err();
+        assert!(err.contains("必须是字符串或对象"), "{err}");
+    }
+
+    #[test]
+    fn ho_zero_port_omitted() {
+        let out = build_hysteria_outbound(&json!({
+            "version": 2, "address": "1.2.3.4", "port": 0
+        }))
+        .unwrap();
+        assert!(!out["server"].as_object().unwrap().contains_key("port"));
+    }
+
+    #[test]
+    fn ho_success_shape() {
+        let out = build_hysteria_outbound(&json!({
+            "version": 2, "address": "1.2.3.4", "port": 443
+        }))
+        .unwrap();
+        assert_eq!(
+            out["server"]["_TypedMessage_"].as_str(),
+            Some(ENDPOINT_MARKER)
+        );
+        assert_eq!(out["server"]["address"].as_str(), Some("1.2.3.4"));
+    }
+}
