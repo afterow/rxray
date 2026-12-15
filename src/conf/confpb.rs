@@ -30651,3 +30651,133 @@ mod xmc_mask_build_gap_tests {
         assert_eq!(out["hostname"].as_str(), Some("mc.example.com"));
     }
 }
+
+// ================================================================ ip rule（BA-1）
+
+#[cfg(test)]
+mod ip_rule_build_gap_tests {
+    use super::*;
+
+    fn geoip_entry_bytes(code: &str) -> Vec<u8> {
+        let cb = code.as_bytes();
+        let body_len = 2 + cb.len();
+        let mut out = vec![0x0a, body_len as u8, 0x0a, cb.len() as u8];
+        out.extend_from_slice(cb);
+        out
+    }
+
+    fn temp_geo_file(code: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("rxray_bir_gap_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("geoip_test.dat");
+        std::fs::write(&file, geoip_entry_bytes(code)).unwrap();
+        file.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn ip_plain_cidr() {
+        let out = build_ip_rule("10.0.0.0/8").unwrap();
+        let cidr = &out["Value"]["Custom"]["cidr"];
+        assert_eq!(cidr["ip"].as_array().unwrap().len(), 4);
+        assert_eq!(cidr["prefix"].as_u64(), Some(8));
+        assert!(!out["Value"]["Custom"]
+            .as_object()
+            .unwrap()
+            .contains_key("reverseMatch"));
+    }
+
+    #[test]
+    fn ip_without_prefix_uses_max() {
+        let out = build_ip_rule("192.168.1.1").unwrap();
+        assert_eq!(out["Value"]["Custom"]["cidr"]["prefix"].as_u64(), Some(32));
+    }
+
+    #[test]
+    fn ip_ipv6_uses_128_max() {
+        let out = build_ip_rule("::1").unwrap();
+        assert_eq!(
+            out["Value"]["Custom"]["cidr"]["ip"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+        assert_eq!(out["Value"]["Custom"]["cidr"]["prefix"].as_u64(), Some(128));
+    }
+
+    #[test]
+    fn ip_zero_prefix_omitted() {
+        let out = build_ip_rule("0.0.0.0/0").unwrap();
+        assert!(!out["Value"]["Custom"]["cidr"]
+            .as_object()
+            .unwrap()
+            .contains_key("prefix"));
+    }
+
+    #[test]
+    fn ip_single_bang_sets_reverse_match() {
+        let out = build_ip_rule("!10.0.0.0/8").unwrap();
+        assert_eq!(out["Value"]["Custom"]["reverseMatch"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn ip_double_bang_cancels_reverse() {
+        let out = build_ip_rule("!!10.0.0.0/8").unwrap();
+        assert!(!out["Value"]["Custom"]
+            .as_object()
+            .unwrap()
+            .contains_key("reverseMatch"));
+    }
+
+    #[test]
+    fn ip_illegal_address_errors() {
+        let err = build_ip_rule("bogus").unwrap_err();
+        assert!(err.contains("illegal ip rule: bogus"), "{err}");
+    }
+
+    #[test]
+    fn ip_prefix_exceeds_max_errors() {
+        let err = build_ip_rule("10.0.0.0/33").unwrap_err();
+        assert!(err.contains("CIDR prefix length exceeds max"), "{err}");
+    }
+
+    #[test]
+    fn ip_prefix_not_number_errors() {
+        let err = build_ip_rule("10.0.0.0/x").unwrap_err();
+        assert!(err.contains("invalid CIDR prefix length"), "{err}");
+    }
+
+    #[test]
+    fn ip_geoip_empty_code_errors() {
+        let err = build_ip_rule("geoip:").unwrap_err();
+        assert!(err.contains("empty code"), "{err}");
+    }
+
+    #[test]
+    fn ip_ext_without_payload_errors() {
+        let err = build_ip_rule("ext:").unwrap_err();
+        assert!(err.contains("syntax error"), "{err}");
+    }
+
+    #[test]
+    fn ip_ext_with_file_builds_geoip() {
+        let path = temp_geo_file("CN");
+        let out = build_ip_rule(&format!("ext:{path}:cn")).unwrap();
+        let g = &out["Value"]["Geoip"];
+        assert_eq!(g["file"].as_str(), Some(path.as_str()));
+        assert_eq!(g["code"].as_str(), Some("CN"));
+        assert!(!g.as_object().unwrap().contains_key("reverseMatch"));
+    }
+
+    #[test]
+    fn ip_ext_reverse_flag() {
+        let path = temp_geo_file("US");
+        let out = build_ip_rule(&format!("!ext:{path}:us")).unwrap();
+        assert_eq!(out["Value"]["Geoip"]["reverseMatch"].as_bool(), Some(true));
+    }
+}
