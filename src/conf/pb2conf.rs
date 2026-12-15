@@ -7423,3 +7423,156 @@ mod pb2conf_reality_gap_tests {
         assert_eq!(zeros, json!({}));
     }
 }
+
+// ================================================================ pb→JSON tun / masque / wireguard peer（BG-3）
+
+#[cfg(test)]
+mod pb2conf_tun_masque_wg_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn tun_empty_and_scalar_fields() {
+        assert_eq!(from_tun(&Map::new()).unwrap(), json!({}));
+
+        let v = from_tun(&map(json!({
+            "name": "tun0",
+            "desc": "主出口",
+            "MTU": 1500,
+            "userLevel": 1,
+            "autoOutboundsInterface": "eth0",
+            "autoSystemDnsToGateway": true
+        })))
+        .unwrap();
+        assert_eq!(v["name"], json!("tun0"));
+        assert_eq!(v["desc"], json!("主出口"));
+        assert_eq!(v["mtu"], json!(1500), "proto 名 MTU 映射成 mtu");
+        assert_eq!(v["userLevel"], json!(1));
+        assert_eq!(v["autoOutboundsInterface"], json!("eth0"));
+        assert_eq!(v["autoSystemDnsToGateway"], json!(true));
+
+        let zeros = from_tun(&map(json!({
+            "name": "",
+            "desc": "",
+            "MTU": 0,
+            "userLevel": 0,
+            "autoOutboundsInterface": "",
+            "autoSystemDnsToGateway": false
+        })))
+        .unwrap();
+        assert_eq!(zeros, json!({}), "零值全部不写出");
+    }
+
+    #[test]
+    fn tun_list_fields_and_dns_alias() {
+        let v = from_tun(&map(json!({
+            "gateway": ["10.0.0.1"],
+            "DNS": ["1.1.1.1", "8.8.8.8"],
+            "autoSystemRoutingTable": ["10.0.0.0/8"],
+            "autoSystemWfpBlockLeak": ["0.0.0.0/0"]
+        })))
+        .unwrap();
+        assert_eq!(v["gateway"], json!(["10.0.0.1"]));
+        assert_eq!(
+            v["dns"],
+            json!(["1.1.1.1", "8.8.8.8"]),
+            "proto 名 DNS 映射成 dns"
+        );
+        assert_eq!(v["autoSystemRoutingTable"], json!(["10.0.0.0/8"]));
+        assert_eq!(v["autoSystemWfpBlockLeak"], json!(["0.0.0.0/0"]));
+
+        let empty = from_tun(&map(json!({
+            "gateway": [],
+            "DNS": [],
+            "autoSystemRoutingTable": [],
+            "autoSystemWfpBlockLeak": []
+        })))
+        .unwrap();
+        assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn masque_in_users_address_and_mtu() {
+        let v = from_masque_in(&map(json!({
+            "users": [
+                {"email": "a@b.c", "level": 2, "account": {"password": "p1"}},
+                {"account": {"password": "p2"}}
+            ],
+            "address": ["10.8.0.1/32"],
+            "mtu": 1400
+        })))
+        .unwrap();
+        assert_eq!(
+            v["users"],
+            json!([
+                {"email": "a@b.c", "pass": "p1", "level": 2},
+                {"pass": "p2"}
+            ])
+        );
+        assert_eq!(v["address"], json!(["10.8.0.1/32"]));
+        assert_eq!(v["mtu"], json!(1400));
+
+        assert_eq!(from_masque_in(&Map::new()).unwrap(), json!({}));
+        let skipped = from_masque_in(&map(json!({
+            "users": [],
+            "address": [],
+            "mtu": 0
+        })))
+        .unwrap();
+        assert_eq!(skipped, json!({}));
+    }
+
+    #[test]
+    fn masque_out_server_and_remote_dns() {
+        let v = from_masque_out(&map(json!({
+            "server": {"address": "1.1.1.1", "port": 443},
+            "remoteDns": ["https://1.1.1.1/dns-query"]
+        })))
+        .unwrap();
+        assert_eq!(v["address"], json!("1.1.1.1"));
+        assert_eq!(v["port"], json!(443));
+        assert_eq!(v["remoteDNS"], json!(["https://1.1.1.1/dns-query"]));
+
+        assert_eq!(from_masque_out(&Map::new()).unwrap(), json!({}));
+
+        let no_port = from_masque_out(&map(json!({
+            "server": {"address": "a.com", "port": 0},
+            "remoteDns": []
+        })))
+        .unwrap();
+        assert_eq!(no_port, json!({"address": "a.com"}));
+    }
+
+    #[test]
+    fn wireguard_peer_text_fields_and_keepalive() {
+        let v = wireguard_peer_from_pb(&map(json!({
+            "publicKey": "pub",
+            "preSharedKey": "psk",
+            "endpoint": "wg.example.com:51820",
+            "keepAlive": "25",
+            "allowedIps": ["0.0.0.0/0", "::/0"]
+        })))
+        .unwrap();
+        assert_eq!(v["publicKey"], json!("pub"));
+        assert_eq!(v["preSharedKey"], json!("psk"));
+        assert_eq!(v["endpoint"], json!("wg.example.com:51820"));
+        assert_eq!(v["keepAlive"], json!(25), "字符串形式转数字");
+        assert_eq!(v["allowedIPs"], json!(["0.0.0.0/0", "::/0"]));
+    }
+
+    #[test]
+    fn wireguard_peer_skips_zero_and_unparsable_keepalive() {
+        for ka in ["0", "", "abc", "-5"] {
+            let v = wireguard_peer_from_pb(&map(json!({"keepAlive": ka}))).unwrap();
+            assert!(v.get("keepAlive").is_none(), "keepAlive={ka} => {v}");
+        }
+        let empty = wireguard_peer_from_pb(&Map::new()).unwrap();
+        assert_eq!(empty, json!({}));
+        // allowedIps 存在即写，即使是空数组。
+        let empty_ips = wireguard_peer_from_pb(&map(json!({"allowedIps": []}))).unwrap();
+        assert_eq!(empty_ips, json!({"allowedIPs": []}));
+    }
+}
