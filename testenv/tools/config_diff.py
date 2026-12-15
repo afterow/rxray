@@ -146,6 +146,22 @@ def builtin_cases() -> list[dict]:
             },
         }],
     })
+    # 未知键 `dns`：官方 Go json 解码静默忽略，两仓都应放行。
+    add("wireguard 未知键 dns", {
+        "inbounds": [socks_in],
+        "outbounds": [{
+            "protocol": "wireguard",
+            "settings": {
+                "secretKey": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                "address": ["10.0.0.2/32"],
+                "dns": ["1.1.1.1"],
+                "peers": [{
+                    "publicKey": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                    "endpoint": "1.1.1.1:51820",
+                }],
+            },
+        }],
+    })
     # 客户端 peer 缺 endpoint：官方在建 handler 阶段报错，本仓前移到配置构建。
     add("wireguard 客户端 peer 缺 endpoint", {
         "inbounds": [socks_in],

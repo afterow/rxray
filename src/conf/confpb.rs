@@ -2203,6 +2203,9 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
             "reserved",
             "noKernelTun",
             "remoteDNS",
+            // 官方 Go json 解码静默忽略未知键，用户常把 remoteDNS 写成 dns；
+            // 放行以免配置转换报错，但不读它（保持与 JSON 运行路径、官方一致的「忽略」语义）。
+            "dns",
             "IsClient",
         ],
         "wireguard settings",
@@ -2355,10 +2358,7 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
     {
         out.insert("noKernelTun".into(), Value::Bool(true));
     }
-    let dns = obj
-        .get("remoteDNS")
-        .or_else(|| obj.get("dns"))
-        .filter(|v| !v.is_null());
+    let dns = obj.get("remoteDNS").filter(|v| !v.is_null());
     let dns_list = string_list(dns);
     if !dns_list.is_empty() {
         out.insert(
@@ -28485,10 +28485,10 @@ mod build_wireguard_gap_tests {
     }
 
     #[test]
-    fn wg_dns_alias_key_rejected_by_strict() {
-        // 实现里读取 "dns" 作为 remoteDNS 别名，但白名单未放行，故直接报错。
-        let err = build_wireguard(&base(json!({"dns": ["1.1.1.1"]}))).unwrap_err();
-        assert!(err.contains("wireguard settings.dns"), "{err}");
+    fn wg_dns_alias_key_accepted_but_ignored() {
+        // 官方对未知键静默忽略：`dns` 放行但不生效，DNS 不落进 DeviceConfig。
+        let out = build_wireguard(&base(json!({"dns": ["1.1.1.1"]}))).unwrap();
+        assert!(!out.as_object().unwrap().contains_key("DNS"));
     }
 
     #[test]
