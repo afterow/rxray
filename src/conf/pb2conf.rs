@@ -6034,3 +6034,153 @@ mod pb2conf_app_sections_gap_tests {
         assert!(other.get("access").is_none());
     }
 }
+
+// ================================================================ pb→JSON xhttp 传输（BE-5）
+
+#[cfg(test)]
+mod pb2conf_xhttp_gap_tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn xhttp_empty_map_yields_empty_object() {
+        assert_eq!(from_xhttp(&Map::new()).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn xhttp_scalar_strings_only_when_non_empty() {
+        let v = from_xhttp(&map(json!({
+            "host": "a.example.com",
+            "path": "/x",
+            "mode": "auto",
+            "xPaddingKey": "k",
+            "sessionIDLength": 16
+        })))
+        .unwrap();
+        assert_eq!(v["host"], json!("a.example.com"));
+        assert_eq!(v["path"], json!("/x"));
+        assert_eq!(v["mode"], json!("auto"));
+        assert_eq!(v["xPaddingKey"], json!("k"));
+        assert_eq!(v["sessionIDLength"], json!(16));
+
+        let empty = from_xhttp(&map(json!({
+            "host": "",
+            "path": "",
+            "mode": "",
+            "xPaddingKey": "",
+            "xPaddingHeader": "",
+            "seqKey": ""
+        })))
+        .unwrap();
+        assert_eq!(empty, json!({}), "空串不写出");
+    }
+
+    #[test]
+    fn xhttp_headers_kept_only_when_present() {
+        let v = from_xhttp(&map(json!({"headers": {"X-A": "1"}}))).unwrap();
+        assert_eq!(v["headers"], json!({"X-A": "1"}));
+        let none = from_xhttp(&map(json!({"headers": {}}))).unwrap();
+        assert_eq!(none, json!({}));
+    }
+
+    #[test]
+    fn xhttp_range_fields_accept_number_and_bounds() {
+        let v = from_xhttp(&map(json!({
+            "xPaddingBytes": {"From": 0, "To": 100},
+            "scMaxEachPostBytes": 1000000,
+            "scMinPostsIntervalMs": {"from": 10, "to": 30},
+            "scStreamUpServerSecs": {"From": 20, "To": 80},
+            "uplinkChunkSize": {"From": 0, "To": 0}
+        })))
+        .unwrap();
+        assert_eq!(v["xPaddingBytes"], json!("0-100"));
+        assert_eq!(v["scMaxEachPostBytes"], json!(1000000));
+        assert_eq!(v["scMinPostsIntervalMs"], json!("10-30"));
+        assert_eq!(v["scStreamUpServerSecs"], json!("20-80"));
+        // From == To 塌成单值。
+        assert_eq!(v["uplinkChunkSize"], json!(0));
+    }
+
+    #[test]
+    fn xhttp_bools_and_plain_numbers() {
+        let v = from_xhttp(&map(json!({
+            "noGRPCHeader": true,
+            "noSSEHeader": true,
+            "xPaddingObfsMode": true,
+            "scMaxBufferedPosts": 16,
+            "serverMaxHeaderBytes": 4096
+        })))
+        .unwrap();
+        assert_eq!(v["noGRPCHeader"], json!(true));
+        assert_eq!(v["noSSEHeader"], json!(true));
+        assert_eq!(v["xPaddingObfsMode"], json!(true));
+        assert_eq!(v["scMaxBufferedPosts"], json!(16));
+        assert_eq!(v["serverMaxHeaderBytes"], json!(4096));
+
+        let zeros = from_xhttp(&map(json!({
+            "noGRPCHeader": false,
+            "scMaxBufferedPosts": 0,
+            "serverMaxHeaderBytes": 0
+        })))
+        .unwrap();
+        assert_eq!(zeros, json!({}), "false 与 0 都不写出");
+    }
+
+    #[test]
+    fn xhttp_xmux_ranges_and_plain_values() {
+        let v = from_xhttp(&map(json!({
+            "xmux": {
+                "maxConcurrency": {"From": 16, "To": 32},
+                "maxConnections": 6,
+                "cMaxReuseTimes": {"From": 0, "To": 0}
+            }
+        })))
+        .unwrap();
+        assert_eq!(v["xmux"]["maxConcurrency"], json!("16-32"));
+        assert_eq!(v["xmux"]["maxConnections"], json!(6));
+        assert_eq!(v["xmux"]["cMaxReuseTimes"], json!(0));
+
+        // null 与空对象都不写出。
+        assert_eq!(from_xhttp(&map(json!({"xmux": null}))).unwrap(), json!({}));
+        assert_eq!(from_xhttp(&map(json!({"xmux": {}}))).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn xhttp_download_settings_reuse_stream_conversion() {
+        let v = from_xhttp(&map(json!({
+            "downloadSettings": {"protocolName": "websocket"}
+        })))
+        .unwrap();
+        assert_eq!(v["downloadSettings"], json!({"network": "ws"}));
+        assert_eq!(
+            from_xhttp(&map(json!({"downloadSettings": null}))).unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn xhttp_h2_params_json_roundtrip() {
+        // bytes 里装的是一段 JSON 文本，反向拆成对象。
+        let v = from_xhttp(&map(json!({"h2Params": [123, 125]}))).unwrap();
+        assert_eq!(v["h2Params"], json!({}));
+        let v2 = from_xhttp(&map(json!({"h2Params": [91, 49, 93]}))).unwrap();
+        assert_eq!(v2["h2Params"], json!([1]));
+
+        let bad_utf8 = from_xhttp(&map(json!({"h2Params": [255]}))).unwrap_err();
+        assert_eq!(bad_utf8, "xhttpSettings.h2Params 不是合法 UTF-8");
+
+        let bad_json = from_xhttp(&map(json!({"h2Params": [97]}))).unwrap_err();
+        assert!(
+            bad_json.starts_with("xhttpSettings.h2Params 反序列化失败: "),
+            "实际：{bad_json}"
+        );
+
+        assert_eq!(
+            from_xhttp(&map(json!({"h2Params": "x"}))).unwrap(),
+            json!({})
+        );
+    }
+}
