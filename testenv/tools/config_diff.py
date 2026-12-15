@@ -361,6 +361,69 @@ def builtin_cases() -> list[dict]:
             "finalMask": {"tcp": [{"type": "fragment", "settings": {}}],
                           "udp": [{"type": "salamander", "settings": {"password": "abcd"}}]}}}]})
 
+    # ---- 传输层 setting 的类型口径 ----
+    add("ws path 非字符串", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"network": "ws", "wsSettings": {"path": 123}},
+         "settings": {}}]})
+    add("ws headers Host 非字符串", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"network": "ws", "wsSettings": {"headers": {"Host": 1}}},
+         "settings": {}}]})
+    add("grpc serviceName 非字符串", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"network": "grpc", "grpcSettings": {"serviceName": []}},
+         "settings": {}}]})
+    add("grpc 未知键", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"network": "grpc", "grpcSettings": {"bogus": 1}},
+         "settings": {}}]})
+    add("httpupgrade path 缺省", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"network": "httpupgrade"}, "settings": {}}]})
+    # 官方 `StringList.UnmarshalJSON` 接受裸字符串当单元素列表。
+    add("tls alpn 写裸字符串", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"security": "tls", "tlsSettings": {"alpn": "h2"}},
+         "settings": {}}]})
+    add("tls serverName 空串", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"security": "tls", "tlsSettings": {"serverName": ""}},
+         "settings": {}}]})
+    add("reality 缺 serverName", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"security": "reality", "realitySettings": {
+            "publicKey": "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0", "shortId": "0123abcd"}},
+         "settings": {}}]})
+    add("kcp header type 非法", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"network": "kcp", "kcpSettings": {"header": {"type": "bogus"}}},
+         "settings": {}}]})
+    add("quic security 非法", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {"network": "quic", "quicSettings": {"security": "bogus"}},
+         "settings": {}}]})
+    # 官方两个键是同一字段的两个入口，同时写不报重复键。
+    add("splithttp 与 xhttp 同时写", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "streamSettings": {
+            "network": "splithttp", "xhttpSettings": {"path": "/a"}, "splithttpSettings": {"path": "/b"}},
+         "settings": {}}]})
+
+    # ---- 入站 settings 口径 ----
+    add("shadowsocks 入站 method 非法", {"inbounds": [
+        {"protocol": "shadowsocks", "port": 10801, "settings": {"method": "bogus", "password": "p"}}],
+        "outbounds": [freedom]})
+    add("socks 入站 auth 非法", {"inbounds": [
+        {"protocol": "socks", "port": 10802, "settings": {"auth": "bogus", "accounts": [
+            {"user": "a", "pass": "b"}]}}], "outbounds": [freedom]})
+    add("http 入站 accounts 缺 pass", {"inbounds": [
+        {"protocol": "http", "port": 10803, "settings": {"accounts": [{"user": "a"}]}}], "outbounds": [freedom]})
+    add("dokodemo address 缺省", {"inbounds": [
+        {"protocol": "dokodemo-door", "port": 10804, "settings": {}}], "outbounds": [freedom]})
+    add("vless 入站 fallbacks dest 类型错", {"inbounds": [
+        {"protocol": "vless", "port": 10805, "settings": {
+            "clients": [{"id": "5783a3e7-e373-51cd-8642-c83782b807c5"}],
+            "fallbacks": [{"alpn": "", "path": "/x", "dest": 123}]}}], "outbounds": [freedom]})
+
+    # ---- balancer / observatory 组合 ----
+    add("balancer leastLoad 缺 costs", {"inbounds": [socks_in], "outbounds": [
+        freedom, {"tag": "b", "protocol": "freedom", "settings": {}}], "routing": {
+        "balancers": [{"tag": "bal", "selector": ["b"], "strategy": {"type": "leastLoad"}}],
+        "rules": [{"type": "field", "network": "tcp", "balancerTag": "bal"}]}})
+    add("burstObservatory 缺 probeURL", {"inbounds": [socks_in], "outbounds": [freedom], "observatory": {
+        "subjectSelector": ["proxy"], "probeUrl": "https://a",
+        "burstObservatory": {"subjectSelector": ["proxy"]}}})
+
     # ---- xdrive transport：service 分派与 handler 层前置条件的先后 ----
     def vless_out(ss: dict) -> dict:
         return {"inbounds": [socks_in], "outbounds": [{
