@@ -5713,3 +5713,175 @@ mod pb2conf_stream_transport_gap_tests {
         assert!(list[1].get("system").is_none());
     }
 }
+
+// ================================================================ pb→JSON DNS 转换（BE-3）
+
+#[cfg(test)]
+mod pb2conf_dns_gap_tests {
+    use super::*;
+
+    #[test]
+    fn nameserver_minimal_address() {
+        let v = from_dns_nameserver(
+            &json!({"address": {"address": "8.8.8.8"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(v, json!({"address": "8.8.8.8"}));
+
+        assert_eq!(
+            from_dns_nameserver(&Map::new()).unwrap_err(),
+            "dns.nameServer 缺少地址"
+        );
+        let e = from_dns_nameserver(
+            &json!({"address": {"port": 53}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap_err();
+        assert_eq!(e, "dns.nameServer 缺少地址");
+    }
+
+    #[test]
+    fn nameserver_rejects_non_udp_network() {
+        let e = from_dns_nameserver(
+            &json!({"address": {"network": "TCP", "address": "1.1.1.1"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap_err();
+        assert!(e.contains("network=TCP"), "{e}");
+        assert!(e.contains("暂不支持"), "{e}");
+
+        // UDP 是缺省值，显式写也接受。
+        let ok = from_dns_nameserver(
+            &json!({"address": {"network": "UDP", "address": "1.1.1.1"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(ok["address"], json!("1.1.1.1"));
+    }
+
+    #[test]
+    fn nameserver_scalar_fields() {
+        let v = from_dns_nameserver(
+            &json!({
+                "address": {"address": "dns.example.com", "port": 5353},
+                "id": "srv1", "tag": "t1", "timeoutMs": 2000,
+                "skipFallback": true, "disableCache": true,
+                "serveStale": true, "finalQuery": true, "serveExpiredTTL": 60,
+                "queryStrategy": "USE_IP4",
+                "clientIp": [10, 0, 0, 1]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(v["port"], json!(5353));
+        assert_eq!(v["id"], json!("srv1"));
+        assert_eq!(v["tag"], json!("t1"));
+        assert_eq!(v["timeoutMs"], json!(2000));
+        assert_eq!(v["skipFallback"], json!(true));
+        assert_eq!(v["disableCache"], json!(true));
+        assert_eq!(v["serveStale"], json!(true));
+        assert_eq!(v["finalQuery"], json!(true));
+        assert_eq!(v["serveExpiredTTL"], json!(60));
+        assert_eq!(v["queryStrategy"], json!("UseIPv4"));
+        assert_eq!(v["clientIp"], json!("10.0.0.1"));
+    }
+
+    #[test]
+    fn nameserver_zero_values_and_unknown_strategy_dropped() {
+        let v = from_dns_nameserver(
+            &json!({
+                "address": {"address": "1.1.1.1", "port": 0},
+                "timeoutMs": 0, "serveExpiredTTL": 0,
+                "queryStrategy": "USE_IP", "skipFallback": false,
+                "id": "", "tag": ""
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(v, json!({"address": "1.1.1.1"}));
+    }
+
+    #[test]
+    fn nameserver_domains_and_ip_preference_lists() {
+        let v = from_dns_nameserver(
+            &json!({
+                "address": {"address": "1.1.1.1"},
+                "domain": [
+                    {"Value": {"Custom": {"type": "Domain", "value": "a.com"}}},
+                    {"Value": {"Geosite": {"code": "CN"}}}
+                ],
+                "expectedIp": [{"Value": {"Custom": {"cidr": {"ip": [10, 0, 0, 0], "prefix": 8}}}}],
+                "actPrior": true,
+                "unexpectedIp": [],
+                "actUnprior": true
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(v["domains"], json!(["domain:a.com", "geosite:cn"]));
+        assert_eq!(v["expectedIPs"], json!(["10.0.0.0/8", "*"]));
+        assert_eq!(v["unexpectedIPs"], json!(["*"]));
+    }
+
+    #[test]
+    fn dns_out_rewrite_server_and_rules() {
+        let v = from_dns_out(
+            &json!({
+                "rewriteServer": {"network": "TCP", "port": 5353, "address": "9.9.9.9"},
+                "userLevel": 2,
+                "rule": [
+                    {"action": "REJECT", "qType": [1, 28], "rCode": 3,
+                     "domain": [{"Value": {"Custom": {"type": "Full", "value": "x.com"}}}]},
+                    {}
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(v["rewriteNetwork"], json!("tcp"));
+        assert_eq!(v["rewritePort"], json!(5353));
+        assert_eq!(v["rewriteAddress"], json!("9.9.9.9"));
+        assert_eq!(v["userLevel"], json!(2));
+        let rules = v["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["action"], json!("reject"));
+        assert_eq!(rules[0]["qType"], json!("1,28"));
+        assert_eq!(rules[0]["rCode"], json!(3));
+        assert_eq!(rules[0]["domain"], json!(["full:x.com"]));
+        assert_eq!(rules[1]["action"], json!("direct"), "缺省 action 落 Direct");
+    }
+
+    #[test]
+    fn dns_out_empty_and_zero_values() {
+        assert_eq!(from_dns_out(&Map::new()).unwrap(), json!({}));
+        let v = from_dns_out(
+            &json!({
+                "rewriteServer": {"network": "QUIC", "port": 0},
+                "userLevel": 0,
+                "rule": []
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(v, json!({}), "未知网络与零值都不写出");
+    }
+}
