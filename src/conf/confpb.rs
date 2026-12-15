@@ -31488,9 +31488,10 @@ mod custom_item_parse_validate_gap_tests {
 
     #[test]
     fn pci_non_object_errors() {
-        let err = parse_custom_item(&json!("x"), true)
-            .err()
-            .expect("应当报错");
+        let err = match parse_custom_item(&json!("x"), true) {
+            Err(e) => e,
+            Ok(_) => panic!("应当报错"),
+        };
         assert!(
             err.contains("cannot unmarshal value into Go value"),
             "{err}"
@@ -31500,37 +31501,43 @@ mod custom_item_parse_validate_gap_tests {
     #[test]
     fn pci_delay_parsed_only_for_tcp() {
         let v = json!({"delay": "1-2"});
-        let tcp = parse_custom_item(&v, true).ok().expect("tcp 应成功");
+        let tcp = parse_custom_item(&v, true).unwrap_or_else(|_| panic!("tcp 应成功"));
         assert_eq!(tcp.delay, (1, 2));
-        let udp = parse_custom_item(&v, false).ok().expect("udp 应成功");
+        let udp = parse_custom_item(&v, false).unwrap_or_else(|_| panic!("udp 应成功"));
         assert_eq!(udp.delay, (0, 0));
     }
 
     #[test]
     fn pci_rand_non_number_errors() {
         let v = json!({"rand": "x"});
-        let err = parse_custom_item(&v, false).err().expect("应当报错");
+        let err = match parse_custom_item(&v, false) {
+            Err(e) => e,
+            Ok(_) => panic!("应当报错"),
+        };
         assert!(err.contains("type int32"), "{err}");
     }
 
     #[test]
     fn pci_rand_out_of_range_errors() {
         let v = json!({"rand": 4294967296i64});
-        let err = parse_custom_item(&v, false).err().expect("应当报错");
+        let err = match parse_custom_item(&v, false) {
+            Err(e) => e,
+            Ok(_) => panic!("应当报错"),
+        };
         assert!(err.contains("type int32"), "{err}");
     }
 
     #[test]
     fn pci_rand_range_kept() {
         let v = json!({"randRange": "3-7"});
-        let item = parse_custom_item(&v, false).ok().expect("应成功");
+        let item = parse_custom_item(&v, false).unwrap_or_else(|_| panic!("应成功"));
         assert_eq!(item.rand_range, Some((3, 7)));
     }
 
     #[test]
     fn pci_string_fields() {
         let v = json!({"capture": "cap", "type": "type", "reuse": "re"});
-        let item = parse_custom_item(&v, false).ok().expect("应成功");
+        let item = parse_custom_item(&v, false).unwrap_or_else(|_| panic!("应成功"));
         assert_eq!(item.capture, "cap");
         assert_eq!(item.typ, "type");
         assert_eq!(item.reuse, "re");
@@ -31539,7 +31546,7 @@ mod custom_item_parse_validate_gap_tests {
     #[test]
     fn pci_packet_and_transform_kept() {
         let v = json!({"packet": {"a": 1}, "transform": {"op": "x"}});
-        let item = parse_custom_item(&v, false).ok().expect("应成功");
+        let item = parse_custom_item(&v, false).unwrap_or_else(|_| panic!("应成功"));
         assert!(item.packet.is_some());
         assert!(item.transform.is_some());
     }
@@ -31551,42 +31558,47 @@ mod custom_item_parse_validate_gap_tests {
 
     #[test]
     fn vcis_invalid_capture_errors() {
-        let err = validate_custom_item_spec(&raw("1bad", "", "", 0, None, None))
-            .err()
-            .expect("应当报错");
+        let err = match validate_custom_item_spec(&raw("1bad", "", "", 0, None, None)) {
+            Err(e) => e,
+            Ok(_) => panic!("应当报错"),
+        };
         assert!(err.contains("invalid variable name"), "{err}");
     }
 
     #[test]
     fn vcis_invalid_reuse_errors() {
-        let err = validate_custom_item_spec(&raw("", "bad-name", "", 0, None, None))
-            .err()
-            .expect("应当报错");
+        let err = match validate_custom_item_spec(&raw("", "bad-name", "", 0, None, None)) {
+            Err(e) => e,
+            Ok(_) => panic!("应当报错"),
+        };
         assert!(err.contains("invalid variable name"), "{err}");
     }
 
     #[test]
     fn vcis_type_without_packet_errors() {
-        let err = validate_custom_item_spec(&raw("", "", "raw", 0, None, None))
-            .err()
-            .expect("应当报错");
+        let err = match validate_custom_item_spec(&raw("", "", "raw", 0, None, None)) {
+            Err(e) => e,
+            Ok(_) => panic!("应当报错"),
+        };
         assert!(err.contains("unexpected end of JSON input"), "{err}");
     }
 
     #[test]
     fn vcis_two_kinds_errors() {
         let pkt = json!({});
-        let err = validate_custom_item_spec(&raw("", "", "", 1, Some(&pkt), None))
-            .err()
-            .expect("应当报错");
+        let err = match validate_custom_item_spec(&raw("", "", "", 1, Some(&pkt), None)) {
+            Err(e) => e,
+            Ok(_) => panic!("应当报错"),
+        };
         assert!(err.contains("exactly one item kind"), "{err}");
     }
 
     #[test]
     fn vcis_capture_without_kind_errors() {
-        let err = validate_custom_item_spec(&raw("cap", "", "", 0, None, None))
-            .err()
-            .expect("应当报错");
+        let err = match validate_custom_item_spec(&raw("cap", "", "", 0, None, None)) {
+            Err(e) => e,
+            Ok(_) => panic!("应当报错"),
+        };
         assert!(err.contains("exactly one item kind"), "{err}");
     }
 
@@ -31605,5 +31617,113 @@ mod custom_item_parse_validate_gap_tests {
     fn vcis_capture_with_packet_ok() {
         let pkt = json!({});
         assert!(validate_custom_item_spec(&raw("cap", "", "", 0, Some(&pkt), None)).is_ok());
+    }
+}
+
+// ================================================================ mask 空对象 / fakedns 后处理 / dns 策略键（BB-3）
+
+#[cfg(test)]
+mod mask_fakedns_dnspolicy_gap_tests {
+    use super::*;
+
+    #[test]
+    fn emo_is_empty_and_stable() {
+        assert!(empty_mask_obj().is_empty());
+        assert_eq!(
+            empty_mask_obj() as *const Map<String, Value>,
+            empty_mask_obj() as *const Map<String, Value>
+        );
+    }
+
+    #[test]
+    fn afp_no_fakedns_server_does_nothing() {
+        let mut obj = json!({"dns": {"servers": ["1.1.1.1"]}})
+            .as_object()
+            .unwrap()
+            .clone();
+        apply_fakedns_postprocess(&mut obj);
+        assert!(!obj.keys().any(|k| k.eq_ignore_ascii_case("fakedns")));
+    }
+
+    #[test]
+    fn afp_case_insensitive_detect_adds_both_pools() {
+        let mut obj = json!({"dns": {"servers": ["FakeDNS"]}})
+            .as_object()
+            .unwrap()
+            .clone();
+        apply_fakedns_postprocess(&mut obj);
+        let pools = obj["fakedns"].as_array().unwrap();
+        assert_eq!(pools.len(), 2);
+        assert_eq!(pools[0]["ipPool"].as_str(), Some("198.18.0.0/15"));
+        assert_eq!(pools[0]["poolSize"].as_u64(), Some(32768));
+        assert_eq!(pools[1]["ipPool"].as_str(), Some("2001:2::/48"));
+    }
+
+    #[test]
+    fn afp_useipv4_strategy_single_pool() {
+        let mut obj = json!({"dns": {"servers": ["fakedns"], "queryStrategy": "UseIPv4"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        apply_fakedns_postprocess(&mut obj);
+        let pool = &obj["fakedns"];
+        assert_eq!(pool["ipPool"].as_str(), Some("198.18.0.0/15"));
+        assert_eq!(pool["poolSize"].as_u64(), Some(65535));
+    }
+
+    #[test]
+    fn afp_useipv6_dashed_strategy_normalized() {
+        let mut obj = json!({"dns": {"servers": ["fakedns"], "queryStrategy": "use-ip-v6"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        apply_fakedns_postprocess(&mut obj);
+        let pool = &obj["fakedns"];
+        assert_eq!(pool["ipPool"].as_str(), Some("2001:2::/48"));
+        assert_eq!(pool["poolSize"].as_u64(), Some(65535));
+    }
+
+    #[test]
+    fn afp_existing_fakedns_untouched() {
+        let mut obj = json!({"dns": {"servers": ["fakedns"]}, "fakedns": {"ipPool": "x"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        apply_fakedns_postprocess(&mut obj);
+        assert_eq!(obj["fakedns"]["ipPool"].as_str(), Some("x"));
+    }
+
+    #[test]
+    fn afp_missing_dns_section_does_nothing() {
+        let mut obj = json!({}).as_object().unwrap().clone();
+        apply_fakedns_postprocess(&mut obj);
+        assert!(obj.is_empty());
+    }
+
+    #[test]
+    fn dpk_minimal_key() {
+        let key = dns_policy_key(None, false, " UseIP4 ", " Tag ", &[], &[], &[], &[]);
+        assert_eq!(
+            key,
+            "client=none|skip=0|qs=useip4|tag=tag|domains=[]|expected=[]|expect=[]|unexpected=[]"
+        );
+    }
+
+    #[test]
+    fn dpk_with_client_and_lists_sorted_lowercased() {
+        let key = dns_policy_key(
+            Some("1.2.3.4"),
+            true,
+            "AsIs",
+            "T",
+            &["B.com".to_string(), "a.com".to_string()],
+            &["X".to_string()],
+            &[],
+            &["Y".to_string(), "z".to_string()],
+        );
+        assert_eq!(
+            key,
+            "client=1.2.3.4|skip=1|qs=asis|tag=t|domains=a.com,b.com|expected=x|expect=[]|unexpected=y,z"
+        );
     }
 }
