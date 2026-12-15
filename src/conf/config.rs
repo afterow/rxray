@@ -3509,3 +3509,195 @@ mod lenient_struct_decoders_gap_tests {
         assert!(got.is_err(), "非字符串值应触发解码错误");
     }
 }
+
+// ================================================================ 宽松解码：标量表（BJ-1）
+
+#[cfg(test)]
+mod lenient_scalar_tests {
+    use super::*;
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct BoolOpt {
+        #[serde(default, deserialize_with = "de_lenient_bool")]
+        v: Option<bool>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct BoolPlain {
+        #[serde(default, deserialize_with = "de_lenient_bool_plain")]
+        v: bool,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct BoolFalse {
+        #[serde(default = "default_false", deserialize_with = "de_lenient_bool_false")]
+        v: bool,
+    }
+
+    fn default_false() -> bool {
+        false
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct StrOpt {
+        #[serde(default, deserialize_with = "de_lenient_string")]
+        v: Option<String>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct StrZero {
+        #[serde(default, deserialize_with = "de_lenient_string_zero")]
+        v: String,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct StrList {
+        #[serde(default, deserialize_with = "de_lenient_string_list")]
+        v: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct StrListOpt {
+        #[serde(default, deserialize_with = "de_opt_string_list")]
+        v: Option<Vec<String>>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct I32Opt {
+        #[serde(default, deserialize_with = "de_lenient_i32")]
+        v: Option<i32>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct I32Zero {
+        #[serde(default, deserialize_with = "de_lenient_i32_zero")]
+        v: i32,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct I64Opt {
+        #[serde(default, deserialize_with = "de_lenient_i64")]
+        v: Option<i64>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct U16Zero {
+        #[serde(default, deserialize_with = "de_lenient_u16_zero")]
+        v: u16,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct U32Opt {
+        #[serde(default, deserialize_with = "de_lenient_u32")]
+        v: Option<u32>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct U64Plain {
+        #[serde(default, deserialize_with = "de_lenient_u64")]
+        v: u64,
+    }
+
+    fn parse<T: serde::de::DeserializeOwned>(s: &str) -> T {
+        serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn bool_family() {
+        assert_eq!(parse::<BoolOpt>(r#"{"v":true}"#).v, Some(true));
+        assert_eq!(parse::<BoolOpt>(r#"{"v":false}"#).v, Some(false));
+        assert_eq!(
+            parse::<BoolOpt>(r#"{"v":1}"#).v,
+            Some(true),
+            "数字一律当 true"
+        );
+        assert_eq!(parse::<BoolOpt>(r#"{"v":0}"#).v, Some(true));
+        assert_eq!(
+            parse::<BoolOpt>(r#"{"v":"true"}"#).v,
+            None,
+            "字符串不当布尔"
+        );
+        assert_eq!(parse::<BoolOpt>(r#"{"v":null}"#).v, None);
+        assert_eq!(parse::<BoolOpt>(r#"{}"#).v, None);
+
+        assert!(parse::<BoolPlain>(r#"{"v":1}"#).v);
+        assert!(!parse::<BoolPlain>(r#"{"v":"x"}"#).v);
+        assert!(!parse::<BoolPlain>(r#"{}"#).v);
+
+        assert!(parse::<BoolFalse>(r#"{"v":true}"#).v);
+        assert!(!parse::<BoolFalse>(r#"{"v":null}"#).v, "null → false");
+        assert!(!parse::<BoolFalse>(r#"{}"#).v);
+        assert!(
+            serde_json::from_str::<BoolFalse>(r#"{"v":1}"#).is_err(),
+            "该解码器不做数字兜底，交给 serde 报错"
+        );
+    }
+
+    #[test]
+    fn string_family() {
+        assert_eq!(parse::<StrOpt>(r#"{"v":"s"}"#).v, Some("s".into()));
+        assert_eq!(parse::<StrOpt>(r#"{"v":5}"#).v, None, "非字符串丢成 None");
+        assert_eq!(parse::<StrOpt>(r#"{"v":null}"#).v, None);
+
+        assert_eq!(parse::<StrZero>(r#"{"v":"s"}"#).v, "s");
+        assert_eq!(parse::<StrZero>(r#"{"v":5}"#).v, "");
+        assert_eq!(parse::<StrZero>(r#"{"v":null}"#).v, "");
+        assert_eq!(parse::<StrZero>(r#"{}"#).v, "");
+    }
+
+    #[test]
+    fn string_list_family() {
+        assert_eq!(
+            parse::<StrList>(r#"{"v":["a",1,"b",null]}"#).v,
+            vec!["a", "b"],
+            "非字符串元素跳过"
+        );
+        assert!(parse::<StrList>(r#"{"v":"a"}"#).v.is_empty());
+        assert!(parse::<StrList>(r#"{"v":null}"#).v.is_empty());
+
+        assert_eq!(
+            parse::<StrListOpt>(r#"{"v":"a"}"#).v,
+            Some(vec!["a".into()])
+        );
+        assert_eq!(
+            parse::<StrListOpt>(r#"{"v":[null,"b"]}"#).v,
+            Some(vec!["".into(), "b".into()]),
+            "null 元素按空串"
+        );
+        assert_eq!(parse::<StrListOpt>(r#"{"v":null}"#).v, None);
+        assert_eq!(parse::<StrListOpt>(r#"{}"#).v, None);
+    }
+
+    #[test]
+    fn integer_family() {
+        assert_eq!(parse::<I32Opt>(r#"{"v":5}"#).v, Some(5));
+        assert_eq!(parse::<I32Opt>(r#"{"v":-5}"#).v, Some(-5));
+        assert_eq!(
+            parse::<I32Opt>(r#"{"v":2147483648}"#).v,
+            None,
+            "越界丢 None"
+        );
+        assert_eq!(parse::<I32Opt>(r#"{"v":1.5}"#).v, None, "小数不是整数");
+        assert_eq!(parse::<I32Zero>(r#"{"v":null}"#).v, 0);
+        assert_eq!(parse::<I32Zero>(r#"{"v":7}"#).v, 7);
+
+        assert_eq!(parse::<I64Opt>(r#"{"v":-1}"#).v, Some(-1));
+        assert_eq!(
+            parse::<I64Opt>(r#"{"v":18446744073709551615}"#).v,
+            None,
+            "超出 i64 上界"
+        );
+        assert_eq!(parse::<I64Opt>(r#"{"v":true}"#).v, None);
+
+        assert_eq!(parse::<U64Plain>(r#"{"v":7}"#).v, 7);
+        assert_eq!(parse::<U64Plain>(r#"{"v":null}"#).v, 0);
+
+        assert_eq!(parse::<U32Opt>(r#"{"v":5}"#).v, Some(5));
+        assert_eq!(parse::<U32Opt>(r#"{"v":4294967296}"#).v, None);
+        assert_eq!(parse::<U32Opt>(r#"{"v":"5"}"#).v, None);
+
+        assert_eq!(parse::<U16Zero>(r#"{"v":70000}"#).v, 70000u64 as u16);
+        assert_eq!(parse::<U16Zero>(r#"{"v":null}"#).v, 0);
+        assert_eq!(parse::<U16Zero>(r#"{"v":-1}"#).v, 0);
+    }
+}
