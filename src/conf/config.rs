@@ -3404,3 +3404,105 @@ mod lenient_decoders_gap_tests {
         assert_eq!(m["a"], "1");
     }
 }
+
+// ================================================================ 宽松解码族：结构体元素与映射（BD-2）
+
+#[cfg(test)]
+mod lenient_struct_decoders_gap_tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct WBuffer {
+        #[serde(default, deserialize_with = "de_lenient_buffer")]
+        v: Option<KcpBufferSize>,
+    }
+
+    #[derive(Deserialize)]
+    struct WHappy {
+        #[serde(default, deserialize_with = "de_lenient_happy")]
+        v: Option<HappyEyeballs>,
+    }
+
+    #[derive(Deserialize)]
+    struct WCustomVec {
+        #[serde(default, deserialize_with = "de_lenient_custom_vec")]
+        v: Vec<CustomSockopt>,
+    }
+
+    #[derive(Deserialize)]
+    struct WStrMap {
+        #[serde(default, deserialize_with = "de_lenient_str_map")]
+        v: Option<std::collections::HashMap<String, String>>,
+    }
+
+    fn w<T: for<'de> Deserialize<'de>>(json: serde_json::Value) -> T {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn buffer_object_only() {
+        let x = w::<WBuffer>(serde_json::json!({"v": {"size": 32}}));
+        assert_eq!(x.v.unwrap().size, 32);
+        assert!(w::<WBuffer>(serde_json::json!({"v": 32})).v.is_none());
+        assert!(w::<WBuffer>(serde_json::json!({})).v.is_none());
+        assert!(w::<WBuffer>(serde_json::json!({"v": null})).v.is_none());
+    }
+
+    #[test]
+    fn happy_defaults_and_rejects_non_object() {
+        let x = w::<WHappy>(serde_json::json!({"v": {}})).v.unwrap();
+        assert!(!x.prioritize_ipv6);
+        assert_eq!(x.interleave, he_interleave());
+        assert_eq!(x.try_delay_ms, 0);
+        assert_eq!(x.max_concurrent_try, he_max_try());
+
+        let y = w::<WHappy>(serde_json::json!({"v": {"prioritizeIPv6": true, "tryDelayMs": 30}}))
+            .v
+            .unwrap();
+        assert!(y.prioritize_ipv6);
+        assert_eq!(y.try_delay_ms, 30);
+
+        assert!(w::<WHappy>(serde_json::json!({"v": "on"})).v.is_none());
+        assert!(w::<WHappy>(serde_json::json!({})).v.is_none());
+    }
+
+    #[test]
+    fn custom_vec_normalizes_key_case() {
+        let x = w::<WCustomVec>(serde_json::json!({
+            "v": [
+                {"SYSTEM": "linux", "NETWORK": "tcp", "LEVEL": "6", "OPT": "1", "VALUE": "x", "TYPE": "int"},
+                {"system": "windows", "type": "str", "value": "y"},
+                42
+            ]
+        }));
+        assert_eq!(x.v.len(), 2, "非对象元素应被跳过");
+        assert_eq!(x.v[0].system, "linux");
+        assert_eq!(x.v[0].network, "tcp");
+        assert_eq!(x.v[0].level, "6");
+        assert_eq!(x.v[0].opt, "1");
+        assert_eq!(x.v[0].value, "x");
+        assert_eq!(x.v[0].kind, "int");
+        assert_eq!(x.v[1].system, "windows");
+        assert_eq!(x.v[1].kind, "str");
+    }
+
+    #[test]
+    fn custom_vec_non_array_is_empty() {
+        assert!(w::<WCustomVec>(serde_json::json!({"v": {"system": "x"}}))
+            .v
+            .is_empty());
+        assert!(w::<WCustomVec>(serde_json::json!({})).v.is_empty());
+    }
+
+    #[test]
+    fn str_map_null_becomes_empty() {
+        let m = w::<WStrMap>(serde_json::json!({"v": {"a": "1", "b": null}}))
+            .v
+            .unwrap();
+        assert_eq!(m["a"], "1");
+        assert_eq!(m["b"], "");
+        let got: Result<WStrMap, _> = serde_json::from_value(serde_json::json!({"v": {"c": 3}}));
+        assert!(got.is_err(), "非字符串值应触发解码错误");
+    }
+}
