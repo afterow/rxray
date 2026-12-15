@@ -8022,7 +8022,7 @@ mod pb2conf_inbound_outbound_gap_tests {
         .unwrap_err();
         assert_eq!(
             e,
-            "xray.proxy.nope.ClientConfig: 该出站协议的 pb 配置暂不支持运行期转换（当前支持 socks / http / vless / vmess / trojan / shadowsocks / freedom / blackhole / loopback / wireguard / masque / hysteria / dns）"
+            "xray.proxy.nope.ClientConfig: 该出站协议的 pb 配置暂不支持运行期转换（当前支持 socks / http / vless / vmess / trojan / shadowsocks / freedom / blackhole / wireguard / masque / hysteria / dns）"
         );
     }
 
