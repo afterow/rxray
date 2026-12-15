@@ -7099,3 +7099,183 @@ mod pb2conf_shadowsocks_gap_tests {
         assert!(none.get("users").is_none());
     }
 }
+
+// ================================================================ pb→JSON TLS 配置（BG-1）
+
+#[cfg(test)]
+mod pb2conf_tls_gap_tests {
+    use super::*;
+
+    #[test]
+    fn tls_empty_and_text_fields() {
+        assert_eq!(from_tls(&json!({})).unwrap(), json!({}));
+
+        let v = from_tls(&json!({
+            "serverName": "sni.example.com",
+            "nextProtocol": ["h2", "http/1.1"],
+            "fingerprint": "chrome",
+            "minVersion": "1.2",
+            "maxVersion": "1.3",
+            "cipherSuites": "TLS_AES_128_GCM_SHA256",
+            "masterKeyLog": "/tmp/keys.log",
+            "echConfigList": "AEX+",
+            "curvePreferences": ["X25519"]
+        }))
+        .unwrap();
+        assert_eq!(v["serverName"], json!("sni.example.com"));
+        assert_eq!(v["alpn"], json!(["h2", "http/1.1"]));
+        assert_eq!(v["fingerprint"], json!("chrome"));
+        assert_eq!(v["minVersion"], json!("1.2"));
+        assert_eq!(v["maxVersion"], json!("1.3"));
+        assert_eq!(v["cipherSuites"], json!("TLS_AES_128_GCM_SHA256"));
+        assert_eq!(v["masterKeyLog"], json!("/tmp/keys.log"));
+        assert_eq!(v["echConfigList"], json!("AEX+"));
+        assert_eq!(v["curvePreferences"], json!(["X25519"]));
+
+        // 空串与空数组都不写出。
+        let empty = from_tls(&json!({
+            "serverName": "",
+            "nextProtocol": [],
+            "fingerprint": "",
+            "minVersion": "",
+            "curvePreferences": []
+        }))
+        .unwrap();
+        assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn tls_pins_and_verify_names_join_with_comma() {
+        let v = from_tls(&json!({
+            "pinnedPeerCertSha256": [[171, 205], [239, 1]],
+            "verifyPeerCertByName": ["a.com", "b.com"]
+        }))
+        .unwrap();
+        assert_eq!(v["pinnedPeerCertSha256"], json!("abcd,ef01"));
+        assert_eq!(v["verifyPeerCertByName"], json!("a.com,b.com"));
+
+        let empty = from_tls(&json!({
+            "pinnedPeerCertSha256": [],
+            "verifyPeerCertByName": []
+        }))
+        .unwrap();
+        assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn tls_bool_switches_and_json_key_alias() {
+        let v = from_tls(&json!({
+            "enableSessionResumption": true,
+            "disableSystemRoot": true,
+            "rejectUnknownSni": true,
+            "useSystemCa": true
+        }))
+        .unwrap();
+        assert_eq!(v["enableSessionResumption"], json!(true));
+        assert_eq!(v["disableSystemRoot"], json!(true));
+        assert_eq!(v["rejectUnknownSni"], json!(true));
+        assert_eq!(
+            v["useSystemCA"],
+            json!(true),
+            "proto 名 useSystemCa 映射成 useSystemCA"
+        );
+
+        let false_all = from_tls(&json!({
+            "enableSessionResumption": false,
+            "useSystemCa": false
+        }))
+        .unwrap();
+        assert_eq!(false_all, json!({}));
+    }
+
+    #[test]
+    fn tls_certificates_and_ech_material() {
+        let v = from_tls(&json!({
+            "certificate": [
+                {"certificatePath": "/etc/c.pem", "keyPath": "/etc/k.pem"},
+                {"certificate": [67, 69, 82, 84], "key": [75, 69, 89]}
+            ],
+            "echServerKeys": [1, 2, 3]
+        }))
+        .unwrap();
+        assert_eq!(
+            v["certificates"],
+            json!([
+                {"certificateFile": "/etc/c.pem", "keyFile": "/etc/k.pem"},
+                {"certificate": ["CERT"], "key": ["KEY"]}
+            ])
+        );
+        assert_eq!(v["echServerKeys"], json!("AQID"));
+
+        let with_sockopt = from_tls(&json!({"echSocketSettings": {"mark": 255}})).unwrap();
+        assert_eq!(with_sockopt["echSockopt"]["mark"], json!(255));
+
+        let no_cert = from_tls(&json!({"certificate": []})).unwrap();
+        assert_eq!(no_cert, json!({}));
+    }
+
+    #[test]
+    fn tls_cert_prefers_path_over_inline_bytes() {
+        let both = from_tls_cert(&json!({
+            "certificatePath": "/p",
+            "certificate": [65],
+            "keyPath": "/k",
+            "key": [66]
+        }))
+        .unwrap();
+        assert_eq!(
+            both,
+            json!({"certificateFile": "/p", "keyFile": "/k"}),
+            "路径优先，忽略内联字节"
+        );
+
+        // 空路径回落到字节。
+        let fallback = from_tls_cert(&json!({
+            "certificatePath": "",
+            "certificate": [67],
+            "keyPath": "",
+            "key": [68]
+        }))
+        .unwrap();
+        assert_eq!(fallback, json!({"certificate": ["C"], "key": ["D"]}));
+
+        assert_eq!(from_tls_cert(&json!({})).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn tls_cert_usage_mapping_and_reject_unknown() {
+        for (pb, expect) in [("AUTHORITY_VERIFY", "verify"), ("AUTHORITY_ISSUE", "issue")] {
+            let v = from_tls_cert(&json!({"usage": pb})).unwrap();
+            assert_eq!(v["usage"], json!(expect), "pb={pb}");
+        }
+        for pb in ["", "ENCIPHERMENT"] {
+            let v = from_tls_cert(&json!({"usage": pb})).unwrap();
+            assert!(v.get("usage").is_none(), "pb={pb}");
+        }
+        assert_eq!(
+            from_tls_cert(&json!({"usage": "WEIRD"})).unwrap_err(),
+            "证书 usage=WEIRD 暂不支持运行期转换"
+        );
+    }
+
+    #[test]
+    fn tls_cert_flags_and_ocsp() {
+        let v = from_tls_cert(&json!({
+            "OneTimeLoading": true,
+            "ocspStapling": 3600,
+            "buildChain": true
+        }))
+        .unwrap();
+        assert_eq!(v["oneTimeLoading"], json!(true));
+        assert_eq!(v["ocspStapling"], json!(3600));
+        assert_eq!(v["buildChain"], json!(true));
+
+        let zero = from_tls_cert(&json!({
+            "OneTimeLoading": false,
+            "ocspStapling": 0,
+            "buildChain": false
+        }))
+        .unwrap();
+        assert_eq!(zero, json!({}));
+    }
+}
