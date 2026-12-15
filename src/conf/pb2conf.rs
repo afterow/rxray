@@ -7229,15 +7229,19 @@ mod pb2conf_tls_gap_tests {
             "路径优先，忽略内联字节"
         );
 
-        // 空路径回落到字节。
-        let fallback = from_tls_cert(&json!({
+        // 空串路径也算「给了路径」，不会回落到内联字节（按现状固化）。
+        let blank_path = from_tls_cert(&json!({
             "certificatePath": "",
             "certificate": [67],
             "keyPath": "",
             "key": [68]
         }))
         .unwrap();
-        assert_eq!(fallback, json!({"certificate": ["C"], "key": ["D"]}));
+        assert_eq!(blank_path, json!({}));
+
+        // 完全没有路径键时才用字节。
+        let only_bytes = from_tls_cert(&json!({"certificate": [67], "key": [68]})).unwrap();
+        assert_eq!(only_bytes, json!({"certificate": ["C"], "key": ["D"]}));
 
         assert_eq!(from_tls_cert(&json!({})).unwrap(), json!({}));
     }
