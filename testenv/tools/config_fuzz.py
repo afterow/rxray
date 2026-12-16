@@ -125,7 +125,7 @@ def main() -> int:
     if not seeds:
         raise SystemExit("没有可用种子配置")
     rng = random.Random(args.seed)
-    diff = same = 0
+    diff = same = panicked = 0
     seen: set[str] = set()
     tmpdir = Path(tempfile.mkdtemp(prefix="fuzz-"))
     for i in range(args.count):
@@ -142,6 +142,14 @@ def main() -> int:
         if rc_a == rc_b and out_a == out_b:
             same += 1
             continue
+        # 官方在这类形态上会 nil 解引用 panic（rc=2），本仓不复刻崩溃，单独计数。
+        if rc_b == 2 and any("panic:" in ln for ln in out_b):
+            key = "\n".join(out_b[:2])
+            if key not in seen:
+                seen.add(key)
+                panicked += 1
+                print(f"PANIC {seed.relative_to(ROOT)}: {label}  (官方崩溃，不复刻)")
+            continue
         key = "\n".join(out_b[:3])
         if key in seen:
             continue
@@ -155,7 +163,7 @@ def main() -> int:
                 print(f"  rxray   : {a}")
                 print(f"  official: {b}")
                 break
-    print(f"\n一致 {same} / 不一致 {diff}（去重后）/ 共 {same + diff}")
+    print(f"\n一致 {same} / 不一致 {diff}（去重后）/ 官方崩溃 {panicked}（不复刻）/ 共 {same + diff + panicked}")
     return 0 if diff == 0 else 1
 
 

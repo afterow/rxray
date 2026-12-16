@@ -1862,6 +1862,10 @@ infra/conf: unknown balancing strategy: {other}"
 }
 
 pub(crate) fn validate_config(cfg: &Config) -> Result<(), String> {
+    // `core.New`（建 handler/server）阶段的错误要等**所有配置层检查**跑完才报：
+    // 官方 `-test` 先 `Config.Build` 完全部 inbounds/outbounds，再做一次 core 构造。
+    // 所以这里先收集，函数末尾统一返回。
+    let mut pending_create: Option<String> = None;
     // 官方 `xray.go` 的 `Config.Build` 里 `api` 是最先被构建的配置段（实测连 `reverse`、
     // 全局 `transport`、`observatory`、`burstObservatory` 的错误都盖不住它）；
     // `APIConfig.Build` 只校验一件事：`tag` 不能为空（`services` 写未知服务反而放行）。
@@ -2344,10 +2348,10 @@ infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
                 .unwrap_or(false)
             {
                 // 官方这条在 `core.New` 建 server 时报，错误链单起一支。
-                return Err(
+                pending_create.get_or_insert_with(|| {
                     "CREATE_RAW:main: failed to create server > proxy/hysteria: not hysteria transport"
-                        .to_string(),
-                );
+                        .to_string()
+                });
             }
             if idle != 0 && !(2..=600).contains(&idle) {
                 return Err(format!(
@@ -2550,9 +2554,11 @@ infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
                 .and_then(|s| s.network.as_deref())
                 .map(|n| n.to_ascii_lowercase());
             if net.as_deref() != Some(want) {
-                return Err(format!(
-                    "CREATE_RAW:main: failed to create server > proxy/{want}: not {want} transport"
-                ));
+                pending_create.get_or_insert_with(|| {
+                    format!(
+                        "CREATE_RAW:main: failed to create server > proxy/{want}: not {want} transport"
+                    )
+                });
             }
         }
         // 官方 masque：address/port 必填（handler 层），传输/path/headers/warp（stream 层）。
@@ -2787,6 +2793,9 @@ infra/conf: empty selector list"
     }
     // create 期（Build 全部通过之后）才报重复 handler tag：官方先建入站再建出站，
     // 所以两者的冲突顺序也是「入站优先」。
+    if let Some(e) = pending_create {
+        return Err(e);
+    }
     if let Some(tag) = dup_inbound {
         return Err(format!(
             "CREATE_ANY:app/proxyman/inbound: existing tag found: {tag}"

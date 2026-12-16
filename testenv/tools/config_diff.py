@@ -575,6 +575,28 @@ def builtin_cases() -> list[dict]:
             "settings": {"address": "127.0.0.1", "port": 443},
         }],
     })
+    # 官方的 `not hysteria transport` 属 `core.New` 建 server 期，晚于全部
+    # `Config.Build` 检查：hysteria 入站缺 network 时，若还有非法出站，先报出站。
+    add("hysteria 入站缺 network", {
+        "inbounds": [{
+            "tag": "h-in",
+            "port": 443,
+            "protocol": "hysteria",
+            "settings": {"version": 2,
+                         "clients": [{"auth": "secret1", "email": "u1", "level": 2}]},
+        }],
+        "outbounds": [freedom],
+    })
+    add("hysteria 入站缺 network 但出站未知协议", {
+        "inbounds": [{
+            "tag": "h-in",
+            "port": 443,
+            "protocol": "hysteria",
+            "settings": {"version": 2,
+                         "clients": [{"auth": "secret1", "email": "u1", "level": 2}]},
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "999999999999999999999"}],
+    })
     add("dns 服务器非法地址", {
         "inbounds": [socks_in],
         "outbounds": [freedom],
