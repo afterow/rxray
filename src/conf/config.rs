@@ -1556,6 +1556,10 @@ pub struct User {
     /// trojan 入站客户端用 `password` 而不是 `id`。
     #[serde(default)]
     pub password: Option<String>,
+    /// shadowsocks 用户级 `method`（官方 `ShadowsocksUserConfig.Cipher`）：非 2022 的
+    /// 多用户形态要求它是合法 cipher，2022 多用户形态要求它为空。
+    #[serde(default, rename = "method")]
+    pub cipher: Option<String>,
     /// hysteria 协议入站/出站的账号口令（官方 `proxy/hysteria.Account.auth`）。
     #[serde(default)]
     pub auth: Option<String>,

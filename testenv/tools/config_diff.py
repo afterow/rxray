@@ -116,6 +116,33 @@ def builtin_cases() -> list[dict]:
     add("最小 socks+freedom", {"inbounds": [socks_in], "outbounds": [freedom]})
     add("空配置", {})
     add("非法端口字符串", {"inbounds": [{"port": "x"}], "outbounds": [freedom]})
+    _psk = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+    _upk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    for _n, _st in [
+        # 官方 `buildShadowsocks2022` 的 `config.Key` 取顶层 `password`，多用户形态也不拿
+        # `clients[i].password` 顶替。
+        ("ss2022 多用户缺顶层口令",
+         {"method": "2022-blake3-aes-256-gcm", "clients": [{"password": _upk}]}),
+        ("ss2022 顶层口令非法",
+         {"method": "2022-blake3-aes-256-gcm", "password": "xx",
+          "clients": [{"password": _upk}]}),
+        ("ss2022 用户级 method 非空",
+         {"method": "2022-blake3-aes-256-gcm", "password": _psk,
+          "clients": [{"password": _upk, "method": "aes-256-gcm"}]}),
+        ("ss 多用户用户级 method 缺失",
+         {"method": "aes-256-gcm", "clients": [{"password": "p1"}]}),
+        ("ss 多用户用户级 method 非法",
+         {"method": "aes-256-gcm",
+          "clients": [{"password": "p1", "method": "aes-256-gcm"},
+                      {"password": "p2", "method": "bogus"}]}),
+    ]:
+        add(_n, {"inbounds": [{"tag": "t", "protocol": "shadowsocks",
+                               "port": 10800, "settings": _st}],
+                 "outbounds": [freedom]})
+    for _n, _v in [("端口布尔 false", False), ("端口布尔 true", True),
+                   ("端口数组", [1]), ("端口对象", {})]:
+        add(_n, {"inbounds": [{"protocol": "socks", "port": _v, "settings": {}}],
+                 "outbounds": [freedom]})
     add("未知协议", {"inbounds": [socks_in], "outbounds": [{"protocol": "nope", "settings": {}}]})
     # serde 与 Go 的 JSON 解码报错文案结构不同（Go 带非法字符、serde 带行列号），
     # 退出码一致，纯文案差异，暂不追。
@@ -852,6 +879,8 @@ def main() -> int:
 
     print(f"\n一致 {same} / 不一致 {diff} / 已知 {known_n} / 共 {len(cases)}")
     return 0 if diff == 0 else 1
+
+
 
 
 if __name__ == "__main__":

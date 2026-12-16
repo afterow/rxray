@@ -2162,6 +2162,9 @@ common/errors: The feature Flow for Trojan has been removed. Please update your 
             let tag = i.tag.clone().unwrap_or_default();
             let st = i.settings.clone().unwrap_or_default();
             let handler_err = |e: &str| {
+                // 官方 `ShadowsocksServerConfig.Build` 开头就 `PrintNonRemovalDeprecated...`；
+                // 走 handler 错误退出时这条告警几乎总能刷出（成功退出常常被进程直接丢掉）。
+                crate::warn_protocol("shadowsocks");
                 format!(
                     "infra/conf: failed to build inbound config with tag {tag} > \
 infra/conf: failed to build inbound handler for protocol shadowsocks > infra/conf: {e}"
@@ -2172,23 +2175,55 @@ infra/conf: failed to build inbound handler for protocol shadowsocks > infra/con
             let user_form = !st.clients.is_empty() || !st.users.is_empty();
             // 缺 `password` 的用户解成空口令（官方 `ShadowsocksUserConfig.Password` 零值），
             // 多用户形态下同样要落 `bad key` / `password is not specified`，不能过滤掉。
-            let pass_list: Vec<String> = if !st.clients.is_empty() {
+            let user_passes: Vec<String> = if !st.clients.is_empty() {
                 st.clients
                     .iter()
                     .map(|u| u.password.clone().unwrap_or_default())
                     .collect()
-            } else if !st.users.is_empty() {
+            } else {
                 st.users
                     .iter()
                     .map(|u| u.password.clone().unwrap_or_default())
                     .collect()
-            } else {
-                vec![st.password.clone().unwrap_or_default()]
             };
             // SS2022 的空口令在官方是「PSK 长度不对」，报在建 server 期，早于 handler 期
             // 的 `password is not specified`。
             let is_2022 =
                 crate::ss2022::Method::parse(&st.method.clone().unwrap_or_default()).is_some();
+            // 官方 `buildShadowsocks2022` 里 `config.Key = v.Password` 取的是**顶层**口令，
+            // 多用户形态（`clients`/`users`）也不会拿 `clients[i].password` 顶替；顶层口令
+            // 缺失或长度不符时 `ParseKey`/`MultiUserInbound` 一律落 `bad key`。
+            let pass_list: Vec<String> = if is_2022 {
+                let mut v = vec![st.password.clone().unwrap_or_default()];
+                v.extend(user_passes.iter().cloned());
+                v
+            } else if !user_passes.is_empty() {
+                user_passes.clone()
+            } else {
+                vec![st.password.clone().unwrap_or_default()]
+            };
+            // 官方非 2022 多用户分支（`processUser`）与 2022 多用户分支都逐个用户校验：
+            // 口令非空在前（非 2022 落 `password is not specified`），`method` 规则在后
+            // （非 2022 要合法 cipher，2022 必须为空）。
+            if !user_passes.is_empty() {
+                let users: Vec<&crate::conf::config::User> = if !st.clients.is_empty() {
+                    st.clients.iter().collect()
+                } else {
+                    st.users.iter().collect()
+                };
+                for u in users {
+                    let cipher = u.cipher.clone().unwrap_or_default();
+                    if is_2022 {
+                        if !cipher.is_empty() {
+                            return Err(handler_err(
+                                "shadowsocks 2022 (multi-user): users must have empty method",
+                            ));
+                        }
+                    } else if crate::shadowsocks::Method::parse(&cipher).is_none() {
+                        return Err(handler_err(&format!("unsupported cipher method: {cipher}")));
+                    }
+                }
+            }
             for pass in &pass_list {
                 if pass.is_empty() {
                     if is_2022 {

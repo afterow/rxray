@@ -1849,9 +1849,10 @@ fn port_kind_issue(v: &Node, raw: &str) -> Option<(String, Option<u32>)> {
     match &v.kind {
         Kind::Leaf("null") => None,
         Kind::Leaf("string") => None,
+        // 官方 `json.Unmarshal` 的 offset 就是字面量长度（`false` 是 5，`true` 是 4）。
         Kind::Leaf("bool") => Some((
             "json: cannot unmarshal bool into Go value of type uint32".into(),
-            Some(4),
+            Some((v.end - v.start) as u32),
         )),
         Kind::Array(_) => Some((
             "json: cannot unmarshal array into Go value of type uint32".into(),
