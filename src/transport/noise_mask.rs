@@ -694,7 +694,8 @@ mod tests {
         assert!(NoiseCfg::from_settings(Some(&json!({"reset": -5}))).is_err());
         // `noise` 是 `[]conf.NoiseItem`：null 当未设置，其余非数组按 encoding/json 原文报；
         // 数组内非 object 报错。
-        let cfg = NoiseCfg::from_settings(Some(&json!({"noise": None}))).unwrap();
+        let cfg =
+            NoiseCfg::from_settings(Some(&json!({"noise": serde_json::Value::Null}))).unwrap();
         assert!(cfg.items.is_empty());
         assert_eq!(
             NoiseCfg::from_settings(Some(&json!({"noise": {"a": 1}}))).unwrap_err(),
