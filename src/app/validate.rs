@@ -2588,8 +2588,22 @@ infra/conf: failed to build stream settings for outbound detour > {e}"
                     ));
                 }
             }
-            let cfg = masque::MasqueClientSettings::from_out(&st, o.stream_settings.as_ref())
-                .map_err(|e| {
+            // 官方 stream build 只在 network 就是 `masque` 时才构建 masqueSettings：
+            // network 写成别的传输时这里不报 `transport must be "masque"`，
+            // 而是留到 core 建 server 期报 `not masque transport`（见上方 pending_create）。
+            let net_mismatch = o
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .map(|n| !n.eq_ignore_ascii_case("masque"))
+                .unwrap_or(false);
+            let stream_for_masque = if net_mismatch {
+                None
+            } else {
+                o.stream_settings.as_ref()
+            };
+            let cfg =
+                masque::MasqueClientSettings::from_out(&st, stream_for_masque).map_err(|e| {
                     if e.starts_with("CREATE:") {
                         return e;
                     }
