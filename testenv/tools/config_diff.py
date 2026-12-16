@@ -146,6 +146,29 @@ def builtin_cases() -> list[dict]:
                             '"peers": [{"publicKey": "Yg==", "endpoint": 2147483647}], '
                             '"mtu": 1400}}], "outbounds": [{"protocol": "freedom"}]}'},
             ["-c", "config.json"])
+    # 出站 address 空串与缺省的区别：官方只在字段缺省/`null` 时报 `"address" is not set`，
+    # 空串会一路走到安全传输校验。
+    _vuid = "b2c3d4e5-6789-4abc-8def-0123456789ab"
+    add("vless 出站 address 空串无 TLS", {"outbounds": [
+        {"tag": "p", "protocol": "vless", "settings": {"vnext": [
+            {"address": "", "port": 24734,
+             "users": [{"id": _vuid, "encryption": "none", "flow": ""}]}]},
+         "streamSettings": {"network": "tcp"}}]})
+    add("vless 出站 address 为 null", {"outbounds": [
+        {"tag": "p", "protocol": "vless", "settings": {"vnext": [
+            {"address": None, "port": 24734,
+             "users": [{"id": _vuid, "encryption": "none", "flow": ""}]}]},
+         "streamSettings": {"network": "tcp"}}]})
+    add("vless 出站 address 空串带 TLS", {"outbounds": [
+        {"tag": "p", "protocol": "vless", "settings": {"vnext": [
+            {"address": "", "port": 24734,
+             "users": [{"id": _vuid, "encryption": "none", "flow": ""}]}]},
+         "streamSettings": {"network": "tcp", "security": "tls"}}]})
+    add("vmess 出站 address 空串", {"outbounds": [
+        {"tag": "p", "protocol": "vmess", "settings": {"vnext": [
+            {"address": "", "port": 443, "users": [{"id": _vuid, "security": "auto"}]}]},
+         "streamSettings": {"network": "tcp"}}]})
+
     # header-custom 序列/链/元素的解码文案（路径带下标，链级才带 Go struct field）。
     def _hc(key, settings):
         return {"inbounds": [{"tag": "i", "protocol": "socks", "port": 10800,

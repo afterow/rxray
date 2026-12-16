@@ -1354,7 +1354,8 @@ infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\"
                         .to_string(),
                 ));
             }
-            if rec.address.clone().unwrap_or_default().is_empty() {
+            // 同 vless：只有字段缺省/`null` 才算未设置。
+            if rec.address.is_none() {
                 return Err(wrap("VMess vnext: \"address\" is not set".into()));
             }
             check_uuid_official(&rec.users[0].id).map_err(wrap)?;
@@ -1591,7 +1592,9 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                 ));
             }
             let rec = &vnext[0];
-            if rec.address.clone().unwrap_or_default().is_empty() {
+            // 官方判的是 `rec.Address == nil`（字段缺省或 `null`）；空串是合法值，
+            // 会一路走到 `validateOutboundTransportSecurity` 再报安全传输。
+            if rec.address.is_none() {
                 return Err(wrap("VLESS vnext: \"address\" is not set".into()));
             }
             if rec.users.len() != 1 {
