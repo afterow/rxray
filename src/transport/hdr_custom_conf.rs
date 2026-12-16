@@ -716,10 +716,11 @@ mod tests {
             parse_byte_slice(Some(&json!(["x"])), "array").unwrap_err(),
             "json: cannot unmarshal string into .0 of type uint8"
         );
-        // array 形态却给字符串。
-        assert!(parse_byte_slice(Some(&json!("abc")), "")
-            .unwrap_err()
-            .contains("non-array"));
+        // array 形态却给字符串：官方报 `Go value of type []uint8`。
+        assert_eq!(
+            parse_byte_slice(Some(&json!("abc")), "").unwrap_err(),
+            "json: cannot unmarshal string into Go value of type []uint8"
+        );
         // str 形态：类型大小写不敏感，原样取字节；非字符串报错。
         assert_eq!(
             parse_byte_slice(Some(&json!("abc")), "str").unwrap(),
