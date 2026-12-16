@@ -2264,6 +2264,38 @@ infra/conf: failed to build inbound handler for protocol shadowsocks > infra/con
                 }
             }
         }
+        // wireguard 入站：官方 `WireGuardConfig.Build` 无条件跑 `ParseWireGuardKey(c.SecretKey)`，
+        // `settings` 缺省/null 时私钥是空串，同样落 `key must not be empty`（文案带 `%w` 残留）。
+        if i.protocol == "wireguard" {
+            let tag = i.tag.clone().unwrap_or_default();
+            let fail = |e: &str| {
+                format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol wireguard > infra/conf: {e}"
+                )
+            };
+            let st = i.settings.clone().unwrap_or_default();
+            let secret = st.secret_key.as_deref().unwrap_or_default();
+            if let Some(e) = parse_wireguard_key_error(secret) {
+                return Err(fail(&format!(
+                    "invalid WireGuard secret key: %winfra/conf: {e}"
+                )));
+            }
+            for peer in st.peers.clone().unwrap_or_default() {
+                // 官方只有非空 key 才会解析（`if c.PublicKey != "" { … }`）。
+                for key in [
+                    peer.public_key.clone(),
+                    peer.pre_shared_key.clone().unwrap_or_default(),
+                ]
+                .into_iter()
+                .filter(|k| !k.is_empty())
+                {
+                    if let Some(e) = parse_wireguard_key_error(&key) {
+                        return Err(fail(&e));
+                    }
+                }
+            }
+        }
         // `protocol: hysteria`（官方 `proxy/hysteria`）：Build 期先校验 version，再校验
         // `hysteriaSettings`；错误链与官方 `-test` 逐字一致。
         if i.protocol == "hysteria" {

@@ -145,7 +145,17 @@ def builtin_cases() -> list[dict]:
                             '"settings": {"secretKey": "YQ==", "address": ["10.0.0.1/32"], '
                             '"peers": [{"publicKey": "Yg==", "endpoint": 2147483647}], '
                             '"mtu": 1400}}], "outbounds": [{"protocol": "freedom"}]}'},
-            [])
+            ["-c", "config.json"])
+    # finalmask.quicParams 的整表类型（`brutalUp/Down` 是自定义 Bandwidth，不在其列）。
+    for _v, _n in [(-2147483648, "负数"), (1.5, "小数"),
+                   ("x", "字符串")]:
+        add(f"finalmask quicParams maxStreamReceiveWindow {_n}", {
+            "outbounds": [{"protocol": "freedom", "streamSettings": {
+                "finalmask": {"quicParams": {"maxStreamReceiveWindow": _v}}}}]})
+    add("finalmask quicParams debug 为字符串", {
+        "outbounds": [{"protocol": "freedom", "streamSettings": {
+            "finalmask": {"quicParams": {"debug": "x"}}}}]})
+
     _psk = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="
     _upk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
     _warn_known = "官方 Shadowsocks 弃用告警走异步 logger，错误退出时偶发丢行"

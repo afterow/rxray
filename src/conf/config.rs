@@ -1363,11 +1363,37 @@ pub struct FreedomNoise {
 }
 
 /// `address` 既可能是单个字符串（socks/http/dns outbound），也可能是数组（wireguard）。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+///
+/// 解码刻意放宽：元素类型不对时官方是在 Build 期（detour/handler）报
+/// `cannot unmarshal … of type string`，而 `untagged` 会在解码期抛
+/// `data did not match any variant`，阶段和文案都不对；非字符串元素在这里丢掉，
+/// 由 `jsonspan` 按官方文案报错。
+#[derive(Debug, Clone)]
 pub enum AddressValue {
     One(String),
     Many(Vec<String>),
+}
+
+impl<'de> serde::Deserialize<'de> for AddressValue {
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let v = Option::<serde_json::Value>::deserialize(d)?;
+        Ok(match v {
+            Some(serde_json::Value::String(s)) => AddressValue::One(s),
+            Some(serde_json::Value::Array(items)) => AddressValue::Many(
+                items
+                    .into_iter()
+                    .filter_map(|x| match x {
+                        serde_json::Value::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => AddressValue::One(String::new()),
+        })
+    }
 }
 
 impl AddressValue {

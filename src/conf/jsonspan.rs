@@ -3098,11 +3098,23 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 "conf.QuicParamsConfig",
                             ));
                         } else if let Kind::Object(qp) = &f.value.kind {
+                            // `QuicParamsConfig` 的整表类型（`brutalUp`/`brutalDown` 是自定义
+                            // `Bandwidth`，接受字符串与数字，这里跳过）。
                             for (fname, gotype, expect) in [
                                 ("congestion", "string", "string"),
                                 ("bbrProfile", "string", "string"),
                                 ("maxIdleTimeout", "int64", "int64"),
+                                ("keepAlivePeriod", "int64", "int64"),
+                                ("maxIncomingStreams", "int64", "int64"),
+                                ("initStreamReceiveWindow", "uint64", "uint64"),
+                                ("maxStreamReceiveWindow", "uint64", "uint64"),
+                                ("initConnectionReceiveWindow", "uint64", "uint64"),
+                                ("maxConnectionReceiveWindow", "uint64", "uint64"),
                                 ("debug", "bool", "bool"),
+                                ("disablePathMTUDiscovery", "bool", "bool"),
+                                ("disableChromeParrot", "bool", "bool"),
+                                ("disableGSO", "bool", "bool"),
+                                ("disableStatelessReset", "bool", "bool"),
                             ] {
                                 let Some(v) = qp.iter().find(|x| x.key.eq_ignore_ascii_case(fname))
                                 else {
@@ -3753,6 +3765,15 @@ fn settings_shape_error(
                 ("userLevel", "num", "uint32"),
             ],
         ),
+        "masque" => (
+            "MasqueServerConfig",
+            &[
+                ("address", "strarr", "[]string"),
+                ("users", "arr", "[]*conf.MasqueUserConfig"),
+                ("clients", "arr", "[]*conf.MasqueUserConfig"),
+                ("mtu", "num", "uint32"),
+            ],
+        ),
         "dokodemo-door" => (
             "DokodemoConfig",
             &[
@@ -3861,8 +3882,24 @@ fn settings_shape_error(
             "map" => !matches!(f.value.kind, Kind::Object(_)),
             "strlist" => !string_list_ok(raw, &f.value),
             "b64orarr" => !matches!(f.value.kind, Kind::Array(_) | Kind::Leaf("string")),
+            "strarr" => !matches!(f.value.kind, Kind::Array(_)),
             _ => false,
         };
+        // `[]string` 的元素：官方路径 `{ty}.{key}.{i}`，不带 `Go struct field`。
+        if *form == "strarr" {
+            if let Kind::Array(items) = &f.value.kind {
+                for (j, it) in items.iter().enumerate() {
+                    if is_null(it) || matches!(it.kind, Kind::Leaf("string")) {
+                        continue;
+                    }
+                    return Some(format!(
+                        "{head}{detour}json: cannot unmarshal {} into {ty}.{}.{j} of type string",
+                        kind_name(&it.kind),
+                        f.key
+                    ));
+                }
+            }
+        }
         if *form == "map" {
             if let Kind::Object(m) = &f.value.kind {
                 for sub in m {
@@ -3935,6 +3972,27 @@ fn settings_shape_error(
                         c.key
                     ));
                 }
+            }
+        }
+    }
+    // masque 的 `users`/`clients` 元素不是对象：官方路径 `MasqueServerConfig.users.0`，
+    // 不带 `Go struct field`。
+    if proto == "masque" {
+        for arr in ["users", "clients"] {
+            let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(arr)) else {
+                continue;
+            };
+            let Kind::Array(items) = &f.value.kind else {
+                continue;
+            };
+            for (i, it) in items.iter().enumerate() {
+                if is_null(it) || matches!(it.kind, Kind::Object(_)) {
+                    continue;
+                }
+                return Some(format!(
+                    "{head}{detour}json: cannot unmarshal {} into MasqueServerConfig.{arr}.{i} of type conf.MasqueUserConfig",
+                    kind_name(&it.kind)
+                ));
             }
         }
     }
