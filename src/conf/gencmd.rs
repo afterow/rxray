@@ -5,6 +5,7 @@
 //! 输出行、编码方式（RawURL / Std）、种子长度校验与错误文案都按官方逐字复现，
 //! 便于用同一种子做逐字节对比。
 
+use crate::app::cli::{flag_err, undefined_flag, unknown_command_err, usage_error, with_usage};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use sha1::Digest as _;
@@ -284,33 +285,54 @@ pub fn cmd_base64_decode(value: &str, gzip: bool) -> Result<Vec<u8>, String> {
     }
 }
 
-fn base64_usage() -> String {
-    "usage: rxray base64 encode [-gzip] <input-file | - | stdin:>\n       \
-     rxray base64 decode [-gzip] <value | - | stdin:> [output-file]"
-        .to_string()
+/// 官方 `xray base64 encode` / `xray base64 decode` 的 usage 行（`flag` 报错时逐字打印）。
+const B64_ENCODE_USAGE: &str = "xray base64 encode [-gzip] <input-file | - | stdin:>";
+const B64_DECODE_USAGE: &str = "xray base64 decode [-gzip] <value | - | stdin:> [output-file]";
+
+fn base64_usage_line(sub: &str) -> &'static str {
+    if sub == "decode" {
+        B64_DECODE_USAGE
+    } else {
+        B64_ENCODE_USAGE
+    }
 }
 
 /// 官方 `xray base64 <encode|decode>` 的 CLI 入口：文件 / `-` / `stdin:` 三种输入，
 /// decode 可选输出文件（`-` 表示 stdout），错误文案与官方 `base.Fatalf` 一致。
 pub fn run_base64_cli(args: &[String]) -> Result<(), String> {
-    use std::io::Read as _;
     let Some(sub) = args.first() else {
-        return Err(base64_usage());
+        // 官方：裸 `xray base64` 把完整 usage 打到 stderr，rc=2。
+        return Err(crate::cmdhelp::help_for(&["base64".to_string()])
+            .unwrap_or_default()
+            .to_string());
     };
+    let path = format!("base64 {sub}");
+    let line = base64_usage_line(sub);
+    with_usage(run_base64_sub(args, sub, line), &path, line)
+}
+
+fn run_base64_sub(args: &[String], sub: &str, line: &str) -> Result<(), String> {
+    use std::io::Read as _;
     let mut gzip = false;
     let mut positional: Vec<String> = Vec::new();
     for a in &args[1..] {
         match a.as_str() {
             "-gzip" | "--gzip" => gzip = true,
             "-" => positional.push("-".to_string()),
-            other if other.starts_with('-') => return Err(format!("unknown flag: {other}")),
+            other if other.starts_with('-') => {
+                return Err(flag_err(
+                    &format!("base64 {sub}"),
+                    line,
+                    undefined_flag(other),
+                ))
+            }
             other => positional.push(other.to_string()),
         }
     }
-    match sub.as_str() {
+    match sub {
         "encode" => {
             if positional.len() != 1 {
-                return Err(base64_usage());
+                return Err(usage_error(&format!("base64 {sub}"), line));
             }
             let src = &positional[0];
             let data = if src == "-" || src == "stdin:" {
@@ -328,7 +350,7 @@ pub fn run_base64_cli(args: &[String]) -> Result<(), String> {
         }
         "decode" => {
             if positional.is_empty() || positional.len() > 2 {
-                return Err(base64_usage());
+                return Err(usage_error(&format!("base64 {sub}"), line));
             }
             let value = if positional[0] == "-" || positional[0] == "stdin:" {
                 let mut buf = String::new();
@@ -351,9 +373,9 @@ pub fn run_base64_cli(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        other => Err(format!(
-            "unknown base64 subcommand: {other}\n{}",
-            base64_usage()
+        other => Err(unknown_command_err(
+            &format!("base64 {other}"),
+            Some("base64"),
         )),
     }
 }
@@ -537,11 +559,13 @@ mod tests {
 
     #[test]
     fn base64_usage_lists_both_subcommands() {
-        let usage = base64_usage();
-        assert!(usage.contains("encode"));
-        assert!(usage.contains("decode"));
-        assert!(usage.contains("-gzip"));
-        assert!(usage.contains("stdin:"));
+        for line in [B64_ENCODE_USAGE, B64_DECODE_USAGE] {
+            assert!(line.contains("xray base64 "), "{line}");
+            assert!(line.contains("-gzip"), "{line}");
+            assert!(line.contains("stdin:"), "{line}");
+        }
+        assert!(B64_ENCODE_USAGE.contains("encode"));
+        assert!(B64_DECODE_USAGE.contains("decode"));
     }
 
     #[test]
@@ -550,7 +574,10 @@ mod tests {
         assert!(run_base64_cli(&[]).is_err());
         // 未知子命令。
         let err = run_base64_cli(&["frobnicate".to_string()]).unwrap_err();
-        assert!(err.contains("unknown base64 subcommand"));
+        assert_eq!(
+            err,
+            "xray base64 frobnicate: unknown command\nRun 'xray help base64' for usage."
+        );
         // encode 缺输入 / 多输入。
         assert!(run_base64_cli(&["encode".to_string()]).is_err());
         assert!(run_base64_cli(&["encode".to_string(), "a".into(), "b".into()]).is_err());
@@ -562,7 +589,12 @@ mod tests {
         // 未知 flag。
         let err =
             run_base64_cli(&["encode".to_string(), "--bogus".into(), "x".into()]).unwrap_err();
-        assert!(err.contains("unknown flag"));
+        assert_eq!(
+            err,
+            "flag provided but not defined: -bogus\n\
+             usage: xray base64 encode [-gzip] <input-file | - | stdin:>\n\
+             Run 'xray help base64 encode' for details."
+        );
         // encode 仅给 -gzip 标志、无位置参数。
         assert!(run_base64_cli(&["encode".to_string(), "-gzip".to_string()]).is_err());
     }

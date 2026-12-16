@@ -1098,7 +1098,7 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
                 }
             }
             _ if flag.starts_with('-') && flag.len() > 1 => {
-                return Err(format!("flag provided but not defined: {flag}"))
+                return Err(crate::app::cli::undefined_flag(flag))
             }
             _ => positional.push(a.to_string()),
         }
@@ -1134,17 +1134,28 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
 }
 
 /// `xray convert <sub> ...` 的入口。
+/// 官方 `convert` 各子命令的 usage 行（`flag` 报错时逐字打印）。
+const CONVERT_PB_USAGE: &str =
+    "xray convert pb [-outpbfile file] [-debug] [-type] [json file] [json file] ...";
+const CONVERT_JSON_USAGE: &str = "xray convert json [-type] [stdin:] [typedMessage file] ";
+
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let sub = args.first().cloned().unwrap_or_default();
-    match sub.as_str() {
-        "" | "-h" | "--help" | "help" => {
-            print!("{CONVERT_USAGE}");
-            Ok(())
-        }
+    let (path, line) = match sub.as_str() {
+        "json" => ("convert json", CONVERT_JSON_USAGE),
+        _ => ("convert pb", CONVERT_PB_USAGE),
+    };
+    let res = match sub.as_str() {
+        // 官方：裸 `xray convert` 把完整 usage 打到 stderr，rc=2。
+        "" | "-h" | "--help" | "help" => Err(CONVERT_USAGE.to_string()),
         "json" => run_convert_json(&args[1..]),
         "pb" => run_convert_pb(&args[1..]),
-        other => Err(format!("convert: unknown command {other}")),
-    }
+        other => Err(crate::app::cli::unknown_command_err(
+            &format!("convert {other}"),
+            Some("convert"),
+        )),
+    };
+    crate::app::cli::with_usage(res, path, line)
 }
 
 fn flag_value(
@@ -1157,9 +1168,12 @@ fn flag_value(
         return Ok(v);
     }
     *i += 1;
-    argv.get(*i)
-        .cloned()
-        .ok_or_else(|| format!("flag needs an argument: {flag}"))
+    argv.get(*i).cloned().ok_or_else(|| {
+        format!(
+            "flag needs an argument: {}",
+            crate::app::cli::go_flag_name(flag)
+        )
+    })
 }
 
 pub(crate) fn format_of(path: &str) -> &'static str {
@@ -1212,7 +1226,7 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
             "d" | "debug" if flag.starts_with('-') => debug = true,
             "t" | "type" if flag.starts_with('-') => inject = true,
             _ if flag.starts_with('-') && flag.len() > 1 => {
-                return Err(format!("flag provided but not defined: {flag}"))
+                return Err(crate::app::cli::undefined_flag(flag))
             }
             _ => positional.push(a.to_string()),
         }

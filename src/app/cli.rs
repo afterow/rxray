@@ -29,7 +29,8 @@ pub(crate) enum Command {
     /// `mldsa65 [-i <seed>]`
     MlDsa65(String),
     /// `vlessenc`
-    VlessEnc,
+    /// `vlessenc`：官方该子命令不接受任何参数。
+    VlessEnc(Vec<String>),
     /// `base64 <encode|decode> ...`
     Base64(Vec<String>),
     /// `tls <cert|hash|ping|ech> ...`
@@ -40,8 +41,93 @@ pub(crate) enum Command {
 pub(crate) static CONF_DIR_ARG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub(crate) static FORMAT_FLAG_ARG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
-/// 生成器命令共用参数：官方只认 `-i`（`-i=值` 亦可）与 `--std-encoding`。
-pub(crate) fn parse_gen_flags(argv: &[String], allow_std: bool) -> Result<(String, bool), String> {
+/// Go `flag` 包对参数名的归一：`-bogus` / `--bogus` / `---bogus` 都报 `-bogus`。
+pub(crate) fn go_flag_name(tok: &str) -> String {
+    format!("-{}", tok.trim_start_matches('-'))
+}
+
+/// Go `flag` 的未定义参数文案：正常是 `-name` 归一，超过两个前导破折号则直接 `bad flag syntax`。
+pub(crate) fn undefined_flag(tok: &str) -> String {
+    let dashes = tok.chars().take_while(|c| *c == '-').count();
+    if dashes > 2 {
+        format!("bad flag syntax: {tok}")
+    } else {
+        format!("flag provided but not defined: {}", go_flag_name(tok))
+    }
+}
+
+/// 官方 `flag` 报错的三行结构：错误行 + 子命令 usage 行 + `Run 'xray help <cmd>'`。
+pub(crate) fn flag_err(cmd: &str, usage_line: &str, msg: String) -> String {
+    format!("{msg}\nusage: {usage_line}\nRun 'xray help {cmd}' for details.")
+}
+
+/// 官方 `cmd` 包对未知子命令的报错：`xray <path>: unknown command` + `Run 'xray help[ topic]' for usage.`。
+pub(crate) fn unknown_command_err(path: &str, topic: Option<&str>) -> String {
+    match topic {
+        Some(t) => format!("xray {path}: unknown command\nRun 'xray help {t}' for usage."),
+        None => format!("xray {path}: unknown command\nRun 'xray help' for usage."),
+    }
+}
+
+/// 子命令用法类报错：`usage: <行>` + `Run 'xray help <path>' for details.`（官方 rc=2）。
+pub(crate) fn usage_error(path: &str, usage_line: &str) -> String {
+    format!("usage: {usage_line}\nRun 'xray help {path}' for details.")
+}
+
+pub(crate) fn usage_error_with(path: &str, usage_line: &str, msg: String) -> String {
+    format!("{msg}\nusage: {usage_line}\nRun 'xray help {path}' for details.")
+}
+
+fn is_flag_error(msg: &str) -> bool {
+    msg.starts_with("flag provided but not defined:") || msg.starts_with("flag needs an argument:")
+}
+
+/// 把子命令里裸的 flag 报错补成官方三行（运行期错误原样放行）。
+pub(crate) fn with_usage(
+    res: Result<(), String>,
+    path: &str,
+    usage_line: &str,
+) -> Result<(), String> {
+    match res {
+        Err(e) if is_flag_error(&e) && !e.contains("\nusage: ") => {
+            Err(usage_error_with(path, usage_line, e))
+        }
+        other => other,
+    }
+}
+
+/// 官方 CLI 退出码：用法类报错（flag / 未知子命令 / 直接印 usage）统一 2，运行期错误 1。
+pub(crate) fn cli_err_code(msg: &str) -> i32 {
+    let usage_like = msg.starts_with("usage: ")
+        || is_flag_error(msg)
+        || msg.contains(": unknown command")
+        || msg.contains("\nusage: ")
+        || msg.contains("for more information about a command.");
+    if usage_like {
+        2
+    } else {
+        1
+    }
+}
+
+/// 生成器命令的 usage 行（官方各子命令 `UsageLine` 逐字）。
+fn gen_usage_line(cmd: &str) -> &'static str {
+    match cmd {
+        "uuid" => "xray uuid [-i \"example\"]",
+        "x25519" => "xray x25519 [-i \"private key (base64.RawURLEncoding)\"] [--std-encoding]",
+        "wg" => "xray wg [-i \"private key (base64.StdEncoding)\"]",
+        "mlkem768" => "xray mlkem768 [-i \"seed (base64.RawURLEncoding)\"]",
+        "mldsa65" => "xray mldsa65 [-i \"seed (base64.RawURLEncoding)\"]",
+        _ => "xray uuid [-i \"example\"]",
+    }
+}
+
+/// 生成器命令共用参数：官方只认 `-i`（Go flag 下任意个前导破折号等价）与 `--std-encoding`。
+pub(crate) fn parse_gen_flags(
+    cmd: &str,
+    argv: &[String],
+    allow_std: bool,
+) -> Result<(String, bool), String> {
     let mut input = String::new();
     let mut std_encoding = false;
     let mut i = 0usize;
@@ -51,25 +137,33 @@ pub(crate) fn parse_gen_flags(argv: &[String], allow_std: bool) -> Result<(Strin
             Some((f, v)) => (f, Some(v.to_string())),
             None => (a, None),
         };
-        match flag {
-            "-i" | "-input" | "--input" => {
+        let name = flag.trim_start_matches('-');
+        match name {
+            "i" if flag.starts_with('-') => {
                 input = match inline {
                     Some(v) => v,
                     None => {
                         i += 1;
-                        argv.get(i)
-                            .cloned()
-                            .ok_or_else(|| format!("flag needs an argument: {flag}"))?
+                        argv.get(i).cloned().ok_or_else(|| {
+                            flag_err(
+                                cmd,
+                                gen_usage_line(cmd),
+                                format!("flag needs an argument: {}", go_flag_name(flag)),
+                            )
+                        })?
                     }
                 };
             }
-            "-std-encoding" | "--std-encoding" if allow_std => std_encoding = true,
-            other => return Err(format!("unknown flag: {other}")),
+            "std-encoding" if allow_std && flag.starts_with('-') => std_encoding = true,
+            _ => return Err(flag_err(cmd, gen_usage_line(cmd), undefined_flag(flag))),
         }
         i += 1;
     }
     Ok((input, std_encoding))
 }
+
+/// 官方 `xray run` 的 usage 行（`flag` 报错时逐字打印）。
+pub(crate) const RUN_USAGE_LINE: &str = "xray run [-c config.json] [-confdir dir]";
 
 /// `run` 与旧式（无子命令）形式共用的开关。
 pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command, String> {
@@ -84,24 +178,31 @@ pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command
             Some((f, v)) => (f, Some(v.to_string())),
             None => (a, None),
         };
-        // `-c x.json` 与 `-c=x.json` 都接受，与 Go 的 flag 包一致。
+        // `-c x.json` 与 `-c=x.json` 都接受；Go flag 下前导破折号个数不影响解析（`--c` 亦可）。
         let take = |i: &mut usize, what: &str| -> Result<String, String> {
             if let Some(v) = inline.clone() {
                 return Ok(v);
             }
             *i += 1;
-            argv.get(*i)
-                .cloned()
-                .ok_or_else(|| format!("flag needs an argument: {what}"))
+            argv.get(*i).cloned().ok_or_else(|| {
+                flag_err(
+                    "run",
+                    RUN_USAGE_LINE,
+                    format!("flag needs an argument: {}", go_flag_name(what)),
+                )
+            })
         };
-        match flag {
-            "-c" | "-config" | "--config" => paths.push(take(&mut i, flag)?),
-            "-confdir" | "--confdir" => confdir = Some(take(&mut i, flag)?),
-            "-test" | "--test" => test = true,
+        let name = flag.trim_start_matches('-');
+        match name {
+            "c" | "config" if flag.starts_with('-') => paths.push(take(&mut i, flag)?),
+            "confdir" if flag.starts_with('-') => confdir = Some(take(&mut i, flag)?),
+            "test" if flag.starts_with('-') => test = true,
             // 官方只把 `-format` 用作 `-confdir` 的扩展名正则，取值不校验（未知值等同 auto）
-            "-format" | "--format" => format_flag = take(&mut i, flag)?.to_ascii_lowercase(),
-            "-dump" | "--dump" => dump = true,
-            other => return Err(format!("flag provided but not defined: {other}")),
+            "format" if flag.starts_with('-') => {
+                format_flag = take(&mut i, flag)?.to_ascii_lowercase()
+            }
+            "dump" if flag.starts_with('-') => dump = true,
+            _ => return Err(flag_err("run", RUN_USAGE_LINE, undefined_flag(flag))),
         }
         i += 1;
     }
@@ -131,22 +232,32 @@ pub(crate) fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
         "tls" => Ok(Command::Tls(argv[1..].to_vec())),
         "api" => Ok(Command::Api(argv[1..].to_vec())),
         "run" => parse_run_flags(&argv[1..], false),
-        "uuid" => Ok(Command::Uuid(parse_gen_flags(&argv[1..], false)?.0)),
+        "uuid" => Ok(Command::Uuid(parse_gen_flags("uuid", &argv[1..], false)?.0)),
         "x25519" => {
-            let (input, std_encoding) = parse_gen_flags(&argv[1..], true)?;
+            let (input, std_encoding) = parse_gen_flags("x25519", &argv[1..], true)?;
             Ok(Command::X25519 {
                 std_encoding,
                 input,
             })
         }
-        "wg" => Ok(Command::Wg(parse_gen_flags(&argv[1..], false)?.0)),
-        "mlkem768" => Ok(Command::MlKem768(parse_gen_flags(&argv[1..], false)?.0)),
-        "mldsa65" => Ok(Command::MlDsa65(parse_gen_flags(&argv[1..], false)?.0)),
-        "vlessenc" => Ok(Command::VlessEnc),
+        "wg" => Ok(Command::Wg(parse_gen_flags("wg", &argv[1..], false)?.0)),
+        "mlkem768" => Ok(Command::MlKem768(
+            parse_gen_flags("mlkem768", &argv[1..], false)?.0,
+        )),
+        "mldsa65" => Ok(Command::MlDsa65(
+            parse_gen_flags("mldsa65", &argv[1..], false)?.0,
+        )),
+        "vlessenc" => {
+            // 官方 `vlessenc` 的 UsageLine 就是 `xray vlessenc`，任何参数都算未定义。
+            if let Some(other) = argv[1..].iter().find(|a| a.starts_with('-')) {
+                return Err(flag_err("vlessenc", "xray vlessenc", undefined_flag(other)));
+            }
+            Ok(Command::VlessEnc(argv[1..].to_vec()))
+        }
         "base64" => Ok(Command::Base64(argv[1..].to_vec())),
         // 兼容 v4 的旧式写法：开关直接跟在可执行文件后面。
         _ if first.starts_with('-') => parse_run_flags(&argv, false),
-        other => Err(format!("unknown command: {other}")),
+        other => Err(unknown_command_err(other, None)),
     }
 }
 
@@ -297,56 +408,67 @@ mod tests {
 
     #[test]
     fn gen_flags_empty() {
-        assert_eq!(parse_gen_flags(&args![], false), Ok((String::new(), false)));
+        assert_eq!(
+            parse_gen_flags("uuid", &args![], false),
+            Ok((String::new(), false))
+        );
     }
 
     #[test]
     fn gen_flags_input_forms() {
         assert_eq!(
-            parse_gen_flags(&args!["-i", "abc"], false),
+            parse_gen_flags("uuid", &args!["-i", "abc"], false),
             Ok(("abc".into(), false))
         );
         assert_eq!(
-            parse_gen_flags(&args!["-i=abc"], false),
+            parse_gen_flags("uuid", &args!["-i=abc"], false),
             Ok(("abc".into(), false))
         );
+        // Go flag 下 `--i` 等价 `-i`。
         assert_eq!(
-            parse_gen_flags(&args!["--input", "x"], false),
-            Ok(("x".into(), false))
+            parse_gen_flags("uuid", &args!["--i=abc"], false),
+            Ok(("abc".into(), false))
         );
+        // 官方只注册了 `i`，`--input` 属于未定义 flag（带三行 usage）。
+        let err = parse_gen_flags("uuid", &args!["--input", "x"], false).unwrap_err();
         assert_eq!(
-            parse_gen_flags(&args!["-input", "y"], false),
-            Ok(("y".into(), false))
+            err,
+            "flag provided but not defined: -input\n\
+             usage: xray uuid [-i \"example\"]\n\
+             Run 'xray help uuid' for details."
         );
     }
 
     #[test]
     fn gen_flags_input_missing_value_errors() {
-        let err = parse_gen_flags(&args!["-i"], false).unwrap_err();
+        let err = parse_gen_flags("uuid", &args!["-i"], false).unwrap_err();
         assert!(err.contains("flag needs an argument"), "{err}");
     }
 
     #[test]
     fn gen_flags_std_encoding_allowed_and_denied() {
         assert_eq!(
-            parse_gen_flags(&args!["-i", "k", "--std-encoding"], true),
+            parse_gen_flags("x25519", &args!["-i", "k", "--std-encoding"], true),
             Ok(("k".into(), true))
         );
         assert_eq!(
-            parse_gen_flags(&args!["--std-encoding"], true),
+            parse_gen_flags("x25519", &args!["--std-encoding"], true),
             Ok((String::new(), true))
         );
         // allow_std=false 时该开关视为未知 flag。
-        let err = parse_gen_flags(&args!["--std-encoding"], false).unwrap_err();
-        assert!(err.contains("unknown flag"), "{err}");
+        let err = parse_gen_flags("uuid", &args!["--std-encoding"], false).unwrap_err();
+        assert_eq!(
+            err,
+            "flag provided but not defined: -std-encoding\nusage: xray uuid [-i \"example\"]\nRun 'xray help uuid' for details."
+        );
     }
 
     #[test]
     fn gen_flags_unknown_flag_and_later_override() {
-        assert!(parse_gen_flags(&args!["--bogus"], false).is_err());
+        assert!(parse_gen_flags("uuid", &args!["--bogus"], false).is_err());
         // 重复 -i 以后者为准。
         assert_eq!(
-            parse_gen_flags(&args!["-i=a", "-i=b"], false),
+            parse_gen_flags("uuid", &args!["-i=a", "-i=b"], false),
             Ok(("b".into(), false))
         );
     }
@@ -500,7 +622,7 @@ mod tests {
         );
         assert_eq!(
             parse_args_from(vec!["vlessenc".into()]),
-            Ok(Command::VlessEnc)
+            Ok(Command::VlessEnc(vec![]))
         );
     }
 

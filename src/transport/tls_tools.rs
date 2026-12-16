@@ -512,9 +512,12 @@ fn flag_value(
         return Ok(v);
     }
     *i += 1;
-    argv.get(*i)
-        .cloned()
-        .ok_or_else(|| format!("flag needs an argument: {flag}"))
+    argv.get(*i).cloned().ok_or_else(|| {
+        format!(
+            "flag needs an argument: {}",
+            crate::app::cli::go_flag_name(flag)
+        )
+    })
 }
 
 fn parse_bool(text: &str) -> Result<bool, String> {
@@ -526,15 +529,33 @@ fn parse_bool(text: &str) -> Result<bool, String> {
 }
 
 /// 执行 `xray tls <subcommand>`。
+/// 官方各 tls 子命令的 usage 行（`flag` 报错时逐字打印）。
+fn tls_usage_line(sub: &str) -> &'static str {
+    match sub {
+        "cert" => "xray tls cert [--ca] [--domain=example.com] [--expire=240h]",
+        "ping" => "xray tls ping [-ip <ip>] <domain>",
+        "hash" => "xray tls hash",
+        "ech" => {
+            "xray tls ech [--serverName (string)] [--pem] [-i \"ECHServerKeys (base64.StdEncoding)\"]"
+        }
+        _ => "xray tls",
+    }
+}
+
 pub async fn run_cli(argv: &[String]) -> Result<(), String> {
     let Some(sub) = argv.first() else {
-        print!(
-            "{}",
-            crate::cmdhelp::help_for(&["tls".to_string()]).unwrap_or_default()
-        );
-        return Ok(());
+        // 官方：裸 `xray tls` 把完整 usage 打到 stderr，rc=2。
+        return Err(crate::cmdhelp::help_for(&["tls".to_string()])
+            .unwrap_or_default()
+            .to_string());
     };
-    match sub.as_str() {
+    let path = format!("tls {sub}");
+    let line = tls_usage_line(sub);
+    crate::app::cli::with_usage(run_tls_sub(argv, sub).await, &path, line)
+}
+
+async fn run_tls_sub(argv: &[String], sub: &str) -> Result<(), String> {
+    match sub {
         "hash" => {
             let mut path = "fullchain.pem".to_string();
             let mut i = 1usize;
@@ -546,7 +567,7 @@ pub async fn run_cli(argv: &[String]) -> Result<(), String> {
                 };
                 match flag {
                     "-cert" | "--cert" => path = flag_value(argv, &mut i, inline, flag)?,
-                    other => return Err(format!("flag provided but not defined: {other}")),
+                    other => return Err(crate::app::cli::undefined_flag(other)),
                 }
                 i += 1;
             }
@@ -589,7 +610,7 @@ pub async fn run_cli(argv: &[String]) -> Result<(), String> {
                             None => true,
                         };
                     }
-                    other => return Err(format!("flag provided but not defined: {other}")),
+                    other => return Err(crate::app::cli::undefined_flag(other)),
                 }
                 i += 1;
             }
@@ -617,7 +638,7 @@ pub async fn run_cli(argv: &[String]) -> Result<(), String> {
                             None => true,
                         }
                     }
-                    other => return Err(format!("flag provided but not defined: {other}")),
+                    other => return Err(crate::app::cli::undefined_flag(other)),
                 }
                 i += 1;
             }
@@ -638,7 +659,7 @@ pub async fn run_cli(argv: &[String]) -> Result<(), String> {
                 match flag {
                     "-ip" | "--ip" => opts.ip = flag_value(argv, &mut i, inline, flag)?,
                     other if other.starts_with('-') => {
-                        return Err(format!("flag provided but not defined: {other}"))
+                        return Err(crate::app::cli::undefined_flag(other))
                     }
                     _ => {
                         if opts.target.is_empty() {
@@ -653,9 +674,9 @@ pub async fn run_cli(argv: &[String]) -> Result<(), String> {
             }
             cmd_tls_ping(&opts).await
         }
-        other => Err(format!(
-            "unknown tls subcommand: {other}\n{}",
-            crate::cmdhelp::help_for(&["tls".to_string()]).unwrap_or_default()
+        other => Err(crate::app::cli::unknown_command_err(
+            &format!("tls {other}"),
+            Some("tls"),
         )),
     }
 }

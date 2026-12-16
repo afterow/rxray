@@ -8,8 +8,9 @@ pub(crate) async fn async_main() {
     let cmd = match parse_args_from(std::env::args().skip(1).collect()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("{e}");
-            eprintln!("{}", usage());
+            // 官方把三行（错误 + usage 行 + `Run 'xray help …'`）当成一个整体打印，
+            // 文案已由 `cli` 侧组装，这里只负责输出与退出码。
+            emit_line(&e);
             std::process::exit(2);
         }
     };
@@ -27,8 +28,8 @@ pub(crate) async fn async_main() {
         }
         Command::Convert(args) => {
             if let Err(e) = pbjson::run_cli(&args) {
-                eprintln!("{e}");
-                std::process::exit(1);
+                emit_line(&e);
+                std::process::exit(cli_err_code(&e));
             }
         }
         Command::Api(args) => {
@@ -49,17 +50,17 @@ pub(crate) async fn async_main() {
         Command::Wg(input) => println!("{}", gencmd::cmd_wg(&input)),
         Command::MlKem768(input) => println!("{}", gencmd::cmd_mlkem768(&input)),
         Command::MlDsa65(input) => println!("{}", gencmd::cmd_mldsa65(&input)),
-        Command::VlessEnc => println!("{}", gencmd::cmd_vlessenc()),
+        Command::VlessEnc(_) => println!("{}", gencmd::cmd_vlessenc()),
         Command::Tls(args) => {
             if let Err(e) = tls_tools::run_cli(&args).await {
-                eprintln!("{e}");
-                std::process::exit(1);
+                emit_line(&e);
+                std::process::exit(cli_err_code(&e));
             }
         }
         Command::Base64(args) => {
             if let Err(e) = gencmd::run_base64_cli(&args) {
-                eprintln!("{e}");
-                std::process::exit(1);
+                emit_line(&e);
+                std::process::exit(cli_err_code(&e));
             }
         }
         Command::Dump(paths) => {
@@ -243,5 +244,14 @@ transport/internet: failed to listen on address: {addr} > {inner}"
                 std::process::exit(1);
             }
         }
+    }
+}
+
+/// 打印 CLI 报错：多行文案以 `\n` 结尾时不再额外补空行。
+fn emit_line(text: &str) {
+    if text.ends_with('\n') {
+        eprint!("{text}");
+    } else {
+        eprintln!("{text}");
     }
 }

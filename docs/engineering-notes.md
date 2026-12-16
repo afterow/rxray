@@ -668,3 +668,28 @@ python3 testenv/tools/config_diff.py --rxray target/debug/rxray   # 本地 dev �
 `cargo test` 阶段为准；本地只跑 `cargo clippy --all-targets`（编译期就能抓住类型/借用错误）
 和 e2e 子集。想要本地可跑，得换成 `lld`/`mold` 并给机器加 swap 或内存，属于环境改造，
 不在本仓范围内。
+
+## CLI 报错文案的三行结构（2026-12-16 对齐）
+
+官方 `main/commands` 用的是 Go `flag` + `cmd` 包，任何参数层错误都是**固定三行**、退出码 2：
+
+```
+<flag 报错行或 usage 行>
+usage: xray <subcmd> [flags...]
+Run 'xray help <subcmd>' for details.
+```
+
+上游细节（都已在 `src/app/cli.rs` 里复现）：
+
+- **参数名归一**：`-bogus` / `--bogus` 都报 `flag provided but not defined: -bogus`
+  （Go 只保留一个破折号）；但 `---bogus` 属于 `bad flag syntax: ---bogus`，原样回显。
+- **参数名集合**：`run` 注册的是 `c` / `config` / `confdir` / `format` / `test` / `dump`，
+  所以 `--c`、`-config` 都合法；生成器命令只注册 `i`（`--input` 是未定义 flag），
+  `vlessenc` 一个参数都不收（`usage: xray vlessenc`）。
+- **裸子命令**（`xray tls` / `xray convert` / `xray base64`）把完整 usage 打到 **stderr**、rc=2；
+  未知子命令是 `xray <path>: unknown command` + `Run 'xray help[ <cmd>]' for usage.`
+- **运行期错误仍是 rc=1 且只有一行**（`domain not specified`、`-outpbfile not specified`、
+  `empty input list`），不能把这些也套上 usage 尾巴 —— 这是两边最容易混的一处。
+
+`testenv/e2e/cli_parity_e2e.py` 把 37 组参数（顶层分发 / `run` / 生成器 / `base64` / `tls` /
+`convert` / `api`）逐字对拍官方输出与退出码，`version` 只比结构（版本串必然不同）。
