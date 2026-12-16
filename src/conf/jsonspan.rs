@@ -2214,6 +2214,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
         ("splithttpSettings", "conf.SplitHTTPConfig"),
         ("kcpSettings", "conf.KCPConfig"),
         ("finalmask", "conf.FinalMask"),
+        ("xdriveSettings", "conf.XDriveConfig"),
     ];
     // 子对象字段（批次 245）：(子对象, 字段, Go 类型, 期望形态)。
     // 期望形态：string / bool / array / map / int32 / uint32。
@@ -2501,6 +2502,59 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                             "conf.TransportProtocol",
                             true,
                         ));
+                    }
+                }
+            }
+            // `xdriveSettings.s3` 是 `*conf.XDriveS3Config`：字段类型在解码期就校验，
+            // 路径拼到 `…streamSettings.xdriveSettings.s3.<field>`。
+            if let Some(xd) = ss_fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("xdriveSettings"))
+            {
+                if let Kind::Object(xd_fields) = &xd.value.kind {
+                    if let Some(s3) = xd_fields.iter().find(|f| f.key.eq_ignore_ascii_case("s3")) {
+                        if !is_null(&s3.value) {
+                            if let Kind::Object(s3_fields) = &s3.value.kind {
+                                for (fname, gotype, expect) in [
+                                    ("endpoint", "string", "string"),
+                                    ("region", "string", "string"),
+                                    ("bucket", "string", "string"),
+                                    ("pathStyle", "bool", "bool"),
+                                ] {
+                                    let Some(f) = s3_fields
+                                        .iter()
+                                        .find(|f| f.key.eq_ignore_ascii_case(fname))
+                                    else {
+                                        continue;
+                                    };
+                                    if is_null(&f.value) {
+                                        continue;
+                                    }
+                                    let ok = if expect == "bool" {
+                                        matches!(f.value.kind, Kind::Leaf("bool"))
+                                    } else {
+                                        matches!(f.value.kind, Kind::Leaf("string"))
+                                    };
+                                    if !ok {
+                                        errs.push(type_err(
+                                            &f.value,
+                                            &format!(
+                                                "{prefix}.{i}.streamSettings.xdriveSettings.s3.{fname}"
+                                            ),
+                                            gotype,
+                                            true,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                errs.push(type_err(
+                                    &s3.value,
+                                    &format!("{prefix}.{i}.streamSettings.xdriveSettings.s3"),
+                                    "conf.XDriveS3Config",
+                                    true,
+                                ));
+                            }
+                        }
                     }
                 }
             }

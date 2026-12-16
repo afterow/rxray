@@ -577,6 +577,22 @@ def builtin_cases() -> list[dict]:
     })
     # 官方的 `not hysteria transport` 属 `core.New` 建 server 期，晚于全部
     # `Config.Build` 检查：hysteria 入站缺 network 时，若还有非法出站，先报出站。
+    # 官方 `XDriveS3Config` 在解码期就校验字段类型，路径拼到 `…xdriveSettings.s3.<field>`。
+    def _xd_s3(s3):
+        return {"inbounds": [{"tag": "i", "port": 443, "protocol": "vless",
+                              "settings": {"decryption": "none",
+                                           "clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]},
+                              "streamSettings": {"network": "xdrive", "security": "none",
+                                                 "xdriveSettings": {"service": "s3", "s3": s3}}}],
+                "outbounds": [freedom]}
+
+    add("xdrive s3.region 为布尔", _xd_s3({"region": False}))
+    add("xdrive s3.endpoint 为数字", _xd_s3({"endpoint": 1}))
+    add("xdrive s3.bucket 为数字", _xd_s3({"bucket": 1}))
+    add("xdrive s3.pathStyle 为字符串", _xd_s3({"pathStyle": "x"}))
+    add("xdrive s3 为数组", _xd_s3([1]))
+    add("xdrive s3 正常配置", _xd_s3({"region": "r", "bucket": "b", "endpoint": "e",
+                                      "pathStyle": True}))
     # 出站 `port` 是 uint16：负数/越界带字面量报，解码期不拦（宽松解码后由字段检查报）。
     def _mq_port(port):
         return {"inbounds": [socks_in],
