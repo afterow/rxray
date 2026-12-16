@@ -4876,15 +4876,25 @@ fn outbound_settings_shape_error(
                         if is_null(&c.value) {
                             continue;
                         }
+                        // `uint32` 要走严格判定：浮点/负数/越界都算类型错，且官方会带上
+                        // 原字面量（如 `number 1.5`）。
                         let ok = match *want {
-                            "uint32" => matches!(c.value.kind, Kind::Leaf("number")),
+                            "uint32" => {
+                                matches!(c.value.kind, Kind::Leaf("number"))
+                                    && raw[c.value.start..c.value.end].parse::<u32>().is_ok()
+                            }
                             "[]string" => matches!(c.value.kind, Kind::Array(_)),
                             _ => matches!(c.value.kind, Kind::Leaf("string")),
                         };
                         if !ok {
+                            let kind = match c.value.kind {
+                                Kind::Leaf("number") => {
+                                    format!("number {}", &raw[c.value.start..c.value.end])
+                                }
+                                ref other => kind_name(other).to_string(),
+                            };
                             return Some(format!(
-                                "{head}{detour}json: cannot unmarshal {} into Go struct field {ty}.{}.{i}.{} of type {want}",
-                                kind_name(&c.value.kind),
+                                "{head}{detour}json: cannot unmarshal {kind} into Go struct field {ty}.{}.{i}.{} of type {want}",
                                 f.key,
                                 c.key
                             ));

@@ -146,6 +146,21 @@ def builtin_cases() -> list[dict]:
                             '"peers": [{"publicKey": "Yg==", "endpoint": 2147483647}], '
                             '"mtu": 1400}}], "outbounds": [{"protocol": "freedom"}]}'},
             ["-c", "config.json"])
+    # wireguard 出站 peers 的 uint32 字段（keepAlive / level）浮点、负数、字符串。
+    _wgpk = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="
+
+    def _wg_peer(field, value):
+        return {"outbounds": [{"tag": "wg-out", "protocol": "wireguard", "settings": {
+            "secretKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "address": ["10.9.0.2/32"],
+            "peers": [{"publicKey": _wgpk, "endpoint": "p.example.com:51820",
+                       field: value}]}}]}
+
+    add("wireguard 出站 keepAlive 为小数", _wg_peer("keepAlive", 1.5))
+    add("wireguard 出站 keepAlive 为负数", _wg_peer("keepAlive", -1))
+    add("wireguard 出站 keepAlive 为字符串", _wg_peer("keepAlive", "25"))
+    add("wireguard 出站 peer level 为小数", _wg_peer("level", 1.5))
+
     # 出站 address 空串与缺省的区别：官方只在字段缺省/`null` 时报 `"address" is not set`，
     # 空串会一路走到安全传输校验。
     _vuid = "b2c3d4e5-6789-4abc-8def-0123456789ab"
