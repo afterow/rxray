@@ -926,9 +926,51 @@ pub fn decode_json_text(text: &str) -> Result<String, String> {
         return Ok(text.to_string());
     }
     let stripped = strip_json_comments(text.as_bytes());
-    let cleaned = String::from_utf8_lossy(&stripped).to_string();
+    let mut cleaned = String::from_utf8_lossy(&stripped).to_string();
     if cleaned.trim().is_empty() {
         return Ok("{}".to_string());
+    }
+    // BOM：官方 `json_reader.Reader` 把**末尾**的 BOM 吞掉（`{…}\ufeff` 判 OK），但出现在
+    // 第一个 token 位置的 BOM 会原样交给 `encoding/json` 报
+    // `invalid character '\ufeff' looking for beginning of value`；`at line 1 char N` 里的
+    // N 是 BOM 结束处的字节偏移，而「文件只有 BOM」时官方不带 `at line`（offset 为 0）。
+    let only_bom = cleaned.trim().trim_matches('\u{feff}').trim().is_empty();
+    if only_bom {
+        return Err("infra/conf/serial: failed to read config file > \
+invalid character '\\ufeff' looking for beginning of value"
+            .to_string());
+    }
+    loop {
+        let t = cleaned.trim_end();
+        match t.strip_suffix('\u{feff}') {
+            Some(rest) => cleaned = rest.to_string(),
+            None => {
+                cleaned.truncate(t.len());
+                break;
+            }
+        }
+    }
+    if cleaned.trim().is_empty() {
+        return Ok("{}".to_string());
+    }
+    let bom_msg = "invalid character '\\ufeff' looking for beginning of value";
+    let head_len = cleaned.len() - cleaned.trim_start().len();
+    if cleaned[head_len..].starts_with('\u{feff}') {
+        let after = head_len + '\u{feff}'.len_utf8();
+        // `at line L char C`：L 是剥注释后文本的行号，C 是**该行内**的字节偏移
+        // （注释占掉的整行会推高 L，但不会推高 C）。
+        let line = 1 + cleaned[..after].matches('\n').count();
+        let col = match cleaned[..after].rfind('\n') {
+            Some(i) => after - i - 1,
+            None => after,
+        };
+        return Err(if cleaned[after..].trim().is_empty() {
+            format!("infra/conf/serial: failed to read config file > {bom_msg}")
+        } else {
+            format!(
+                "infra/conf/serial: failed to read config file at line {line} char {col} > {bom_msg}"
+            )
+        });
     }
     Ok(cleaned)
 }

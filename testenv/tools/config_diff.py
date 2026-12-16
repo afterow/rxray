@@ -150,6 +150,27 @@ def builtin_cases() -> list[dict]:
     # env 是 map[string]string，解码错误的路径要落在**实际键名**上（不是固定的 `.vars`）。
     add("env 值非字符串", {"env": {"RXX": 1}, "inbounds": [socks_in], "outbounds": [freedom]})
 
+    # ---- BOM ----
+    # 官方 `json_reader.Reader` 把末尾 BOM 吞掉，但第一个 token 位置的 BOM 会交给
+    # `encoding/json`：`invalid character '\ufeff' looking for beginning of value`，
+    # `at line L char C` 里 C 是该行内的字节偏移。
+    add("BOM 开头", "\ufeff" + json.dumps({"inbounds": [socks_in], "outbounds": [freedom]}))
+    add("纯 BOM", "\ufeff")
+    add("尾部 BOM", json.dumps({"inbounds": [socks_in], "outbounds": [freedom]}) + "\ufeff")
+    add("注释后 BOM", "//c\n\ufeff" + json.dumps({"outbounds": [freedom]}))
+    # 同一个键出现两次时，官方 `PortList.UnmarshalJSON` 会被调用两次并**追加**，
+    # 于是 `"port": 10800, "port": 10801` 变成 `"10800,10801"`；本仓解析成 Value 后
+    # 重复键已被 serde 折叠成最后一个值，无法还原。
+    add_raw(
+        "重复 port 键（dump）",
+        {
+            "config.json": '{"inbounds": [{"port": 10800, "port": 10801, "protocol": "socks", '
+            '"settings": {}}], "outbounds": [{"protocol": "freedom"}]}'
+        },
+        ["-dump", "-c", "config.json"],
+        known="重复键+PortList 追加语义，Value 解析后已丢失重复键",
+    )
+
     # ---- -format 全局覆盖 ----
     # JSON 是 YAML 1.2 的子集，官方 yaml.v3 直接吃 JSON；`-format yaml` + JSON 配置必须成功。
     add_raw(
