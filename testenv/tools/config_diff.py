@@ -577,6 +577,16 @@ def builtin_cases() -> list[dict]:
     })
     # 官方的 `not hysteria transport` 属 `core.New` 建 server 期，晚于全部
     # `Config.Build` 检查：hysteria 入站缺 network 时，若还有非法出站，先报出站。
+    # 官方 `ShadowsocksServerConfig.Build` 只判 `Address == nil`：空串合法。
+    for _nm, _addr in [("空串", ""), ("null", None), ("缺省", "MISSING")]:
+        _srv = {"port": 443, "method": "aes-128-gcm", "password": "x"}
+        if _addr != "MISSING":
+            _srv["address"] = _addr
+        add(f"shadowsocks 出站 address {_nm}", {
+            "inbounds": [socks_in],
+            "outbounds": [{"tag": "ss", "protocol": "shadowsocks",
+                           "settings": {"servers": [_srv]}}],
+        })
     add("http 入站 accounts 元素为数组", {
         "inbounds": [{"tag": "http-in", "listen": "127.0.0.1", "port": 24678,
                       "protocol": "http", "settings": {"accounts": [[None]]}}],

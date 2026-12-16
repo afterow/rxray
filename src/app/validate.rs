@@ -1297,7 +1297,8 @@ infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\"
                 ));
             }
             let srv = &servers[0];
-            if srv.address.clone().unwrap_or_default().is_empty() {
+            // 官方 `ShadowsocksServerConfig.Build` 只判 `Address == nil`：空串合法。
+            if srv.address.is_none() {
                 return Err(wrap("Shadowsocks server address is not set.".into()));
             }
             if srv.port.unwrap_or(0) == 0 {
