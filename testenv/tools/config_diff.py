@@ -577,6 +577,23 @@ def builtin_cases() -> list[dict]:
     })
     # 官方的 `not hysteria transport` 属 `core.New` 建 server 期，晚于全部
     # `Config.Build` 检查：hysteria 入站缺 network 时，若还有非法出站，先报出站。
+    # 出站 `port` 是 uint16：负数/越界带字面量报，解码期不拦（宽松解码后由字段检查报）。
+    def _mq_port(port):
+        return {"inbounds": [socks_in],
+                "outbounds": [{"tag": "mq-out", "protocol": "masque",
+                               "settings": {"address": "127.0.0.1", "port": port},
+                               "streamSettings": {"network": "masque", "security": "tls",
+                                                  "tlsSettings": {"serverName": "localhost",
+                                                                  "alpn": ["h3"]}}}]}
+
+    add("masque 出站 port 为 -1", _mq_port(-1))
+    add("masque 出站 port 越界 70000", _mq_port(70000))
+    add("hysteria 出站 port 为 -1", {
+        "inbounds": [socks_in],
+        "outbounds": [{"tag": "h", "protocol": "hysteria",
+                       "settings": {"address": "a.com", "port": -1, "version": 2},
+                       "streamSettings": {"network": "hysteria"}}],
+    })
     # 官方 `REALITYConfig.Build` 的 dest 推导：`strconv.Atoi` 溢出就不补 "localhost:"，
     # 随后 `SplitHostPort` 失败 → `please fill in a valid value for "target"`。
     def _reality(dest):

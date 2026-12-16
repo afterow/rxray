@@ -4786,14 +4786,39 @@ fn outbound_settings_shape_error(
         if is_null(&f.value) {
             continue;
         }
-        let kind = kind_name(&f.value.kind);
+        // 整数目标带原字面量（`number -1`），其余只报类型名。
+        let kind = go_kind_text(raw, &f.value, want);
         let bad = match *form {
             "arr" => !matches!(f.value.kind, Kind::Array(_)),
             "b64orarr" => !matches!(f.value.kind, Kind::Array(_) | Kind::Leaf("string")),
             "obj" => !matches!(f.value.kind, Kind::Object(_)),
             "str" | "addr" => !matches!(f.value.kind, Kind::Leaf("string")),
             "bool" => !matches!(f.value.kind, Kind::Leaf("bool")),
-            "num" => !matches!(f.value.kind, Kind::Leaf("number")),
+            "num" => {
+                if !matches!(f.value.kind, Kind::Leaf("number")) {
+                    true
+                } else if *want == "int32" {
+                    match raw[f.value.start..f.value.end].parse::<i64>() {
+                        Ok(n) => n < i32::MIN as i64 || n > i32::MAX as i64,
+                        Err(_) => true,
+                    }
+                } else {
+                    let max: u64 = match *want {
+                        "uint8" => 255,
+                        "uint16" => 65535,
+                        "uint32" => u32::MAX as u64,
+                        _ => 0,
+                    };
+                    if max == 0 {
+                        false
+                    } else {
+                        match raw[f.value.start..f.value.end].parse::<i64>() {
+                            Ok(n) => n < 0 || (n as u64) > max,
+                            Err(_) => true,
+                        }
+                    }
+                }
+            }
             "strlist" => !string_list_ok(raw, &f.value),
             _ => false,
         };

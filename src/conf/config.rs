@@ -489,6 +489,19 @@ where
     Ok(Option::<u64>::deserialize(d)?.unwrap_or_default())
 }
 
+/// 宽松 `uint16`：非无符号数字或越界一律不当场报错（`None`），交给 `jsonspan`
+/// 的字段检查按官方 `json: cannot unmarshal number -1 into … of type uint16` 报。
+fn de_lenient_u16<'de, D>(d: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|x| u16::try_from(x).ok()),
+        _ => None,
+    })
+}
+
 fn de_lenient_u32<'de, D>(d: D) -> Result<Option<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1225,7 +1238,7 @@ pub struct OutSettings {
     /// 类型是字符串（socks/http/dns 单地址）或数组（wireguard 多地址）。
     #[serde(default)]
     pub address: Option<AddressValue>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_u16")]
     pub port: Option<u16>,
     #[serde(default)]
     pub user: Option<String>,
