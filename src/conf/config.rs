@@ -1988,7 +1988,8 @@ pub struct Sockopt {
     )]
     pub tcp_window_clamp: Option<u32>,
     #[serde(default)]
-    pub mark: Option<u32>,
+    /// 官方是 `int32`（`infra/conf` 的 `SocketConfig.Mark`），负数合法、超过 i32 在解码期报错。
+    pub mark: Option<i32>,
     #[serde(default, deserialize_with = "de_lenient_string")]
     pub interface: Option<String>,
     #[serde(default, rename = "acceptProxyProtocol")]

@@ -515,7 +515,7 @@ fn apply_mark_and_dev(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> 
         }
     }
     if let Some(mark) = opts.mark {
-        let v: u32 = mark;
+        let v: u32 = mark as u32;
         // 官方 `applyOutboundSocketOptions` 对 mark 失败只 `LogInfoInner`（非致命），
         // 只有 interface 的失败被包成 `BindError` 让拨号整体失败——这里照同一口径。
         if let Err(e) = unsafe { set(fd, libc::SOL_SOCKET, libc::SO_MARK, &v) } {
@@ -532,7 +532,7 @@ fn apply_mark_and_dev(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> 
 fn apply_inbound_mark(sock: &socket2::Socket, opts: &Sockopt) {
     use std::os::fd::AsRawFd;
     if let Some(mark) = opts.mark {
-        let v: u32 = mark;
+        let v: u32 = mark as u32;
         let rc = unsafe {
             libc::setsockopt(
                 sock.as_raw_fd(),
@@ -589,7 +589,7 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
     fn apply_inbound(sock: &socket2::Socket, opts: &Sockopt, addr: SocketAddr) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         if let Some(mark) = opts.mark {
-            let v: u32 = mark;
+            let v: u32 = mark as u32;
             let rc = unsafe {
                 libc::setsockopt(
                     sock.as_raw_fd(),
