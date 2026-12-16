@@ -1736,6 +1736,16 @@ infra/conf: unknown balancing strategy: {other}"
 }
 
 pub(crate) fn validate_config(cfg: &Config) -> Result<(), String> {
+    // 官方 `xray.go` 的 `Config.Build` 里 `api` 是最先被构建的配置段（实测连 `reverse`、
+    // 全局 `transport`、`observatory`、`burstObservatory` 的错误都盖不住它）；
+    // `APIConfig.Build` 只校验一件事：`tag` 不能为空（`services` 写未知服务反而放行）。
+    if let Some(api) = cfg.api.as_ref() {
+        if api.tag.as_deref().unwrap_or("").is_empty() {
+            return Err("infra/conf: failed to build API configuration > \
+infra/conf: API tag can't be empty."
+                .to_string());
+        }
+    }
     // 官方 `Config.Build` 的检查顺序（26.11.9 xray.go）：`reverse`(673) →
     // `observatory`(689) → `burstObservatory`(697) → `Global transport`(730) →
     // 入站构建(735)。前面任何一条命中都会盖住后面入站/路由的错误，所以这些
@@ -1798,6 +1808,8 @@ infra/conf: Metrics must have a tag or listen address."
         "hysteria",
     ];
     let mut tags: Vec<String> = Vec::new();
+    // create 期才报的重复 tag（见入站循环里的说明）。
+    let mut dup_inbound: Option<String> = None;
     for i in &cfg.inbounds {
         // 官方 Build 顺序实测：端口/listen 校验先于协议识别（`inbounds:[null]` 报的是
         // Listen on AnyIP，不是 unknown config id）。
@@ -2177,19 +2189,20 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
 infra/conf: the masque transport can only be used by the masque inbound"
             ));
         }
-        let tag = i
-            .tag
-            .clone()
-            .unwrap_or_else(|| format!("{}-in", i.protocol));
-        if tags.contains(&tag) {
-            return Err(format!("duplicate inbound tag: {tag}"));
+        // 官方判重发生在 create 期（`app/proxyman/inbound: existing tag found`），且只看
+        // 显式 `tag`：两个都省略 tag 的同协议入站是合法的（默认 tag 不进判重表）。
+        // 所以这里只先记下来，等 Build 全部走完、函数返回前再报。
+        if let Some(tag) = i.tag.clone() {
+            if tags.contains(&tag) && dup_inbound.is_none() {
+                dup_inbound = Some(tag.clone());
+            }
+            tags.push(tag);
         }
         // 官方 warning 走异步 buffered logger，`-test` 失败会 `os.Exit(23)` 丢掉未 flush 的
         // 尾部日志；所以 warning 必须等该实体全部校验通过后才入队。
         warn_transport(i.stream_settings.as_ref());
         warn_reality_port(i);
         warn_protocol(&i.protocol);
-        tags.push(tag);
     }
     let known_out = [
         "freedom",
@@ -2207,6 +2220,7 @@ infra/conf: the masque transport can only be used by the masque inbound"
         "masque",
     ];
     let mut otags: Vec<String> = Vec::new();
+    let mut dup_outbound: Option<String> = None;
     for o in &cfg.outbounds {
         // 官方 `OutboundDetourConfig.Build` 顺序：proxySettings → targetStrategy → sendThrough →
         // streamSettings → mux → protocol。
@@ -2397,10 +2411,8 @@ documentation before removal."
             }
         }
         if let Some(tag) = o.tag.clone() {
-            if otags.contains(&tag) {
-                return Err(format!(
-                    "CREATE_RAW:main: failed to create server > app/proxyman/outbound: existing tag found: {tag}"
-                ));
+            if otags.contains(&tag) && dup_outbound.is_none() {
+                dup_outbound = Some(tag.clone());
             }
             otags.push(tag);
         }
@@ -2558,6 +2570,18 @@ infra/conf: empty selector list"
                 Err(e) => return Err(format!("CREATE_RAW:main: failed to create server > app/version: {e}")),
             }
         }
+    }
+    // create 期（Build 全部通过之后）才报重复 handler tag：官方先建入站再建出站，
+    // 所以两者的冲突顺序也是「入站优先」。
+    if let Some(tag) = dup_inbound {
+        return Err(format!(
+            "CREATE_ANY:app/proxyman/inbound: existing tag found: {tag}"
+        ));
+    }
+    if let Some(tag) = dup_outbound {
+        return Err(format!(
+            "CREATE_ANY:app/proxyman/outbound: existing tag found: {tag}"
+        ));
     }
     Ok(())
 }

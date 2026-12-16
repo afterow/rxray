@@ -498,6 +498,72 @@ def builtin_cases() -> list[dict]:
         "inbounds": [{"protocol": "vmess", "port": 10805, "settings": {"clients": [{"id": "not-a-uuid"}]}}],
         "outbounds": [freedom],
     })
+
+    # ---- log / dns / routing / policy / metrics 段：字段类型与「只告警不报错」的边界 ----
+    add("log loglevel 非法", {"inbounds": [socks_in], "outbounds": [freedom], "log": {"loglevel": "bogus"}})
+    add("log access 与 error 同路径", {"inbounds": [socks_in], "outbounds": [freedom],
+                                     "log": {"access": "/tmp/a.log", "error": "/tmp/a.log"}})
+    add("log dnsLog 布尔", {"inbounds": [socks_in], "outbounds": [freedom], "log": {"dnsLog": True}})
+    add("log maskAddress 形态", {"inbounds": [socks_in], "outbounds": [freedom],
+                                "log": {"maskAddress": "quarter"}})
+    add("log 未知字段", {"inbounds": [socks_in], "outbounds": [freedom], "log": {"weird": 1}})
+    add("dns queryStrategy 非法", {"inbounds": [socks_in], "outbounds": [freedom],
+                                  "dns": {"servers": ["8.8.8.8"], "queryStrategy": "Sequential"}})
+    add("dns hosts 对象与数组混用", {"inbounds": [socks_in], "outbounds": [freedom],
+                                  "dns": {"hosts": {"a.com": "1.2.3.4", "b.com": ["1.2.3.4", "5.6.7.8"]}}})
+    add("dns server 对象带 domains/expectIPs", {"inbounds": [socks_in], "outbounds": [freedom],
+                                               "dns": {"servers": [{"address": "8.8.8.8", "domains": ["a.com"],
+                                                                    "expectIPs": ["1.0.0.0/8"]}]}})
+    add("dns disableFallback", {"inbounds": [socks_in], "outbounds": [freedom],
+                               "dns": {"servers": ["8.8.8.8"], "disableFallback": True}})
+    add("dns 空 servers", {"inbounds": [socks_in], "outbounds": [freedom], "dns": {"servers": []}})
+    add("dns clientIp 非法", {"inbounds": [socks_in], "outbounds": [freedom],
+                             "dns": {"servers": ["8.8.8.8"], "clientIp": "x"}})
+    add("routing domainStrategy 非法", {"inbounds": [socks_in], "outbounds": [freedom],
+                                       "routing": {"domainStrategy": "Bogus", "rules": []}})
+    add("balancer 缺 selector", {"inbounds": [socks_in], "outbounds": [freedom],
+                                 "routing": {"balancers": [{"tag": "b1"}], "rules": []}})
+    add("balancer 空 tag", {"inbounds": [socks_in], "outbounds": [freedom],
+                            "routing": {"balancers": [{"tag": "", "selector": ["proxy"]}], "rules": []}})
+    add("路由规则 port 范围字符串", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {"rules": [
+        {"type": "field", "outboundTag": "direct", "port": "1000-2000"}]}})
+    add("路由规则 network 大写", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {"rules": [
+        {"type": "field", "outboundTag": "direct", "network": "TCP"}]}})
+    add("policy statsOutboundDownlink 类型", {"inbounds": [socks_in], "outbounds": [freedom],
+                                             "policy": {"system": {"statsOutboundDownlink": 1}}})
+    add("stats 空对象", {"inbounds": [socks_in], "outbounds": [freedom], "stats": {}})
+    add("metrics listen 非法", {"inbounds": [socks_in], "outbounds": [freedom], "metrics": {"listen": "x"}})
+
+    # ---- api 段：官方在 Build 最前面构建，只校验 tag 非空 ----
+    add("api 缺 tag", {"api": {"services": ["HandlerService"]}, "inbounds": [socks_in],
+                      "outbounds": [freedom]})
+    add("api 空 tag", {"api": {"tag": "", "services": ["HandlerService"]}, "inbounds": [socks_in],
+                      "outbounds": [freedom]})
+    add("api tag 在前、未知服务放行", {"api": {"tag": "a", "services": ["bogus.Service"]},
+                                    "inbounds": [socks_in], "outbounds": [freedom]})
+    add("api 未知字段放行", {"api": {"tag": "a", "bogus": 1}, "inbounds": [socks_in],
+                          "outbounds": [freedom]})
+    add("api 缺 tag 盖住 reverse 错误", {"api": {"services": ["HandlerService"]},
+                                        "reverse": {"bridges": []}, "inbounds": [socks_in],
+                                        "outbounds": [freedom]})
+
+    # ---- handler tag 判重：create 期才报，且只看显式 tag ----
+    add("重复 inbound tag", {"inbounds": [dict(socks_in, tag="a"), dict(socks_in, tag="a", port=10801)],
+                            "outbounds": [freedom]})
+    add("重复 outbound tag", {"inbounds": [socks_in], "outbounds": [
+        {"tag": "p", "protocol": "freedom", "settings": {}},
+        {"tag": "p", "protocol": "freedom", "settings": {}}]})
+    add("默认 tag 不判重", {"inbounds": [socks_in, dict(socks_in, port=10801)], "outbounds": [freedom]})
+    add("inbound 与 outbound 同名", {"inbounds": [dict(socks_in, tag="x")],
+                                    "outbounds": [dict(freedom, tag="x")]})
+    add("Build 错误盖住重复 tag", {"inbounds": [{"protocol": "socks", "port": 10800,
+                                              "streamSettings": {"network": "bogus"}}],
+                                 "outbounds": [{"tag": "p", "protocol": "freedom", "settings": {}},
+                                               {"tag": "p", "protocol": "freedom", "settings": {}}]})
+    add("重复 inbound 优先于重复 outbound", {
+        "inbounds": [dict(socks_in, tag="a"), dict(socks_in, tag="a", port=10801)],
+        "outbounds": [{"tag": "p", "protocol": "freedom", "settings": {}},
+                      {"tag": "p", "protocol": "freedom", "settings": {}}]})
     return cases
 
 
