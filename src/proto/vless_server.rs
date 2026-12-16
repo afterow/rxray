@@ -664,7 +664,7 @@ fn ip6_str(ip: IpAddr) -> String {
 
 /// 为 `xver` 构造要前置到 fallback 连接上的 PROXY 头。
 pub fn fallback_prologue(
-    xver: u8,
+    xver: u64,
     peer: Option<SocketAddr>,
     local: Option<SocketAddr>,
 ) -> io::Result<Vec<u8>> {

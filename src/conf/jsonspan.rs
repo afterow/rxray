@@ -3983,6 +3983,35 @@ fn inbound_settings_fields_error(
                     }
                 }
             }
+            // `fallbacks[i].xver` 官方是 `uint64`：负数/浮点/非数字在 detour 层报类型错，
+            // 值 >2 才在 handler 层报 `invalid PROXY protocol version`（见 validate）。
+            if let Some(fb) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("fallbacks")) {
+                if let Kind::Array(items) = &fb.value.kind {
+                    for (i, it) in items.iter().enumerate() {
+                        let Kind::Object(cf) = &it.kind else { continue };
+                        let Some(x) = cf.iter().find(|f| f.key.eq_ignore_ascii_case("xver")) else {
+                            continue;
+                        };
+                        if is_null(&x.value) {
+                            continue;
+                        }
+                        if matches!(x.value.kind, Kind::Leaf("number"))
+                            && raw[x.value.start..x.value.end].parse::<u64>().is_ok()
+                        {
+                            continue;
+                        }
+                        let kind = match x.value.kind {
+                            Kind::Leaf("number") => {
+                                format!("number {}", &raw[x.value.start..x.value.end])
+                            }
+                            ref other => kind_name(other).to_string(),
+                        };
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {kind} into Go struct field VLessInboundConfig.fallbacks.{i}.xver of type uint64"
+                        ));
+                    }
+                }
+            }
             // `decryption` 值域：官方 inbound handler 层用 `parse_mlkem` 判定，
             // 只接受 `none` 与可解析的 `mlkem768x25519plus.<xor>.<ttl>.<padding…>`。
             if let Some(d) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("decryption")) {

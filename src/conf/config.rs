@@ -1473,8 +1473,10 @@ pub struct Fallback {
     /// `localhost:<port>`，字符串原样保留（`infra/conf/vless.go`）。
     #[serde(default, deserialize_with = "de_fallback_dest")]
     pub dest: String,
-    #[serde(default)]
-    pub xver: u8,
+    /// 官方 `VLessInboundFallback.Xver` 是 `uint64`；>2 在 build 期报
+    /// `invalid PROXY protocol version`，类型错在 detour 层报（见 jsonspan）。
+    #[serde(default, deserialize_with = "de_lenient_u64")]
+    pub xver: u64,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
