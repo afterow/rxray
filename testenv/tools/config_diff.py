@@ -146,6 +146,25 @@ def builtin_cases() -> list[dict]:
                             '"peers": [{"publicKey": "Yg==", "endpoint": 2147483647}], '
                             '"mtu": 1400}}], "outbounds": [{"protocol": "freedom"}]}'},
             ["-c", "config.json"])
+    # vless/vmess 用户对象：`level`/`email` 属于 User 层，`flow`/`encryption`/`security`
+    # 属于 account 层（官方把整个 clients 解完才报后者）。
+    _uuid = "b2c3d4e5-6789-4abc-8def-0123456789ab"
+
+    def _vclient(proto, client):
+        return {"inbounds": [{"tag": "in", "protocol": proto, "port": 443,
+                              "settings": {"clients": [client], "decryption": "none"}}],
+                "outbounds": [{"protocol": "freedom"}]}
+
+    add("vless 用户 flow 为数字", _vclient("vless", {"id": _uuid, "flow": 2147483647}))
+    add("vless 用户 encryption 为数字", _vclient("vless", {"id": _uuid, "encryption": 5}))
+    add("vless 用户 level 为小数", _vclient("vless", {"id": _uuid, "level": 1.5}))
+    add("vless 用户 email 为数字", _vclient("vless", {"id": _uuid, "email": 5}))
+    _vm_warn = "官方 VMess 弃用告警走异步 logger，错误退出时偶发丢行"
+    add("vmess 用户 level 为小数", _vclient("vmess", {"id": _uuid, "level": 1.5}),
+        known=_vm_warn)
+    add("vmess 用户 security 为数字", _vclient("vmess", {"id": _uuid, "security": 5}),
+        known=_vm_warn)
+
     # wireguard 出站 peers 的 uint32 字段（keepAlive / level）浮点、负数、字符串。
     _wgpk = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="
 

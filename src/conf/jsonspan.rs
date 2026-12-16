@@ -4120,6 +4120,8 @@ fn inbound_settings_fields_error(
                     ));
                 }
             }
+            // account 层（`flow` / `encryption`）的错误要等整个 `clients` 数组解完再报。
+            let mut deferred: Option<String> = None;
             if let Some(cl) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("clients")) {
                 if let Kind::Array(items) = &cl.value.kind {
                     for it in items {
@@ -4173,8 +4175,69 @@ fn inbound_settings_fields_error(
                                 id.key
                             ));
                         }
+                        // 用户对象的其余字段。官方先把整个 `clients` 解成
+                        // `[]*protocol.User`（`level` / `email` 属于这一层），再逐用户
+                        // 解 account（`flow` / `encryption`），所以后者要延后报。
+                        for f in cf.iter() {
+                            if is_null(&f.value) {
+                                continue;
+                            }
+                            let k = f.key.to_ascii_lowercase();
+                            match k.as_str() {
+                                "level" => {
+                                    let ok = matches!(f.value.kind, Kind::Leaf("number"))
+                                        && raw[f.value.start..f.value.end].parse::<u32>().is_ok();
+                                    if !ok {
+                                        let kind = match f.value.kind {
+                                            Kind::Leaf("number") => {
+                                                format!(
+                                                    "number {}",
+                                                    &raw[f.value.start..f.value.end]
+                                                )
+                                            }
+                                            ref other => kind_name(other).to_string(),
+                                        };
+                                        return Some(format!(
+                                            "{head}{handler}infra/conf: {users_label} > json: cannot unmarshal {kind} into Go struct field User.{} of type uint32",
+                                            f.key
+                                        ));
+                                    }
+                                }
+                                "email" => {
+                                    if !matches!(f.value.kind, Kind::Leaf("string")) {
+                                        return Some(format!(
+                                            "{head}{handler}infra/conf: {users_label} > json: cannot unmarshal {} into Go struct field User.{} of type string",
+                                            kind_name(&f.value.kind),
+                                            f.key
+                                        ));
+                                    }
+                                }
+                                // account 层字段：vless 是 `flow` / `encryption`，
+                                // vmess 是 `security`。
+                                "security" | "flow" | "encryption"
+                                    if (proto == "vmess" && k == "security")
+                                        || (proto == "vless"
+                                            && (k == "flow" || k == "encryption")) =>
+                                {
+                                    if matches!(f.value.kind, Kind::Leaf("string"))
+                                        || deferred.is_some()
+                                    {
+                                        continue;
+                                    }
+                                    deferred = Some(format!(
+                                        "{head}{handler}infra/conf: {users_label} > json: cannot unmarshal {} into Go struct field {account}.{} of type string",
+                                        kind_name(&f.value.kind),
+                                        f.key
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
+            }
+            if let Some(msg) = deferred {
+                return Some(msg);
             }
             // `fallbacks[i].xver` 官方是 `uint64`：负数/浮点/非数字在 detour 层报类型错，
             // 值 >2 才在 handler 层报 `invalid PROXY protocol version`（见 validate）。
