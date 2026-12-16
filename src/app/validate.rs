@@ -2165,6 +2165,11 @@ infra/conf: failed to build inbound handler for protocol tun > {e}"
             let settings = i.settings.clone().unwrap_or_default();
             masque::MasqueServerSettings::from_in(&settings, i.stream_settings.as_ref()).map_err(
                 |e| {
+                    // 「传输不是 masque」「缺 security: tls」是创建期（`NewServer`）的检查，
+                    // 带 `CREATE:` 前缀直接上抛，由 wrap_validate_err 切成创建期错误链。
+                    if e.starts_with("CREATE:") {
+                        return e;
+                    }
                     // 官方 Build 期的三层包装：inbound config → inbound handler → MASQUE。
                     let tag = i.tag.clone().unwrap_or_default();
                     format!(

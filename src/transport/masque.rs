@@ -519,6 +519,9 @@ pub struct MasqueServerSettings {
 pub struct MasqueServerAddress {
     pub prefix: IpPrefix,
     pub server: Vec<u8>,
+    /// 配置里写的原始 `address` 文本。官方报错回显的是它（`fd00::1/128`），
+    /// 不是规范化后的 `fd00:0:0:0:0:0:0:1/128`。
+    pub raw: String,
 }
 
 /// 官方 `transport/internet/masque/hub.go` 的 `serverVersions`：
@@ -539,10 +542,12 @@ impl MasqueServerSettings {
         s: &crate::config::InSettings,
         stream: Option<&crate::config::StreamSettings>,
     ) -> Result<Self, String> {
-        // 官方 `NewServer`：先要求传输是 masque，再要求 security=tls。
+        // 官方 `NewServer`（创建期，不在 `Build` 期）：先要求传输是 masque，再要求
+        // security=tls。用 `CREATE:` 前缀让上层包成
+        // `main: failed to create server > proxy/masque: …`。
         let network = stream.and_then(|st| st.network.clone()).unwrap_or_default();
         if network != "masque" {
-            return Err("not masque transport".to_string());
+            return Err("CREATE:not masque transport".to_string());
         }
         let mut users = Vec::new();
         let mut emails: Vec<String> = Vec::new();
@@ -595,14 +600,19 @@ impl MasqueServerSettings {
             }
             v4 |= prefix.is_v4();
             v6 |= !prefix.is_v4();
-            prefixes.push(MasqueServerAddress { prefix, server });
+            prefixes.push(MasqueServerAddress {
+                prefix,
+                server,
+                raw: a.clone(),
+            });
         }
         // 官方顺序实测：`users`/`email` 与 `address` 都先于 `security: "tls"`（批次 282）。
+        // 与 `not masque transport` 一样，这条也在创建期（`NewServer`）报。
         let security = stream
             .and_then(|st| st.security.clone())
             .unwrap_or_default();
         if security != "tls" {
-            return Err(r#"MASQUE requires "security": "tls""#.to_string());
+            return Err(r#"CREATE:MASQUE requires "security": "tls""#.to_string());
         }
         // 官方 `newPathMatcher(config.Path)`：`url.ParseRequestURI` 后必须有 `/` 开头的 Path；
         // 模板变量已在 `infra/conf` 里换成 `*`（batch 77 起由 `normalize_path` 复刻）。
@@ -679,10 +689,7 @@ impl MasqueServerSettings {
             let server = &a.server;
             let is_bcast = a.prefix.is_v4() && last_addr(&masked, bits) == *server;
             if masked == *server || is_bcast {
-                return Err(format!(
-                    "address {}/{bits} is not a host address",
-                    format_addr(server)
-                ));
+                return Err(format!("address {} is not a host address", a.raw));
             }
         }
         Ok(())
@@ -778,27 +785,31 @@ pub fn parse_server_addr(s: &str) -> Result<(Vec<u8>, u8), String> {
     let (addr, bits) = s
         .rsplit_once('/')
         .ok_or_else(|| format!("netip.ParsePrefix({s:?}): no '/'"))?;
-    let bits: u8 = bits
-        .parse()
-        .map_err(|_| format!("netip.ParsePrefix({s:?}): bad prefix length {bits}"))?;
-    let ip: std::net::IpAddr = addr
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse()
-        .map_err(|_| {
-            format!("netip.ParsePrefix({s:?}): ParseAddr({addr:?}): unable to parse IP")
-        })?;
+    // 官方 `netip.ParsePrefix`：先 `ParseAddr`，再解析位数，所以地址非法时位数错误不会
+    // 被报出来。地址解析复用 `net/xicmp/netip.rs` 里对 `netip.ParseAddr` 的逐字复刻——
+    // 方括号不在 Go 的语法里（`[::]/0` 在官方报 ParseAddr 错），这里不能再宽容掉。
+    use crate::net::xicmp::netip::{go_quote, parse_addr};
+    let ip: std::net::IpAddr =
+        parse_addr(addr).map_err(|e| format!("netip.ParsePrefix({}): {e}", go_quote(s)))?;
+    // 位数先按 32 位整数解析：`300` 这种超出 8 位的官方报的是范围错，而不是语法错。
+    let bits_val: u32 = bits.parse().map_err(|_| {
+        format!(
+            "netip.ParsePrefix({}): bad bits after slash: {}",
+            go_quote(s),
+            go_quote(bits)
+        )
+    })?;
     let bytes = match ip {
         std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
         std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
     };
-    if bits as usize > bytes.len() * 8 {
+    if bits_val as usize > bytes.len() * 8 {
         return Err(format!(
-            "prefix length {bits} exceeds IP address length {}",
-            bytes.len() * 8
+            "netip.ParsePrefix({}): prefix length out of range",
+            go_quote(s)
         ));
     }
-    Ok((bytes, bits))
+    Ok((bytes, bits_val as u8))
 }
 
 /// `mark` / `interface` 必须落在 socket 上（官方 `SocketSettings` 的 `Control`）。
@@ -2262,16 +2273,16 @@ mod path_addr_tests {
         assert!(parse_server_addr("1.2.3.4").unwrap_err().contains("no '/'"));
         assert!(parse_server_addr("1.2.3.4/abc")
             .unwrap_err()
-            .contains("bad prefix length"));
+            .contains("bad bits after slash"));
         assert!(parse_server_addr("1.2.3.4/33")
             .unwrap_err()
-            .contains("exceeds"));
+            .contains("prefix length out of range"));
         assert!(parse_server_addr("999.1.1.1/24")
             .unwrap_err()
             .contains("unable to parse IP"));
         assert!(parse_server_addr("2001:db8::1/129")
             .unwrap_err()
-            .contains("exceeds"));
+            .contains("prefix length out of range"));
     }
 
     #[test]

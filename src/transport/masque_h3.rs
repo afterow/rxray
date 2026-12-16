@@ -718,6 +718,7 @@ mod tests {
             address: vec![MasqueServerAddress {
                 prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(),
                 server: vec![10, 0, 0, 1],
+                raw: String::new(),
             }],
             mtu: 1280,
             sockopt: None,

@@ -1192,6 +1192,7 @@ mod tests {
         MasquePool::new(&[MasqueServerAddress {
             prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(),
             server: vec![10, 0, 0, 1],
+            raw: String::new(),
         }])
     }
 
@@ -1213,6 +1214,7 @@ mod tests {
         let p = MasquePool::new(&[MasqueServerAddress {
             prefix: IpPrefix::new(vec![10, 0, 0, 0], 30).unwrap(),
             server: vec![10, 0, 0, 1],
+            raw: String::new(),
         }]);
         assert_eq!(p.alloc(true).unwrap(), vec![10, 0, 0, 2]);
         assert!(
@@ -1287,6 +1289,7 @@ mod tests {
         let pool = MasquePool::new(&[MasqueServerAddress {
             prefix: IpPrefix::new(vec![10, 0, 0, 0], 30).unwrap(),
             server: vec![10, 0, 0, 1],
+            raw: String::new(),
         }]);
         let a = pool.alloc(true).expect("first");
         assert_eq!(a, vec![10, 0, 0, 2]);
@@ -1305,6 +1308,7 @@ mod tests {
         let pool = MasquePool::new(&[MasqueServerAddress {
             prefix: IpPrefix::new(vec![10, 0, 0, 0], 29).unwrap(),
             server: vec![10, 0, 0, 1],
+            raw: String::new(),
         }]);
         let mut got = Vec::new();
         while let Some(ip) = pool.alloc(true) {
@@ -1325,6 +1329,7 @@ mod tests {
         let pool = MasquePool::new(&[MasqueServerAddress {
             prefix: IpPrefix::new(vec![10, 0, 0, 0], 16).unwrap(),
             server: vec![10, 0, 0, 1],
+            raw: String::new(),
         }]);
         let mut seen = std::collections::HashSet::new();
         for _ in 0..300 {
@@ -1349,11 +1354,13 @@ mod tests {
             MasqueServerAddress {
                 prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(),
                 server: vec![10, 0, 0, 1],
+                raw: String::new(),
             },
             MasqueServerAddress {
                 prefix: IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 64)
                     .unwrap(),
                 server: vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                raw: String::new(),
             },
         ]);
         let tunnel = pool.tunnel_addrs();

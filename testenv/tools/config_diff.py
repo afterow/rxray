@@ -119,6 +119,34 @@ def builtin_cases() -> list[dict]:
         known="serde 与 encoding/json 的报错文案不同",
     )
 
+    # ---- masque 入站：Build 期 vs 创建期 ----
+    def masque_in(settings: dict, stream=None) -> dict:
+        inb = {"tag": "m-in", "port": 443, "protocol": "masque", "settings": settings}
+        if stream is not None:
+            inb["streamSettings"] = stream
+        return inb
+
+    mq_users = [{"email": "a@b.c", "pass": "p"}]
+    # 「传输不是 masque」「缺 security: tls」在官方是创建期（`NewServer`）的检查，
+    # 错误链是 `main: failed to create server > proxy/masque: …`。
+    add("masque 缺 transport", {"inbounds": [masque_in({"address": ["10.8.0.1/32"], "users": mq_users})], "outbounds": [freedom]})
+    add(
+        "masque 缺 security",
+        {"inbounds": [masque_in({"address": ["10.8.0.1/32"], "users": mq_users}, {"network": "masque"})], "outbounds": [freedom]},
+    )
+    # `address` 走官方 `netip.ParsePrefix`：先 ParseAddr 再解析位数，方括号不在语法里，
+    # 位数超范围报 out of range，非数字报 bad bits after slash。
+    for bad in ("x/y", "10.0.0.0/40", "10.0.0.0/zz", "[::]/0", "1.2.3.4:80/24"):
+        add(
+            f"masque address {bad}",
+            {"inbounds": [masque_in({"address": [bad], "users": mq_users}, {"network": "masque", "security": "tls"})], "outbounds": [freedom]},
+        )
+    # 前缀是整段（host 位为 0）时官方报 not a host address，回显配置原始文本。
+    add(
+        "masque address 非 host",
+        {"inbounds": [masque_in({"address": ["fd00::1/128"], "users": mq_users}, {"network": "masque", "security": "tls"})], "outbounds": [freedom]},
+    )
+
     # env 是 map[string]string，解码错误的路径要落在**实际键名**上（不是固定的 `.vars`）。
     add("env 值非字符串", {"env": {"RXX": 1}, "inbounds": [socks_in], "outbounds": [freedom]})
 
