@@ -77,7 +77,12 @@ pub(crate) async fn async_main() {
             // 扩展名解析不出格式的文件、以及 `.pb`（protobuf 不在 supported 里）都被静默跳过。
             let paths: Vec<String> = paths
                 .into_iter()
-                .filter(|p| matches!(crate::configfmt::config_format(p), "json" | "yaml" | "toml"))
+                .filter(|p| {
+                    matches!(
+                        crate::configfmt::config_format_by_ext(p),
+                        "json" | "yaml" | "toml"
+                    )
+                })
                 .collect();
             match crate::mergeconf::load_merged(&paths) {
                 Ok(v) => print!("{}", crate::mergeconf::dump_text(&v)),

@@ -682,6 +682,14 @@ fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Val
 }
 
 pub fn yaml_to_json(text: &str) -> Result<Value, String> {
+    // JSON 是 YAML 1.2 的子集，官方 `yaml.v3` 直接吃 JSON 文本（`-format yaml` + JSON 配置
+    // 是常见组合）。以 `{`/`[` 开头的输入先按 JSON 试一次，失败再回落到本仓的 YAML 解析。
+    let head = text.trim_start();
+    if head.starts_with('{') || head.starts_with('[') {
+        if let Ok(v) = serde_json::from_str::<Value>(head) {
+            return Ok(v);
+        }
+    }
     let lines = yaml_lines(text)?;
     if lines.is_empty() {
         return Ok(Value::Null);
@@ -855,7 +863,29 @@ pub fn toml_to_json(text: &str) -> Result<Value, String> {
 
 /// 官方 `core.GetFormat(file)`：按扩展名给出 `json` / `yaml` / `toml` / `protobuf`，
 /// 空串表示不支持（`stdin:` 一律按 json）。
+/// `-format` 的全局覆盖（官方 `getConfigFormat`）：非 `auto` 时所有输入都按该格式解析，
+/// 扩展名不再参与判断；未知取值等同 `auto`。
+pub fn format_override() -> Option<&'static str> {
+    use crate::util::lockok::LockOk;
+    match crate::app::cli::FORMAT_FLAG_ARG.lock_ok().as_str() {
+        "json" | "jsonc" => Some("json"),
+        "toml" => Some("toml"),
+        "yaml" | "yml" => Some("yaml"),
+        _ => None,
+    }
+}
+
+/// 配置实际使用的格式：`-format` 覆盖优先，其次扩展名（`stdin:` 缺省按 json）。
 pub fn config_format(path: &str) -> &'static str {
+    if let Some(f) = format_override() {
+        return f;
+    }
+    config_format_by_ext(path)
+}
+
+/// 纯扩展名口径（`stdin:` → json）。官方 `GetMergedConfig`（`-dump` 与多文件合并）
+/// 只按扩展名挑解码器，`-format` 不参与，所以那里必须用这一版。
+pub fn config_format_by_ext(path: &str) -> &'static str {
     if path.starts_with("stdin:") {
         "json"
     } else {
