@@ -542,13 +542,6 @@ impl MasqueServerSettings {
         s: &crate::config::InSettings,
         stream: Option<&crate::config::StreamSettings>,
     ) -> Result<Self, String> {
-        // 官方 `NewServer`（创建期，不在 `Build` 期）：先要求传输是 masque，再要求
-        // security=tls。用 `CREATE:` 前缀让上层包成
-        // `main: failed to create server > proxy/masque: …`。
-        let network = stream.and_then(|st| st.network.clone()).unwrap_or_default();
-        if network != "masque" {
-            return Err("CREATE:not masque transport".to_string());
-        }
         let mut users = Vec::new();
         let mut emails: Vec<String> = Vec::new();
         // 官方 `Build`：`clients` 非空时覆盖 `users`。
@@ -605,6 +598,14 @@ impl MasqueServerSettings {
                 server,
                 raw: a.clone(),
             });
+        }
+        // 官方 `NewServer`（创建期，不在 `Build` 期）：先要求传输是 masque，再要求
+        // security=tls。用 `CREATE:` 前缀让上层包成
+        // `main: failed to create server > proxy/masque: …`。`users`/`address` 这些
+        // `Build` 期校验都在它之前跑完。
+        let network = stream.and_then(|st| st.network.clone()).unwrap_or_default();
+        if network != "masque" {
+            return Err("CREATE:not masque transport".to_string());
         }
         // 官方顺序实测：`users`/`email` 与 `address` 都先于 `security: "tls"`（批次 282）。
         // 与 `not masque transport` 一样，这条也在创建期（`NewServer`）报。
@@ -1561,6 +1562,7 @@ mod tests {
             auth: None,
             id: String::new(),
             password: None,
+            cipher: None,
             flow: String::new(),
             security: None,
             alter_id: None,

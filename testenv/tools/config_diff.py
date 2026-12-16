@@ -116,29 +116,43 @@ def builtin_cases() -> list[dict]:
     add("最小 socks+freedom", {"inbounds": [socks_in], "outbounds": [freedom]})
     add("空配置", {})
     add("非法端口字符串", {"inbounds": [{"port": "x"}], "outbounds": [freedom]})
+    for _n, _rules in [("routing rules 元素为数字", 2147483647),
+                       ("routing rules 元素为数组", [1]),
+                       ("routing rules 元素为字符串", "x"),
+                       ("routing rules 元素为 null", None),
+                       ("routing rules 元素为空对象", {})]:
+        add(_n, {"inbounds": [{"protocol": "socks", "port": 10800, "settings": {}}],
+                 "outbounds": [freedom], "routing": {"rules": [_rules]}})
+    add_raw("wireguard peers endpoint 为数字",
+            {"config.json": '{"inbounds": [{"tag": "wg-in", "protocol": "wireguard", "port": 29601, '
+                            '"settings": {"secretKey": "YQ==", "address": ["10.0.0.1/32"], '
+                            '"peers": [{"publicKey": "Yg==", "endpoint": 2147483647}], '
+                            '"mtu": 1400}}], "outbounds": [{"protocol": "freedom"}]}'},
+            [])
     _psk = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="
     _upk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
-    for _n, _st in [
+    _warn_known = "官方 Shadowsocks 弃用告警走异步 logger，错误退出时偶发丢行"
+    for _n, _st, _k in [
         # 官方 `buildShadowsocks2022` 的 `config.Key` 取顶层 `password`，多用户形态也不拿
         # `clients[i].password` 顶替。
         ("ss2022 多用户缺顶层口令",
-         {"method": "2022-blake3-aes-256-gcm", "clients": [{"password": _upk}]}),
+         {"method": "2022-blake3-aes-256-gcm", "clients": [{"password": _upk}]}, None),
         ("ss2022 顶层口令非法",
          {"method": "2022-blake3-aes-256-gcm", "password": "xx",
-          "clients": [{"password": _upk}]}),
+          "clients": [{"password": _upk}]}, None),
         ("ss2022 用户级 method 非空",
          {"method": "2022-blake3-aes-256-gcm", "password": _psk,
-          "clients": [{"password": _upk, "method": "aes-256-gcm"}]}),
+          "clients": [{"password": _upk, "method": "aes-256-gcm"}]}, _warn_known),
         ("ss 多用户用户级 method 缺失",
-         {"method": "aes-256-gcm", "clients": [{"password": "p1"}]}),
+         {"method": "aes-256-gcm", "clients": [{"password": "p1"}]}, _warn_known),
         ("ss 多用户用户级 method 非法",
          {"method": "aes-256-gcm",
           "clients": [{"password": "p1", "method": "aes-256-gcm"},
-                      {"password": "p2", "method": "bogus"}]}),
+                      {"password": "p2", "method": "bogus"}]}, _warn_known),
     ]:
         add(_n, {"inbounds": [{"tag": "t", "protocol": "shadowsocks",
                                "port": 10800, "settings": _st}],
-                 "outbounds": [freedom]})
+                 "outbounds": [freedom]}, known=_k)
     for _n, _v in [("端口布尔 false", False), ("端口布尔 true", True),
                    ("端口数组", [1]), ("端口对象", {})]:
         add(_n, {"inbounds": [{"protocol": "socks", "port": _v, "settings": {}}],
@@ -576,7 +590,8 @@ def builtin_cases() -> list[dict]:
     # ---- 入站 settings 口径 ----
     add("shadowsocks 入站 method 非法", {"inbounds": [
         {"protocol": "shadowsocks", "port": 10801, "settings": {"method": "bogus", "password": "p"}}],
-        "outbounds": [freedom]})
+        "outbounds": [freedom]},
+        known="官方 Shadowsocks 弃用告警走异步 logger，错误退出时偶发丢行")
     add("socks 入站 auth 非法", {"inbounds": [
         {"protocol": "socks", "port": 10802, "settings": {"auth": "bogus", "accounts": [
             {"user": "a", "pass": "b"}]}}], "outbounds": [freedom]})

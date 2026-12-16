@@ -81,7 +81,13 @@ fn de_null_vec_rules<'de, D>(d: D) -> Result<Vec<RoutingRule>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Ok(Option::<Vec<RoutingRule>>::deserialize(d)?.unwrap_or_default())
+    // `rules: [null]` 时官方 `json.Unmarshal` 把 `null` 解成空规则（随后由 Build 报
+    // `neither outboundTag nor balancerTag`），所以这里补成默认规则而不是丢弃。
+    let v = Option::<Vec<Option<RoutingRule>>>::deserialize(d)?;
+    Ok(v.unwrap_or_default()
+        .into_iter()
+        .map(|r| r.unwrap_or_default())
+        .collect())
 }
 
 /// `users: null` / `users: [null]` 都当空处理（官方 `json.Unmarshal` 对 null 是空操作）。

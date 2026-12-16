@@ -4172,6 +4172,16 @@ fn inbound_settings_fields_error(
                             ));
                         }
                         let Kind::Object(cf) = &it.kind else { continue };
+                        // `endpoint` 是 `string`：数字只报 `number`（目标是 string 时不带字面量）。
+                        if let Some(c) = cf.iter().find(|c| c.key.eq_ignore_ascii_case("endpoint"))
+                        {
+                            if !is_null(&c.value) && !matches!(c.value.kind, Kind::Leaf("string")) {
+                                let kind = go_kind_text(raw, &c.value, "string");
+                                return Some(format!(
+                                    "{head}{detour}json: cannot unmarshal {kind} into Go struct field WireGuardConfig.peers.{i}.endpoint of type string"
+                                ));
+                            }
+                        }
                         // `keepAlive` 是 `uint32`：负数/浮点/越界/非数字都带字面量报错。
                         if let Some(c) = cf.iter().find(|c| c.key.eq_ignore_ascii_case("keepAlive"))
                         {
@@ -5981,8 +5991,18 @@ pub fn rules_build_error(raw: &str) -> Option<String> {
         return None;
     };
     for item in items {
+        // 官方 `rules` 是 `[]jsontext.Value`，逐条 `json.Unmarshal` 进 `RouterRule`：
+        // 元素不是对象时落到 `invalid router rule`（`null` 解成空规则，继续走字段校验）。
         let Kind::Object(fields) = &item.kind else {
-            continue;
+            if is_null(item) {
+                continue;
+            }
+            return Some(format!(
+                "infra/conf: failed to build routing configuration > \
+infra/conf: invalid router rule > json: cannot unmarshal {} into Go value of type \
+conf.RouterRule",
+                go_kind_text(raw, item, "conf.RouterRule")
+            ));
         };
         // 批次 256：`attrs` 是非对象时，官方在规则 unmarshal 阶段就报（文案无任何前缀、无 at）。
         if let Some(f) = fields
