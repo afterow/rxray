@@ -147,6 +147,23 @@ def builtin_cases() -> list[dict]:
                             '"mtu": 1400}}], "outbounds": [{"protocol": "freedom"}]}'},
             ["-c", "config.json"])
     _fuuid = "b2c3d4e5-6789-4abc-8def-0123456789ab"
+    # vless 出站 `settings` 顶层字段（`VLessOutboundConfig`）的类型错。
+    def _vless_out(extra):
+        st = {"vnext": [{"address": "1.2.3.4", "port": 443,
+                         "users": [{"id": _fuuid, "encryption": ""}]}]}
+        st.update(extra)
+        return {"inbounds": [{"protocol": "socks", "port": 10800}],
+                "outbounds": [{"tag": "vo", "protocol": "vless", "settings": st}]}
+
+    add("vless 出站 testpre 为小数", _vless_out({"testpre": 1.5}))
+    add("vless 出站 testpre 为负数", _vless_out({"testpre": -1}))
+    add("vless 出站 testseed 元素为小数", _vless_out({"testseed": [1.5]}))
+    add("vless 出站 testseed 为数字", _vless_out({"testseed": 5}))
+    add("vless 出站 level 为小数", _vless_out({"level": 1.5}))
+    add("vless 出站 email 为数字", _vless_out({"email": 5}))
+    add("vless 出站 seed 为数字", _vless_out({"seed": 5}))
+
+    _fuuid = "b2c3d4e5-6789-4abc-8def-0123456789ab"
     # 入站 vless fallbacks 元素必须是对象；官方在 detour 反序列化阶段报结构路径。
     def _fb(spec):
         return {"inbounds": [{"tag": "vless-in", "protocol": "vless", "port": 443,

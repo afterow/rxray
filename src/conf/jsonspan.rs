@@ -5743,31 +5743,109 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
     // 为 string，类型错回显**规范结构体路径** `VLessOutboundConfig.reverse.TAG`（不回显输入键大小写）。
     // `sniffing` 子字段的类型错未在本批 33 例 oracle 取证，按「只收实测差异」原则不扩散。
     if proto == "vless" {
-        if let Some(rev) = sf
-            .iter()
-            .find(|f| f.key.eq_ignore_ascii_case("reverse"))
-            .map(|f| &f.value)
-        {
-            if !is_null(rev) && !matches!(rev.kind, Kind::Object(_)) {
-                return Some(load(&format!(
-                    "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse of type conf.VLessReverseConfig",
-                    kind_name(&rev.kind)
-                )));
+        // `VLessOutboundConfig` 的顶层字段（`infra/conf/vless.go:245`）。官方按 JSON
+        // 文档顺序解码、遇错即停，这里同样按 `sf` 顺序遍历。
+        for f in sf {
+            if is_null(&f.value) {
+                continue;
             }
-            if let Kind::Object(rf) = &rev.kind {
-                for g in rf {
-                    if is_null(&g.value) {
-                        continue;
+            let key = f.key.to_ascii_lowercase();
+            let num_lit = |want_u: &str| -> Option<String> {
+                let ok = matches!(f.value.kind, Kind::Leaf("number"))
+                    && match want_u {
+                        "uint32" => raw[f.value.start..f.value.end].parse::<u32>().is_ok(),
+                        _ => kind_matches(raw, &f.value, want_u),
+                    };
+                if ok {
+                    return None;
+                }
+                let shown = match (&f.value.kind, want_u) {
+                    (Kind::Leaf("number"), "uint32") => {
+                        format!("number {}", &raw[f.value.start..f.value.end])
                     }
-                    if g.key.eq_ignore_ascii_case("tag")
-                        && !matches!(g.value.kind, Kind::Leaf("string"))
-                    {
+                    (other, _) => kind_name(other).to_string(),
+                };
+                Some(load(&format!(
+                    "json: cannot unmarshal {shown} into Go struct field VLessOutboundConfig.{key} of type {want_u}"
+                )))
+            };
+            let str_err = || {
+                if matches!(f.value.kind, Kind::Leaf("string")) {
+                    None
+                } else {
+                    Some(load(&format!(
+                        "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.{key} of type string",
+                        kind_name(&f.value.kind)
+                    )))
+                }
+            };
+            match key.as_str() {
+                "reverse" => {
+                    if !matches!(f.value.kind, Kind::Object(_)) {
                         return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse.TAG of type string",
-                            kind_name(&g.value.kind)
+                            "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse of type conf.VLessReverseConfig",
+                            kind_name(&f.value.kind)
                         )));
                     }
+                    if let Kind::Object(rf) = &f.value.kind {
+                        for g in rf {
+                            if is_null(&g.value) {
+                                continue;
+                            }
+                            if g.key.eq_ignore_ascii_case("tag")
+                                && !matches!(g.value.kind, Kind::Leaf("string"))
+                            {
+                                return Some(load(&format!(
+                                    "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse.TAG of type string",
+                                    kind_name(&g.value.kind)
+                                )));
+                            }
+                        }
+                    }
                 }
+                "level" | "testpre" => {
+                    if let Some(e) = num_lit("uint32") {
+                        return Some(e);
+                    }
+                }
+                "port" => {
+                    if let Some(e) = num_lit("uint16") {
+                        return Some(e);
+                    }
+                }
+                "email" | "id" | "flow" | "seed" | "encryption" => {
+                    if let Some(e) = str_err() {
+                        return Some(e);
+                    }
+                }
+                "testseed" => match &f.value.kind {
+                    Kind::Array(items) => {
+                        for (j, it) in items.iter().enumerate() {
+                            if is_null(it)
+                                || (matches!(it.kind, Kind::Leaf("number"))
+                                    && raw[it.start..it.end].parse::<u32>().is_ok())
+                            {
+                                continue;
+                            }
+                            let shown = match it.kind {
+                                Kind::Leaf("number") => {
+                                    format!("number {}", &raw[it.start..it.end])
+                                }
+                                ref other => kind_name(other).to_string(),
+                            };
+                            return Some(load(&format!(
+                                "json: cannot unmarshal {shown} into VLessOutboundConfig.testseed.{j} of type uint32"
+                            )));
+                        }
+                    }
+                    other => {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.testseed of type []uint32",
+                            kind_name(other)
+                        )))
+                    }
+                },
+                _ => {}
             }
         }
     }
