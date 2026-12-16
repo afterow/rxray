@@ -3703,7 +3703,8 @@ fn settings_shape_error(
                 ("dns", "arr", "[]string"),
                 ("userLevel", "num", "uint32"),
                 ("autoSystemRoutingTable", "arr", "[]string"),
-                ("autoOutboundsInterface", "str", "*string"),
+                // 官方字段是 `*string`，但 `encoding/json` 报错文案只写元素类型 `string`。
+                ("autoOutboundsInterface", "str", "string"),
                 ("autoSystemDnsToGateway", "bool", "bool"),
                 ("autoSystemWfpBlockLeak", "arr", "[]string"),
             ],
