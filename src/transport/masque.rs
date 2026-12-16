@@ -933,8 +933,10 @@ impl MasqueClientSettings {
             .as_ref()
             .and_then(|a| a.text())
             .ok_or_else(|| "MASQUE: \"address\" is not set".to_string())?;
+        // 官方 `MasqueClientConfig.Build`：`c.Port == 0` 即报未设置（`uint16` 零值）。
         let port = settings
             .port
+            .filter(|p| *p != 0)
             .ok_or_else(|| "MASQUE: \"port\" is not set".to_string())?;
         let mut out = Self {
             address,

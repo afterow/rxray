@@ -4004,6 +4004,28 @@ fn settings_shape_error(
             f.key
         ));
     }
+    // socks/http 的 `accounts[]` 元素是 `*conf.SocksAccount` / `*conf.HTTPAccount`：
+    // 元素不是对象时官方报 `{ty}.accounts.{i} of type conf.XXXAccount`（不带 `Go struct field`）。
+    if matches!(proto, "socks" | "http") {
+        let acct = if proto == "socks" {
+            "SocksAccount"
+        } else {
+            "HTTPAccount"
+        };
+        if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("accounts")) {
+            if let Kind::Array(items) = &f.value.kind {
+                for (i, it) in items.iter().enumerate() {
+                    if is_null(it) || matches!(it.kind, Kind::Object(_)) {
+                        continue;
+                    }
+                    return Some(format!(
+                        "{head}{detour}json: cannot unmarshal {} into {ty}.accounts.{i} of type conf.{acct}",
+                        kind_name(&it.kind)
+                    ));
+                }
+            }
+        }
+    }
     for (arr, cols) in elems {
         let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(arr)) else {
             continue;

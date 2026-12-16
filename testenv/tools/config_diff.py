@@ -577,6 +577,40 @@ def builtin_cases() -> list[dict]:
     })
     # 官方的 `not hysteria transport` 属 `core.New` 建 server 期，晚于全部
     # `Config.Build` 检查：hysteria 入站缺 network 时，若还有非法出站，先报出站。
+    add("http 入站 accounts 元素为数组", {
+        "inbounds": [{"tag": "http-in", "listen": "127.0.0.1", "port": 24678,
+                      "protocol": "http", "settings": {"accounts": [[None]]}}],
+        "outbounds": [freedom],
+    })
+    add("socks 入站 accounts 元素为数组", {
+        "inbounds": [{"tag": "s-in", "port": 1080, "protocol": "socks",
+                      "settings": {"accounts": [[None]]}}],
+        "outbounds": [freedom],
+    })
+    _mq_stream = {"network": "masque", "security": "tls",
+                  "tlsSettings": {"serverName": "localhost", "alpn": ["h3"]},
+                  "masqueSettings": {"path": "/.well-known/masque/ip/*/*/"}}
+    add("masque 出站 port 为 0", {
+        "inbounds": [socks_in],
+        "outbounds": [{"tag": "mq-out", "protocol": "masque",
+                       "settings": {"address": "127.0.0.1", "port": 0,
+                                    "remoteDNS": ["1.1.1.1"]},
+                       "streamSettings": _mq_stream}],
+    })
+    add("masque 出站缺 port", {
+        "inbounds": [socks_in],
+        "outbounds": [{"tag": "mq-out", "protocol": "masque",
+                       "settings": {"address": "127.0.0.1"},
+                       "streamSettings": {"network": "masque", "security": "tls",
+                                          "tlsSettings": {"serverName": "localhost", "alpn": ["h3"]}}}],
+    })
+    add("masque 出站 address 空串", {
+        "inbounds": [socks_in],
+        "outbounds": [{"tag": "mq-out", "protocol": "masque",
+                       "settings": {"address": "", "port": 443},
+                       "streamSettings": {"network": "masque", "security": "tls",
+                                          "tlsSettings": {"serverName": "localhost", "alpn": ["h3"]}}}],
+    })
     add("hysteria 入站缺 network", {
         "inbounds": [{
             "tag": "h-in",
