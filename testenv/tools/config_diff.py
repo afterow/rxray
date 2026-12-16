@@ -577,6 +577,55 @@ def builtin_cases() -> list[dict]:
     })
     # 官方的 `not hysteria transport` 属 `core.New` 建 server 期，晚于全部
     # `Config.Build` 检查：hysteria 入站缺 network 时，若还有非法出站，先报出站。
+    # 官方 `infra/conf/hysteria.go` 的 `HysteriaServerConfig`：version int32、users/clients 元素。
+    def _hy(st):
+        return {"inbounds": [{"tag": "h-in", "port": 443, "protocol": "hysteria",
+                              "settings": st}], "outbounds": [freedom]}
+
+    add("hysteria 入站 version 为对象", _hy({"version": {"a": None}}))
+    add("hysteria 入站 version 为浮点", _hy({"version": 2.5}))
+    add("hysteria 入站 version 为负整数", _hy({"version": -2, "users": [{"auth": "a"}]}))
+    add("hysteria 入站 users 元素为数字", _hy({"version": 2, "users": [1]}))
+    add("hysteria 入站 users.auth 为数字", _hy({"version": 2, "users": [{"auth": 1}]}))
+    add("hysteria 入站 users.level 为浮点", _hy({"version": 2, "users": [{"auth": "a", "level": 1.5}]}))
+    add("hysteria 入站 users.level 为负数", _hy({"version": 2, "users": [{"auth": "a", "level": -1}]}))
+    add("hysteria 入站 users.email 为数字", _hy({"version": 2, "users": [{"auth": "a", "email": 1}]}))
+    add("hysteria 入站 clients 为对象", _hy({"version": 2, "clients": {}}))
+    add("tun autoSystemWfpBlockLeak 元素为数字", {
+        "inbounds": [{"tag": "tun-in", "protocol": "tun",
+                      "settings": {"name": "tun0", "autoSystemWfpBlockLeak": [0]}}],
+        "outbounds": [freedom],
+    })
+    add("tun autoSystemWfpBlockLeak 为对象", {
+        "inbounds": [{"tag": "tun-in", "protocol": "tun",
+                      "settings": {"name": "tun0", "autoSystemWfpBlockLeak": {}}}],
+        "outbounds": [freedom],
+    })
+    # 官方 `ShadowsocksUserConfig.Level` / `TrojanUserConfig.Level` 都是 `byte`（uint8）。
+    add("shadowsocks clients.level 为浮点", {
+        "inbounds": [{"tag": "ss-in", "port": 8388, "protocol": "shadowsocks",
+                      "settings": {"method": "aes-128-gcm", "password": "p",
+                                   "clients": [{"method": "aes-128-gcm", "password": "p",
+                                                "level": 1.5}]}}],
+        "outbounds": [freedom],
+    })
+    add("shadowsocks clients.level 越界 300", {
+        "inbounds": [{"tag": "ss-in", "port": 8388, "protocol": "shadowsocks",
+                      "settings": {"method": "aes-128-gcm", "password": "p",
+                                   "clients": [{"method": "aes-128-gcm", "password": "p",
+                                                "level": 300}]}}],
+        "outbounds": [freedom],
+    })
+    add("trojan clients.level 为浮点", {
+        "inbounds": [{"tag": "tj-in", "port": 443, "protocol": "trojan",
+                      "settings": {"clients": [{"password": "p", "level": 1.5}]}}],
+        "outbounds": [freedom],
+    })
+    add("trojan clients.level 越界 300", {
+        "inbounds": [{"tag": "tj-in", "port": 443, "protocol": "trojan",
+                      "settings": {"clients": [{"password": "p", "level": 300}]}}],
+        "outbounds": [freedom],
+    })
     # 官方 `ShadowsocksServerConfig.Build` 只判 `Address == nil`：空串合法。
     for _nm, _addr in [("空串", ""), ("null", None), ("缺省", "MISSING")]:
         _srv = {"port": 443, "method": "aes-128-gcm", "password": "x"}

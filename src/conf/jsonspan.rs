@@ -3834,6 +3834,16 @@ fn settings_shape_error(
                 ("mtu", "num", "uint32"),
             ],
         ),
+        // 官方 `infra/conf/hysteria.go`：`version` 是 int32，`users`/`clients` 是
+        // `[]*HysteriaUserConfig`（auth / level / email）。
+        "hysteria" => (
+            "HysteriaServerConfig",
+            &[
+                ("version", "num", "int32"),
+                ("users", "arr", "[]*conf.HysteriaUserConfig"),
+                ("clients", "arr", "[]*conf.HysteriaUserConfig"),
+            ],
+        ),
         "dokodemo-door" => (
             "DokodemoConfig",
             &[
@@ -3861,7 +3871,8 @@ fn settings_shape_error(
                 // 官方字段是 `*string`，但 `encoding/json` 报错文案只写元素类型 `string`。
                 ("autoOutboundsInterface", "str", "string"),
                 ("autoSystemDnsToGateway", "bool", "bool"),
-                ("autoSystemWfpBlockLeak", "arr", "[]string"),
+                // 元素是 `string`：元素错报 `TunConfig.autoSystemWfpBlockLeak.{i} of type string`。
+                ("autoSystemWfpBlockLeak", "strarr", "[]string"),
             ],
         ),
         _ => return None,
@@ -3876,7 +3887,8 @@ fn settings_shape_error(
                     ("password", "string"),
                     ("address", "string"),
                     ("email", "string"),
-                    ("level", "uint32"),
+                    // 官方 `Level byte`：类型名报 uint8。
+                    ("level", "uint8"),
                     ("port", "uint16"),
                 ],
             ),
@@ -3887,19 +3899,30 @@ fn settings_shape_error(
                     ("password", "string"),
                     ("address", "string"),
                     ("email", "string"),
-                    ("level", "uint32"),
+                    ("level", "uint8"),
                     ("port", "uint16"),
                 ],
             ),
         ],
         "socks" | "http" => &[("accounts", &[("user", "string"), ("pass", "string")])],
+        "hysteria" => &[
+            (
+                "users",
+                &[("auth", "string"), ("level", "uint32"), ("email", "string")],
+            ),
+            (
+                "clients",
+                &[("auth", "string"), ("level", "uint32"), ("email", "string")],
+            ),
+        ],
         "trojan" => &[(
             "clients",
             &[
                 ("password", "string"),
                 ("email", "string"),
                 ("flow", "string"),
-                ("level", "uint32"),
+                // 官方 `Level byte`：类型名报 uint8。
+                ("level", "uint8"),
             ],
         )],
         _ => &[],
@@ -3923,18 +3946,26 @@ fn settings_shape_error(
                 if !matches!(f.value.kind, Kind::Leaf("number")) {
                     true
                 } else {
-                    let max: u64 = match *want {
-                        "uint8" => 255,
-                        "uint16" => 65535,
-                        "uint32" => u32::MAX as u64,
-                        _ => 0,
-                    };
-                    if max == 0 {
-                        false
-                    } else {
+                    // `int32`（如 hysteria `version`）负数合法，只判区间；浮点一律算错。
+                    if *want == "int32" {
                         match raw[f.value.start..f.value.end].parse::<i64>() {
-                            Ok(n) => n < 0 || (n as u64) > max,
+                            Ok(n) => n < i32::MIN as i64 || n > i32::MAX as i64,
                             Err(_) => true,
+                        }
+                    } else {
+                        let max: u64 = match *want {
+                            "uint8" => 255,
+                            "uint16" => 65535,
+                            "uint32" => u32::MAX as u64,
+                            _ => 0,
+                        };
+                        if max == 0 {
+                            false
+                        } else {
+                            match raw[f.value.start..f.value.end].parse::<i64>() {
+                                Ok(n) => n < 0 || (n as u64) > max,
+                                Err(_) => true,
+                            }
                         }
                     }
                 }
@@ -4043,13 +4074,33 @@ fn settings_shape_error(
                     continue;
                 }
                 let ok = match *want {
-                    "uint32" | "uint16" => matches!(c.value.kind, Kind::Leaf("number")),
+                    // 整型列要判浮点与越界（官方 `number 1.5 into … of type uint32`）。
+                    "uint32" | "uint16" | "uint8" => {
+                        if !matches!(c.value.kind, Kind::Leaf("number")) {
+                            false
+                        } else {
+                            let max: u64 = match *want {
+                                "uint32" => u32::MAX as u64,
+                                "uint16" => 65535,
+                                _ => 255,
+                            };
+                            match raw[c.value.start..c.value.end].parse::<i64>() {
+                                Ok(n) => n >= 0 && (n as u64) <= max,
+                                Err(_) => false,
+                            }
+                        }
+                    }
                     _ => matches!(c.value.kind, Kind::Leaf("string")),
                 };
                 if !ok {
+                    // 整数目标带字面量（`number 1.5`），其余只报类型名。
+                    let kind = if want.starts_with("uint") {
+                        go_kind_text(raw, &c.value, want)
+                    } else {
+                        kind_name(&c.value.kind).to_string()
+                    };
                     return Some(format!(
-                        "{head}{detour}json: cannot unmarshal {} into Go struct field {ty}.{}.{i}.{} of type {want}",
-                        kind_name(&c.value.kind),
+                        "{head}{detour}json: cannot unmarshal {kind} into Go struct field {ty}.{}.{i}.{} of type {want}",
                         f.key,
                         c.key
                     ));
@@ -4059,7 +4110,12 @@ fn settings_shape_error(
     }
     // masque 的 `users`/`clients` 元素不是对象：官方路径 `MasqueServerConfig.users.0`，
     // 不带 `Go struct field`。
-    if proto == "masque" {
+    let user_elem_ty = match proto {
+        "masque" => Some(("MasqueServerConfig", "conf.MasqueUserConfig")),
+        "hysteria" => Some(("HysteriaServerConfig", "conf.HysteriaUserConfig")),
+        _ => None,
+    };
+    if let Some((e_ty, e_conf)) = user_elem_ty {
         for arr in ["users", "clients"] {
             let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(arr)) else {
                 continue;
@@ -4072,7 +4128,7 @@ fn settings_shape_error(
                     continue;
                 }
                 return Some(format!(
-                    "{head}{detour}json: cannot unmarshal {} into MasqueServerConfig.{arr}.{i} of type conf.MasqueUserConfig",
+                    "{head}{detour}json: cannot unmarshal {} into {e_ty}.{arr}.{i} of type {e_conf}",
                     kind_name(&it.kind)
                 ));
             }
