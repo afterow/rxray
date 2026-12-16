@@ -6433,7 +6433,8 @@ Config.routing.balancers.0.strategy.type of type string"
         // 路径里是**输入的实际键名**，不是固定的 `.vars`（官方 map 元素语义）。
         let e2 = r#"{"env": {"RXX": 1}}"#;
         let (pos, msg) = schema_decode_error(e2).unwrap();
-        assert_eq!(line_char(e2, pos), Some((1, 15)));
+        // 位置是出错值的起点（`1` 在第 17 列）。
+        assert_eq!(line_char(e2, pos), Some((1, 17)));
         assert_eq!(
             msg,
             "json: cannot unmarshal number into Go struct field Config.env.RXX of type string"

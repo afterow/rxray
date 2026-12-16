@@ -2259,12 +2259,17 @@ mod path_addr_tests {
         assert_eq!(ip, vec![1, 2, 3, 4]);
         assert_eq!(bits, 24);
 
-        let (ip, bits) = parse_server_addr("[2001:db8::1]/64").unwrap();
+        // 方括号不在 Go `netip` 的语法里，官方会报 ParseAddr 错（不是宽容掉）。
+        assert!(parse_server_addr("[2001:db8::1]/64")
+            .unwrap_err()
+            .contains("ParseAddr(\"[2001:db8::1]\")"));
+
+        let (ip, bits) = parse_server_addr("2001:db8::1/64").unwrap();
         assert_eq!(ip.len(), 16);
         assert_eq!(bits, 64);
         assert_eq!(&ip[0..3], &[0x20, 0x01, 0x0d]);
 
-        // 不带方括号的 v6 也可解析；/0、/32、/128 为边界。
+        // /0、/32、/128 为边界。
         assert!(parse_server_addr("2001:db8::1/128").is_ok());
         assert!(parse_server_addr("1.2.3.4/0").is_ok());
         assert!(parse_server_addr("1.2.3.4/32").is_ok());
