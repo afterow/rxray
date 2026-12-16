@@ -1411,6 +1411,12 @@ pub struct FinalRule {
     /// "30" | "30-90"：黑洞多少秒后再关闭连接。
     #[serde(default, rename = "blockDelay")]
     pub block_delay: Option<String>,
+    /// 官方 `*Int32Range`：只在 block 规则里合法，值本身在 json 层解析（这里只判是否给出）。
+    #[serde(default)]
+    pub delay: Option<serde_json::Value>,
+    /// 官方 `string`：同样只在 block 规则里合法。
+    #[serde(default, rename = "logLevel")]
+    pub log_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

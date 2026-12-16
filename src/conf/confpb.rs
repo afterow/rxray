@@ -2897,7 +2897,7 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
 }
 
 /// `cutReversePrefix`：循环剥掉 `!`，每剥一个翻转一次。
-fn asset_path(file: &str) -> std::path::PathBuf {
+pub(crate) fn asset_path(file: &str) -> std::path::PathBuf {
     let dir = std::env::var("xray.location.asset")
         .or_else(|_| std::env::var("XRAY_LOCATION_ASSET"))
         .unwrap_or_else(|_| {
@@ -2947,7 +2947,7 @@ fn read_varint_at(buf: &[u8], mut i: usize) -> Result<(u64, usize), String> {
 }
 
 /// `geodata.seek`：按顶层 `0x0a` + body(len) 流式寻找 `code` 条目。
-fn geo_file_has_code(file: &str, code: &str) -> Result<bool, String> {
+pub(crate) fn geo_file_has_code(file: &str, code: &str) -> Result<bool, String> {
     let path = asset_path(file);
     let bytes = std::fs::read(&path).map_err(|e| format!("failed to open {file}: {e}"))?;
     let codeb = code.as_bytes();

@@ -1123,6 +1123,90 @@ pub(crate) fn is_private_domain(raw: &str) -> bool {
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
+/// `common/geodata.ParseIPRules` 单条规则，返回带包前缀的完整错误串：
+/// `common/geodata: illegal ip rule: {原文} > {原因}`。官方 freedom 的
+/// `finalRules[].ip` 走这套解析，写错的规则在 `-test` 阶段就该被拒。
+fn check_final_rule_ip(raw: &str) -> Result<(), String> {
+    let wrap = |inner: String| format!("common/geodata: illegal ip rule: {raw} > {inner}");
+    let mut rest = raw;
+    // `cutReversePrefix`：`!` 可重复，成对抵消。
+    while let Some(r) = rest.strip_prefix('!') {
+        rest = r;
+    }
+    // `geoip:` 先展开成 `ext:geoip.dat:`。
+    let expanded = match rest.strip_prefix("geoip:") {
+        Some(code) => format!("ext:geoip.dat:{code}"),
+        None => rest.to_string(),
+    };
+    // 前缀按官方顺序找：`ext:` 在 `ext-ip:` 之前。
+    let prefix = ["ext:", "ext-ip:"]
+        .iter()
+        .find(|p| expanded.starts_with(**p))
+        .map(|p| p.len());
+    if let Some(pl) = prefix {
+        let Some((file, code)) = expanded[pl..].split_once(':') else {
+            return Err(wrap("common/geodata: syntax error".into()));
+        };
+        if file.is_empty() {
+            return Err(wrap("common/geodata: empty file".into()));
+        }
+        let mut code = code;
+        while let Some(c) = code.strip_prefix('!') {
+            code = c;
+        }
+        if code.is_empty() {
+            return Err(wrap("common/geodata: empty code".into()));
+        }
+        return check_geodata_code(file, &code.to_uppercase()).map_err(wrap);
+    }
+    // `parseCIDR`：`net.ParseAddress` 会 trim 空格，只认 IP 字面量。
+    let (ip_str, prefix_str) = match expanded.split_once('/') {
+        Some((a, b)) => (a.trim(), b),
+        None => (expanded.trim(), ""),
+    };
+    let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+        return Err(wrap("common/geodata: unsupported address family".into()));
+    };
+    let max_prefix: u32 = if ip.is_ipv4() { 32 } else { 128 };
+    if !prefix_str.is_empty() {
+        let Ok(bits) = prefix_str.parse::<u32>() else {
+            return Err(wrap(format!(
+                "common/geodata: invalid CIDR prefix length: {prefix_str} > \
+strconv.ParseUint: parsing \"{prefix_str}\": invalid syntax"
+            )));
+        };
+        if bits > max_prefix {
+            return Err(wrap(format!(
+                "common/geodata: CIDR prefix length {bits} exceeds max {max_prefix}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `geodata.checkFile`：资产文件缺失 / 其中没有该 code 的官方文案。
+fn check_geodata_code(file: &str, code: &str) -> Result<(), String> {
+    let path = crate::conf::confpb::asset_path(file);
+    if let Err(e) = std::fs::metadata(&path) {
+        let why = match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                format!("stat {}: no such file or directory", path.display())
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                format!("stat {}: permission denied", path.display())
+            }
+            _ => format!("stat {}: {e}", path.display()),
+        };
+        return Err(format!("common/geodata: failed to open {file} > {why}"));
+    }
+    match crate::conf::confpb::geo_file_has_code(file, code) {
+        Ok(true) => Ok(()),
+        _ => Err(format!(
+            "common/geodata: failed to check code {code} from {file} > EOF"
+        )),
+    }
+}
+
 pub(crate) fn validate_out_protocol(o: &config::Outbound) -> Result<(), String> {
     let st = o.settings.clone().unwrap_or_default();
     let tag = o.tag.clone().unwrap_or_default();
@@ -1450,6 +1534,41 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                 }
             }
             // 官方先 `SplitHostPort` 再解析端口，两层错误都用 `.Base(err)` 二次拼接。
+            // 官方 `freedom.FinalRuleConfig.Build`：action 先判（`strings.ToLower` 比较，
+            // 报错回显**原文**），再 `ip` 逐条解析，最后才是 delay/logLevel 的 block 限定。
+            if let Some(rules) = st.final_rules.as_ref() {
+                for r in rules {
+                    let raw_action = r.action.clone().unwrap_or_default();
+                    let block = match raw_action.to_lowercase().as_str() {
+                        "allow" => false,
+                        "block" => true,
+                        _ => return Err(wrap(format!("unknown action: {raw_action}"))),
+                    };
+                    if let Some(ips) = r.ip.as_ref() {
+                        for one in ips {
+                            check_final_rule_ip(one).map_err(wrap)?;
+                        }
+                    }
+                    // `blockDelay` 先迁移成 `delay`（官方同时打弃用告警），再看 block 限定。
+                    let delay = r.delay.is_some() || r.block_delay.is_some();
+                    let has_level = r.log_level.as_deref().is_some_and(|s| !s.is_empty());
+                    if !block && (delay || has_level) {
+                        return Err(wrap(
+                            "delay and logLevel are only supported for block finalRules".into(),
+                        ));
+                    }
+                    if block && has_level {
+                        let level = r.log_level.clone().unwrap_or_default().to_lowercase();
+                        match level.as_str() {
+                            "" | "info" | "none" | "debug" | "warning" | "error" => {}
+                            other => {
+                                return Err(wrap(format!("unknown finalRules.logLevel: {other}")))
+                            }
+                        }
+                    }
+                }
+            }
+            // 官方 `buildFinalRule` 对仍在用 `blockDelay` 的规则逐条提示迁移到 `delay`。
             if let Some(redirect) = st.redirect.as_deref().filter(|v| !v.is_empty()) {
                 let (host, port) = go_split_host_port(redirect).map_err(|e| {
                     wrap(format!("invalid redirect address: {redirect}: {e} > {e}"))

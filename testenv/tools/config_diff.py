@@ -60,9 +60,15 @@ def normalize(text: str, tmpdir: str) -> list[str]:
 
 def run(binary: str, config_path: str, extra: list[str], tmpdir: str) -> tuple[int, list[str]]:
     cmd = [binary, "-test", *extra]
+    # 两边资产目录必须一致：官方默认在可执行文件旁找 geoip.dat，rxray 在 target/debug
+    # 旁没有，geo 规则用例会变成「找不到文件」的假差异。
+    env = dict(os.environ)
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        env.pop(k, None)
+    env["XRAY_LOCATION_ASSET"] = os.path.join(ROOT, "bin")
     # stderr 合到 stdout：两边把 Info 写不同流，分开收集会把顺序搞乱、制造假 DIFF。
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, timeout=60, cwd=tmpdir)
+                          text=True, timeout=60, cwd=tmpdir, env=env)
     return proc.returncode, normalize(proc.stdout or "", tmpdir)
 
 
@@ -149,6 +155,36 @@ def builtin_cases() -> list[dict]:
 
     # env 是 map[string]string，解码错误的路径要落在**实际键名**上（不是固定的 `.vars`）。
     add("env 值非字符串", {"env": {"RXX": 1}, "inbounds": [socks_in], "outbounds": [freedom]})
+
+    # ---- freedom finalRules ----
+    # 官方 `FreedomFinalRuleConfig.Build`：action → ip → delay/logLevel(仅 block)。
+    fr = lambda rule: {
+        "inbounds": [socks_in],
+        "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [rule]}}],
+    }
+    add("finalRules action 缺省", fr({}))
+    add("finalRules action 非法", fr({"action": "x"}))
+    add("finalRules action 大小写", fr({"action": "BLOCK"}))
+    add("finalRules ip 非地址", fr({"action": "block", "ip": ["null"]}))
+    add("finalRules ip 合法", fr({"action": "block", "ip": ["1.2.3.4"]}))
+    add("finalRules ip 前缀超限", fr({"action": "block", "ip": ["1.2.3.4/33"]}))
+    add("finalRules ip 前缀非数字", fr({"action": "block", "ip": ["1.2.3.4/abc"]}))
+    add("finalRules ip geoip 合法", fr({"action": "block", "ip": ["geoip:cn"]}))
+    add("finalRules ip geoip 无 code", fr({"action": "block", "ip": ["geoip:zz"]}))
+    add("finalRules ip 文件缺失", fr({"action": "block", "ip": ["ext:no-such.dat:cn"]}))
+    add("finalRules ip ext 缺 code", fr({"action": "block", "ip": ["ext:bad"]}))
+    add("finalRules ip 非法前缀", fr({"action": "block", "ip": ["!cn"]}))
+    add("finalRules ip 空串", fr({"action": "block", "ip": [""]}))
+    add("finalRules delay 仅 block", fr({"action": "allow", "delay": "10"}))
+    add("finalRules logLevel 仅 block", fr({"action": "allow", "logLevel": "error"}))
+    add("finalRules logLevel 非法", fr({"action": "block", "logLevel": "verbose"}))
+    # 官方在 blockDelay 处先打弃用告警再报错，但告警走异步 logger，`-test` 退出时
+    # 常来不及 flush —— 与 xdrive 弃用提示同一类噪声。
+    add(
+        "finalRules blockDelay 仅 block",
+        fr({"action": "allow", "blockDelay": "10"}),
+        known="官方弃用告警走异步 logger，失败退出时丢失",
+    )
 
     # ---- BOM ----
     # 官方 `json_reader.Reader` 把末尾 BOM 吞掉，但第一个 token 位置的 BOM 会交给

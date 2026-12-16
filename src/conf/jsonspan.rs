@@ -5328,6 +5328,18 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
             }
         }
     }
+    // Build 期：成员个数先查。官方 `Build` 在逐个 unmarshal 成员**之前**就断言
+    // `len(members) == 1`，所以「多写一个成员」报的是成员数文案，而不是第一个
+    // 缺字段成员的具体错误。
+    if items.len() != 1 {
+        let msg = match proto {
+            "vmess" => "infra/conf: VMess settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VMess outbounds and routing balancer instead",
+            "vless" => "infra/conf: VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VLESS outbounds and routing balancer instead",
+            "shadowsocks" => "infra/conf: Shadowsocks settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Shadowsocks outbounds and routing balancer instead",
+            _ => "infra/conf: Trojan settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead",
+        };
+        return Some(handler(msg));
+    }
     // Build 期：地址缺失 / ss、trojan 端口非法（vmess、vless 一律先查地址）。
     for item in items.iter() {
         let Kind::Object(ef) = &item.kind else {

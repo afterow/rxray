@@ -696,6 +696,8 @@ mod finalrule_addr_gap_tests {
             port: None,
             ip: None,
             block_delay: None,
+            delay: None,
+            log_level: None,
         }]);
         assert!(!one.is_empty());
     }
