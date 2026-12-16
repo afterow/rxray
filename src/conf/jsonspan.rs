@@ -1466,7 +1466,8 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
     }
 
     // `env`（`EnvConfig = map[string]string`）：非对象报 `conf.EnvConfig`，值非字符串
-    // 报 `Config.env.vars`（官方把 map 元素的路径写成 `.vars`）。
+    // 报 `Config.env.<key>`（官方 `encoding/json` 的 map 元素路径用**实际键名**；
+    // 早期误判成固定的 `.vars`，是因为当时探测用的键恰好叫 `vars`）。
     if let Some(n) = field(&root, "env").filter(|n| !is_null(n)) {
         if !matches!(n.kind, Kind::Object(_)) {
             errs.push(type_err(n, "Config.env", "conf.EnvConfig", true));
@@ -1475,7 +1476,12 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                 if is_null(&e.value) || matches!(e.value.kind, Kind::Leaf("string")) {
                     continue;
                 }
-                errs.push(type_err(&e.value, "Config.env.vars", "string", true));
+                errs.push(type_err(
+                    &e.value,
+                    &format!("Config.env.{}", e.key),
+                    "string",
+                    true,
+                ));
             }
         }
     }
@@ -6423,6 +6429,14 @@ Config.routing.balancers.0.strategy.type of type string"
         assert_eq!(
             msg,
             "json: cannot unmarshal object into Go struct field Config.env.vars of type string"
+        );
+        // 路径里是**输入的实际键名**，不是固定的 `.vars`（官方 map 元素语义）。
+        let e2 = r#"{"env": {"RXX": 1}}"#;
+        let (pos, msg) = schema_decode_error(e2).unwrap();
+        assert_eq!(line_char(e2, pos), Some((1, 15)));
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal number into Go struct field Config.env.RXX of type string"
         );
         let f = r#"{"env": 1}"#;
         let (_, msg) = schema_decode_error(f).unwrap();

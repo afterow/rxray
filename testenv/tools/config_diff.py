@@ -119,6 +119,9 @@ def builtin_cases() -> list[dict]:
         known="serde 与 encoding/json 的报错文案不同",
     )
 
+    # env 是 map[string]string，解码错误的路径要落在**实际键名**上（不是固定的 `.vars`）。
+    add("env 值非字符串", {"env": {"RXX": 1}, "inbounds": [socks_in], "outbounds": [freedom]})
+
     # ---- -format 全局覆盖 ----
     # JSON 是 YAML 1.2 的子集，官方 yaml.v3 直接吃 JSON；`-format yaml` + JSON 配置必须成功。
     add_raw(
