@@ -730,9 +730,10 @@ mod tests {
             parse_byte_slice(Some(&json!("ABC")), "STR").unwrap(),
             b"ABC".to_vec()
         );
-        assert!(parse_byte_slice(Some(&json!(1)), "str")
-            .unwrap_err()
-            .contains("non-string"));
+        assert_eq!(
+            parse_byte_slice(Some(&json!(1)), "str").unwrap_err(),
+            "json: cannot unmarshal number into Go value of type string"
+        );
     }
 
     #[test]
