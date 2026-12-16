@@ -768,6 +768,9 @@ def builtin_cases() -> list[dict]:
     add('fallbacks xver 负数', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'x', 'alpn': '', 'path': '/x', 'dest': 80, 'xver': -1}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('fallbacks xver 超 2', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'x', 'alpn': '', 'path': '/x', 'dest': 80, 'xver': 2147483647}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('wireguard keepAlive 字符串', {'inbounds': [{'protocol': 'wireguard', 'port': 10800, 'settings': {'secretKey': 'aGVsbG8=', 'address': ['10.0.0.1/32'], 'peers': [{'publicKey': 'aGVsbG8=', 'endpoint': '1.2.3.4:51820', 'keepAlive': 'null'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('inbound port 字符串 null', {'inbounds': [{'protocol': 'socks', 'port': 'null', 'listen': '127.0.0.1', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('inbound port 字符串 true', {'inbounds': [{'protocol': 'socks', 'port': 'true', 'listen': '127.0.0.1', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('wireguard settings 非对象', {'inbounds': [{'protocol': 'wireguard', 'port': 10800, 'settings': 1.5}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('masque 出站缺 path', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'masque', 'settings': {'address': 'a.com', 'port': 443}}]})
     return cases
 

@@ -1775,6 +1775,19 @@ fn parse_port_seg(seg: &str) -> Result<(), (String, String, Option<u32>)> {
     if seg.is_empty() {
         return Ok(());
     }
+    // 官方单段用 `parseIntPort`（`json.Unmarshal` 到 uint32）：字面量 `null` 解成 0，
+    // 于是 `"port": "null"` 是合法的（`-dump` 里显示 0）；range 段则走 `strconv.Atoi`。
+    if seg == "null" {
+        return Ok(());
+    }
+    // 同样来自 `json.Unmarshal`：`true` / `false` 报的是 bool 类型错，不是词法错。
+    if seg == "true" || seg == "false" {
+        return Err((
+            format!("invalid port: {seg}"),
+            "json: cannot unmarshal bool into Go value of type uint32".into(),
+            Some(seg.len() as u32),
+        ));
+    }
     if seg.contains('-') {
         let mut it = seg.splitn(2, '-');
         let a = it.next().unwrap_or("");
@@ -1823,7 +1836,8 @@ fn parse_port_seg(seg: &str) -> Result<(), (String, String, Option<u32>)> {
 /// 官方 `PortList` 的字符串形态：逗号分隔多段，逐段解析。
 fn parse_port_string(s: &str) -> Result<(), (String, String, Option<u32>)> {
     for part in s.split(',') {
-        parse_port_seg(part)?;
+        // 官方 `PortList.UnmarshalJSON` 对每段先 `strings.TrimSpace`。
+        parse_port_seg(part.trim())?;
     }
     if s.is_empty() {
         return Ok(());
@@ -2060,6 +2074,7 @@ fn inbound_settings_type(proto: &str) -> Option<&'static str> {
         "shadowsocks" => "conf.ShadowsocksServerConfig",
         "hysteria" => "conf.HysteriaServerConfig",
         "masque" => "conf.MasqueServerConfig",
+        "wireguard" => "conf.WireGuardConfig",
         _ => return None,
     })
 }
