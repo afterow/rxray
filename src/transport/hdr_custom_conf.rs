@@ -707,13 +707,14 @@ mod tests {
             vec![0, 255, 128]
         );
         // 越界或非数字元素报错。
+        // 官方 `encoding/json` 的 `[]byte` 逐元素解码：越界数字与字符串都报 `.下标 of type uint8`。
         assert_eq!(
             parse_byte_slice(Some(&json!([256])), "array").unwrap_err(),
-            "invalid byte in array"
+            "json: cannot unmarshal number 256 into .0 of type uint8"
         );
         assert_eq!(
             parse_byte_slice(Some(&json!(["x"])), "array").unwrap_err(),
-            "invalid byte in array"
+            "json: cannot unmarshal string into .0 of type uint8"
         );
         // array 形态却给字符串。
         assert!(parse_byte_slice(Some(&json!("abc")), "")

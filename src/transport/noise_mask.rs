@@ -692,9 +692,14 @@ mod tests {
         let cfg = NoiseCfg::from_settings(Some(&json!({}))).unwrap();
         assert_eq!(cfg.reset, (0, 0));
         assert!(NoiseCfg::from_settings(Some(&json!({"reset": -5}))).is_err());
-        // noise 非数组时忽略；数组内非 object 报错。
-        let cfg = NoiseCfg::from_settings(Some(&json!({"noise": {"a": 1}}))).unwrap();
+        // `noise` 是 `[]conf.NoiseItem`：null 当未设置，其余非数组按 encoding/json 原文报；
+        // 数组内非 object 报错。
+        let cfg = NoiseCfg::from_settings(Some(&json!({"noise": None}))).unwrap();
         assert!(cfg.items.is_empty());
+        assert_eq!(
+            NoiseCfg::from_settings(Some(&json!({"noise": {"a": 1}}))).unwrap_err(),
+            "json: cannot unmarshal object into Go struct field NoiseMask.noise of type []conf.NoiseItem"
+        );
         assert!(NoiseCfg::from_settings(Some(&json!({"noise": ["x"]}))).is_err());
     }
 
