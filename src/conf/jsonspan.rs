@@ -11780,7 +11780,7 @@ mod settings_shape_tests {
         );
         let e = err(r#"{"clients":[{"level":"x"}]}"#, "trojan");
         assert!(
-            e.contains("TrojanServerConfig.clients.0.level of type uint32"),
+            e.contains("TrojanServerConfig.clients.0.level of type uint8"),
             "{}",
             e
         );
@@ -11835,7 +11835,7 @@ mod settings_shape_tests {
         );
         let e = err(r#"{"users":[{"level":"x"}]}"#, "shadowsocks");
         assert!(
-            e.contains("ShadowsocksServerConfig.users.0.level of type uint32"),
+            e.contains("ShadowsocksServerConfig.users.0.level of type uint8"),
             "{}",
             e
         );

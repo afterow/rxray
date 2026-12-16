@@ -577,6 +577,23 @@ def builtin_cases() -> list[dict]:
     })
     # 官方的 `not hysteria transport` 属 `core.New` 建 server 期，晚于全部
     # `Config.Build` 检查：hysteria 入站缺 network 时，若还有非法出站，先报出站。
+    # 官方 `REALITYConfig.Build` 的 dest 推导：`strconv.Atoi` 溢出就不补 "localhost:"，
+    # 随后 `SplitHostPort` 失败 → `please fill in a valid value for "target"`。
+    def _reality(dest):
+        return {"inbounds": [{"tag": "vless-in", "port": 443, "protocol": "vless",
+                              "settings": {"decryption": "none",
+                                           "clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]},
+                              "streamSettings": {"network": "tcp", "security": "reality",
+                                                 "realitySettings": {"dest": dest,
+                                                                     "serverNames": ["a.com"],
+                                                                     "privateKey": "k",
+                                                                     "shortIds": ["ab"]}}}],
+                "outbounds": [freedom]}
+
+    add("reality dest 为超长数字串", _reality("999999999999999999999"))
+    add("reality dest 为超大数字", _reality(999999999999999999999))
+    add("reality dest 为超范围端口串", _reality("70000"))
+    add("reality dest 为超范围端口数字", _reality(70000))
     # 官方 `infra/conf/hysteria.go` 的 `HysteriaServerConfig`：version int32、users/clients 元素。
     def _hy(st):
         return {"inbounds": [{"tag": "h-in", "port": 443, "protocol": "hysteria",

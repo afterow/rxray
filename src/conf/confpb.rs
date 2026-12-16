@@ -4090,7 +4090,8 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                         dest_text = abstract_socket_pad(&text);
                     }
                 } else {
-                    if text.chars().all(|c| c.is_ascii_digit()) {
+                    // 官方 `strconv.Atoi(s)`：溢出（如 19 位以上数字）即失败，不拼 host。
+                    if text.parse::<i64>().is_ok() {
                         dest_text = format!("localhost:{text}");
                     }
                     if split_host_port(&dest_text).is_some() {
