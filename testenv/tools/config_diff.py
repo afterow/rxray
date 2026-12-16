@@ -214,6 +214,32 @@ def builtin_cases() -> list[dict]:
                                           "tlsSettings": {"certificates": [
                                               {"certificateFile": "no-such-cert.pem"}]}}}]})
 
+    # tun 的 `dns`/`gateway` 是 `[]string`：元素类型错要在 jsonspan 层就报，
+    # 不能漏到 serde 变成 `invalid type: map, expected a string`。
+    def _tun(settings):
+        return {"inbounds": [{"tag": "tun-in", "protocol": "tun",
+                              "settings": settings}],
+                "outbounds": [{"protocol": "freedom"}]}
+
+    add("tun dns 元素为对象", _tun({"dns": ["1.1.1.1", {"a": 1}]}))
+    add("tun dns 元素为数字", _tun({"dns": ["1.1.1.1", 5]}))
+    add("tun gateway 元素为数组", _tun({"gateway": [["10.0.0.1/24"]]}))
+    add("tun autoSystemRoutingTable 元素为布尔", _tun({"autoSystemRoutingTable": [True]}))
+    add("tun 正常配置", _tun({"name": "xray0", "mtu": 1500,
+                              "gateway": ["10.0.0.1/24"], "dns": ["1.1.1.1"]}))
+
+    # masque 入站 warp：公钥缺失同样在 Build 期报错（只有 inbound config 一层包装）。
+    add("masque 入站 warp 缺 publicKey", {
+        "inbounds": [{"tag": "mw", "protocol": "masque", "port": 443,
+                      "settings": {"users": []},
+                      "streamSettings": {"network": "masque", "security": "tls",
+                                         "tlsSettings": {"certificates": [
+                                             {"certificateFile": "/nonexistent/c.pem",
+                                              "keyFile": "/nonexistent/k.pem"}]},
+                                         "masqueSettings": {"warp": {
+                                             "privateKey": "AQID", "address": ["172.16.0.2/32"]}}}}],
+        "outbounds": [{"protocol": "freedom"}]})
+
     # 官方对 `servers: [null]` 会 nil 解引用 panic（rc=2），本仓不复刻崩溃。
     add("trojan servers 元素为 null", {
         "outbounds": [{"protocol": "trojan", "settings": {"servers": [None]}}]},

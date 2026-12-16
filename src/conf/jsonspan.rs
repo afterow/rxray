@@ -3936,10 +3936,12 @@ fn settings_shape_error(
                 ("name", "str", "string"),
                 ("desc", "str", "string"),
                 ("mtu", "num", "uint32"),
-                ("gateway", "arr", "[]string"),
-                ("dns", "arr", "[]string"),
+                // `[]string` 的元素也要查：官方报 `TunConfig.dns.{i} of type string`，
+                // 只查外层会让容器元素漏到 serde 层报成 `invalid type: map, ...`。
+                ("gateway", "strarr", "[]string"),
+                ("dns", "strarr", "[]string"),
                 ("userLevel", "num", "uint32"),
-                ("autoSystemRoutingTable", "arr", "[]string"),
+                ("autoSystemRoutingTable", "strarr", "[]string"),
                 // 官方字段是 `*string`，但 `encoding/json` 报错文案只写元素类型 `string`。
                 ("autoOutboundsInterface", "str", "string"),
                 ("autoSystemDnsToGateway", "bool", "bool"),
