@@ -656,3 +656,15 @@ python3 testenv/tools/config_diff.py --rxray target/debug/rxray   # 本地 dev �
 
 同日复测（32/64 MB，交替 6 轮 ×18 样本）：rxray 3084.8 vs 官方 3326.7 = 0.93x，
 延迟 1.06 vs 1.05 ms —— 在自检噪声底之内，结论仍是「与 Go 持平」。
+
+## 本地 `cargo test` 为什么跑不动：是内存不是 debuginfo（2026-12-16 复验）
+
+试过把 `[profile.dev] debug` 降成 `line-tables-only`（少一半 debuginfo），测试二进制的
+**链接阶段照样把 4 GB 内存吃满**：`free -m` 里 available 掉到 13 MB，链接进程开始换页式
+打转，单次 `cargo test --bin rxray <单个 filter>` 超过 15 分钟不出结果。也就是说瓶颈是
+「单线程 GNU ld 把一个巨型 bin 拷进内存 + 无 swap」，跟调试信息量关系不大。
+
+结论（沿用旧结论，理由更明确）：**不要在本地指望 `cargo test`**，单测结论一律以 CI 的
+`cargo test` 阶段为准；本地只跑 `cargo clippy --all-targets`（编译期就能抓住类型/借用错误）
+和 e2e 子集。想要本地可跑，得换成 `lld`/`mold` 并给机器加 swap 或内存，属于环境改造，
+不在本仓范围内。
