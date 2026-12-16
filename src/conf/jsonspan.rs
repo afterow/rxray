@@ -3756,13 +3756,33 @@ fn settings_shape_error(
         if is_null(&f.value) {
             continue;
         }
-        let kind = kind_name(&f.value.kind);
+        // 整数目标类型（uint8/16/32）越界时官方连字面量一起报（`number -1`）。
+        let kind = go_kind_text(raw, &f.value, want);
         let bad = match *form {
             "arr" => !matches!(f.value.kind, Kind::Array(_)),
             "obj" => !matches!(f.value.kind, Kind::Object(_)),
             "str" => !matches!(f.value.kind, Kind::Leaf("string")),
             "bool" => !matches!(f.value.kind, Kind::Leaf("bool")),
-            "num" => !matches!(f.value.kind, Kind::Leaf("number")),
+            "num" => {
+                if !matches!(f.value.kind, Kind::Leaf("number")) {
+                    true
+                } else {
+                    let max: u64 = match *want {
+                        "uint8" => 255,
+                        "uint16" => 65535,
+                        "uint32" => u32::MAX as u64,
+                        _ => 0,
+                    };
+                    if max == 0 {
+                        false
+                    } else {
+                        match raw[f.value.start..f.value.end].parse::<i64>() {
+                            Ok(n) => n < 0 || (n as u64) > max,
+                            Err(_) => true,
+                        }
+                    }
+                }
+            }
             "map" => !matches!(f.value.kind, Kind::Object(_)),
             "strlist" => !string_list_ok(raw, &f.value),
             "b64orarr" => !matches!(f.value.kind, Kind::Array(_) | Kind::Leaf("string")),
@@ -3929,8 +3949,15 @@ fn inbound_settings_fields_error(
                             ));
                         }
                         let Kind::Object(cf) = &it.kind else { continue };
+                        // 缺 `id` 键：官方解出 Account 但 uuid 为空，handler 层报 `invalid UUID: `。
                         let Some(id) = cf.iter().find(|f| f.key.eq_ignore_ascii_case("id")) else {
-                            continue;
+                            if proto == "vmess" {
+                                crate::deprecation(
+                                    "VMess (with no Forward Secrecy, etc.)",
+                                    "VLESS Encryption",
+                                );
+                            }
+                            return Some(format!("{head}{handler}common/uuid: invalid UUID: "));
                         };
                         // 官方解析 vmess 用户前就打了弃用提示；该提示走异步 logger，
                         // 失败退出时是否可见存在竞态（实测 6 次里 0–1 次可见），保持输出。
@@ -3951,6 +3978,32 @@ fn inbound_settings_fields_error(
                                 "{head}{handler}infra/conf: {users_label} > json: cannot unmarshal {} into Go struct field {account}.{} of type string",
                                 kind_name(&id.value.kind),
                                 id.key
+                            ));
+                        }
+                    }
+                }
+            }
+            // `fallbacks[i].dest` 缺失或越界：官方在 build 期统一报这一句；
+            // `null` / 0..65535 数字 / 字符串（地址）均视为合法。
+            if let Some(fb) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("fallbacks")) {
+                if let Kind::Array(items) = &fb.value.kind {
+                    for it in items {
+                        let Kind::Object(cf) = &it.kind else { continue };
+                        let ok = match cf.iter().find(|f| f.key.eq_ignore_ascii_case("dest")) {
+                            None => false,
+                            Some(f) if is_null(&f.value) => true,
+                            Some(f) => match f.value.kind {
+                                Kind::Leaf("string") => true,
+                                Kind::Leaf("number") => raw[f.value.start..f.value.end]
+                                    .parse::<i64>()
+                                    .map(|n| (0..=65535).contains(&n))
+                                    .unwrap_or(false),
+                                _ => false,
+                            },
+                        };
+                        if !ok {
+                            return Some(format!(
+                                "{head}{handler}infra/conf: VLESS fallbacks: please fill in a valid value for every \"dest\""
                             ));
                         }
                     }

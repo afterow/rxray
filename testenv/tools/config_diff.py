@@ -752,6 +752,13 @@ def builtin_cases() -> list[dict]:
     add('dns 出站缺 rules', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'dns', 'settings': {}}]})
     add('wireguard 缺 peers', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'wireguard', 'settings': {'secretKey': 'aGVsbG8='}}]})
     add('hysteria2 出站基本', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'hysteria2', 'settings': {'address': 'a.com', 'port': 443, 'password': 'x'}}]})
+    # ---- 入站 vless/vmess 用户与 fallbacks、dokodemo uint 范围（结构级 fuzz 命中） ----
+    add('vless clients 缺 id', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'email': 'a'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('vmess clients 缺 id', {'inbounds': [{'protocol': 'vmess', 'port': 10800, 'settings': {'clients': [{'email': 'a'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('vless fallbacks 缺 dest', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'x', 'alpn': '', 'path': '/x'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('vless fallbacks dest 越界', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'x', 'alpn': '', 'path': '/x', 'dest': 65536}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('vless fallbacks dest 字符串', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'x', 'alpn': '', 'path': '/x', 'dest': 'localhost:80'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('dokodemo settings port 负数', {'inbounds': [{'protocol': 'dokodemo-door', 'port': 10802, 'settings': {'address': '1.1.1.1', 'port': -1, 'network': 'tcp'}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('masque 出站缺 path', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'masque', 'settings': {'address': 'a.com', 'port': 443}}]})
     return cases
 

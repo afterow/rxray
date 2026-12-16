@@ -176,7 +176,7 @@ impl RuleSet {
             });
             let ports = r.port.as_ref().and_then(|p| parse_ports(&p.text()));
             let mut never_matches = false;
-            let ips = (!r.ip.is_empty()).then(|| &r.ip).and_then(|list| {
+            let ips = (!r.ip.is_empty()).then_some(&r.ip).and_then(|list| {
                 let mut out = Vec::new();
                 for item in list {
                     match parse_cidr(item) {
@@ -694,7 +694,7 @@ mod finalrule_addr_gap_tests {
             action: Some("block".to_string()),
             network: None,
             port: None,
-            ip: None,
+            ip: Vec::new(),
             block_delay: None,
             delay: None,
             log_level: None,
