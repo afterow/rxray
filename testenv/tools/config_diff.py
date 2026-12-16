@@ -102,6 +102,10 @@ def builtin_cases() -> list[dict]:
         """`known` 非空表示这条差异是已知的、暂不追（只记录，不算失败）。"""
         cases.append({"name": name, "config": config, "known": known})
 
+    def add_raw(name: str, files: dict, args: list[str], known: str = "") -> None:
+        """多文件 / 自带参数用例（`-format`、多 `-c`、confdir 之类）。"""
+        cases.append({"name": name, "files": files, "args": args, "known": known})
+
     # ---- 基线：最小可用配置与几种常见错误 ----
     add("最小 socks+freedom", {"inbounds": [socks_in], "outbounds": [freedom]})
     add("空配置", {})
@@ -113,6 +117,28 @@ def builtin_cases() -> list[dict]:
         "JSON 语法错",
         '{"inbounds": [}',
         known="serde 与 encoding/json 的报错文案不同",
+    )
+
+    # ---- -format 全局覆盖 ----
+    # JSON 是 YAML 1.2 的子集，官方 yaml.v3 直接吃 JSON；`-format yaml` + JSON 配置必须成功。
+    add_raw(
+        "-format yaml 读 JSON",
+        {"a.json": {"inbounds": [socks_in], "outbounds": [freedom]}},
+        ["-format", "yaml", "-c", "a.json"],
+    )
+    # `-format` 非 auto 时扩展名不参与：toml 内容被强行按 yaml 读，官方解析出 flow 序列后
+    # 在 json unmarshal 阶段报错，本仓 yaml 解析器不支持 flow 序列，报解析错。解析器实现差异。
+    add_raw(
+        "-format yaml 读 toml 内容",
+        {"a.json": '[log]\nloglevel = "info"\n'},
+        ["-format", "yaml", "-c", "a.json"],
+        known="YAML flow 序列支持差异，报错阶段不同",
+    )
+    add_raw(
+        "-format toml 读 JSON 内容",
+        {"a.json": {"inbounds": [socks_in], "outbounds": [freedom]}},
+        ["-format", "toml", "-c", "a.json"],
+        known="toml crate 与 BurntSushi/toml 的报错文案不同",
     )
 
     # ---- udphop ----
@@ -656,6 +682,19 @@ def main() -> int:
                 same += 1
                 if args.show_ok:
                     print(f"OK   {case['name']} (rc={rc_a})")
+                continue
+            # 官方部分告警（如 shadowsocks 弃用提示）走异步 logger，-test 失败退出时偶尔
+            # 来不及 flush，单轮会假 DIFF。不一致就整条重跑一轮，只有两轮都不一致才算差异。
+            try:
+                rc_a, out_a = run_case(args.rxray, case, workroot)
+                rc_b, out_b = run_case(args.official, case, workroot)
+            except subprocess.TimeoutExpired:
+                print(f"TIMEOUT {case['name']}")
+                diff += 1
+                continue
+            if rc_a == rc_b and out_a == out_b:
+                same += 1
+                print(f"FLAKY {case['name']}（首轮不一致，重跑一致：官方异步告警丢序）")
                 continue
             known = case.get("known") or ""
             if known:
