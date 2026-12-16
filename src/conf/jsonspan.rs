@@ -4244,6 +4244,14 @@ fn inbound_settings_fields_error(
             if let Some(fb) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("fallbacks")) {
                 if let Kind::Array(items) = &fb.value.kind {
                     for (i, it) in items.iter().enumerate() {
+                        // 元素非对象：官方在 detour 反序列化阶段报结构路径（不带
+                        // `Go struct field`）；`null` 元素官方会 nil 解引用崩溃，不追。
+                        if !is_null(it) && !matches!(it.kind, Kind::Object(_)) {
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {} into VLessInboundConfig.fallbacks.{i} of type conf.VLessInboundFallback",
+                                kind_name(&it.kind)
+                            ));
+                        }
                         let Kind::Object(cf) = &it.kind else { continue };
                         let Some(x) = cf.iter().find(|f| f.key.eq_ignore_ascii_case("xver")) else {
                             continue;
@@ -4483,6 +4491,29 @@ fn emit_stream_warning(raw: &str, fields: &[Field]) {
     crate::warn_network(&net);
 }
 
+/// 入站 `tlsSettings.certificates` 的文件类错误（官方 `Failed to build TLS config.`）。
+/// 解析失败（形态非法）时返回 `None`，交给后续的形态检查报错。
+fn inbound_tls_cert_error(raw: &str, fields: &[Field], tag: &str) -> Option<String> {
+    let ss = fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("streamSettings"))?;
+    let Kind::Object(sf) = &ss.value.kind else {
+        return None;
+    };
+    let ts = sf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("tlsSettings"))?;
+    let Kind::Object(_) = &ts.value.kind else {
+        return None;
+    };
+    let parsed: crate::conf::config::TlsSettings =
+        serde_json::from_str(&raw[ts.value.start..ts.value.end]).ok()?;
+    let err = crate::app::transport::check_out_tls_build(&parsed).err()?;
+    Some(format!(
+        "infra/conf: failed to build inbound config with tag {tag} > infra/conf: Failed to build TLS config. > {err}"
+    ))
+}
+
 pub fn inbound_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let inbounds = field(&root, "inbounds")?;
@@ -4525,6 +4556,12 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
                     "infra/conf: failed to build inbound config with tag {tag} > {msg}"
                 ));
             }
+        }
+        // 官方 `StreamConfig.Build` 会先把 `tlsSettings` 建成 TLS 配置（读证书文件），
+        // 再处理 `tcpSettings.header` / `xhttpSettings.extra` / `sockopt`。所以证书文件
+        // 类错误要排在这三项之前报。
+        if let Some(msg) = inbound_tls_cert_error(raw, fields, &tag) {
+            return Some(msg);
         }
         if let Some(msg) = stream_build_for(raw, fields, &tag, true) {
             return Some(msg);

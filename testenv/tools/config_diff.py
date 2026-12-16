@@ -146,6 +146,34 @@ def builtin_cases() -> list[dict]:
                             '"peers": [{"publicKey": "Yg==", "endpoint": 2147483647}], '
                             '"mtu": 1400}}], "outbounds": [{"protocol": "freedom"}]}'},
             ["-c", "config.json"])
+    _fuuid = "b2c3d4e5-6789-4abc-8def-0123456789ab"
+    # 入站 vless fallbacks 元素必须是对象；官方在 detour 反序列化阶段报结构路径。
+    def _fb(spec):
+        return {"inbounds": [{"tag": "vless-in", "protocol": "vless", "port": 443,
+                              "settings": {"clients": [{"id": _fuuid}],
+                                           "decryption": "none", "fallbacks": spec}}],
+                "outbounds": [{"protocol": "freedom"}]}
+
+    add("vless fallbacks 元素为数字", _fb([{"dest": "127.0.0.1:1"}, 65536]))
+    add("vless fallbacks 元素为字符串", _fb(["x"]))
+    add("vless fallbacks 元素为数组", _fb([[1]]))
+    # 入站 TLS 证书文件读不到时的报错，以及它排在后续 inbound 的 port 检查之前。
+    _tls_in = {"tag": "in", "protocol": "vless", "port": 443,
+               "settings": {"clients": [{"id": _fuuid}], "decryption": "none"},
+               "streamSettings": {"network": "tcp", "security": "tls",
+                                  "tlsSettings": {"certificates": [
+                                      {"certificateFile": "/nonexistent/rxray-cert.pem",
+                                       "keyFile": "/nonexistent/rxray-key.pem"}]}}}
+    add("入站 TLS 证书文件缺失", {"inbounds": [_tls_in],
+                                 "outbounds": [{"protocol": "freedom"}]})
+    add("入站 TLS 证书缺失先于后续 inbound 的 port 检查", {
+        "inbounds": [_tls_in, {"xUnknownKey": 1}],
+        "outbounds": [{"protocol": "freedom"}]})
+    # 官方对 `servers: [null]` 会 nil 解引用 panic（rc=2），本仓不复刻崩溃。
+    add("trojan servers 元素为 null", {
+        "outbounds": [{"protocol": "trojan", "settings": {"servers": [None]}}]},
+        known="官方对 null 元素 nil 解引用 panic，本仓按解码错误处理")
+
     # vless/vmess 用户对象：`level`/`email` 属于 User 层，`flow`/`encryption`/`security`
     # 属于 account 层（官方把整个 clients 解完才报后者）。
     _uuid = "b2c3d4e5-6789-4abc-8def-0123456789ab"
