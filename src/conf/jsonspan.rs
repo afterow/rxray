@@ -4155,6 +4155,25 @@ fn inbound_settings_fields_error(
                             ));
                         }
                         let Kind::Object(cf) = &it.kind else { continue };
+                        // `keepAlive` 是 `uint32`：负数/浮点/越界/非数字都带字面量报错。
+                        if let Some(c) = cf.iter().find(|c| c.key.eq_ignore_ascii_case("keepAlive"))
+                        {
+                            if !is_null(&c.value) {
+                                let ok = matches!(c.value.kind, Kind::Leaf("number"))
+                                    && raw[c.value.start..c.value.end].parse::<u32>().is_ok();
+                                if !ok {
+                                    let kind = match c.value.kind {
+                                        Kind::Leaf("number") => {
+                                            format!("number {}", &raw[c.value.start..c.value.end])
+                                        }
+                                        ref other => kind_name(other).to_string(),
+                                    };
+                                    return Some(format!(
+                                        "{head}{detour}json: cannot unmarshal {kind} into Go struct field WireGuardConfig.peers.{i}.keepAlive of type uint32"
+                                    ));
+                                }
+                            }
+                        }
                         if let Some(c) =
                             cf.iter().find(|c| c.key.eq_ignore_ascii_case("allowedIPs"))
                         {
