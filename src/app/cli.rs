@@ -332,6 +332,27 @@ pub(crate) fn env_flag(names: &[&str]) -> Option<String> {
     None
 }
 
+/// 官方 `filesystem.ReadCert`：绝对路径直接用；相对路径按 `platform.GetCertLocation`
+/// （`xray.location.cert` / `XRAY_LOCATION_CERT`，缺省可执行文件目录）拼接。
+/// 错误文案复刻 Go `os.Open`。
+pub(crate) fn read_cert_file(file: &str) -> Result<Vec<u8>, String> {
+    let path = if std::path::Path::new(file).is_absolute() {
+        std::path::PathBuf::from(file)
+    } else {
+        let dir = env_flag(&["xray.location.cert", "XRAY_LOCATION_CERT"]).unwrap_or_else(exe_dir);
+        std::path::Path::new(&dir).join(file)
+    };
+    std::fs::read(&path).map_err(|e| {
+        let shown = path.to_string_lossy();
+        match e.raw_os_error() {
+            Some(2) => format!("open {shown}: no such file or directory"),
+            Some(13) => format!("open {shown}: permission denied"),
+            Some(21) => format!("open {shown}: is a directory"),
+            _ => format!("open {shown}: {}", e.to_string().to_lowercase()),
+        }
+    })
+}
+
 pub(crate) fn exe_dir() -> String {
     std::env::current_exe()
         .ok()

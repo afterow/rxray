@@ -321,7 +321,7 @@ impl ServerCertVerifier for PinnedCert {
 pub(crate) fn client_tls(
     server_name: &str,
     policy: &crate::peer_verify::TlsClientPolicy,
-    alpn: &[String],
+    _alpn: &[String],
 ) -> io::Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -340,13 +340,8 @@ pub(crate) fn client_tls(
     }
     // 否则按官方语义用系统 CA（rustls 空根等价于「无信任锚」，运行期握手报 unknown issuer）。
     let _ = server_name;
-    // 官方 http3.Transport 强制 ALPN `h3`；配置里给的 alpn 只用于校验一致性。
-    if !alpn.is_empty() && !alpn.iter().any(|a| a == "h3") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("hysteria: tlsSettings.alpn 必须包含 h3，当前 {:?}", alpn),
-        ));
-    }
+    // 官方 http3.Transport 自己固定 ALPN `h3`，配置里的 `tlsSettings.alpn` 不参与校验
+    // （写 `[""]` 或别的值都通过 `-test`），这里只在运行期强制 `h3`。
     cfg.alpn_protocols = vec![b"h3".to_vec()];
     Ok(cfg)
 }

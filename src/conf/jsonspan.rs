@@ -2374,6 +2374,24 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("maxSendingWindow", "uint32", "uint32"),
             ],
         ),
+        // 官方 `XDriveConfig`：字符串、`[]string`、一串 uint32 窗口参数，
+        // `template` 是 `json.RawMessage`（任意形态都合法，不校验）。
+        (
+            "xdriveSettings",
+            &[
+                ("service", "string", "string"),
+                ("remoteFolder", "string", "string"),
+                ("secrets", "[]string", "strlist"),
+                ("segmentBytes", "uint32", "uint32"),
+                ("flushIntervalMs", "uint32", "uint32"),
+                ("pollIntervalMs", "uint32", "uint32"),
+                ("maxPollIntervalMs", "uint32", "uint32"),
+                ("sessionTtlSeconds", "uint32", "uint32"),
+                ("concurrency", "uint32", "uint32"),
+                ("eagerWindowMs", "uint32", "uint32"),
+                ("holeTimeoutMs", "uint32", "uint32"),
+            ],
+        ),
         (
             "hysteriaSettings",
             &[
@@ -4518,30 +4536,74 @@ fn inbound_settings_fields_error(
             }
         }
         "wireguard" => {
-            // `address` 是 `StringList`：字符串或字符串数组，元素必须是字符串。
-            if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("address")) {
-                let bad = match &f.value.kind {
-                    Kind::Array(items) => items
-                        .iter()
-                        .position(|x| !is_null(x) && !matches!(x.kind, Kind::Leaf("string"))),
-                    Kind::Leaf("string") | Kind::Leaf("null") => None,
-                    _ => {
-                        return Some(format!(
-                            "{head}{detour}json: cannot unmarshal {} into Go struct field WireGuardConfig.address of type []string",
-                            kind_name(&f.value.kind)
-                        ))
-                    }
-                };
-                if let (Kind::Array(items), Some(j)) = (&f.value.kind, bad) {
-                    return Some(format!(
-                        "{head}{detour}json: cannot unmarshal {} into WireGuardConfig.address.{j} of type string",
-                        kind_name(&items[j].kind)
-                    ));
+            // 官方 detour 阶段就是一次 `encoding/json` 解码，错误顺序跟着文档里键的出现顺序。
+            for f in sf {
+                if is_null(&f.value) {
+                    continue;
                 }
-            }
-            // 入站侧 `peers`：元素本身不是对象、`allowedIPs` 元素不是字符串都由官方
-            // `encoding/json` 在 detour 阶段报出（路径不带 `conf.` 前缀）。
-            if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("peers")) {
+                // `address` 是 `StringList`（字符串等价单元素数组）；`remoteDNS` 是纯 `[]string`，
+                // 写成字符串会直接报 `of type []string`。
+                if f.key.eq_ignore_ascii_case("address") || f.key.eq_ignore_ascii_case("remoteDNS")
+                {
+                    let allow_str = f.key.eq_ignore_ascii_case("address");
+                    match (&f.value.kind, allow_str) {
+                        (Kind::Leaf("string"), true) => {}
+                        (Kind::Array(items), _) => {
+                            if let Some(j) = items.iter().position(|x| {
+                                !is_null(x) && !matches!(x.kind, Kind::Leaf("string"))
+                            }) {
+                                return Some(format!(
+                                    "{head}{detour}json: cannot unmarshal {} into WireGuardConfig.{}.{j} of type string",
+                                    kind_name(&items[j].kind),
+                                    f.key
+                                ));
+                            }
+                        }
+                        (other, _) => {
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {} into Go struct field WireGuardConfig.{} of type []string",
+                                kind_name(other),
+                                f.key
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                // `mtu` 是 `int32`：浮点/越界/非数字都带原字面量。
+                if f.key.eq_ignore_ascii_case("mtu") {
+                    let ok = matches!(f.value.kind, Kind::Leaf("number"))
+                        && raw[f.value.start..f.value.end]
+                            .parse::<i64>()
+                            .map(|n| n >= i32::MIN as i64 && n <= i32::MAX as i64)
+                            .unwrap_or(false);
+                    if !ok {
+                        let kind = match f.value.kind {
+                            Kind::Leaf("number") => {
+                                format!("number {}", &raw[f.value.start..f.value.end])
+                            }
+                            ref other => kind_name(other).to_string(),
+                        };
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {kind} into Go struct field WireGuardConfig.mtu of type int32"
+                        ));
+                    }
+                    continue;
+                }
+                // `IsClient` 是 `bool`，字段名按输入原样回显。
+                if f.key.eq_ignore_ascii_case("IsClient") {
+                    if !matches!(f.value.kind, Kind::Leaf("bool")) {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into Go struct field WireGuardConfig.{} of type bool",
+                            kind_name(&f.value.kind),
+                            f.key
+                        ));
+                    }
+                    continue;
+                }
+                // `peers` 元素本身不是对象、`allowedIPs` 元素不是字符串同样由 detour 阶段报出。
+                if !f.key.eq_ignore_ascii_case("peers") {
+                    continue;
+                }
                 if let Kind::Array(items) = &f.value.kind {
                     for (i, it) in items.iter().enumerate() {
                         if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
@@ -4776,6 +4838,9 @@ fn outbound_settings_shape_error(
             "WireGuardConfig",
             &[
                 ("secretKey", "str", "string"),
+                // 官方 `IsClient` 的 tag 是 `json:""`（按字段名大小写不敏感匹配），
+                // 出站 loader 先塞 `IsClient: true` 再解，类型错在 detour 阶段报。
+                ("IsClient", "bool", "bool"),
                 ("noKernelTun", "bool", "bool"),
                 ("address", "arr", "[]string"),
                 ("mtu", "num", "int32"),

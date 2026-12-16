@@ -23,16 +23,9 @@ pub(crate) fn check_out_tls_build(ts: &config::TlsSettings) -> Result<(), String
                         .to_string(),
                 );
             }
-            if let Err(e) = std::fs::read(&file) {
-                // Go 的 `os.ReadFile` 错误文本是 `open <path>: <原因>`，这里按 errno 映射常见两种。
-                let reason = match e.kind() {
-                    std::io::ErrorKind::NotFound => "no such file or directory".to_string(),
-                    std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
-                    _ => e.to_string(),
-                };
-                return Err(format!(
-                    "infra/conf: failed to parse certificate > open {file}: {reason}"
-                ));
+            // 官方走 `filesystem.ReadCert`：相对路径按证书目录（缺省可执行文件目录）解析。
+            if let Err(e) = crate::app::cli::read_cert_file(&file) {
+                return Err(format!("infra/conf: failed to parse certificate > {e}"));
             }
         }
     }

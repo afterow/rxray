@@ -19,46 +19,85 @@ fn is_valid_var_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// `encoding/json` 报错里的值类型词。
+fn json_kind_word(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// 数字错误文案带原字面量；serde 只留数值，按 JSON 习惯回写（整数不带小数点）。
+fn json_number_text(v: &Value) -> String {
+    match v {
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// 官方 `PraseByteSlice`：`type` 决定 `packet`/`bytes` 的 JSON 形态。
 fn parse_byte_slice(data: Option<&Value>, typ: &str) -> Result<Vec<u8>, String> {
     match typ.to_lowercase().as_str() {
         "" | "array" => match data {
             None | Some(Value::Null) => Ok(Vec::new()),
+            // `encoding/json` 解 `[]byte` 走逐元素 `uint8` 解码：`null` 元素按零值填 0，
+            // 其余类型报 `.下标 of type uint8`（数字带原字面量），路径里只有下标没有字段名。
             Some(Value::Array(items)) => {
                 let mut out = Vec::with_capacity(items.len());
-                for v in items {
-                    let n = v
-                        .as_u64()
-                        .filter(|n| *n <= 255)
-                        .ok_or_else(|| "invalid byte in array".to_string())?;
-                    out.push(n as u8);
+                for (i, v) in items.iter().enumerate() {
+                    match v {
+                        Value::Null => out.push(0),
+                        Value::Number(_) => match v.as_u64().filter(|n| *n <= 255) {
+                            Some(n) => out.push(n as u8),
+                            None => {
+                                return Err(format!(
+                                    "json: cannot unmarshal number {} into .{i} of type uint8",
+                                    json_number_text(v)
+                                ));
+                            }
+                        },
+                        other => {
+                            return Err(format!(
+                                "json: cannot unmarshal {} into .{i} of type uint8",
+                                json_kind_word(other)
+                            ));
+                        }
+                    }
                 }
                 Ok(out)
             }
-            Some(_) => {
-                Err("json: cannot unmarshal non-array into Go value of type []uint8".to_string())
-            }
+            Some(other) => Err(format!(
+                "json: cannot unmarshal {} into Go value of type []uint8",
+                json_kind_word(other)
+            )),
         },
         "str" => match data {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::String(s)) => Ok(s.as_bytes().to_vec()),
-            Some(_) => {
-                Err("json: cannot unmarshal non-string into Go value of type string".to_string())
-            }
+            Some(other) => Err(format!(
+                "json: cannot unmarshal {} into Go value of type string",
+                json_kind_word(other)
+            )),
         },
         "hex" => match data {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::String(s)) => decode_hex(s),
-            Some(_) => {
-                Err("json: cannot unmarshal non-string into Go value of type string".to_string())
-            }
+            Some(other) => Err(format!(
+                "json: cannot unmarshal {} into Go value of type string",
+                json_kind_word(other)
+            )),
         },
         "base64" => match data {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::String(s)) => decode_base64(s),
-            Some(_) => {
-                Err("json: cannot unmarshal non-string into Go value of type string".to_string())
-            }
+            Some(other) => Err(format!(
+                "json: cannot unmarshal {} into Go value of type string",
+                json_kind_word(other)
+            )),
         },
         _ => Err("unknown type".to_string()),
     }
@@ -85,23 +124,67 @@ fn hex_digit(b: u8, _pos: usize) -> Result<u8, String> {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(format!("encoding/hex: invalid byte: U+{:04X}", b as u32)),
+        _ => Err(format!(
+            "encoding/hex: invalid byte: U+{:04X} '{}'",
+            b as u32,
+            char::from(b)
+        )),
     }
 }
 
+/// 官方用 `base64.StdEncoding`：按 4 字符一个 quantum 解码。整组内非法字符报该字符位置，
+/// 尾部不足一组（长度 %4 == 1/2/3）一律报该组起点；组内 `=` 位置非法则报第一个 `=`。
 fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD
-        .decode(s)
-        .map_err(|e| format!("illegal base64 data at input byte {}", base64_offset(&e)))
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b.len() - i < 4 {
+            return Err(format!("illegal base64 data at input byte {i}"));
+        }
+        let mut v = [0u8; 4];
+        let mut pad: Option<usize> = None;
+        for j in 0..4 {
+            let c = b[i + j];
+            if c == b'=' {
+                pad.get_or_insert(j);
+                continue;
+            }
+            if let Some(p) = pad {
+                // 组内出现 `=` 之后又出现数据字符：`AA=A` 报第一个 `=` 的位置。
+                return Err(format!("illegal base64 data at input byte {}", i + p));
+            }
+            match base64_value(c) {
+                Some(x) => v[j] = x,
+                None => return Err(format!("illegal base64 data at input byte {}", i + j)),
+            }
+        }
+        match pad {
+            None => {
+                out.push((v[0] << 2) | (v[1] >> 4));
+                out.push((v[1] << 4) | (v[2] >> 2));
+                out.push((v[2] << 6) | v[3]);
+            }
+            Some(3) => {
+                out.push((v[0] << 2) | (v[1] >> 4));
+                out.push((v[1] << 4) | (v[2] >> 2));
+            }
+            Some(2) => out.push((v[0] << 2) | (v[1] >> 4)),
+            Some(p) => return Err(format!("illegal base64 data at input byte {}", i + p)),
+        }
+        i += 4;
+    }
+    Ok(out)
 }
 
-fn base64_offset(e: &base64::DecodeError) -> usize {
-    match e {
-        base64::DecodeError::InvalidByte(pos, _) => *pos,
-        base64::DecodeError::InvalidLength(pos) => *pos,
-        base64::DecodeError::InvalidLastSymbol(pos, _) => *pos,
-        _ => 0,
+fn base64_value(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
     }
 }
 

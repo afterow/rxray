@@ -300,7 +300,10 @@ pub(crate) fn validate_mask_chain(
             res.map_err(|e| {
                 // `encoding/json` 的解码错误官方不额外套 `infra/conf: `，只有业务错误
                 //（`unknown udp mode` / `invalid variable name` 等）才带这层前缀。
-                if e.starts_with("json: ") {
+                if e.starts_with("json: ")
+                    || e.starts_with("encoding/hex: ")
+                    || e.starts_with("illegal base64")
+                {
                     format!("{mask_prefix} > infra/conf: failed to build mask with type header-custom > {e}")
                 } else {
                     format!("{mask_prefix} > infra/conf: failed to build mask with type header-custom > infra/conf: {e}")
@@ -1941,7 +1944,7 @@ infra/conf: Metrics must have a tag or listen address."
     let mut tags: Vec<String> = Vec::new();
     // create 期才报的重复 tag（见入站循环里的说明）。
     let mut dup_inbound: Option<String> = None;
-    for i in &cfg.inbounds {
+    for (in_idx, i) in cfg.inbounds.iter().enumerate() {
         // 官方 Build 顺序实测：端口/listen 校验先于协议识别（`inbounds:[null]` 报的是
         // Listen on AnyIP，不是 unknown config id）。
         if i.protocol != "tun" {
@@ -2407,6 +2410,24 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
                 "infra/conf: failed to build inbound config with tag {itag} > \
 infra/conf: the masque transport can only be used by the masque inbound"
             ));
+        }
+        // 官方 `validateXDrive`：xdrive 传输的入站只能监听一个端口（`"port": 0` 展开成
+        // 0 个端口也算错，`"port": "0"` 则是 1 个）。没写 `port` 时官方 `pl` 是 nil，跳过。
+        if i.stream_settings
+            .as_ref()
+            .and_then(|s| s.network.as_deref())
+            .map(|n| n.eq_ignore_ascii_case("xdrive"))
+            .unwrap_or(false)
+        {
+            if let Some(Some(n)) = cfg.inbound_port_counts.get(in_idx) {
+                if *n != 1 {
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: the xdrive transport can only listen on one port",
+                        i.tag.clone().unwrap_or_default()
+                    ));
+                }
+            }
         }
         // 官方判重发生在 create 期（`app/proxyman/inbound: existing tag found`），且只看
         // 显式 `tag`：两个都省略 tag 的同协议入站是合法的（默认 tag 不进判重表）。

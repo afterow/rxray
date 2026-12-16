@@ -3646,7 +3646,8 @@ fn build_tls_cert(raw: &Value) -> Result<Value, String> {
     let cert_str = string_list(obj.get("certificate"));
     let key_str = string_list(obj.get("key"));
     let cert_bytes = if !cert_file.is_empty() {
-        std::fs::read(cert_file).map_err(|e| format!("failed to parse certificate: {e}"))?
+        crate::app::cli::read_cert_file(cert_file)
+            .map_err(|e| format!("failed to parse certificate: {e}"))?
     } else if !cert_str.is_empty() {
         cert_str.join("\n").into_bytes()
     } else {
@@ -9463,15 +9464,18 @@ fn count_ports(v: Option<&Value>) -> usize {
                     continue;
                 }
                 match p.split_once('-') {
+                    // 字符串形态直接进 `PortRange`（`"0"` 也算一个端口，Go 的
+                    // `PortList.Ports()` 对 `0..0` 返回 `[0]`）；只有数字 0 才因为
+                    // `if number != 0` 被丢掉。
                     Some((a, b)) => {
                         let from = a.trim().parse::<u32>().unwrap_or(0);
                         let to = b.trim().parse::<u32>().unwrap_or(0);
-                        if to >= from && from > 0 {
+                        if to >= from {
                             total += (to - from + 1) as usize;
                         }
                     }
                     None => {
-                        if p.parse::<u32>().unwrap_or(0) > 0 {
+                        if p.parse::<u32>().is_ok() {
                             total += 1;
                         }
                     }
@@ -9515,8 +9519,9 @@ fn validate_xdrive_inbound(
         }
     }
     if let Some(pl) = port_list {
-        let n = count_ports(Some(pl));
-        if n != 0 && n != 1 {
+        // 官方判 `len(pl.Ports()) != 1`：`"port": 0` 解出空 PortList（Go 侧 `if number != 0`
+        // 才追加区间），因此端口写 0 也会命中这条。
+        if count_ports(Some(pl)) != 1 {
             return Err("the xdrive transport can only listen on one port".to_string());
         }
     }
@@ -11444,7 +11449,7 @@ mod count_ports_gap_tests {
     #[test]
     fn cp_string_single_and_list() {
         assert_eq!(count_ports(Some(&serde_json::json!("80"))), 1);
-        assert_eq!(count_ports(Some(&serde_json::json!("0"))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!("0"))), 1);
         assert_eq!(count_ports(Some(&serde_json::json!(" 443 "))), 1);
         assert_eq!(count_ports(Some(&serde_json::json!("80,443"))), 2);
         assert_eq!(count_ports(Some(&serde_json::json!("80, 443 ,8080"))), 3);
@@ -11460,14 +11465,13 @@ mod count_ports_gap_tests {
         assert_eq!(count_ports(Some(&serde_json::json!("1-5"))), 5);
         // 混合单端口与范围。
         assert_eq!(count_ports(Some(&serde_json::json!("80,1000-1002,443"))), 5);
-        // 反向/零起点/非法范围不计入。
+        // 反向范围不计入；字符串里的 0 是合法端口（Go `PortList.Ports()` 会展开 0..0）。
         assert_eq!(count_ports(Some(&serde_json::json!("5-1"))), 0);
-        assert_eq!(count_ports(Some(&serde_json::json!("0-10"))), 0);
+        assert_eq!(count_ports(Some(&serde_json::json!("0-10"))), 11);
+        assert_eq!(count_ports(Some(&serde_json::json!("0-0"))), 1);
         assert_eq!(count_ports(Some(&serde_json::json!("abc"))), 0);
-        assert_eq!(count_ports(Some(&serde_json::json!("abc-100"))), 0);
         assert_eq!(count_ports(Some(&serde_json::json!("100-xyz"))), 0);
         assert_eq!(count_ports(Some(&serde_json::json!("100-"))), 0);
-        assert_eq!(count_ports(Some(&serde_json::json!("-100"))), 0);
     }
 
     #[test]

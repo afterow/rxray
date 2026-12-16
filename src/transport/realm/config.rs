@@ -405,43 +405,15 @@ fn validate_tls_config(tc: &Value) -> Result<(), String> {
                     .to_string(),
             );
         }
-        read_cert_file(&cert_file)
+        crate::app::cli::read_cert_file(&cert_file)
             .map_err(|e| format!("infra/conf: failed to parse certificate > {e}"))?;
         let key_file = fields.get("keyFile").cloned().unwrap_or_default();
         if !key_file.is_empty() {
-            read_cert_file(&key_file)
+            crate::app::cli::read_cert_file(&key_file)
                 .map_err(|e| format!("infra/conf: failed to parse key > {e}"))?;
         }
     }
     Ok(())
-}
-
-/// 官方 `filesystem.ReadCert`：绝对路径直接用，相对路径按 `xray.location.cert`
-/// （缺省为可执行文件目录）拼接。错误文案复刻 Go `os.Open`。
-fn read_cert_file(file: &str) -> Result<Vec<u8>, String> {
-    let path = if std::path::Path::new(file).is_absolute() {
-        std::path::PathBuf::from(file)
-    } else {
-        let dir = std::env::var("XRAY_LOCATION_CERT")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|p| p.to_string_lossy().into_owned()))
-            })
-            .unwrap_or_default();
-        std::path::Path::new(&dir).join(file)
-    };
-    std::fs::read(&path).map_err(|e| {
-        let shown = path.to_string_lossy();
-        match e.raw_os_error() {
-            Some(2) => format!("open {shown}: no such file or directory"),
-            Some(13) => format!("open {shown}: permission denied"),
-            Some(21) => format!("open {shown}: is a directory"),
-            _ => format!("open {shown}: {}", e.to_string().to_lowercase()),
-        }
-    })
 }
 
 fn json_kind(v: &Value) -> &'static str {

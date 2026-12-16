@@ -37,7 +37,7 @@ DEFAULT_OFFICIAL = os.path.join(ROOT, "bin", "xray")
 TS_RE = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s?")
 
 
-def normalize(text: str, tmpdir: str) -> list[str]:
+def normalize(text: str, tmpdir: str, dirs: list[str] = []) -> list[str]:
     """把一次 `-test` 的输出压成可比对的若干行。"""
     out: list[str] = []
     for raw in text.splitlines():
@@ -45,6 +45,12 @@ def normalize(text: str, tmpdir: str) -> list[str]:
         line = TS_RE.sub("", line)
         if tmpdir:
             line = line.replace(tmpdir, "<tmp>")
+        # 可执行文件目录与资产目录两边天然不同（证书相对路径、geo 文件报错都会带），
+        # 统一归一成 `<dirs>`。资产目录两边一致但官方 exe 目录就等于资产目录，
+        # 只替换一边会把同一条报错替换成不同形状。
+        for d in dirs:
+            if d:
+                line = line.replace(d, "<dirs>")
         # 版本横幅两边必然不同（rxray-0.1.0 / 提交号），不参与比较。
         if line.startswith("Xray ") or line.startswith("A unified platform"):
             continue
@@ -59,6 +65,8 @@ def normalize(text: str, tmpdir: str) -> list[str]:
 
 
 def run(binary: str, config_path: str, extra: list[str], tmpdir: str) -> tuple[int, list[str]]:
+    exedir = os.path.dirname(os.path.abspath(binary))
+    asset = os.path.join(ROOT, "bin")
     cmd = [binary, "-test", *extra]
     # 两边资产目录必须一致：官方默认在可执行文件旁找 geoip.dat，rxray 在 target/debug
     # 旁没有，geo 规则用例会变成「找不到文件」的假差异。
@@ -69,7 +77,7 @@ def run(binary: str, config_path: str, extra: list[str], tmpdir: str) -> tuple[i
     # stderr 合到 stdout：两边把 Info 写不同流，分开收集会把顺序搞乱、制造假 DIFF。
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, timeout=60, cwd=tmpdir, env=env)
-    return proc.returncode, normalize(proc.stdout or "", tmpdir)
+    return proc.returncode, normalize(proc.stdout or "", tmpdir, [exedir, asset])
 
 
 def run_case(binary: str, case: dict, workroot: str) -> tuple[int, list[str]]:
@@ -186,6 +194,26 @@ def builtin_cases() -> list[dict]:
     add("入站 TLS 证书缺失先于后续 inbound 的 port 检查", {
         "inbounds": [_tls_in, {"xUnknownKey": 1}],
         "outbounds": [{"protocol": "freedom"}]})
+    # 证书相对路径：官方走 `filesystem.ReadCert`，相对路径拼在证书目录（`XRAY_LOCATION_CERT`
+    # 缺省为可执行文件目录）后面，不是当前工作目录。报错里带的是拼接后的路径。
+    _tls_in_rel = {"tag": "in", "protocol": "vless", "port": 443,
+                   "settings": {"clients": [{"id": _fuuid}], "decryption": "none"},
+                   "streamSettings": {"network": "tcp", "security": "tls",
+                                      "tlsSettings": {"certificates": [
+                                          {"certificateFile": "no-such-cert.pem",
+                                           "keyFile": "no-such-key.pem"}]}}}
+    add("入站 TLS 证书相对路径按证书目录解析", {"inbounds": [_tls_in_rel],
+                                               "outbounds": [{"protocol": "freedom"}]})
+    add("出站 TLS 证书相对路径按证书目录解析", {
+        "inbounds": [socks_in],
+        "outbounds": [{"protocol": "vless",
+                       "settings": {"vnext": [{"address": "127.0.0.1", "port": 443,
+                                               "users": [{"id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+                                                          "encryption": "none"}]}]},
+                       "streamSettings": {"network": "tcp", "security": "tls",
+                                          "tlsSettings": {"certificates": [
+                                              {"certificateFile": "no-such-cert.pem"}]}}}]})
+
     # 官方对 `servers: [null]` 会 nil 解引用 panic（rc=2），本仓不复刻崩溃。
     add("trojan servers 元素为 null", {
         "outbounds": [{"protocol": "trojan", "settings": {"servers": [None]}}]},
@@ -260,6 +288,21 @@ def builtin_cases() -> list[dict]:
     add("header-custom 链为数字", _hc("tcp", {"servers": 5}))
     add("header-custom udp 元素为数字", _hc("udp", {"client": [1]}))
     add("header-custom udp 链为数字", _hc("udp", {"client": 5}))
+    # `packet`/`bytes` 走官方 `PraseByteSlice`：`[]byte` 按 `encoding/json` 逐元素解，
+    # `null` 元素填 0，其余类型报 `.下标 of type uint8`；hex/base64 的错文案不带 `infra/conf:` 前缀。
+    add("header-custom packet 数组含 null", _hc("udp", {"client": [{"packet": [None]}]}))
+    add("header-custom packet 元素越界 300", _hc("udp", {"client": [{"packet": [300]}]}))
+    add("header-custom packet 元素为字符串", _hc("udp", {"client": [{"packet": ["a"]}]}))
+    add("header-custom packet 元素为对象", _hc("udp", {"client": [{"packet": [{"a": 1}]}]}))
+    add("header-custom packet 非数组（布尔）", _hc("udp", {"client": [{"packet": True}]}))
+    add("header-custom packet 非数组（数字）", _hc("udp", {"client": [{"packet": 1.5}]}))
+    add("header-custom str 型 packet 为数字", _hc("udp", {"client": [{"packet": 5, "type": "str"}]}))
+    add("header-custom hex 非法字节", _hc("udp", {"client": [{"packet": "zz", "type": "hex"}]}))
+    add("header-custom hex 奇数长度", _hc("udp", {"client": [{"packet": "abc", "type": "hex"}]}))
+    add("header-custom base64 短尾组", _hc("udp", {"client": [{"packet": "abcde", "type": "base64"}]}))
+    add("header-custom base64 三字符尾组", _hc("udp", {"client": [{"packet": "abcdefg", "type": "base64"}]}))
+    add("header-custom base64 填充位置错", _hc("udp", {"client": [{"packet": "AA=A", "type": "base64"}]}))
+    add("header-custom tcp packet 元素越界", _hc("tcp", {"client": [{"packet": [300]}]}))
     # sudoku 的字符串/表名/padding 字段类型（padding 是无符号 32 位）。
     def _sd(settings):
         return {"inbounds": [{"tag": "i", "protocol": "socks", "port": 10800,
@@ -954,6 +997,86 @@ def builtin_cases() -> list[dict]:
     )
     add("xdrive network 与 settings 不匹配", {"inbounds": [socks_in], "outbounds": [
         {"protocol": "freedom", "streamSettings": {"network": "xdrive"}, "settings": {}}]})
+    # 官方 `validateXDrive`：xdrive 传输只能监听一个端口。`"port": 0` 走
+    # `PortList.UnmarshalJSON` 的数字分支（`if number != 0` 才追加区间）→ 0 个端口；
+    # 字符串形态 `"0"` / `"0-0"` 直接进 `PortRange` → 1 个端口，合法。
+    def _xd_in(port, listen=None):
+        ib = {"tag": "in", "port": port, "protocol": "vless",
+              "settings": {"decryption": "mlkem768x25519plus.native.600s."
+                                         "WDhyJj96GSvfbxM26Vpr6Y56wf1ZX0yDS6mHLbII6Hs",
+                           "clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]},
+              "streamSettings": {"network": "xdrive", "xdriveSettings": {
+                  "service": "s3", "remoteFolder": "rx-test/s3",
+                  "secrets": ["AKID", "SECRET"],
+                  "s3": {"endpoint": "https://s3.example.com", "region": "us-east-1",
+                         "bucket": "rx-bucket", "pathStyle": True}}}}
+        if listen:
+            ib["listen"] = listen
+        return {"inbounds": [ib], "outbounds": [freedom]}
+
+    add("xdrive 入站端口数字 0", _xd_in(0))
+    add("xdrive 入站端口字符串 0", _xd_in("0"))
+    add("xdrive 入站端口范围 0-0", _xd_in("0-0"))
+    add("xdrive 入站端口单个 443", _xd_in(443))
+    add("xdrive 入站端口两段 443,444", _xd_in("443,444"))
+    add("xdrive 入站端口区间 100-102", _xd_in("100-102"))
+    add("xdrive 入站端口数字 0 带 listen", _xd_in(0, listen="127.0.0.1"))
+
+    # ---- wireguard 入站 detour 解码期（官方按文档里的键顺序报第一个类型错） ----
+    def _wg_in(settings):
+        return {"inbounds": [{"tag": "in", "port": 1080, "protocol": "wireguard",
+                              "settings": {"secretKey": "ab" * 32, **settings}}],
+                "outbounds": [freedom]}
+
+    add("wireguard IsClient 为数字", _wg_in({"IsClient": 1000000000}))
+    add("wireguard isClient 小写为字符串", _wg_in({"isClient": "true"}))
+    add("wireguard mtu 为小数", _wg_in({"mtu": 1.5}))
+    add("wireguard mtu 越界 int32", _wg_in({"mtu": 3000000000}))
+    add("wireguard mtu 为字符串", _wg_in({"mtu": "9"}))
+    add("wireguard remoteDNS 为字符串", _wg_in({"remoteDNS": "1.1.1.1"}))
+    add("wireguard remoteDNS 元素为数字", _wg_in({"remoteDNS": [1]}))
+    add("wireguard remoteDNS 在前 address 在后", _wg_in({"remoteDNS": [1], "address": [True]}))
+    add("wireguard address 在前 remoteDNS 在后", _wg_in({"address": [True], "remoteDNS": [1]}))
+
+    # ---- xdns 掩码结构体：官方 `XDNS` 是 `encoding/json` 直解，字段类型错在 Build 前报 ----
+    def _xdns(settings):
+        return {"inbounds": [socks_in], "outbounds": [{
+            "protocol": "freedom", "tag": "hy",
+            "streamSettings": {"network": "tcp", "finalmask": {"udp": [
+                {"type": "xdns", "settings": settings}]}}}]}
+
+    add("xdns resolvers 为字符串", _xdns({"resolvers": "999"}))
+    add("xdns resolvers 元素为字符串", _xdns({"resolvers": ["1.1.1.1"]}))
+    add("xdns resolvers.addrs 为数字", _xdns({"resolvers": [{"addrs": 5}]}))
+    add("xdns resolvers.addrs 元素为数字", _xdns({"resolvers": [{"addrs": [1]}]}))
+    add("xdns resolvers.worker 为字符串", _xdns({"resolvers": [{"worker": "2"}]}))
+    add("xdns resolvers.tlsConfig 为字符串", _xdns({"resolvers": [
+        {"addrs": ["1.1.1.1:53"], "tlsConfig": "x"}]}))
+    add("xdns resolvers.quicConfig 为字符串", _xdns({"resolvers": [
+        {"addrs": ["1.1.1.1:53"], "quicConfig": "x"}]}))
+    add("xdns domains 为字符串", _xdns({"domains": "a.com"}))
+    add("xdns domains 元素为字符串", _xdns({"domains": ["a.com"]}))
+    add("xdns domains.names 为字符串", _xdns({"domains": [{"names": "a.com"}]}))
+    add("xdns domains.names 元素为数字", _xdns({"domains": [{"names": [1]}]}))
+    add("xdns domains.lenLimit 为字符串", _xdns({"domains": [
+        {"names": ["a.com"], "lenLimit": "5"}]}))
+    add("xdns domains.types 为字符串", _xdns({"domains": [
+        {"names": ["a.com"], "types": "1"}]}))
+    add("xdns domains.types 元素为字符串", _xdns({"domains": [
+        {"names": ["a.com"], "types": ["1"]}]}))
+    add("xdns domains.edns0 为字符串", _xdns({"domains": [
+        {"names": ["a.com"], "edns0": "1"}]}))
+    add("xdns extraPoll 为字符串", _xdns({"extraPoll": "5"}))
+    add("xdns 正常配置", _xdns({"resolvers": [{"addrs": ["1.1.1.1:53"]}],
+                                "domains": [{"names": ["a.com"]}]}))
+
+    # 官方 hysteria 出站的 `tlsSettings.alpn` 不参与校验（http3 自己固定 h3）。
+    add("hysteria 出站 alpn 为空串", {"inbounds": [socks_in], "outbounds": [{
+        "protocol": "hysteria",
+        "settings": {"version": 2, "address": "127.0.0.1", "port": 12490},
+        "streamSettings": {"network": "hysteria", "security": "tls",
+                           "tlsSettings": {"serverName": "localhost", "alpn": [""]},
+                           "hysteriaSettings": {"version": 2, "auth": "a"}}}]})
 
     # ---- policy 各字段 ----
     add("policy levels 各字段", {"inbounds": [socks_in], "outbounds": [freedom], "policy": {"levels": {

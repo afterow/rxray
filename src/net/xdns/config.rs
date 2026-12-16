@@ -258,10 +258,164 @@ fn check_quic(quic: &Option<serde_json::Value>, index: usize) -> Result<(), Stri
     })
 }
 
+/// `encoding/json` 报错里的值类型词。
+fn kind_word(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+fn is_int32(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(x) => x >= i32::MIN as i64 && x <= i32::MAX as i64,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn int32_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Number(n) => format!("number {n}"),
+        other => kind_word(other).to_string(),
+    }
+}
+
+/// 官方 `XDNS` 是 `encoding/json` 直接解的结构体，字段类型错在 Build 之前就报，
+/// 报错顺序跟着文档里键的出现顺序。
+fn check_shape(obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        let lk = k.to_ascii_lowercase();
+        if lk == "domains" || lk == "resolvers" {
+            let (elem_ty, list_ty) = if lk == "domains" {
+                ("conf.XDNSDomain", "[]conf.XDNSDomain")
+            } else {
+                ("conf.XDNSResolver", "[]conf.XDNSResolver")
+            };
+            let items = match v {
+                serde_json::Value::Array(a) => a,
+                other => {
+                    return Err(format!(
+                        "json: cannot unmarshal {} into Go struct field XDNS.{lk} of type {list_ty}",
+                        kind_word(other)
+                    ));
+                }
+            };
+            for (i, it) in items.iter().enumerate() {
+                if it.is_null() {
+                    continue;
+                }
+                let Some(fields) = it.as_object() else {
+                    return Err(format!(
+                        "json: cannot unmarshal {} into XDNS.{lk}.{i} of type {elem_ty}",
+                        kind_word(it)
+                    ));
+                };
+                for (fk, fv) in fields {
+                    if fv.is_null() {
+                        continue;
+                    }
+                    let flk = fk.to_ascii_lowercase();
+                    let base = format!("XDNS.{lk}.{i}.{fk}");
+                    let (list_ok, inner): (bool, Option<&'static str>) = if lk == "domains" {
+                        match flk.as_str() {
+                            "names" => (fv.is_array(), Some("string")),
+                            "types" => (fv.is_array(), Some("int32")),
+                            _ => (true, None),
+                        }
+                    } else {
+                        match flk.as_str() {
+                            "addrs" => (fv.is_array(), Some("string")),
+                            _ => (true, None),
+                        }
+                    };
+                    if let Some(inner) = inner {
+                        let list_ty = format!("[]{inner}");
+                        let arr = match fv {
+                            serde_json::Value::Array(a) => a,
+                            other => {
+                                return Err(format!(
+                                    "json: cannot unmarshal {} into Go struct field {base} of type {list_ty}",
+                                    kind_word(other)
+                                ));
+                            }
+                        };
+                        let _ = list_ok;
+                        for (j, one) in arr.iter().enumerate() {
+                            if one.is_null() {
+                                continue;
+                            }
+                            let ok = if inner == "string" {
+                                one.is_string()
+                            } else {
+                                is_int32(one)
+                            };
+                            if !ok {
+                                let kind = if inner == "string" {
+                                    kind_word(one).to_string()
+                                } else {
+                                    int32_text(one)
+                                };
+                                return Err(format!(
+                                    "json: cannot unmarshal {kind} into {base}.{j} of type {inner}"
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                    // 其余标量/对象字段。
+                    let want: Option<&'static str> = match (lk.as_str(), flk.as_str()) {
+                        ("domains", "lenlimit") | ("domains", "labellimit") => Some("int32"),
+                        ("domains", "edns0") => Some("int32"),
+                        ("resolvers", "worker") => Some("int32"),
+                        ("resolvers", "tlsconfig") => Some("conf.TLSConfig"),
+                        ("resolvers", "quicconfig") => Some("conf.QuicParamsConfig"),
+                        _ => None,
+                    };
+                    if let Some(want) = want {
+                        let ok = match want {
+                            "int32" => is_int32(fv),
+                            _ => fv.is_object(),
+                        };
+                        if !ok {
+                            let kind = if want == "int32" {
+                                int32_text(fv)
+                            } else {
+                                kind_word(fv).to_string()
+                            };
+                            return Err(format!(
+                                "json: cannot unmarshal {kind} into Go struct field {base} of type {want}"
+                            ));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if lk == "extrapoll" && !is_int32(v) {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go struct field XDNS.extraPoll of type int32",
+                int32_text(v)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 逐 resolver 解析地址，最后校验 `extraPoll`。
 pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSettings, String> {
     let empty = serde_json::Map::new();
     let obj = settings.and_then(|v| v.as_object()).unwrap_or(&empty);
+    check_shape(obj)?;
     let mut domains = Vec::new();
     let mut domain_cfgs: Vec<DomainCfg> = Vec::new();
     let mut shows: Vec<String> = Vec::new();

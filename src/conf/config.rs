@@ -6,6 +6,10 @@ use std::fs;
 pub struct Config {
     #[serde(default, deserialize_with = "de_null_vec_inbounds")]
     pub inbounds: Vec<Inbound>,
+    /// 每个入站的端口列表展开个数（官方 `len(PortList.Ports())`），`None` 表示没写 `port`。
+    /// 只有 xdrive 传输的单端口校验用得到；serde 不参与，`load_text` 解码前从原始 JSON 记录。
+    #[serde(skip)]
+    pub inbound_port_counts: Vec<Option<usize>>,
     #[serde(default, deserialize_with = "de_null_vec_outbounds")]
     pub outbounds: Vec<Outbound>,
     #[serde(default)]
@@ -700,6 +704,45 @@ where
 }
 
 /// 入站端口的宽松解码：取首段首端口，非法形态已在 `inbound_port_error` 拦截。
+/// 官方 `PortList.Ports()` 的长度：数字 0 因为 `if number != 0` 不追加区间（0 个端口），
+/// 字符串形态每个条目都进 `PortRange`（`"0"` 也展开出 1 个端口）。
+fn port_count_of(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Number(n) => {
+            if n.as_u64().map(|x| x != 0).unwrap_or(false) {
+                1
+            } else {
+                0
+            }
+        }
+        serde_json::Value::String(s) => {
+            let mut total = 0usize;
+            for part in s.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                match p.split_once('-') {
+                    Some((a, b)) => {
+                        let from = a.trim().parse::<u32>().unwrap_or(0);
+                        let to = b.trim().parse::<u32>().unwrap_or(0);
+                        if to >= from {
+                            total += (to - from + 1) as usize;
+                        }
+                    }
+                    None => {
+                        if p.parse::<u32>().is_ok() {
+                            total += 1;
+                        }
+                    }
+                }
+            }
+            total
+        }
+        _ => 0,
+    }
+}
+
 fn de_opt_inbound_port<'de, D>(d: D) -> Result<Option<u16>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2668,7 +2711,22 @@ impl Config {
 infra/conf/serial: failed to read config file > {err}"
             ));
         }
-        serde_json::from_value(value).map_err(|e| format!("parse {path}: {e}"))
+        let counts: Vec<Option<usize>> = value
+            .get("inbounds")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|ib| match ib.get("port") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(p) => Some(port_count_of(p)),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut cfg: Self =
+            serde_json::from_value(value).map_err(|e| format!("parse {path}: {e}"))?;
+        cfg.inbound_port_counts = counts;
+        Ok(cfg)
     }
 
     pub fn socks_inbound(&self) -> Option<&Inbound> {
