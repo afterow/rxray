@@ -103,6 +103,21 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XmcConfig, 
     let empty = serde_json::json!({});
     let settings = settings.unwrap_or(&empty);
 
+    // 官方先整体 `json.Unmarshal` settings，`password` 非字符串在这里就报类型错。
+    if let Some(pw) = settings.get("password") {
+        if !pw.is_null() && !pw.is_string() {
+            let kind = match pw {
+                serde_json::Value::Bool(_) => "bool",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::Object(_) => "object",
+                _ => "null",
+            };
+            return Err(format!(
+                "json: cannot unmarshal {kind} into Go struct field XMC.password of type string"
+            ));
+        }
+    }
     let profiles = settings
         .get("profiles")
         .and_then(|v| v.as_array())

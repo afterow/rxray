@@ -484,6 +484,14 @@ pub(crate) fn xhttp_build_check(xs: &config::XhttpSettings, pfx: &str) -> Result
             "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported mode: {mode_check}"
         ));
     }
+    // 官方顺序：extra → mode → headers(host) → xPaddingBytes → padding key/header/placement。
+    if let Some(r) = xs.x_padding_bytes.as_ref() {
+        if (r.from, r.to) != (0, 0) && (r.from <= 0 || r.to <= 0) {
+            return Err(format!(
+                "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: xPaddingBytes cannot be disabled"
+            ));
+        }
+    }
     // 官方 `SplitHTTPConfig.Build` 的枚举校验顺序：padding placement → padding method
     // → uplinkDataPlacement → uplinkHTTPMethod → sessionIDPlacement → seqPlacement → downloadSettings。
     let pad_place = xs.x_padding_placement.as_deref().unwrap_or("");

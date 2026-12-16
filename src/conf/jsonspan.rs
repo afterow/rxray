@@ -3983,6 +3983,21 @@ fn inbound_settings_fields_error(
                     }
                 }
             }
+            // `decryption` 值域：官方 inbound handler 层用 `parse_mlkem` 判定，
+            // 只接受 `none` 与可解析的 `mlkem768x25519plus.<xor>.<ttl>.<padding…>`。
+            if let Some(d) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("decryption")) {
+                if let Some(dec) = node_str(raw, &d.value) {
+                    if dec != "none" && crate::confpb::parse_mlkem(&dec, true).is_none() {
+                        let e = if dec.is_empty() {
+                            "VLESS settings: please add/set \"decryption\":\"none\" to every settings"
+                                .to_string()
+                        } else {
+                            format!("VLESS settings: unsupported \"decryption\": {dec}")
+                        };
+                        return Some(format!("{head}{handler}infra/conf: {e}"));
+                    }
+                }
+            }
             // `fallbacks[i].dest` 缺失或越界：官方在 build 期统一报这一句；
             // `null` / 0..65535 数字 / 字符串（地址）均视为合法。
             if let Some(fb) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("fallbacks")) {

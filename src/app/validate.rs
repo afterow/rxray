@@ -2170,13 +2170,18 @@ infra/conf: failed to build inbound handler for protocol shadowsocks > infra/con
             // 多用户形态（SS2022）：rxray 只认 `clients[].password` 作为 PSK，逐个校验非空；
             // 单密码形态再校验 `method`。
             let user_form = !st.clients.is_empty() || !st.users.is_empty();
+            // 缺 `password` 的用户解成空口令（官方 `ShadowsocksUserConfig.Password` 零值），
+            // 多用户形态下同样要落 `bad key` / `password is not specified`，不能过滤掉。
             let pass_list: Vec<String> = if !st.clients.is_empty() {
                 st.clients
                     .iter()
-                    .filter_map(|u| u.password.clone())
+                    .map(|u| u.password.clone().unwrap_or_default())
                     .collect()
             } else if !st.users.is_empty() {
-                st.users.iter().filter_map(|u| u.password.clone()).collect()
+                st.users
+                    .iter()
+                    .map(|u| u.password.clone().unwrap_or_default())
+                    .collect()
             } else {
                 vec![st.password.clone().unwrap_or_default()]
             };
