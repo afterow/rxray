@@ -116,6 +116,23 @@ def builtin_cases() -> list[dict]:
     add("最小 socks+freedom", {"inbounds": [socks_in], "outbounds": [freedom]})
     add("空配置", {})
     add("非法端口字符串", {"inbounds": [{"port": "x"}], "outbounds": [freedom]})
+    _warp = {
+        "network": "masque",
+        "masqueSettings": {"warp": {"privateKey": "a", "publicKey": "b", "address": ["10.0.0.1/32"]}},
+    }
+    for _n, _warpv in [
+        ("warp address 元素为对象", {"warp": {"privateKey": "a", "publicKey": "b", "address": [{}]}}),
+        ("warp address 为数字", {"warp": {"privateKey": "a", "publicKey": "b", "address": 5}}),
+        ("warp privateKey 为数字", {"warp": {"privateKey": 1, "publicKey": "b", "address": []}}),
+        ("warp 为数组", {"warp": []}),
+    ]:
+        _ss = json.loads(json.dumps(_warp))
+        _ss["masqueSettings"] = _warpv
+        add(_n, {"inbounds": [{"tag": "m-in", "protocol": "masque", "port": 443,
+                               "settings": {"clients": [{"email": "a@b.c", "pass": "p"}],
+                                            "address": ["10.8.0.1/32"]},
+                               "streamSettings": _ss}],
+                 "outbounds": [freedom]})
     for _n, _rules in [("routing rules 元素为数字", 2147483647),
                        ("routing rules 元素为数组", [1]),
                        ("routing rules 元素为字符串", "x"),

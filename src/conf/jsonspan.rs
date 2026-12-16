@@ -1552,6 +1552,64 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                         "conf.StreamConfig",
                         true,
                     ));
+                } else if let Some(ms) = field(v, "masqueSettings").filter(|n| !is_null(n)) {
+                    // 官方 `conf.MasqueWarpConfig`：`privateKey`/`publicKey` 是 string，
+                    // `address` 是 `[]string`（元素报错不带 `Go struct field`）。
+                    if matches!(ms.kind, Kind::Object(_)) {
+                        if let Some(w) = field(ms, "warp").filter(|n| !is_null(n)) {
+                            let path =
+                                format!("Config.{key}.{i}.streamSettings.masqueSettings.warp");
+                            if !matches!(w.kind, Kind::Object(_)) {
+                                errs.push(type_err(w, &path, "conf.MasqueWarpConfig", true));
+                            } else if let Kind::Object(wf) = &w.kind {
+                                for g in wf {
+                                    match g.key.as_str() {
+                                        "privateKey" | "publicKey" => {
+                                            if !is_null(&g.value)
+                                                && !matches!(g.value.kind, Kind::Leaf("string"))
+                                            {
+                                                errs.push(type_err(
+                                                    &g.value,
+                                                    &format!("{path}.{}", g.key),
+                                                    "string",
+                                                    true,
+                                                ));
+                                            }
+                                        }
+                                        "address" => {
+                                            if is_null(&g.value) {
+                                                continue;
+                                            }
+                                            if let Kind::Array(parts) = &g.value.kind {
+                                                for (j, one) in parts.iter().enumerate() {
+                                                    if is_null(one)
+                                                        || matches!(one.kind, Kind::Leaf("string"))
+                                                    {
+                                                        continue;
+                                                    }
+                                                    errs.push((
+                                                        err_offset(one),
+                                                        format!(
+                                                            "json: cannot unmarshal {} into {path}.address.{j} of type string",
+                                                            kind_name(&one.kind)
+                                                        ),
+                                                    ));
+                                                }
+                                            } else {
+                                                errs.push(type_err(
+                                                    &g.value,
+                                                    &format!("{path}.address"),
+                                                    "[]string",
+                                                    true,
+                                                ));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if key == "inbounds" {
@@ -12117,10 +12175,20 @@ mod rules_build_gap_tests {
         assert!(rules_build_error(r#"{"routing":{"rules":"x"}}"#).is_none());
         // 空规则数组放行。
         assert!(rules_build_error(r#"{"routing":{"rules":[]}}"#).is_none());
-        // 元素非对象时 continue 跳过。
-        assert!(rules_build_error(r#"{"routing":{"rules":["x",1,null,true]}}"#).is_none());
-        // 非对象元素与合法对象混合，合法对象通过。
-        assert!(rules_build_error(r#"{"routing":{"rules":["x",{"outboundTag":"d"}]}}"#).is_none());
+        // 元素非对象时官方 `json.Unmarshal` 落 `invalid router rule`（`null` 除外，
+        // 它解成空规则继续走字段校验）。
+        assert!(rules_build_error(r#"{"routing":{"rules":[null]}}"#).is_none());
+        for item in ["\"x\"", "1", "true", "[1]"] {
+            let raw = format!(r#"{{"routing":{{"rules":[{item}]}}}}"#);
+            let e = rules_build_error(&raw).expect("非对象元素要报错");
+            assert!(
+                e.contains("infra/conf: invalid router rule"),
+                "item={item} e={e}"
+            );
+            assert!(e.contains("of type conf.RouterRule"), "item={item} e={e}");
+        }
+        // 非对象元素与合法对象混合：前面的非法元素先报。
+        assert!(rules_build_error(r#"{"routing":{"rules":["x",{"outboundTag":"d"}]}}"#).is_some());
     }
 
     #[test]
