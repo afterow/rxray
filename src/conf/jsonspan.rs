@@ -4950,11 +4950,13 @@ fn outbound_settings_shape_error(
                             _ => matches!(c.value.kind, Kind::Leaf("string")),
                         };
                         if !ok {
-                            let kind = match c.value.kind {
-                                Kind::Leaf("number") => {
+                            // 只有目标类型是数值时官方才带原字面量；目标是
+                            // string / []string 时仅报值类型。
+                            let kind = match (&c.value.kind, *want) {
+                                (Kind::Leaf("number"), "uint32") => {
                                     format!("number {}", &raw[c.value.start..c.value.end])
                                 }
-                                ref other => kind_name(other).to_string(),
+                                (other, _) => kind_name(other).to_string(),
                             };
                             return Some(format!(
                                 "{head}{detour}json: cannot unmarshal {kind} into Go struct field {ty}.{}.{i}.{} of type {want}",

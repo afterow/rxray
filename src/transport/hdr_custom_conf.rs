@@ -883,17 +883,18 @@ mod tests {
         // 链 key 非数组。
         assert_eq!(
             from_settings(Some(&json!({"clients": {}}))).unwrap_err(),
-            "json: cannot unmarshal non-array into Go value of type [][]TCPItem"
+            "json: cannot unmarshal object into Go struct field HeaderCustomTCP.clients of type [][]conf.TCPItem"
         );
         // 序列非数组（外层数组元素不是数组）。
         assert_eq!(
             from_settings(Some(&json!({"clients": ["x"]}))).unwrap_err(),
-            "json: cannot unmarshal non-array into Go value of type []TCPItem"
+            "json: cannot unmarshal string into HeaderCustomTCP.clients.0 of type []conf.TCPItem"
         );
         // 序列内 item 非对象。
-        assert!(from_settings(Some(&json!({"clients": [["x"]]})))
-            .unwrap_err()
-            .contains("cannot unmarshal object"));
+        assert_eq!(
+            from_settings(Some(&json!({"clients": [["x"]]}))).unwrap_err(),
+            "json: cannot unmarshal string into HeaderCustomTCP.clients.0.0 of type conf.TCPItem"
+        );
     }
 
     #[test]
@@ -920,12 +921,13 @@ mod tests {
         // client/server 非数组。
         assert_eq!(
             from_udp_settings(Some(&json!({"client": {}}))).unwrap_err(),
-            "json: cannot unmarshal non-array into Go value of type []UDPItem"
+            "json: cannot unmarshal object into Go struct field HeaderCustomUDP.client of type []conf.UDPItem"
         );
         // 序列项非对象。
-        assert!(from_udp_settings(Some(&json!({"client": ["x"]})))
-            .unwrap_err()
-            .contains("cannot unmarshal object"));
+        assert_eq!(
+            from_udp_settings(Some(&json!({"client": ["x"]}))).unwrap_err(),
+            "json: cannot unmarshal string into HeaderCustomUDP.client.0 of type conf.UDPItem"
+        );
         // 空对象缺省 Prefix。
         assert_eq!(
             from_udp_settings(Some(&json!({}))).unwrap().mode,
