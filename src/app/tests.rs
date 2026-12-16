@@ -822,7 +822,7 @@ mod fallback_validate_tests {
         assert_eq!(udp_access_detour("in", "proxy", true), "in -> proxy");
     }
 
-    fn fb(dest: &str, xver: u8, path: Option<&str>) -> config::Fallback {
+    fn fb(dest: &str, xver: u64, path: Option<&str>) -> config::Fallback {
         config::Fallback {
             dest: dest.to_string(),
             xver,

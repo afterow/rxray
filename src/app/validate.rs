@@ -2811,7 +2811,7 @@ mod tests {
     use crate::conf::config::{Fallback, IntRange, RealitySettings};
     use serde_json::json;
 
-    fn fb(dest: &str, xver: u8, path: Option<&str>) -> Fallback {
+    fn fb(dest: &str, xver: u64, path: Option<&str>) -> Fallback {
         Fallback {
             dest: dest.to_string(),
             xver,
