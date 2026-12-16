@@ -10013,13 +10013,17 @@ mod freedom_settings_tests {
             e
         );
 
-        // 元素非对象跳过。
-        assert!(freedom_settings_error(
+        // 元素非对象：官方解 `FreedomFinalRuleConfig` 失败并报元素路径。
+        let e = freedom_settings_error(
             r#"{"finalRules":[123]}"#,
             &settings(r#"{"finalRules":[123]}"#),
-            "t"
+            "t",
         )
-        .is_none());
+        .expect("应报错");
+        assert!(
+            e.contains("FreedomConfig.finalRules.0 of type conf.FreedomFinalRuleConfig"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -11062,11 +11066,13 @@ mod inbound_fields_tests {
             "vmess"
         ));
 
-        // 无 id 元素、非对象元素均跳过。
-        assert!(ok(
+        // 缺 `id` 键：官方 handler 层报 `invalid UUID: `。
+        let e = err(
             r#"{"protocol":"vless","settings":{"clients":[{"email":"x"}]}}"#,
-            "vless"
-        ));
+            "vless",
+            "t",
+        );
+        assert!(e.contains("common/uuid: invalid UUID: "), "{}", e);
         assert!(ok(
             r#"{"protocol":"vless","settings":{"clients":[123]}}"#,
             "vless"

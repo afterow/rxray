@@ -2718,8 +2718,20 @@ mod fallback_tests {
         assert_eq!(fb.xver, 2);
         let fb: Fallback = serde_json::from_str(r#"{"dest": "127.0.0.1:39451"}"#).unwrap();
         assert_eq!(fb.dest, "127.0.0.1:39451");
-        assert!(serde_json::from_str::<Fallback>(r#"{"dest": 70000}"#).is_err());
-        assert!(serde_json::from_str::<Fallback>(r#"{"dest": true}"#).is_err());
+        // 越界/非数字不在解码期拒绝：官方 `Dest` 是 `json.RawMessage`，
+        // Build 期才统一报 `VLESS fallbacks: please fill in a valid value ...`。
+        assert_eq!(
+            serde_json::from_str::<Fallback>(r#"{"dest": 70000}"#)
+                .unwrap()
+                .dest,
+            ""
+        );
+        assert_eq!(
+            serde_json::from_str::<Fallback>(r#"{"dest": true}"#)
+                .unwrap()
+                .dest,
+            ""
+        );
     }
 }
 
@@ -3993,10 +4005,10 @@ mod lenient_list_port_tests {
             "纯端口补 localhost"
         );
         assert_eq!(parse::<FbDest>(r#"{"v":"127.0.0.1:80"}"#).v, "127.0.0.1:80");
-        assert!(err_of::<FbDest>(r#"{"v":70000}"#).contains("invalid dest port"));
-        assert!(err_of::<FbDest>(r#"{"v":{}}"#)
-            .contains("dest must be a port number or an address string"));
-        assert!(err_of::<FbDest>(r#"{"v":-1}"#).contains("invalid dest port"));
+        // 越界与非法形态都解成空串，交给 Build 期统一文案。
+        assert_eq!(parse::<FbDest>(r#"{"v":70000}"#).v, "");
+        assert_eq!(parse::<FbDest>(r#"{"v":{}}"#).v, "");
+        assert_eq!(parse::<FbDest>(r#"{"v":-1}"#).v, "");
     }
 
     #[test]
