@@ -2700,6 +2700,30 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
     // 官方 `proxy/wireguard.NewClient` 在建 server 期检查 peers 非空（config 全部构建完才轮到
     // create server，所以这条错误链不带 `failed to load config files`）。
     for o in &cfg.outbounds {
+        // 官方 `proxy/shadowsocks_2022.NewClient` 在建 server 期解析 PSK：先按 base64 解，
+        // 解不开就按原串，长度必须等于 keySaltLength，否则 `invalid key` 套 `bad key`。
+        if o.protocol == "shadowsocks" {
+            let st = o.settings.clone().unwrap_or_default();
+            for srv in out_servers(&st) {
+                let method = srv.method.clone().unwrap_or_default();
+                let Some(m) = crate::ss2022::Method::parse(&method) else {
+                    continue;
+                };
+                let pwd = srv.password.clone().unwrap_or_default();
+                let bad = pwd.split(':').any(|part| {
+                    crate::ss2022::decode_psk(part)
+                        .map(|b| b.len())
+                        .unwrap_or(0)
+                        != m.key_len()
+                });
+                if bad {
+                    return Err(format!(
+                        "CREATE_RAW:main: failed to create server > proxy/shadowsocks_2022: \
+invalid key: {pwd} > proxy/shadowsocks_2022: bad key"
+                    ));
+                }
+            }
+        }
         if o.protocol == "wireguard" {
             let st = o.settings.clone().unwrap_or_default();
             let peers = st.peers.clone().unwrap_or_default();

@@ -20,7 +20,7 @@ fn is_valid_var_name(name: &str) -> bool {
 }
 
 /// `encoding/json` 报错里的值类型词。
-fn json_kind_word(v: &Value) -> &'static str {
+pub(crate) fn json_kind_word(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
         Value::Bool(_) => "bool",

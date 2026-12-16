@@ -240,6 +240,31 @@ def builtin_cases() -> list[dict]:
                                              "privateKey": "AQID", "address": ["172.16.0.2/32"]}}}}],
         "outbounds": [{"protocol": "freedom"}]})
 
+    # ss2022 出站 PSK：官方 `proxy/shadowsocks_2022.NewClient` 在建 server 期解析，
+    # base64 解不开按原串比长度，长度不符报 `invalid key` 套 `bad key`。
+    def _ss2022_out(method, password):
+        return {"inbounds": [socks_in], "outbounds": [{
+            "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": 8388,
+                                      "method": method, "password": password}]}}]}
+
+    _ss_key = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="  # 32 字节
+    add("ss2022 出站 password 超长数字", _ss2022_out("2022-blake3-aes-256-gcm",
+                                                      "999999999999999999999"))
+    add("ss2022 出站 password 长度不符", _ss2022_out("2022-blake3-aes-256-gcm", "short"))
+    add("ss2022 出站 password 正确", _ss2022_out("2022-blake3-aes-256-gcm", _ss_key))
+
+    # noise mask 的 `noise` 是 `[]conf.NoiseItem`，非数组按 encoding/json 原文报。
+    def _udp_mask(mask):
+        return {"inbounds": [socks_in], "outbounds": [{
+            "protocol": "freedom", "settings": {},
+            "streamSettings": {"finalmask": {"udp": [mask]}}}]}
+
+    add("noise 的 noise 为数字", _udp_mask({"type": "noise", "settings": {"noise": 1.5}}))
+    add("noise 的 noise 为对象", _udp_mask({"type": "noise", "settings": {"noise": {"a": 1}}}))
+    add("noise 的 noise 为字符串", _udp_mask({"type": "noise", "settings": {"noise": "x"}}))
+    add("noise 的 noise 为 null", _udp_mask({"type": "noise", "settings": {"noise": None}}))
+
     # 官方对 `servers: [null]` 会 nil 解引用 panic（rc=2），本仓不复刻崩溃。
     add("trojan servers 元素为 null", {
         "outbounds": [{"protocol": "trojan", "settings": {"servers": [None]}}]},

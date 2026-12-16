@@ -105,9 +105,19 @@ impl NoiseCfg {
             None => (0, 0),
         };
         let mut items = Vec::new();
-        if let Some(list) = obj.get("noise").and_then(|v| v.as_array()) {
-            for raw in list {
-                items.push(parse_item(raw)?);
+        match obj.get("noise") {
+            // 官方 `Noise []NoiseItem`：null 解成 nil，其余非数组按 `encoding/json` 原文报。
+            None | Some(Value::Null) => {}
+            Some(Value::Array(list)) => {
+                for raw in list {
+                    items.push(parse_item(raw)?);
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "json: cannot unmarshal {} into Go struct field NoiseMask.noise of type []conf.NoiseItem",
+                    crate::transport::hdr_custom_conf::json_kind_word(other)
+                ));
             }
         }
         Ok(Self { reset, items })
