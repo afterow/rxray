@@ -3608,6 +3608,66 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                         ));
                                     }
                                 }
+                                // `Sudoku` 其余字段（官方 `transport_finalmask.go:789`）：
+                                // 表名是字符串、表名列表是字符串数组、padding 是无符号 32 位。
+                                for k in ["ascii", "customTable", "custom_table"] {
+                                    if let Some(f) = sub(k) {
+                                        if !matches!(f.value.kind, Kind::Leaf("string")) {
+                                            return Some(format!(
+                                                "{mask_head}json: cannot unmarshal {} into Go struct field Sudoku.{k} of type string",
+                                                kind_name(&f.value.kind)
+                                            ));
+                                        }
+                                    }
+                                }
+                                for k in ["customTables", "custom_tables"] {
+                                    let Some(f) = sub(k) else { continue };
+                                    match &f.value.kind {
+                                        Kind::Array(items) => {
+                                            for (i, it) in items.iter().enumerate() {
+                                                if is_null(it)
+                                                    || matches!(it.kind, Kind::Leaf("string"))
+                                                {
+                                                    continue;
+                                                }
+                                                return Some(format!(
+                                                    "{mask_head}json: cannot unmarshal {} into Sudoku.{k}.{i} of type string",
+                                                    kind_name(&it.kind)
+                                                ));
+                                            }
+                                        }
+                                        other => {
+                                            return Some(format!(
+                                                "{mask_head}json: cannot unmarshal {} into Go struct field Sudoku.{k} of type []string",
+                                                kind_name(other)
+                                            ))
+                                        }
+                                    }
+                                }
+                                for k in ["paddingMin", "padding_min", "paddingMax", "padding_max"]
+                                {
+                                    let Some(f) = sub(k) else { continue };
+                                    let ok = matches!(f.value.kind, Kind::Leaf("number")) && {
+                                        let t = &raw[f.value.start..f.value.end];
+                                        is_int_text(t)
+                                            && t.parse::<u64>()
+                                                .map(|v| v <= u32::MAX as u64)
+                                                .unwrap_or(false)
+                                    };
+                                    if ok {
+                                        continue;
+                                    }
+                                    // 数字类错官方会带上原值（`number -1`），其余只报类型名。
+                                    let desc = match &f.value.kind {
+                                        Kind::Leaf("number") => {
+                                            format!("number {}", &raw[f.value.start..f.value.end])
+                                        }
+                                        other => kind_name(other).to_string(),
+                                    };
+                                    return Some(format!(
+                                        "{mask_head}json: cannot unmarshal {desc} into Go struct field Sudoku.{k} of type uint32"
+                                    ));
+                                }
                             }
                             "salamander" => {
                                 if let Some(f) = sub("password") {

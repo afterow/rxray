@@ -146,6 +146,31 @@ def builtin_cases() -> list[dict]:
                             '"peers": [{"publicKey": "Yg==", "endpoint": 2147483647}], '
                             '"mtu": 1400}}], "outbounds": [{"protocol": "freedom"}]}'},
             ["-c", "config.json"])
+    # header-custom 序列/链/元素的解码文案（路径带下标，链级才带 Go struct field）。
+    def _hc(key, settings):
+        return {"inbounds": [{"tag": "i", "protocol": "socks", "port": 10800,
+                              "streamSettings": {"finalmask": {key: [
+                                  {"type": "header-custom", "settings": settings}]}}}],
+                "outbounds": [{"protocol": "freedom"}]}
+
+    add("header-custom errors 元素为字符串", _hc("tcp", {"errors": [[""]]}))
+    add("header-custom 序列为数字", _hc("tcp", {"clients": [5]}))
+    add("header-custom 链为数字", _hc("tcp", {"servers": 5}))
+    add("header-custom udp 元素为数字", _hc("udp", {"client": [1]}))
+    add("header-custom udp 链为数字", _hc("udp", {"client": 5}))
+    # sudoku 的字符串/表名/padding 字段类型（padding 是无符号 32 位）。
+    def _sd(settings):
+        return {"inbounds": [{"tag": "i", "protocol": "socks", "port": 10800,
+                              "streamSettings": {"finalmask": {"udp": [
+                                  {"type": "sudoku", "settings": settings}]}}}],
+                "outbounds": [{"protocol": "freedom"}]}
+
+    add("sudoku paddingMin 为超长字符串", _sd({"paddingMin": "999999999999999999999"}))
+    add("sudoku paddingMin 为负数", _sd({"paddingMin": -1}))
+    add("sudoku paddingMax 为小数", _sd({"paddingMax": 1.5}))
+    add("sudoku ascii 为数字", _sd({"ascii": 5}))
+    add("sudoku customTables 元素为数字", _sd({"customTables": [1]}))
+
     # finalmask.quicParams 的整表类型（`brutalUp/Down` 是自定义 Bandwidth，不在其列）。
     for _v, _n in [(-2147483648, "负数"), (1.5, "小数"),
                    ("x", "字符串")]:

@@ -298,7 +298,13 @@ pub(crate) fn validate_mask_chain(
                 hdr_custom_conf::from_settings(entry.settings.as_ref()).map(|_| ())
             };
             res.map_err(|e| {
-                format!("{mask_prefix} > infra/conf: failed to build mask with type header-custom > infra/conf: {e}")
+                // `encoding/json` 的解码错误官方不额外套 `infra/conf: `，只有业务错误
+                //（`unknown udp mode` / `invalid variable name` 等）才带这层前缀。
+                if e.starts_with("json: ") {
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type header-custom > {e}")
+                } else {
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type header-custom > infra/conf: {e}")
+                }
             })?;
             continue;
         }

@@ -146,10 +146,43 @@ struct RawItem {
     packet: Option<Value>,
 }
 
-fn raw_item(v: &Value) -> Result<RawItem, String> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| "json: cannot unmarshal object into Go struct field".to_string())?;
+/// `encoding/json` 对值类型的称呼（错误文案里用它）。
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// 解析单个序列项。`path` 是官方报错里那段结构路径（如
+/// `HeaderCustomTCP.errors.0.0`），`ty` 是对应 Go 类型（`conf.TCPItem` /
+/// `conf.UDPItem`）。`null` 项官方解成零值项、继续构建，这里同样放行。
+fn raw_item(v: &Value, path: &str, ty: &str) -> Result<RawItem, String> {
+    let obj = match v {
+        Value::Null => {
+            return Ok(RawItem {
+                delay: (0, 0),
+                rand: 0,
+                rand_range: None,
+                capture: String::new(),
+                typ: String::new(),
+                reuse: String::new(),
+                transform: None,
+                packet: None,
+            })
+        }
+        Value::Object(o) => o,
+        other => {
+            return Err(format!(
+                "json: cannot unmarshal {} into {path} of type {ty}",
+                json_kind(other)
+            ))
+        }
+    };
     let delay = match obj.get("delay") {
         Some(v) => crate::finalmask_udp::int32_range(v)?,
         None => (0, 0),
@@ -318,24 +351,34 @@ pub fn from_settings(settings: Option<&Value>) -> Result<HdrCustomCfg, String> {
             Some(Value::Null) | None => Vec::new(),
             Some(Value::Array(seqs)) => {
                 let mut out = Vec::with_capacity(seqs.len());
-                for seq in seqs {
-                    let items = seq.as_array().ok_or_else(|| {
-                        "json: cannot unmarshal non-array into Go value of type []TCPItem"
-                            .to_string()
-                    })?;
+                for (i, seq) in seqs.iter().enumerate() {
+                    let Value::Array(items) = seq else {
+                        if seq.is_null() {
+                            out.push(Vec::new());
+                            continue;
+                        }
+                        return Err(format!(
+                            "json: cannot unmarshal {} into HeaderCustomTCP.{key}.{i} of type []conf.TCPItem",
+                            json_kind(seq)
+                        ));
+                    };
                     let mut parsed = Vec::with_capacity(items.len());
-                    for item in items {
-                        parsed.push(raw_item(item)?);
+                    for (j, item) in items.iter().enumerate() {
+                        parsed.push(raw_item(
+                            item,
+                            &format!("HeaderCustomTCP.{key}.{i}.{j}"),
+                            "conf.TCPItem",
+                        )?);
                     }
                     out.push(parsed);
                 }
                 out
             }
-            Some(_) => {
-                return Err(
-                    "json: cannot unmarshal non-array into Go value of type [][]TCPItem"
-                        .to_string(),
-                )
+            Some(other) => {
+                return Err(format!(
+                    "json: cannot unmarshal {} into Go struct field HeaderCustomTCP.{key} of type [][]conf.TCPItem",
+                    json_kind(other)
+                ))
             }
         });
     }
@@ -392,14 +435,19 @@ fn parse_sequence_chain(
         Some(Value::Null) | None => Ok(Vec::new()),
         Some(Value::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(raw_item(item)?);
+            for (i, item) in items.iter().enumerate() {
+                out.push(raw_item(
+                    item,
+                    &format!("HeaderCustomUDP.{key}.{i}"),
+                    "conf.UDPItem",
+                )?);
             }
             Ok(out)
         }
-        Some(_) => {
-            Err("json: cannot unmarshal non-array into Go value of type []UDPItem".to_string())
-        }
+        Some(other) => Err(format!(
+            "json: cannot unmarshal {} into Go struct field HeaderCustomUDP.{key} of type []conf.UDPItem",
+            json_kind(other)
+        )),
     }
 }
 
@@ -670,11 +718,18 @@ mod tests {
 
     #[test]
     fn raw_item_defaults_and_non_object() {
-        match raw_item(&json!("nope")) {
-            Err(e) => assert!(e.contains("cannot unmarshal object")),
+        match raw_item(&json!("nope"), "HeaderCustomTCP.errors.0.0", "conf.TCPItem") {
+            Err(e) => assert_eq!(
+                e,
+                "json: cannot unmarshal string into HeaderCustomTCP.errors.0.0 of type conf.TCPItem"
+            ),
             Ok(_) => panic!("非对象 item 应报错"),
         }
-        let item = raw_item(&json!({})).unwrap();
+        // `null` 项官方解成零值项、继续构建。
+        let null_item =
+            raw_item(&json!(null), "HeaderCustomTCP.errors.0.0", "conf.TCPItem").unwrap();
+        assert!(null_item.packet.is_none() && null_item.capture.is_empty());
+        let item = raw_item(&json!({}), "HeaderCustomTCP.errors.0.0", "conf.TCPItem").unwrap();
         assert_eq!(item.delay, (0, 0));
         assert_eq!(item.rand, 0);
         assert_eq!(item.rand_range, None);
@@ -684,12 +739,16 @@ mod tests {
         assert!(item.transform.is_none());
         assert!(item.packet.is_none());
 
-        let full = raw_item(&json!({
-            "delay": "1-3", "rand": 5, "randRange": "2-4",
-            "capture": "c", "type": "hex", "reuse": "r",
-            "transform": {"op": "be16", "args": [{"u64": 1}]},
-            "packet": [1, 2]
-        }))
+        let full = raw_item(
+            &json!({
+                "delay": "1-3", "rand": 5, "randRange": "2-4",
+                "capture": "c", "type": "hex", "reuse": "r",
+                "transform": {"op": "be16", "args": [{"u64": 1}]},
+                "packet": [1, 2]
+            }),
+            "HeaderCustomTCP.clients.0.0",
+            "conf.TCPItem",
+        )
         .unwrap();
         assert_eq!(full.delay, (1, 3));
         assert_eq!(full.rand, 5);
