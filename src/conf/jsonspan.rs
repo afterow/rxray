@@ -11073,10 +11073,13 @@ mod inbound_fields_tests {
             "t",
         );
         assert!(e.contains("common/uuid: invalid UUID: "), "{}", e);
-        assert!(ok(
+        // 非对象元素：官方报 `Go value of type protocol.User`。
+        let e = err(
             r#"{"protocol":"vless","settings":{"clients":[123]}}"#,
-            "vless"
-        ));
+            "vless",
+            "t",
+        );
+        assert!(e.contains("into Go value of type protocol.User"), "{}", e);
     }
 
     #[test]
@@ -11509,7 +11512,7 @@ mod settings_shape_tests {
         );
         let e = err(r#"{"autoOutboundsInterface":123}"#, "tun");
         assert!(
-            e.contains("TunConfig.autoOutboundsInterface of type *string"),
+            e.contains("TunConfig.autoOutboundsInterface of type string"),
             "{}",
             e
         );
