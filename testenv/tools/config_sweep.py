@@ -11,6 +11,7 @@
     python3 testenv/tools/config_sweep.py                       # 扫默认目录
     python3 testenv/tools/config_sweep.py testenv/configs       # 只扫指定目录
     python3 testenv/tools/config_sweep.py -k masque             # 只跑文件名含关键词的
+    python3 testenv/tools/config_sweep.py --dump                # 改比 `-dump` 输出
 """
 
 import argparse
@@ -37,11 +38,11 @@ def normalize(text: str) -> str:
     return "\n".join(out)
 
 
-def run(binary: str, path: str) -> tuple[int, str]:
+def run(binary: str, path: str, flag: list[str]) -> tuple[int, str]:
     env = dict(os.environ)
     env["XRAY_LOCATION_ASSET"] = os.path.join(ROOT, "testenv", "bin")
     proc = subprocess.run(
-        [binary, "-test", "-c", path],
+        [binary, *flag, "-c", path],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -58,6 +59,7 @@ def main() -> int:
     ap.add_argument("-k", "--keyword", default="", help="只跑文件名含该关键词的配置")
     ap.add_argument("--rxray", default=DEFAULT_RXRAY)
     ap.add_argument("--official", default=DEFAULT_OFFICIAL)
+    ap.add_argument("--dump", action="store_true", help="比 `-dump` 输出而不是 `-test` 结论")
     args = ap.parse_args()
 
     for p in (args.rxray, args.official):
@@ -82,8 +84,9 @@ def main() -> int:
     for path in targets:
         rel = os.path.relpath(path, ROOT)
         try:
-            rc_a, out_a = run(args.rxray, path)
-            rc_b, out_b = run(args.official, path)
+            flag = ["-dump"] if args.dump else ["-test"]
+            rc_a, out_a = run(args.rxray, path, flag)
+            rc_b, out_b = run(args.official, path, flag)
         except subprocess.TimeoutExpired:
             print(f"TIMEOUT {rel}")
             diff += 1

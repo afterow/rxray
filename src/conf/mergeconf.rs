@@ -248,7 +248,9 @@ fn sort_for_dump(v: &Value, raw: bool) -> Value {
             for k in keys {
                 let child_raw = matches!(
                     k.as_str(),
-                    "settings" | "proxySettings" | "rules" | "transport"
+                    // 官方这几个字段是 `json.RawMessage`：原样回显，键序就是配置里的顺序。
+                    // `header` 是 `TCPConfig.HeaderConfig`（`acceptProxyProtocol` 才走 struct）。
+                    "settings" | "proxySettings" | "rules" | "transport" | "header" | "h2Params"
                 );
                 out.insert(k.clone(), sort_for_dump(&m[k], child_raw));
             }

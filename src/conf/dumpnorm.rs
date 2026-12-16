@@ -46,6 +46,9 @@ pub enum Kind {
     Duration,
     /// `*struct`：nil 跳过
     ObjRef(&'static [Field]),
+    /// `*struct`，但字段表要延迟取。用于 `StreamConfig` 这类自引用结构
+    /// （`downloadSettings` 里还是 `StreamConfig`），静态初始化期会成环。
+    ObjLazy(fn() -> &'static [Field]),
     /// struct 值：总是输出（递归）
     ObjVal(&'static [Field]),
     /// `[]*struct`：`null` 元素保持 `null`
@@ -349,6 +352,9 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
             (Kind::ObjRef(sub), Some(x)) => {
                 out.insert(f.name.to_string(), apply_schema(x, sub));
             }
+            (Kind::ObjLazy(get), Some(x)) => {
+                out.insert(f.name.to_string(), apply_schema(x, get()));
+            }
             (Kind::ObjVal(sub), Some(x)) => {
                 out.insert(f.name.to_string(), apply_schema(x, sub));
             }
@@ -634,7 +640,9 @@ pub static XHTTP: &[Field] = &[
     },
     Field {
         name: "downloadSettings",
-        kind: Kind::Raw,
+        // 官方是 `*StreamConfig`（不是 RawMessage）：dump 时按 StreamConfig 递归反射，
+        // 所以嵌套段里的零值字段（port、xhttpSettings 的 bool/int、xmux 的区间）都会补出来。
+        kind: Kind::ObjLazy(|| STREAM_SETTINGS),
     },
     Field {
         name: "h2Params",
