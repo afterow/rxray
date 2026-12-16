@@ -2282,9 +2282,10 @@ mod path_addr_tests {
         assert!(parse_server_addr("1.2.3.4/33")
             .unwrap_err()
             .contains("prefix length out of range"));
+        // Go `ParseAddr` 报的是具体原因（IPv4 字段超 255），不是笼统的 parse 失败。
         assert!(parse_server_addr("999.1.1.1/24")
             .unwrap_err()
-            .contains("unable to parse IP"));
+            .contains("IPv4 field has value >255"));
         assert!(parse_server_addr("2001:db8::1/129")
             .unwrap_err()
             .contains("prefix length out of range"));
