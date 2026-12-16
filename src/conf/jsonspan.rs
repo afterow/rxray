@@ -2389,6 +2389,47 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     ));
                 }
             }
+            // `xhttpSettings.downloadSettings` 是嵌套的 `*StreamConfig`：官方解码期就校验
+            // 它的字段类型，路径要继续往下拼。
+            for sub in ["xhttpSettings", "splithttpSettings"] {
+                let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case(sub)) else {
+                    continue;
+                };
+                let Kind::Object(sub_fields) = &obj.value.kind else {
+                    continue;
+                };
+                let Some(dl) = sub_fields
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("downloadSettings"))
+                else {
+                    continue;
+                };
+                if is_null(&dl.value) {
+                    continue;
+                }
+                let Kind::Object(dl_fields) = &dl.value.kind else {
+                    errs.push(type_err(
+                        &dl.value,
+                        &format!("{prefix}.{i}.streamSettings.{sub}.downloadSettings"),
+                        "conf.StreamConfig",
+                        true,
+                    ));
+                    continue;
+                };
+                if let Some(nw) = dl_fields
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("network"))
+                {
+                    if !is_null(&nw.value) && !matches!(nw.value.kind, Kind::Leaf("string")) {
+                        errs.push(type_err(
+                            &nw.value,
+                            &format!("{prefix}.{i}.streamSettings.{sub}.downloadSettings.network"),
+                            "conf.TransportProtocol",
+                            true,
+                        ));
+                    }
+                }
+            }
             for (sub, fields) in DEEP {
                 let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case(sub)) else {
                     continue;
@@ -3869,6 +3910,24 @@ fn inbound_settings_fields_error(
             if let Some(cl) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("clients")) {
                 if let Kind::Array(items) = &cl.value.kind {
                     for it in items {
+                        // `null` 元素：官方解成 nil 用户，走到 handler 层才报 uuid。
+                        if is_null(it) {
+                            // vmess 在解析用户前就打了弃用提示（同步 logger，通常可见）。
+                            if proto == "vmess" {
+                                crate::deprecation(
+                                    "VMess (with no Forward Secrecy, etc.)",
+                                    "VLESS Encryption",
+                                );
+                            }
+                            return Some(format!("{head}{handler}common/uuid: invalid UUID: "));
+                        }
+                        // 元素不是对象：官方报 handler 层的 `Go value of type protocol.User`。
+                        if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
+                            return Some(format!(
+                                "{head}{handler}infra/conf: {users_label} > json: cannot unmarshal {} into Go value of type protocol.User",
+                                kind_name(&it.kind)
+                            ));
+                        }
                         let Kind::Object(cf) = &it.kind else { continue };
                         let Some(id) = cf.iter().find(|f| f.key.eq_ignore_ascii_case("id")) else {
                             continue;
@@ -3902,6 +3961,12 @@ fn inbound_settings_fields_error(
             if let Some(cl) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("clients")) {
                 if let Kind::Array(items) = &cl.value.kind {
                     for (i, it) in items.iter().enumerate() {
+                        if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {} into TrojanServerConfig.clients.{i} of type conf.TrojanUserConfig",
+                                kind_name(&it.kind)
+                            ));
+                        }
                         let Kind::Object(cf) = &it.kind else { continue };
                         if let Some(pw) = cf.iter().find(|f| f.key.eq_ignore_ascii_case("password"))
                         {
@@ -3943,6 +4008,71 @@ fn inbound_settings_fields_error(
                             kind_name(&f.value.kind),
                             f.key
                         ));
+                    }
+                }
+            }
+            if let Some(cl) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("clients")) {
+                if let Kind::Array(items) = &cl.value.kind {
+                    for (i, it) in items.iter().enumerate() {
+                        if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {} into ShadowsocksServerConfig.clients.{i} of type conf.ShadowsocksUserConfig",
+                                kind_name(&it.kind)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        "wireguard" => {
+            // `address` 是 `StringList`：字符串或字符串数组，元素必须是字符串。
+            if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("address")) {
+                let bad = match &f.value.kind {
+                    Kind::Array(items) => items
+                        .iter()
+                        .position(|x| !is_null(x) && !matches!(x.kind, Kind::Leaf("string"))),
+                    Kind::Leaf("string") | Kind::Leaf("null") => None,
+                    _ => {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into Go struct field WireGuardConfig.address of type []string",
+                            kind_name(&f.value.kind)
+                        ))
+                    }
+                };
+                if let (Kind::Array(items), Some(j)) = (&f.value.kind, bad) {
+                    return Some(format!(
+                        "{head}{detour}json: cannot unmarshal {} into WireGuardConfig.address.{j} of type string",
+                        kind_name(&items[j].kind)
+                    ));
+                }
+            }
+            // 入站侧 `peers`：元素本身不是对象、`allowedIPs` 元素不是字符串都由官方
+            // `encoding/json` 在 detour 阶段报出（路径不带 `conf.` 前缀）。
+            if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("peers")) {
+                if let Kind::Array(items) = &f.value.kind {
+                    for (i, it) in items.iter().enumerate() {
+                        if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {} into WireGuardConfig.peers.{i} of type conf.WireGuardPeerConfig",
+                                kind_name(&it.kind)
+                            ));
+                        }
+                        let Kind::Object(cf) = &it.kind else { continue };
+                        if let Some(c) =
+                            cf.iter().find(|c| c.key.eq_ignore_ascii_case("allowedIPs"))
+                        {
+                            if let Kind::Array(ips) = &c.value.kind {
+                                for (j, one) in ips.iter().enumerate() {
+                                    if is_null(one) || matches!(one.kind, Kind::Leaf("string")) {
+                                        continue;
+                                    }
+                                    return Some(format!(
+                                        "{head}{detour}json: cannot unmarshal {} into WireGuardConfig.peers.{i}.allowedIPs.{j} of type string",
+                                        kind_name(&one.kind)
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4412,6 +4542,13 @@ fn outbound_settings_shape_error(
         if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("peers")) {
             if let Kind::Array(items) = &f.value.kind {
                 for (i, it) in items.iter().enumerate() {
+                    if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into {ty}.{}.{i} of type conf.WireGuardPeerConfig",
+                            kind_name(&it.kind),
+                            f.key
+                        ));
+                    }
                     let Kind::Object(cf) = &it.kind else { continue };
                     for (col, want) in peer_cols {
                         let Some(c) = cf.iter().find(|c| c.key.eq_ignore_ascii_case(col)) else {
@@ -4432,6 +4569,23 @@ fn outbound_settings_shape_error(
                                 f.key,
                                 c.key
                             ));
+                        }
+                        // `allowedIPs` 是 `[]string`：元素类型错时官方报元素级路径。
+                        if *want == "[]string" {
+                            if let Kind::Array(ips) = &c.value.kind {
+                                for (j, one) in ips.iter().enumerate() {
+                                    if is_null(one) || matches!(one.kind, Kind::Leaf("string")) {
+                                        continue;
+                                    }
+                                    return Some(format!(
+                                        "{head}{detour}json: cannot unmarshal {} into {ty}.{}.{i}.{}.{} of type string",
+                                        kind_name(&one.kind),
+                                        f.key,
+                                        c.key,
+                                        j
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -5053,6 +5207,13 @@ infra/conf: failed to load outbound detour config for protocol freedom > {inner}
                     )));
                 };
                 for (i, it) in items.iter().enumerate() {
+                    // 元素不是对象：官方 `encoding/json` 直接报结构体名（不带 `Go struct field`）。
+                    if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into FreedomConfig.finalRules.{i} of type conf.FreedomFinalRuleConfig",
+                            kind_name(&it.kind)
+                        )));
+                    }
                     let Kind::Object(ef) = &it.kind else { continue };
                     for g in ef {
                         let path = format!("finalRules.{i}.{}", g.key);

@@ -1405,9 +1405,10 @@ pub struct FinalRule {
     /// number | string, same syntax as routing `port` ("53,443", "1000-2000").
     #[serde(default)]
     pub port: Option<PortSpec>,
-    /// CIDR 列表；语法同路由 `ip`，不支持 `geoip:*`，会被忽略。
-    #[serde(default)]
-    pub ip: Option<Vec<String>>,
+    /// 官方 `*StringList`：单个字符串或字符串数组都合法（`null` 元素按空串）。
+    /// 语法同路由 `ip`（`geoip:*` / `ext:*` 同样走 geodata 解析）。
+    #[serde(default, deserialize_with = "de_string_list")]
+    pub ip: Vec<String>,
     /// "30" | "30-90"：黑洞多少秒后再关闭连接。
     #[serde(default, rename = "blockDelay")]
     pub block_delay: Option<String>,

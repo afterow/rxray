@@ -176,7 +176,7 @@ impl RuleSet {
             });
             let ports = r.port.as_ref().and_then(|p| parse_ports(&p.text()));
             let mut never_matches = false;
-            let ips = r.ip.as_ref().and_then(|list| {
+            let ips = (!r.ip.is_empty()).then(|| &r.ip).and_then(|list| {
                 let mut out = Vec::new();
                 for item in list {
                     match parse_cidr(item) {

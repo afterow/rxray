@@ -156,12 +156,45 @@ def builtin_cases() -> list[dict]:
     # env 是 map[string]string，解码错误的路径要落在**实际键名**上（不是固定的 `.vars`）。
     add("env 值非字符串", {"env": {"RXX": 1}, "inbounds": [socks_in], "outbounds": [freedom]})
 
+    # ---- settings 成员的宽松解码（官方 `encoding/json` 的 nibble 语义）----
+    def in_b(proto, settings, tag=""):
+        return {"inbounds": [{"tag": tag, "protocol": proto, "port": 10800, "settings": settings}],
+                "outbounds": [{"protocol": "freedom"}]}
+
+    add("vless clients 元素 null", in_b("vless", {"decryption": "none", "clients": [None]}, "vless-in"))
+    add("vmess clients 元素 null", in_b("vmess", {"clients": [None]}))
+    add("vless clients 元素非对象", in_b("vless", {"decryption": "none", "clients": [False]}))
+    add("trojan clients 元素非对象", in_b("trojan", {"clients": [False]}))
+    add("shadowsocks clients 元素非对象", in_b("shadowsocks", {"method": "aes-256-gcm", "password": "x", "clients": [False]}))
+    add("shadowsocks 2022 缺口令",
+        in_b("shadowsocks", {"method": "2022-blake3-aes-128-gcm"}))
+    add("shadowsocks 2022 口令长度错",
+        in_b("shadowsocks", {"method": "2022-blake3-aes-128-gcm", "password": "AAAA"}))
+    add("wireguard peers 元素非对象", in_b("wireguard", {"secretKey": "aGVsbG8=", "peers": [False]}))
+    add("wireguard allowedIPs 元素非字符串",
+        in_b("wireguard", {"secretKey": "aGVsbG8=", "peers": [{"publicKey": "aGVsbG8=", "allowedIPs": [[]]}]}))
+    add("wireguard address 非数组", in_b("wireguard", {"secretKey": "aGVsbG8=", "address": True}))
+    add("wireguard address 元素非字符串", in_b("wireguard", {"secretKey": "aGVsbG8=", "address": [False]}))
+    add("xhttp downloadSettings.network 类型错",
+        in_b("socks", {}, "socks-in") | {"inbounds": [{
+            "protocol": "socks", "port": 10800, "settings": {},
+            "streamSettings": {"network": "xhttp",
+                               "xhttpSettings": {"path": "/x", "downloadSettings": {"network": 1}}},
+        }], "outbounds": [freedom]})
+
     # ---- freedom finalRules ----
     # 官方 `FreedomFinalRuleConfig.Build`：action → ip → delay/logLevel(仅 block)。
     fr = lambda rule: {
         "inbounds": [socks_in],
         "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [rule]}}],
     }
+    add("finalRules ip 单个字符串", fr({"action": "block", "ip": "1.2.3.4"}))
+    add("finalRules ip 字符串非法", fr({"action": "block", "ip": "zz"}))
+    add("finalRules ip 含 null 元素", fr({"action": "block", "ip": [None]}))
+    add("finalRules 元素非对象", {
+        "inbounds": [socks_in],
+        "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [True]}}],
+    })
     add("finalRules action 缺省", fr({}))
     add("finalRules action 非法", fr({"action": "x"}))
     add("finalRules action 大小写", fr({"action": "BLOCK"}))

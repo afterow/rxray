@@ -1544,10 +1544,8 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                         "block" => true,
                         _ => return Err(wrap(format!("unknown action: {raw_action}"))),
                     };
-                    if let Some(ips) = r.ip.as_ref() {
-                        for one in ips {
-                            check_final_rule_ip(one).map_err(wrap)?;
-                        }
+                    for one in &r.ip {
+                        check_final_rule_ip(one).map_err(wrap)?;
                     }
                     // `blockDelay` 先迁移成 `delay`（官方同时打弃用告警），再看 block 限定。
                     let delay = r.delay.is_some() || r.block_delay.is_some();
@@ -2182,8 +2180,19 @@ infra/conf: failed to build inbound handler for protocol shadowsocks > infra/con
             } else {
                 vec![st.password.clone().unwrap_or_default()]
             };
+            // SS2022 的空口令在官方是「PSK 长度不对」，报在建 server 期，早于 handler 期
+            // 的 `password is not specified`。
+            let is_2022 =
+                crate::ss2022::Method::parse(&st.method.clone().unwrap_or_default()).is_some();
             for pass in &pass_list {
                 if pass.is_empty() {
+                    if is_2022 {
+                        crate::warn_protocol("shadowsocks");
+                        return Err(
+                            "CREATE_RAW:main: failed to create server > proxy/shadowsocks_2022: bad key"
+                                .to_string(),
+                        );
+                    }
                     return Err(handler_err("Shadowsocks password is not specified."));
                 }
             }
