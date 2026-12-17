@@ -30,15 +30,13 @@ pub(crate) fn check_out_tls_build(ts: &config::TlsSettings) -> Result<(), String
         }
         // 官方 `TLSCertConfig.Build` 先 `ReadCert` 再读 key（`failed to parse key`），
         // 两者都按证书目录解析相对路径（批次 463）。
+        // 官方只在 `keyFile` 非空时读 key（内联证书没有 keyFile 也能通过）；
+        // 读失败报 `failed to parse key > open <path>: ...`。
         let kfile = c.key_file.clone().unwrap_or_default();
-        if kfile.is_empty() {
-            return Err(
-                "infra/conf: failed to parse key > infra/conf: both file and bytes are empty."
-                    .to_string(),
-            );
-        }
-        if let Err(e) = crate::app::cli::read_cert_file(&kfile) {
-            return Err(format!("infra/conf: failed to parse key > {e}"));
+        if !kfile.is_empty() {
+            if let Err(e) = crate::app::cli::read_cert_file(&kfile) {
+                return Err(format!("infra/conf: failed to parse key > {e}"));
+            }
         }
     }
     if let Some(fp) = ts.fingerprint.as_deref() {
