@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """CLI 口径对拍：同一组参数分别喂 rxray 与官方二进制，逐字比对 (退出码, 输出)。
 
-覆盖三层：
+覆盖四层：
 1. 顶层分发：`-h` / `help` / `help <未知主题>` / 未知子命令；
 2. `run` 与旧式写法：未知参数（`-`/`--` 都要归一成单破折号）、`-c` 缺值；
 3. 生成器与工具类子命令：`uuid` / `x25519` / `wg` / `mlkem768` / `mldsa65` /
    `vlessenc` / `base64` / `tls` / `convert` 的未知 flag、缺参数、裸子命令、
-   未知子命令，以及 `api` 的未知子命令。
+   未知子命令，以及 `api` 的未知子命令；
+4. 帮助与 Go `flag` 位置参数语义：`help <cmd>` / `<cmd> help`（位置参数后整体忽略）/
+   `version` 的未定义 flag / 子命令 `help` 转发到帮助主题。
+
+随机生成物（UUID、各类密钥、加解密对）与版本串按形态归一化后比对，
+否则这些用例每跑一次都不一样。
 
 `version` 只比退出码与首行结构（版本串本身必然不同）。
 
@@ -23,6 +28,11 @@ BIN = os.path.join(ROOT, "target", "debug", "rxray")
 OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(TESTENV, "bin", "xray")
 
 TS_RE = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(\.\d+)? ", re.M)
+# 随机生成物：UUID（36 含破折号）、x25519/wg 密钥（43/44）、mlkem 长串等。
+# 阈值取 32：帮助文本里没有这么长的连续 token。
+TOKEN_RE = re.compile(r"[A-Za-z0-9_\-+/=]{32,}")
+# 版本声明行：本仓的实现标识与官方必然不同，只比结构。
+VER_RE = re.compile(r"^Xray \S+ \(.*\)( \S+)? \(.*\)$")
 
 results = []
 
@@ -34,7 +44,15 @@ def check(name, ok, detail=""):
 
 def normalize(text):
     text = TS_RE.sub("", text)
-    lines = [ln for ln in text.splitlines() if not ln.startswith("[Info] ")]
+    lines = []
+    for ln in text.splitlines():
+        if ln.startswith("[Info] "):
+            continue
+        if VER_RE.match(ln):
+            ln = "<version>"
+        else:
+            ln = TOKEN_RE.sub("<rand>", ln)
+        lines.append(ln)
     return "\n".join(lines).strip()
 
 
@@ -90,6 +108,36 @@ CASES = [
     ("api 未知子命令", ["api", "bogus"]),
 ]
 
+# 帮助与 Go `flag` 位置参数语义（随机输出已归一化，可逐字比）。
+SUBS = [
+    "run",
+    "version",
+    "api",
+    "base64",
+    "convert",
+    "tls",
+    "uuid",
+    "x25519",
+    "wg",
+    "mldsa65",
+    "mlkem768",
+    "vlessenc",
+]
+CASES += [(f"help {c}", ["help", c]) for c in SUBS]
+# `xray <cmd> help`：官方 `flag.Parse` 把首个位置参数之后的内容整体忽略，
+# 于是生成器命令照常生成、`run` 照常启动、子命令分发器把它当内建 help。
+CASES += [(f"{c} help 位置参数", [c, "help"]) for c in ("uuid", "x25519", "wg", "mlkem768", "mldsa65", "run")]
+CASES += [
+    ("version 未定义 flag", ["version", "--bogus"]),
+    ("version 位置参数", ["version", "help"]),
+    ("api help 转发", ["api", "help"]),
+    ("api help 子命令", ["api", "help", "stats"]),
+    ("base64 help 转发", ["base64", "help"]),
+    ("base64 help 子命令", ["base64", "help", "encode"]),
+    ("tls help 转发", ["tls", "help"]),
+    ("convert help 转发", ["convert", "help"]),
+]
+
 
 def main():
     if not os.path.exists(BIN):
@@ -118,12 +166,13 @@ def main():
             continue
         check(name, True)
 
-    # version：只比退出码 + 首行是否都是 `Xray <版本号> (` 开头的版本声明。
+    # version：只比退出码 + 首行结构（版本串本身必然不同；归一化后应都是 `<version>`）。
     orc, oout = run(OFFICIAL, ["version"], workdir)
     rrc, rout = run(BIN, ["version"], workdir)
     first_ok = all(
-        line.startswith("Xray 26.11.9 (") for line in (oout.splitlines()[0], rout.splitlines()[0])
-    ) if oout and rout else False
+        line == "<version>"
+        for line in (oout.splitlines()[:1] or [""]) + (rout.splitlines()[:1] or [""])
+    )
     check("version 结构", orc == rrc == 0 and first_ok, f"rc {rrc}/{orc}")
     check(
         "version 说明行一致",
