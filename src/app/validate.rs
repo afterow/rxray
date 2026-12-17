@@ -1179,6 +1179,46 @@ pub(crate) fn is_private_domain(raw: &str) -> bool {
 /// `common/geodata.ParseIPRules` 单条规则，返回带包前缀的完整错误串：
 /// `common/geodata: illegal ip rule: {原文} > {原因}`。官方 freedom 的
 /// `finalRules[].ip` 走这套解析，写错的规则在 `-test` 阶段就该被拒。
+/// `common/geodata.ParseDomainRules` 单条规则，返回 `common/geodata: illegal domain rule:
+/// {原文} > {原因}`。官方对 `geosite:` 先展开成 `ext:geosite.dat:`，然后按
+/// `ext:`/`ext-domain:`/`ext-site:` 判 geosite 规则（file/code/attrs 三段校验），
+/// 其余走 custom 域名规则（只有 `dotless:` 含点才报错）。
+fn check_geodata_domain_rule(raw: &str) -> Result<(), String> {
+    let wrap = |inner: String| format!("common/geodata: illegal domain rule: {raw} > {inner}");
+    let expanded = match raw.strip_prefix("geosite:") {
+        Some(code) => format!("ext:geosite.dat:{code}"),
+        None => raw.to_string(),
+    };
+    let pl = ["ext:", "ext-domain:", "ext-site:"]
+        .iter()
+        .find(|p| expanded.starts_with(**p))
+        .map(|p| p.len());
+    if let Some(pl) = pl {
+        let Some((file, code_with_attrs)) = expanded[pl..].split_once(':') else {
+            return Err(wrap("common/geodata: syntax error".into()));
+        };
+        if file.is_empty() {
+            return Err(wrap("common/geodata: empty file".into()));
+        }
+        if code_with_attrs.ends_with('@') || code_with_attrs.contains("@@") {
+            return Err(wrap("common/geodata: empty attr".into()));
+        }
+        let code = code_with_attrs.split('@').next().unwrap_or("");
+        if code.is_empty() {
+            return Err(wrap("common/geodata: empty code".into()));
+        }
+        return check_geodata_code(file, &code.to_uppercase()).map_err(wrap);
+    }
+    if let Some(substr) = expanded.strip_prefix("dotless:") {
+        if substr.contains('.') {
+            return Err(wrap(
+                "common/geodata: substr in dotless rule should not contain a dot".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_final_rule_ip(raw: &str) -> Result<(), String> {
     let wrap = |inner: String| format!("common/geodata: illegal ip rule: {raw} > {inner}");
     let mut rest = raw;
@@ -1651,6 +1691,59 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                 if let Some(rev) = st.reverse.as_ref() {
                     if rev.tag.as_deref().unwrap_or_default().is_empty() {
                         return Err(wrap("VLESS reverse: \"tag\" can't be empty".into()));
+                    }
+                    // `VLessReverseConfig.Build` 随后调 `SniffingConfig.Build`，顺序固定：
+                    // `destOverride`（只认固定几个名字，大小写不敏感）→ `domainsExcluded` →
+                    // `ipsExcluded`（后两者走 geodata 规则解析）。JSON 里的键序不影响这个顺序。
+                    let str_list = |name: &str| -> Vec<String> {
+                        let mut out = Vec::new();
+                        if let Some(obj) = rev.sniffing.as_ref().and_then(|v| v.as_object()) {
+                            for (k, v) in obj {
+                                if !k.eq_ignore_ascii_case(name) {
+                                    continue;
+                                }
+                                // `StringList` 既接受单个字符串也接受数组。
+                                match v {
+                                    serde_json::Value::String(s) => out.push(s.clone()),
+                                    serde_json::Value::Array(a) => out.extend(
+                                        a.iter().filter_map(|x| x.as_str().map(str::to_string)),
+                                    ),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        out
+                    };
+                    for p in str_list("destOverride") {
+                        let ok = matches!(
+                            p.to_ascii_lowercase().as_str(),
+                            "http"
+                                | "tls"
+                                | "https"
+                                | "ssl"
+                                | "quic"
+                                | "fakedns"
+                                | "fakedns+others"
+                        );
+                        if !ok {
+                            return Err(wrap(format!(
+                                "VLESS reverse: invalid \"sniffing\" config > infra/conf: unknown protocol: {p}"
+                            )));
+                        }
+                    }
+                    for r in str_list("domainsExcluded") {
+                        if let Err(e) = check_geodata_domain_rule(&r) {
+                            return Err(wrap(format!(
+                                "VLESS reverse: invalid \"sniffing\" config > {e}"
+                            )));
+                        }
+                    }
+                    for r in str_list("ipsExcluded") {
+                        if let Err(e) = check_final_rule_ip(&r) {
+                            return Err(wrap(format!(
+                                "VLESS reverse: invalid \"sniffing\" config > {e}"
+                            )));
+                        }
                     }
                 }
             }

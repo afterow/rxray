@@ -727,6 +727,19 @@ def builtin_cases() -> list[dict]:
         vless_rev_out({"tag": "rv", "sniffing": 1}))
     add("vless 出站 reverse 未知键", vless_rev_out({"tag": "rv", "unknown": 1}))
 
+    add("vless 出站 reverse destOverride 单字符串合法",
+        vless_rev_out({"tag": "rv", "sniffing": {"destOverride": "TLS"}}))
+    add("vless 出站 reverse destOverride 单字符串非法",
+        vless_rev_out({"tag": "rv", "sniffing": {"destOverride": "nope"}}))
+    add("vless 出站 reverse destOverride 空数组",
+        vless_rev_out({"tag": "rv", "sniffing": {"destOverride": []}}))
+    add("vless 出站 reverse domainsExcluded 未知 geosite",
+        vless_rev_out({"tag": "rv", "sniffing": {"domainsExcluded": ["geosite:xx"]}}))
+    add("vless 出站 reverse ipsExcluded 未知 geoip",
+        vless_rev_out({"tag": "rv", "sniffing": {"ipsExcluded": ["geoip:xx"]}}))
+    add("vless 出站 reverse ipsExcluded 非法地址",
+        vless_rev_out({"tag": "rv", "sniffing": {"ipsExcluded": ["999.1.1.1"]}}))
+
     def vless_rev_in(user_reverse):
         return in_b("vless", {"decryption": "none", "clients": [
             {"id": "b2c3d4e5-6789-4abc-8def-0123456789ab", "reverse": user_reverse},
