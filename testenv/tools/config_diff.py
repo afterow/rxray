@@ -404,6 +404,14 @@ def builtin_cases() -> list[dict]:
     add("finalmask quicParams debug 为字符串", {
         "outbounds": [{"protocol": "freedom", "streamSettings": {
             "finalmask": {"quicParams": {"debug": "x"}}}}]})
+    # `Bandwidth` 是 `type ... string`：数字/布尔都算解码期类型错误。
+    for _v, _n in [(2147483647, "数字"), (True, "布尔")]:
+        add(f"finalmask quicParams brutalUp {_n}", {
+            "outbounds": [{"protocol": "freedom", "streamSettings": {
+                "finalmask": {"quicParams": {"brutalUp": _v}}}}]})
+    add("finalmask quicParams brutalUp 字符串", {
+        "outbounds": [{"protocol": "freedom", "streamSettings": {
+            "finalmask": {"quicParams": {"brutalUp": "1Mbps"}}}}]})
 
     _psk = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="
     _upk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="

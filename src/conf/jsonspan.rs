@@ -3219,11 +3219,13 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 "conf.QuicParamsConfig",
                             ));
                         } else if let Kind::Object(qp) = &f.value.kind {
-                            // `QuicParamsConfig` 的整表类型（`brutalUp`/`brutalDown` 是自定义
-                            // `Bandwidth`，接受字符串与数字，这里跳过）。
+                            // `QuicParamsConfig`：`brutalUp`/`brutalDown` 是 `type Bandwidth string`，
+                            // 纯字符串类型（数字也算类型错误），类型名报 `conf.Bandwidth`。
                             for (fname, gotype, expect) in [
                                 ("congestion", "string", "string"),
                                 ("bbrProfile", "string", "string"),
+                                ("brutalUp", "conf.Bandwidth", "string"),
+                                ("brutalDown", "conf.Bandwidth", "string"),
                                 ("maxIdleTimeout", "int64", "int64"),
                                 ("keepAlivePeriod", "int64", "int64"),
                                 ("maxIncomingStreams", "int64", "int64"),
