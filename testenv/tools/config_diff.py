@@ -1665,6 +1665,17 @@ def builtin_cases() -> list[dict]:
     add_raw("toml 语法错 重复键", {"a.toml": 'a = 1\na = 2\n'}, ["-c", "a.toml"])
     add_raw("toml 语法错 键后多余 token", {"a.toml": 'a b = 1\n'}, ["-c", "a.toml"])
     add_raw("toml 语法错 未闭合字符串", {"a.toml": 'a = "x\n'}, ["-c", "a.toml"])
+    # ---- YAML 跨行引号标量：flow scalar 折叠（单换行→空格，k 个空行→k 个换行） ----
+    add_raw("yaml 跨行单引号折叠", {"a.yaml":
+                                   "log:\n  access: 'a\n\n    b'\n"
+                                   "inbounds:\n- protocol: socks\n  port: 10800\n  settings: {}\n"
+                                   "outbounds:\n- protocol: freedom\n  settings: {}\n"},
+            ["-dump", "-c", "a.yaml"])
+    add_raw("yaml 跨行双引号折叠", {"a.yaml":
+                                   'log:\n  access: "a\n    b"\n'
+                                   "inbounds:\n- protocol: socks\n  port: 10800\n  settings: {}\n"
+                                   "outbounds:\n- protocol: freedom\n  settings: {}\n"},
+            ["-dump", "-c", "a.yaml"])
     # ---- header-custom：`type` 为空时 packet 按 `[]byte` 解（字符串走 base64） ----
     add('hc 服务端缺 type 但 packet 是 base64', {'inbounds': [{'tag': 'i', 'port': 1080, 'protocol': 'socks', 'settings': {}, 'streamSettings': {'network': 'tcp', 'finalmask': {'udp': [{'type': 'header-custom', 'settings': {'server': [[{'packet': '0a0b'}]]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('hc 服务端缺 type 且 packet 非法 base64', {'inbounds': [{'tag': 'i', 'port': 1080, 'protocol': 'socks', 'settings': {}, 'streamSettings': {'network': 'tcp', 'finalmask': {'udp': [{'type': 'header-custom', 'settings': {'server': [[{'packet': '!!!a'}]]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})

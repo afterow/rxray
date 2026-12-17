@@ -165,9 +165,14 @@ fn strip_yaml_comment(line: &str) -> String {
 fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
     let mut out = Vec::new();
     // 批次 471：保留 1-based 源行号，供 `yaml: line N:` 诊断回显（官方 go-yaml 只有行号、无列号）。
-    for (src_line, raw) in text.lines().enumerate() {
-        let line_no = src_line + 1;
-        let stripped = strip_yaml_comment(raw);
+    // 跨行的引号标量（`- 'a\n\n  b'`，pyyaml 对多行字符串的默认写法）先按 flow scalar
+    // 折叠规则拼成一条逻辑行，否则会被当未闭合引号报 `unexpected end of stream`。
+    for (line_no, raw, folded) in fold_quoted_scalars(text) {
+        let stripped = if folded {
+            raw.clone()
+        } else {
+            strip_yaml_comment(&raw)
+        };
         let t = stripped.trim_end();
         if t.trim().is_empty() {
             continue;
@@ -194,6 +199,94 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
         });
     }
     Ok(out)
+}
+
+/// 行内是否停在未闭合的引号里（返回引号字符）。引号外的 `#` 起注释，扫描到此为止。
+fn unclosed_quote(line: &str) -> Option<char> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    let mut cur: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        match cur {
+            Some(q) => {
+                if q == b'"' && c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    if q == b'\'' && b.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    cur = None;
+                }
+                i += 1;
+            }
+            None => {
+                if c == b'#' && (i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t') {
+                    break;
+                }
+                if c == b'"' || c == b'\'' {
+                    cur = Some(c);
+                }
+                i += 1;
+            }
+        }
+    }
+    cur.map(|q| q as char)
+}
+
+/// 把跨行引号标量折叠成一行：单个换行折成空格，k 个空行折成 k 个换行（YAML flow scalar）。
+/// 扫到文件末尾仍未闭合时原样返回该行，交给上层保持 `unexpected end of stream` 诊断。
+fn fold_quoted_scalars(text: &str) -> Vec<(usize, String, bool)> {
+    let raws: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raws.len() {
+        let raw = raws[i];
+        let Some(q) = unclosed_quote(raw) else {
+            out.push((i + 1, raw.to_string(), false));
+            i += 1;
+            continue;
+        };
+        let mut buf = raw.trim_end().to_string();
+        let mut j = i + 1;
+        let mut blank = 0usize;
+        let mut closed = false;
+        while j < raws.len() {
+            let s = raws[j];
+            if s.trim().is_empty() {
+                blank += 1;
+                j += 1;
+                continue;
+            }
+            if blank == 0 {
+                buf.push(' ');
+            } else {
+                for _ in 0..blank {
+                    buf.push('\n');
+                }
+            }
+            blank = 0;
+            buf.push_str(s.trim());
+            if unclosed_quote(&buf).is_none() {
+                closed = true;
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+        if closed {
+            out.push((i + 1, buf, true));
+            i = j;
+        } else {
+            out.push((i + 1, raw.to_string(), false));
+            i += 1;
+        }
+        let _ = q;
+    }
+    out
 }
 
 /// 批次 471：给不带行号的 `yaml: <body>` 诊断补上当前源行号；已带 `line N` 的不重复添加。
@@ -1736,6 +1829,29 @@ mod configfmt_yaml_lines_gap_tests {
 mod configfmt_yaml_scalar_gap_tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn fold_quoted_scalars_handles_multiline_scalars() {
+        // 单个空行折成一个换行，紧随的下一行折成一个空格。
+        assert_eq!(
+            fold_quoted_scalars("k: 'a\n\n  b'\n"),
+            vec![(1, "k: 'a\nb'".to_string(), true)]
+        );
+        assert_eq!(
+            fold_quoted_scalars("k: \"a\n  b\"\n"),
+            vec![(1, "k: \"a b\"".to_string(), true)]
+        );
+        // 扫到 EOF 仍未闭合：原样返回，交给上层报 unexpected end of stream。
+        assert_eq!(
+            fold_quoted_scalars("k: 'a\n"),
+            vec![(1, "k: 'a".to_string(), false)]
+        );
+        // 引号已闭合的普通行不受影响。
+        assert_eq!(
+            fold_quoted_scalars("k: 'a'\n"),
+            vec![(1, "k: 'a'".to_string(), false)]
+        );
+    }
 
     #[test]
     fn parse_scalar_token_arrays_and_objects() {
