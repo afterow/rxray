@@ -3960,7 +3960,7 @@ fn settings_shape_error(
         "dokodemo-door" => (
             "DokodemoConfig",
             &[
-                ("address", "str", "string"),
+                ("address", "addr", "string"),
                 ("port", "num", "uint16"),
                 ("portMap", "map", "map[string]string"),
                 ("network", "strlist", "conf.StringList"),
@@ -4065,7 +4065,7 @@ fn settings_shape_error(
         let bad = match *form {
             "arr" => !matches!(f.value.kind, Kind::Array(_)),
             "obj" => !matches!(f.value.kind, Kind::Object(_)),
-            "str" => !matches!(f.value.kind, Kind::Leaf("string")),
+            "str" | "addr" => !matches!(f.value.kind, Kind::Leaf("string")),
             "bool" => !matches!(f.value.kind, Kind::Leaf("bool")),
             "num" => {
                 if !matches!(f.value.kind, Kind::Leaf("number")) {
@@ -4133,6 +4133,13 @@ fn settings_shape_error(
         }
         if !bad {
             continue;
+        }
+        if *form == "addr" {
+            // 官方 `DokodemoConfig.address *Address`：解码期报 `invalid address: <原文>`。
+            return Some(format!(
+                "{head}{detour}infra/conf: invalid address: {} > json: cannot unmarshal {kind} into Go value of type string",
+                &raw[f.value.start..f.value.end]
+            ));
         }
         if *form == "strlist" {
             return Some(format!(
@@ -12253,7 +12260,12 @@ mod settings_shape_tests {
     #[test]
     fn shape_dokodemo() {
         let e = err(r#"{"address":123}"#, "dokodemo-door");
-        assert!(e.contains("DokodemoConfig.address of type string"), "{}", e);
+        assert!(e.contains("invalid address: 123"), "{}", e);
+        assert!(
+            e.contains("cannot unmarshal number into Go value of type string"),
+            "{}",
+            e
+        );
         let e = err(r#"{"port":"x"}"#, "dokodemo-door");
         assert!(e.contains("DokodemoConfig.port of type uint16"), "{}", e);
         let e = err(r#"{"network":123}"#, "dokodemo-door");
