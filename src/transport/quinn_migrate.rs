@@ -346,17 +346,25 @@ impl UdpHopSettings {
         }
         let mut remote_ips = Vec::new();
         if let Some(ips) = map.get("remoteIPs") {
-            let items = ips.as_array().ok_or_else(|| {
-                "json: cannot unmarshal value into Go value of type []string".to_string()
-            })?;
-            for ip in items {
-                let s = ip.as_str().ok_or_else(|| {
-                    "json: cannot unmarshal value into Go value of type string".to_string()
+            if !ips.is_null() {
+                let items = ips.as_array().ok_or_else(|| {
+                    format!(
+                        "json: cannot unmarshal {} into Go struct field UDPHop.remoteIPs of type []string",
+                        crate::transport::hdr_custom_conf::json_kind_word(ips)
+                    )
                 })?;
-                let (addr, bits) = parse_prefix(s)?;
-                let max_bits = if addr.is_ipv4() { 32 } else { 128 };
-                let _ = max_bits;
-                remote_ips.push(format!("{addr}/{bits}"));
+                for (i, ip) in items.iter().enumerate() {
+                    let s = ip.as_str().ok_or_else(|| {
+                        format!(
+                            "json: cannot unmarshal {} into UDPHop.remoteIPs.{i} of type string",
+                            crate::transport::hdr_custom_conf::json_kind_word(ip)
+                        )
+                    })?;
+                    let (addr, bits) = parse_prefix(s)?;
+                    let max_bits = if addr.is_ipv4() { 32 } else { 128 };
+                    let _ = max_bits;
+                    remote_ips.push(format!("{addr}/{bits}"));
+                }
             }
         }
         let remote_ports = parse_ports(map.get("remotePorts"))?;

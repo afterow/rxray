@@ -358,7 +358,15 @@ pub(crate) fn validate_mask_chain(
             // 官方 Build 期只把 settings 反序列化成 `udphop.Config`；
             // `intervalMin/Max >= 5` 是运行期 `NewUDPHopConn` 的检查。
             quinn_migrate::UdpHopSettings::from_conf(entry.settings.as_ref()).map_err(|e| {
-                format!("{mask_prefix} > infra/conf: failed to build mask with type udphop > infra/conf: {e}")
+                // `remoteIPs` 的 `[]string` 解错来自 `encoding/json`，官方不套 `infra/conf: `。
+                let sep = if e.starts_with("json: cannot unmarshal") {
+                    ""
+                } else {
+                    "infra/conf: "
+                };
+                format!(
+                    "{mask_prefix} > infra/conf: failed to build mask with type udphop > {sep}{e}"
+                )
             })?;
             continue;
         }
