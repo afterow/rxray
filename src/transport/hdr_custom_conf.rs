@@ -392,10 +392,21 @@ fn check_transform_types(v: &Value, path: &str) -> Result<(), String> {
         ));
     };
     for (i, arg) in list.iter().enumerate() {
-        let Some(aobj) = arg.as_object() else {
-            continue;
-        };
         let apath = format!("{path}.args.{i}");
+        let aobj = match arg {
+            // Go 的 `json.Unmarshal` 把 `null` 解到结构体是 no-op（零值），
+            // 于是元素照常进 Build，由 `transform arg must set exactly one value` 拦住。
+            Value::Null => continue,
+            // 其余类型错误由 Go 的 `UnmarshalTypeError` 报；数组元素的文案不带
+            // `Go struct field` 前缀（go1.27 的形态），路径直接挂在结构体名后。
+            Value::Object(o) => o,
+            other => {
+                return Err(format!(
+                    "json: cannot unmarshal {} into {apath} of type conf.CustomTransformArg",
+                    json_kind_word(other)
+                ))
+            }
+        };
         for key in ["type", "reuse", "metadata"] {
             if let Some(v) = aobj.get(key) {
                 if !v.is_null() && !v.is_string() {
@@ -463,6 +474,11 @@ fn build_transform(v: &Value) -> Result<Expr, String> {
 
 /// 官方 `buildCustomTransformArg`（`transform arg must set exactly one value`）。
 fn build_transform_arg(v: &Value) -> Result<ExprArg, String> {
+    // `null` 元素在 Go 侧解成零值 `CustomTransformArg`，随后由「恰好一个值」的
+    // 校验报错；只有非 null 的非对象才是真正的类型错误。
+    if v.is_null() {
+        return Err("transform arg must set exactly one value".to_string());
+    }
     let obj = v.as_object().ok_or_else(|| {
         "json: cannot unmarshal non-object into Go value of type CustomTransformArg".to_string()
     })?;
@@ -1023,6 +1039,35 @@ HeaderCustomTCP.clients.0.0.transform.args.0.transform.op of type string"
         assert_eq!(full.packet, Some(json!([1, 2])));
     }
 
+    /// 数组元素非对象且非 null 时，官方（go1.27）的文案不带 `Go struct field`，
+    /// 路径直接接在结构体名后面；`null` 元素则放行给 Build 期的「恰好一个值」校验。
+    #[test]
+    fn check_transform_types_element_shape() {
+        let e = check_transform_types(
+            &json!({"op": "add", "args": [[null]]}),
+            "HeaderCustomTCP.clients.0.0.transform",
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "json: cannot unmarshal array into HeaderCustomTCP.clients.0.0.transform.args.0 of type conf.CustomTransformArg"
+        );
+        let e = check_transform_types(
+            &json!({"op": "add", "args": [5]}),
+            "HeaderCustomTCP.clients.0.0.transform",
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("cannot unmarshal number into HeaderCustomTCP.clients.0.0.transform.args.0")
+        );
+        // null 元素不报类型错。
+        assert!(check_transform_types(
+            &json!({"op": "add", "args": [null, {"u64": 1}]}),
+            "HeaderCustomTCP.clients.0.0.transform",
+        )
+        .is_ok());
+    }
+
     #[test]
     fn build_transform_and_arg_branches() {
         // transform 非对象 / args 非数组。
@@ -1038,6 +1083,11 @@ HeaderCustomTCP.clients.0.0.transform.args.0.transform.op of type string"
         assert!(build_transform_arg(&json!(1))
             .unwrap_err()
             .contains("non-object"));
+        // `null` 元素等价于零值 arg（Go 的 json.Unmarshal 对结构体 null 是 no-op）。
+        assert_eq!(
+            build_transform_arg(&json!(null)).unwrap_err(),
+            "transform arg must set exactly one value"
+        );
         assert_eq!(
             build_transform_arg(&json!({})).unwrap_err(),
             "transform arg must set exactly one value"
