@@ -3626,6 +3626,10 @@ infra/conf: Failed to unmarshal \"extra\". > "
                         ("salamander", "conf.Salamander"),
                         ("xicmp", "conf.Xicmp"),
                         ("filter", "conf.Filter"),
+                        // 官方 `udpmaskLoader` 还注册了 udphop（`conf.UDPHop`）。
+                        // 漏掉这项时，settings 非对象的 udphop 会被误报成
+                        // `unknown config id: udphop`，而官方报的是 json 类型错。
+                        ("udphop", "conf.UDPHop"),
                     ][..],
                 ),
             ] {
@@ -5093,6 +5097,13 @@ fn outbound_settings_shape_error(
                 ("user", "str", "string"),
                 ("pass", "str", "string"),
                 ("servers", "arr", "[]*conf.HTTPRemoteConfig"),
+            ],
+        ),
+        "loopback" => (
+            "LoopbackConfig",
+            &[
+                ("inboundTag", "str", "string"),
+                ("sniffing", "obj", "conf.SniffingConfig"),
             ],
         ),
         _ => return None,
@@ -9071,6 +9082,21 @@ mod mask_tests {
                 "failed to build mask with type sni > infra/conf: unknown config id: sni"
             )
         );
+        // udphop 也在官方 udpmaskLoader 里：settings 非对象报 json 类型错，
+        // 不是 `unknown config id`（该文案只给表里真没有的类型，如 tcp 链的 udphop）。
+        assert!(
+            b(r#"{"finalmask":{"udp":[{"type":"udphop","settings":5}]}}"#)
+                .ends_with("of type conf.UDPHop")
+        );
+        assert!(
+            b(r#"{"finalmask":{"udp":[{"type":"udphop","settings":"x"}]}}"#)
+                .ends_with("failed to build mask with type udphop > json: cannot unmarshal string into Go value of type conf.UDPHop")
+        );
+        assert!(
+            b(r#"{"finalmask":{"tcp":[{"type":"udphop","settings":5}]}}"#).ends_with(
+                "failed to build mask with type udphop > infra/conf: unknown config id: udphop"
+            )
+        );
         // settings 是对象：不在这里抢跑内部校验
         assert!(b(r#"{"finalmask":{"tcp":[{"type":"filter","settings":{}}]}}"#).is_empty());
     }
@@ -11632,6 +11658,38 @@ mod outbound_shape_tests {
     fn err(raw: &str, proto: &str, tag: &str) -> String {
         outbound_settings_shape_error(raw, &settings(raw), proto, tag)
             .unwrap_or_else(|| panic!("期望报错: {} / {}", proto, raw))
+    }
+
+    #[test]
+    fn shape_loopback_fields() {
+        // 官方 `LoopbackConfig{InboundTag string; Sniffing *SniffingConfig}`：
+        // 字段类型错在 detour 阶段报 `Go struct field LoopbackConfig.<字段>`。
+        let e = err(r#"{"inboundTag":{"a":null}}"#, "loopback", "lb");
+        assert!(
+            e.ends_with(
+                "failed to load outbound detour config for protocol loopback > \
+json: cannot unmarshal object into Go struct field LoopbackConfig.inboundTag of type string"
+            ),
+            "{e}"
+        );
+        let e = err(r#"{"inboundTag":5}"#, "loopback", "lb");
+        assert!(
+            e.ends_with("LoopbackConfig.inboundTag of type string"),
+            "{e}"
+        );
+        let e = err(r#"{"sniffing":"x"}"#, "loopback", "lb");
+        assert!(
+            e.ends_with("LoopbackConfig.sniffing of type conf.SniffingConfig"),
+            "{e}"
+        );
+        // 合法形态不拦：null 与字符串都放行。
+        assert!(outbound_settings_shape_error(
+            r#"{"inboundTag":"in","sniffing":null}"#,
+            &settings(r#"{"inboundTag":"in","sniffing":null}"#),
+            "loopback",
+            "lb"
+        )
+        .is_none());
     }
 
     #[test]
