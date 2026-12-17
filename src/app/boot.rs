@@ -122,9 +122,6 @@ pub(crate) async fn async_main() {
                     }
                 }
             }
-            for p in &paths {
-                print_serial_log(p);
-            }
             match load_checked_paths(&paths) {
                 Ok(cfg) => {
                     set_log_level(log_level_from(
@@ -172,9 +169,6 @@ pub(crate) async fn async_main() {
                     std::process::exit(23);
                 }
             };
-            for p in &paths {
-                print_serial_log(p);
-            }
             // `.pb` 与 `.json` 走同一份内部结构：pb 先按 schema dump 成 JSON 再构建，
             // 这样后面的 `core.New` 等价流程（日志、DNS、入站出站）只有一份实现。
             let loaded = if pb_requested(&paths) {

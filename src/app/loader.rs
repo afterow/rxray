@@ -61,6 +61,7 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
         let text = crate::configfmt::decode_json_text(&json_text).map_err(|e| {
             format!("infra/conf/serial: failed to decode config: &{{Name:{p} Format:{fmt}}} > {e}")
         })?;
+        crate::print_serial_log(p);
         return Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p));
     }
     if fmt == "json" {
@@ -79,10 +80,14 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
                     "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {e}"
                 )
             })?;
+        crate::print_serial_log(p);
         return Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p));
     }
     match crate::configfmt::read_config_json(p) {
-        Ok((text, _)) => Config::load_text(text, p),
+        Ok((text, _)) => {
+            crate::print_serial_log(p);
+            Config::load_text(text, p)
+        }
         Err(crate::configfmt::ConfigReadError::Open(e)) => Err(format!(
             "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > {e}"
         )),
@@ -228,10 +233,10 @@ pub(crate) fn load_checked_paths(paths: &[String]) -> Result<Config, String> {
     let cfg = (if paths.len() <= 1 {
         load_single_config(&paths[0])
     } else {
-        // 逐文件的 `Reading config` 已由调用方预打印。
+        // 逐文件的 `Reading config` 由 `load_merged_logged` 在**解码成功后**打印（verbose=true）。
         // 注意：这里的错误也必须带上 `main: failed to load config files: [...]` 前缀——
         // 用 `?` 会绕过外层统一的 `map_err`，官方多文件报错是带前缀的。
-        let (merged, logs) = crate::mergeconf::load_merged_logged(paths, false).map_err(|e| {
+        let (merged, logs) = crate::mergeconf::load_merged_logged(paths, true).map_err(|e| {
             if e.starts_with("main: failed to load config files") {
                 e
             } else {
