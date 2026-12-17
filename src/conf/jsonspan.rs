@@ -6177,32 +6177,6 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                 kind_name(&item.kind)
             )));
         };
-        // 官方 `VMessOutboundConfig.Build` 的每个 vnext 成员先断言 `len(Users) == 1`，
-        // 再判 `Address == nil`；VLESS 相反（先地址后用户）。顶层 `address` 非空时
-        // 官方把 receivers 覆盖成单个 target，`users` 固定 1 个，不参与校验。
-        if proto == "vmess" {
-            let simplified = sf
-                .iter()
-                .find(|f| f.key.eq_ignore_ascii_case("address"))
-                .map(|f| !is_null(&f.value))
-                .unwrap_or(false);
-            if !simplified {
-                let count = match ef
-                    .iter()
-                    .find(|f| f.key.eq_ignore_ascii_case("users"))
-                    .map(|f| &f.value.kind)
-                {
-                    None => Some(0usize),
-                    Some(Kind::Array(u)) => Some(u.len()),
-                    _ => None,
-                };
-                if let Some(n) = count {
-                    if n != 1 {
-                        return Some(handler("infra/conf: VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead"));
-                    }
-                }
-            }
-        }
         for f in ef {
             match f.key.as_str() {
                 "address" => {
@@ -6346,6 +6320,33 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
         let Kind::Object(ef) = &item.kind else {
             continue;
         };
+        // 官方 `VMessOutboundConfig.Build` 的每个 vnext 成员先断言 `len(Users) == 1`，
+        // 再判 `Address == nil`；VLESS 相反（先地址后用户）。顶层 `address` 非空时
+        // 官方把 receivers 覆盖成单个 target，`users` 固定 1 个，不参与校验。
+        // 这段属于 Build 期，必须排在解码期的字段类型检查之后。
+        if proto == "vmess" {
+            let simplified = sf
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("address"))
+                .map(|f| !is_null(&f.value))
+                .unwrap_or(false);
+            if !simplified {
+                let count = match ef
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("users"))
+                    .map(|f| &f.value.kind)
+                {
+                    None => Some(0usize),
+                    Some(Kind::Array(u)) => Some(u.len()),
+                    _ => None,
+                };
+                if let Some(n) = count {
+                    if n != 1 {
+                        return Some(handler("infra/conf: VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead"));
+                    }
+                }
+            }
+        }
         let addr = ef.iter().find(|f| f.key.eq_ignore_ascii_case("address"));
         let addr_missing = addr.map(|f| is_null(&f.value)).unwrap_or(true);
         if addr_missing {
@@ -10933,7 +10934,18 @@ mod proto_settings_tests {
 
     #[test]
     fn proto_build_address_missing() {
+        // vmess 的 `Build` 先断言 users 数量，再判 address。
         let e = err(r#"{"vnext":[{}]}"#, "vmess", "t");
+        assert!(
+            e.contains("VMess vnext: \"users\" should have one and only one member"),
+            "{}",
+            e
+        );
+        let e = err(
+            r#"{"vnext":[{"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}"#,
+            "vmess",
+            "t",
+        );
         assert!(e.contains("VMess vnext: \"address\" is not set"), "{}", e);
         assert!(
             e.contains("failed to build outbound handler for protocol vmess"),
@@ -10975,8 +10987,10 @@ mod proto_settings_tests {
 
         // vmess/vless 不校验端口，仅有地址即放行。
         assert!(proto_settings_error(
-            r#"{"vnext":[{"address":"a"}]}"#,
-            &settings(r#"{"vnext":[{"address":"a"}]}"#),
+            r#"{"vnext":[{"address":"a","users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}"#,
+            &settings(
+                r#"{"vnext":[{"address":"a","users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}"#
+            ),
             "vmess",
             "t"
         )

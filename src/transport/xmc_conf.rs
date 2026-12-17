@@ -352,9 +352,10 @@ mod tests {
             from_settings(None).unwrap_err(),
             "minecraft profiles are required"
         );
+        // `profiles` 非数组属解码期错误（官方 `[]LoginProfile`）。
         assert_eq!(
             from_settings(Some(&settings(r#"{"profiles":{}}"#))).unwrap_err(),
-            "minecraft profiles are required"
+            "json: cannot unmarshal object into Go struct field XMC.profiles of type []conf.LoginProfile"
         );
         assert_eq!(
             from_settings(Some(&settings(r#"{"profiles":[]}"#))).unwrap_err(),

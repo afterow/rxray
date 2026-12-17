@@ -26770,9 +26770,10 @@ mod vmess_outbound_build_gap_tests {
 
     #[test]
     fn vmo_non_object_tolerated_missing_address() {
-        // 现状：settings 非对象容错为空，vnext 默认 [{}]，最终因缺 address 报错。
+        // 非对象在这里容错成空 settings，vnext 缺省为空 → 报成员数文案。
+        //（端到端那份 `Go value` 类型错由 jsonspan 在解码期先拦。）
         let err = build_vmess_outbound(&json!([])).unwrap_err();
-        assert!(err.contains("\"address\" is not set"), "{err}");
+        assert!(err.contains("should have one and only one member"), "{err}");
     }
 
     #[test]
@@ -26785,8 +26786,9 @@ mod vmess_outbound_build_gap_tests {
 
     #[test]
     fn vmo_missing_address_errors() {
+        // 顶层没有 `address` 时不走简化形态，`vnext` 缺省为空 → 报成员数文案。
         let err = build_vmess_outbound(&json!({"port": 443, "id": UUID_A})).unwrap_err();
-        assert!(err.contains("\"address\" is not set"), "{err}");
+        assert!(err.contains("should have one and only one member"), "{err}");
     }
 
     #[test]

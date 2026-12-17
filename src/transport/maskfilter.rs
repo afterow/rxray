@@ -426,29 +426,33 @@ mod parse_list_gap_tests {
 
     #[test]
     fn pl_non_array_rejected_with_go_type_text() {
+        // 官方 `Filter` 的这两个字段是 `[]string`：非数组在 `encoding/json` 解码期报，
+        // 文案带 `Go struct field`、不带 `invalid "<field>"` 前缀。
         let err = parse_list(Some(&json!("x")), "blockedSourceIPs").unwrap_err();
-        assert!(err.contains("invalid \"blockedSourceIPs\""), "{err}");
-        assert!(
-            err.contains("cannot unmarshal value into Go value of type []string"),
-            "{err}"
+        assert_eq!(
+            err,
+            "json: cannot unmarshal string into Go struct field Filter.blockedSourceIPs of type []string"
         );
 
         let err = parse_list(Some(&json!({"a": 1})), "allowedSourceIPs").unwrap_err();
-        assert!(err.contains("invalid \"allowedSourceIPs\""), "{err}");
-        assert!(err.contains("[]string"), "{err}");
+        assert_eq!(
+            err,
+            "json: cannot unmarshal object into Go struct field Filter.allowedSourceIPs of type []string"
+        );
     }
 
     #[test]
     fn pl_array_non_string_element_rejected() {
+        // 元素类型错同样在解码期报，文案带下标。
         let err = parse_list(Some(&json!([123])), "f").unwrap_err();
-        assert!(
-            err.contains("cannot unmarshal value into Go value of type string"),
-            "{err}"
+        assert_eq!(
+            err,
+            "json: cannot unmarshal number into Filter.f.0 of type string"
         );
         let err = parse_list(Some(&json!([null])), "f").unwrap_err();
-        assert!(
-            err.contains("cannot unmarshal value into Go value of type string"),
-            "{err}"
+        assert_eq!(
+            err,
+            "json: cannot unmarshal null into Filter.f.0 of type string"
         );
     }
 
