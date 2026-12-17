@@ -5,6 +5,7 @@
 use crate::util::lockok::LockOk;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::transport::hdr_custom_conf::json_kind_word;
 use crate::xmc_crypto::RsaKey;
 use crate::xmc_stream::{LoginProfile, XmcConfig};
 
@@ -118,11 +119,42 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XmcConfig, 
             ));
         }
     }
-    let profiles = settings
-        .get("profiles")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let profiles = match settings.get("profiles") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(list)) => {
+            // 官方 `profiles []LoginProfile`：元素与字段的类型错都在 `encoding/json` 解码期报。
+            for (i, p) in list.iter().enumerate() {
+                let Some(obj) = p.as_object() else {
+                    return Err(format!(
+                        "json: cannot unmarshal {} into XMC.profiles.{i} of type conf.LoginProfile",
+                        json_kind_word(p)
+                    ));
+                };
+                for (k, v) in obj {
+                    if !matches!(
+                        k.as_str(),
+                        "username" | "uuid" | "texturesValue" | "texturesSignature"
+                    ) {
+                        continue;
+                    }
+                    if v.is_null() || v.is_string() {
+                        continue;
+                    }
+                    return Err(format!(
+                        "json: cannot unmarshal {} into Go struct field XMC.profiles.{i}.{k} of type string",
+                        json_kind_word(v)
+                    ));
+                }
+            }
+            list.clone()
+        }
+        Some(other) => {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go struct field XMC.profiles of type []conf.LoginProfile",
+                json_kind_word(other)
+            ));
+        }
+    };
     if profiles.is_empty() {
         return Err("minecraft profiles are required".into());
     }

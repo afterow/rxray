@@ -1357,6 +1357,12 @@ def builtin_cases() -> list[dict]:
     for _fname, _fval in (('allowedSourceIPs', 65536), ('blockedSourceIPs', 'x')):
         add(f'filter {_fname} 类型错', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'tcp', 'tcpSettings': {'header': {'type': 'none'}}, 'finalMask': {'tcp': [{'type': 'filter', 'settings': {_fname: _fval}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('filter allowedSourceIPs 元素数字', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'filter', 'settings': {'allowedSourceIPs': [65536]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- socks 入站 accounts 的 user/pass：官方 string 字段，null 解成空串 ----
+    add('socks accounts user null', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'accounts': [{'user': None, 'pass': 'p'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- xmc profiles 元素字段类型（解码期，带下标） ----
+    add('xmc profiles username 数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'tcp', 'tcpSettings': {'header': {}, 'finalMask': {'tcp': [{'type': 'xmc', 'settings': {'password': 'p', 'profiles': [{'username': [], 'uuid': '00000000-0000-4000-8000-000000000001', 'texturesValue': 'v', 'texturesSignature': 's'}]}}]}}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- masqueSettings 非对象：解码期报 conf.MasqueConfig ----
+    add('masqueSettings 数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'masque', 'settings': {}, 'streamSettings': {'network': 'masque', 'masqueSettings': []}}]})
     # ---- vmess vnext 成员的校验顺序：先 users 数量、后 address ----
     add('vmess vnext 空对象', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vmess', 'settings': {'vnext': [{}]}}]})
     add('vmess vnext users 空数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vmess', 'settings': {'vnext': [{'address': 'a.com', 'port': 443, 'users': []}]}}]})

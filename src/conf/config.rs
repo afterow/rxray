@@ -1227,9 +1227,11 @@ fn blocks_system_dns(leaks: &[String]) -> bool {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct Account {
-    #[serde(default)]
+    /// 官方 `socksServerConfig.Account` 里 `Username`/`Password` 都是 string：
+    /// `null` 解成空串（Build 期再报 `User/pass cannot be empty`）。
+    #[serde(default, deserialize_with = "de_lenient_string_zero")]
     pub user: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_string_zero")]
     pub pass: String,
 }
 

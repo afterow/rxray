@@ -2215,6 +2215,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
         ("kcpSettings", "conf.KCPConfig"),
         ("finalmask", "conf.FinalMask"),
         ("xdriveSettings", "conf.XDriveConfig"),
+        ("masqueSettings", "conf.MasqueConfig"),
     ];
     // 子对象字段（批次 245）：(子对象, 字段, Go 类型, 期望形态)。
     // 期望形态：string / bool / array / map / int32 / uint32。
