@@ -816,6 +816,23 @@ pub(crate) fn go_b64_corrupt_index(src: &[u8], url: bool, padded: bool) -> Optio
     }
 }
 
+/// 官方 `infra/conf.ParseWireGuardKey` 规范化后的字节数：64 位 hex 原样是 32 字节，
+/// 否则按 base64（去一个尾部 `=`，含 `+`/`/` 用 RawStd，否则 RawURL）解出实际长度。
+/// 建 server 期 `wireguard.ParseKey` 只认 hex，长度不为 32 就报 `len(slice) != 32`。
+fn wg_key_bytes(key: &str) -> Option<usize> {
+    if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(32);
+    }
+    use base64::Engine as _;
+    let trimmed = key.strip_suffix('=').unwrap_or(key);
+    let decoded = if trimmed.contains('+') || trimmed.contains('/') {
+        base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed)
+    } else {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed)
+    };
+    decoded.ok().map(|v| v.len())
+}
+
 /// 官方 `infra/conf/ParseWireGuardKey`：空串先报 `key must not be empty`；正好 64 字符且
 /// 是合法 hex 时直接返回（不解 base64）；否则去掉**一个**尾部 `=`，含 `+`/`/` 用
 /// `RawStdEncoding`，否则 `RawURLEncoding`，失败包一层 `failed to deserialize key`。
@@ -2402,6 +2419,41 @@ infra/conf: Failed to build Hysteria config. > infra/conf: UdpIdleTimeout must b
                 "CREATE_RAW:main: failed to create server > proxy/dokodemo: no network specified"
                     .to_string()
             });
+        }
+        // 官方 `proxy/wireguard.NewServer` 建 server 期的校验顺序：先 `address`（`ParseAddr`
+        // 失败再试 `ParsePrefix`），再每个 peer 的 `publicKey`（hex 解码后必须 32 字节，错误带
+        // `proxy/wireguard:` 包前缀），最后 `allowedIPs`（`netip.ParsePrefix` 原生错误，不带前缀）。
+        if i.protocol == "wireguard" && pending_create.is_none() {
+            let st = i.settings.clone().unwrap_or_default();
+            let addrs = st.address.as_ref().map(|a| a.list()).unwrap_or_default();
+            let mut first: Option<String> = None;
+            for a in &addrs {
+                if crate::net::xicmp::netip::parse_addr(a).is_ok() {
+                    continue;
+                }
+                if let Err(e) = crate::transport::masque::parse_server_addr(a) {
+                    first = Some(e);
+                    break;
+                }
+            }
+            if first.is_none() {
+                'peers: for p in st.peers.clone().unwrap_or_default() {
+                    // Build 期已把 key 规范成 hex（或空串），这里只看解码后的字节数。
+                    if wg_key_bytes(&p.public_key) != Some(32) {
+                        first = Some("proxy/wireguard: len(slice) != 32".to_string());
+                        break;
+                    }
+                    for ip in p.allowed_ips.clone().unwrap_or_default() {
+                        if let Err(e) = crate::transport::masque::parse_server_addr(&ip) {
+                            first = Some(e);
+                            break 'peers;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = first {
+                pending_create = Some(format!("CREATE_RAW:main: failed to create server > {e}"));
+            }
         }
         // `tun` 的 MTU 不做区间校验：官方 `TunConfig.Build` 原样透传（实测 0/40/65536
         // 都过 `-test`），越界在起核建 TUN 设备时才由系统报错。

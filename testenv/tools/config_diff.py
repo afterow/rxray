@@ -654,6 +654,50 @@ def builtin_cases() -> list[dict]:
         }],
     })
 
+    # ---- wireguard 入站（server）建 server 期校验 ----
+    # 官方 `proxy/wireguard.NewServer` 顺序：`address`（`ParseAddr` 失败再 `ParsePrefix`）→
+    # 每个 peer 的 `publicKey`（hex 解码须 32 字节，靠 xray errors 加 `proxy/wireguard:` 前缀）
+    # → `allowedIPs`（`netip.ParsePrefix` 原生错误，不带包前缀）。
+    def wg_in(**kw):
+        st = {
+            "secretKey": "gcdnGB5QycNM6YysNrBnpP6ADJn0qKreOAKfRiJpRto",
+            "address": ["10.0.0.1/24"],
+            "peers": [{
+                "publicKey": "gcdnGB5QycNM6YysNrBnpP6ADJn0qKreOAKfRiJpRto",
+                "allowedIPs": ["0.0.0.0/0"],
+            }],
+        }
+        st.update(kw)
+        return {"inbounds": [{"tag": "wg-in", "protocol": "wireguard",
+                             "port": 29601, "settings": st}],
+                "outbounds": [freedom]}
+
+    add("wireguard 入站 address 为空串", wg_in(address=[""]))
+    add("wireguard 入站 address 为裸 IP", wg_in(address=["10.0.0.1", "::1"]))
+    add("wireguard 入站 address 无斜杠", wg_in(address=["10.0.0.0"]))
+    add("wireguard 入站 peer publicKey 缺失",
+        wg_in(peers=[{"allowedIPs": ["0.0.0.0/0"]}]))
+    add("wireguard 入站 peer publicKey 为空串",
+        wg_in(peers=[{"publicKey": "", "allowedIPs": ["0.0.0.0/0"]}]))
+    add("wireguard 入站 peer publicKey 为短 base64",
+        wg_in(peers=[{"publicKey": "AAAA", "allowedIPs": ["0.0.0.0/0"]}]))
+    add("wireguard 入站 peer publicKey 为 32 字节 base64",
+        wg_in(peers=[{"publicKey": "gcdnGB5QycNM6YysNrBnpP6ADJn0qKreOAKfRiJpRto",
+                      "allowedIPs": ["0.0.0.0/0"]}]))
+    add("wireguard 入站 allowedIPs 无斜杠",
+        wg_in(peers=[{"publicKey": "gcdnGB5QycNM6YysNrBnpP6ADJn0qKreOAKfRiJpRto",
+                      "allowedIPs": ["10.0.0.0"]}]))
+    add("wireguard 入站 allowedIPs 前缀越界",
+        wg_in(peers=[{"publicKey": "gcdnGB5QycNM6YysNrBnpP6ADJn0qKreOAKfRiJpRto",
+                      "allowedIPs": ["10.0.0.0/33"]}]))
+    add("wireguard 入站 allowedIPs 为空串",
+        wg_in(peers=[{"publicKey": "gcdnGB5QycNM6YysNrBnpP6ADJn0qKreOAKfRiJpRto",
+                      "allowedIPs": [""]}]))
+    add("wireguard 入站 allowedIPs 为空数组",
+        wg_in(peers=[{"publicKey": "gcdnGB5QycNM6YysNrBnpP6ADJn0qKreOAKfRiJpRto",
+                      "allowedIPs": []}]))
+    add("wireguard 入站 peers 为空数组", wg_in(peers=[]))
+
     # ---- xhttp / finalmask 常见错 ----
     add("xhttp downloadSettings 在 stream-one", {
         "inbounds": [socks_in],
