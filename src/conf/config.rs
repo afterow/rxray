@@ -590,6 +590,10 @@ where
                 _ => None,
             })
             .collect(),
+        // 官方 `infra/conf.StringList.UnmarshalJSON` 也接受单个字符串，按 `,` 拆成
+        // 列表（空串会得到一个空元素，随后由各字段的校验报错，例如 sniffing 的
+        // `unknown protocol: `）。
+        Some(serde_json::Value::String(s)) => s.split(',').map(str::to_string).collect(),
         _ => Vec::new(),
     })
 }

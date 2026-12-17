@@ -2219,6 +2219,25 @@ infra/conf: failed to build sniffing config > infra/conf: unknown protocol: {p}"
                     ));
                 }
             }
+            // 官方 `SniffingConfig.Build` 之后依次是 `domainsExcluded` → `ipsExcluded`
+            // 的 geodata 规则解析，报错链同样是三层包装。
+            let sniff_err = |e: &str| {
+                format!(
+                    "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: failed to build sniffing config > {e}",
+                    i.tag.clone().unwrap_or_default()
+                )
+            };
+            for r in &sn.domains_excluded {
+                if let Err(e) = check_geodata_domain_rule(r) {
+                    return Err(sniff_err(&e));
+                }
+            }
+            for r in &sn.ips_excluded {
+                if let Err(e) = check_final_rule_ip(r) {
+                    return Err(sniff_err(&e));
+                }
+            }
         }
         // 官方 VLESS 入站在 Build 期就校验 fallbacks，错误链带三层包装。
         if i.protocol == "vless" {
