@@ -976,7 +976,8 @@ mod tests {
     #[test]
     fn parse_ports_rejects_bad() {
         assert!(parse_ports(Some(&json!([80]))).is_err()); // 数组官方不接受
-        assert!(parse_ports(Some(&json!(70000))).is_err()); // 超 u16
+                                                           // 数字形态官方不校验 65535（70000 合法），字符串形态才走 `PortFromString`。
+        assert_eq!(parse_ports(Some(&json!(70000))).unwrap(), Vec::<u16>::new());
         assert!(parse_ports(Some(&json!("abc"))).is_err());
         assert!(parse_ports(Some(&json!("99999"))).is_err());
     }

@@ -510,6 +510,13 @@ def builtin_cases() -> list[dict]:
         in_b("wireguard", {"secretKey": "aGVsbG8=", "peers": [{"publicKey": "aGVsbG8=", "allowedIPs": [[]]}]}))
     add("wireguard address 非数组", in_b("wireguard", {"secretKey": "aGVsbG8=", "address": True}))
     add("wireguard address 元素非字符串", in_b("wireguard", {"secretKey": "aGVsbG8=", "address": [False]}))
+    # wireguard 入站 settings 就是官方 `WireGuardConfig`：secretKey/noKernelTun/reserved 的
+    # 类型错都在 detour 阶段报，reserved（`[]byte`）只认 base64 字符串或数字数组。
+    add("wireguard 入站 secretKey 为对象", in_b("wireguard", {"secretKey": {}}))
+    add("wireguard 入站 secretKey 为数字", in_b("wireguard", {"secretKey": 5}))
+    add("wireguard 入站 noKernelTun 为数字", in_b("wireguard", {"secretKey": "aGVsbG8=", "noKernelTun": 1}))
+    add("wireguard 入站 reserved 为数字", in_b("wireguard", {"secretKey": "aGVsbG8=", "reserved": 1}))
+    add("wireguard 入站 reserved 为对象", in_b("wireguard", {"secretKey": "aGVsbG8=", "reserved": {}}))
     add("xhttp downloadSettings.network 类型错",
         in_b("socks", {}, "socks-in") | {"inbounds": [{
             "protocol": "socks", "port": 10800, "settings": {},

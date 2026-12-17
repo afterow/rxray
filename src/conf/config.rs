@@ -1002,8 +1002,9 @@ pub struct InSettings {
     )]
     pub auto_system_wfp_block_leak: Vec<String>,
     // ---- wireguard inbound（官方 `WireGuardConfig` 的 JSON 视图）----
-    /// 本端私钥：64 位 hex 或 base64。
-    #[serde(default, rename = "secretKey")]
+    /// 本端私钥：64 位 hex 或 base64。类型错由 `jsonspan` 在 detour 阶段报，
+    /// 这里只做宽松兜底（否则 serde 会抢先报 `invalid type: map, expected a string`）。
+    #[serde(default, rename = "secretKey", deserialize_with = "de_lenient_string")]
     pub secret_key: Option<String>,
     #[serde(default)]
     pub peers: Option<Vec<crate::wireguard_out::WgPeer>>,

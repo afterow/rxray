@@ -4661,6 +4661,43 @@ fn inbound_settings_fields_error(
                 if is_null(&f.value) {
                     continue;
                 }
+                // `secretKey` / `noKernelTun` / `reserved` 与出站同一份 `WireGuardConfig`：
+                // 类型错都在 detour 阶段报，`reserved`（`[]byte`）只认 base64 字符串或数字数组。
+                if f.key.eq_ignore_ascii_case("secretKey")
+                    || f.key.eq_ignore_ascii_case("noKernelTun")
+                    || f.key.eq_ignore_ascii_case("reserved")
+                {
+                    let want = if f.key.eq_ignore_ascii_case("secretKey") {
+                        "string"
+                    } else if f.key.eq_ignore_ascii_case("noKernelTun") {
+                        "bool"
+                    } else {
+                        "[]uint8"
+                    };
+                    // 官方回显的是 struct tag 名（`secretKey`），不是输入里的大小写形态。
+                    let canonical = if f.key.eq_ignore_ascii_case("secretKey") {
+                        "secretKey"
+                    } else if f.key.eq_ignore_ascii_case("noKernelTun") {
+                        "noKernelTun"
+                    } else {
+                        "reserved"
+                    };
+                    let ok = matches!(
+                        (want, &f.value.kind),
+                        ("string", Kind::Leaf("string"))
+                            | ("bool", Kind::Leaf("bool"))
+                            | ("[]uint8", Kind::Leaf("string"))
+                            | ("[]uint8", Kind::Array(_))
+                    );
+                    if !ok {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into Go struct field WireGuardConfig.{} of type {want}",
+                            kind_name(&f.value.kind),
+                            canonical
+                        ));
+                    }
+                    continue;
+                }
                 // `address` 是 `StringList`（字符串等价单元素数组）；`remoteDNS` 是纯 `[]string`，
                 // 写成字符串会直接报 `of type []string`。
                 if f.key.eq_ignore_ascii_case("address") || f.key.eq_ignore_ascii_case("remoteDNS")
