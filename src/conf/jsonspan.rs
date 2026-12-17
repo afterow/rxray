@@ -7984,6 +7984,10 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
     // 顶层 section 自身非对象/null：官方 `cannot unmarshal <kind> into Go struct field
     // Config.<key> of type conf.<Type>`（批次 321）。
     for (key, gotype) in [
+        // `Config.Transport` 是 `map[string]jsontext.Value`，非对象在解码期就报错
+        // （`cannot unmarshal string into Go struct field Config.transport of type
+        // map[string]jsontext.Value`）。
+        ("transport", "map[string]jsontext.Value"),
         ("api", "conf.APIConfig"),
         ("geodata", "conf.GeodataConfig"),
         ("metrics", "conf.MetricsConfig"),
