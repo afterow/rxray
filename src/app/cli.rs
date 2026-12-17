@@ -56,6 +56,15 @@ pub(crate) fn undefined_flag(tok: &str) -> String {
     }
 }
 
+/// Go `flag` 对**未定义**的 `-h` / `-help` 走 `ErrHelp`：只打印 usage 两行，
+/// 不带 `flag provided but not defined` 错误行（退出码仍是 2）。
+/// `---help` 不属于这个特判，走 `bad flag syntax`。
+pub(crate) fn is_help_flag(tok: &str) -> bool {
+    let dashes = tok.chars().take_while(|c| *c == '-').count();
+    let name = &tok[dashes..];
+    dashes <= 2 && (name == "h" || name == "help")
+}
+
 /// 官方 `flag` 报错的三行结构：错误行 + 子命令 usage 行 + `Run 'xray help <cmd>'`。
 pub(crate) fn flag_err(cmd: &str, usage_line: &str, msg: String) -> String {
     format!("{msg}\nusage: {usage_line}\nRun 'xray help {cmd}' for details.")
@@ -158,6 +167,7 @@ pub(crate) fn parse_gen_flags(
             // Go `flag.Parse`：第一个非 flag 参数出现即停止解析，其余全部忽略
             // （`xray uuid help` 仍然生成 UUID，不报未定义 flag）。
             _ if !flag.starts_with('-') => break,
+            _ if is_help_flag(flag) => return Err(usage_error(cmd, gen_usage_line(cmd))),
             _ => return Err(flag_err(cmd, gen_usage_line(cmd), undefined_flag(flag))),
         }
         i += 1;
@@ -208,6 +218,7 @@ pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command
             // Go `flag.Parse` 语义：首个非 flag 参数之后的内容整体忽略
             // （`xray run help` 会照常启动并用默认配置）。
             _ if !flag.starts_with('-') => break,
+            _ if is_help_flag(flag) => return Err(usage_error("run", RUN_USAGE_LINE)),
             _ => return Err(flag_err("run", RUN_USAGE_LINE, undefined_flag(flag))),
         }
         i += 1;
@@ -238,6 +249,9 @@ pub(crate) fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
             // 只在第一个剩余参数是 flag 时报错：Go `flag.Parse` 遇到位置参数即停止，
             // 后面的 `-x` 也就不会再被当成 flag。
             if let Some(tok) = argv.get(1).filter(|t| t.starts_with('-')) {
+                if is_help_flag(tok) {
+                    return Err(usage_error("version", "xray version"));
+                }
                 return Err(flag_err("version", "xray version", undefined_flag(tok)));
             }
             Ok(Command::Version)
@@ -272,6 +286,9 @@ pub(crate) fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
         "vlessenc" => {
             // 官方 `vlessenc` 的 UsageLine 就是 `xray vlessenc`，任何参数都算未定义。
             if let Some(other) = argv[1..].iter().find(|a| a.starts_with('-')) {
+                if is_help_flag(other) {
+                    return Err(usage_error("vlessenc", "xray vlessenc"));
+                }
                 return Err(flag_err("vlessenc", "xray vlessenc", undefined_flag(other)));
             }
             Ok(Command::VlessEnc(argv[1..].to_vec()))
@@ -364,15 +381,19 @@ pub(crate) fn read_cert_file(file: &str) -> Result<Vec<u8>, String> {
         let dir = env_flag(&["xray.location.cert", "XRAY_LOCATION_CERT"]).unwrap_or_else(exe_dir);
         std::path::Path::new(&dir).join(file)
     };
-    std::fs::read(&path).map_err(|e| {
-        let shown = path.to_string_lossy();
-        match e.raw_os_error() {
-            Some(2) => format!("open {shown}: no such file or directory"),
-            Some(13) => format!("open {shown}: permission denied"),
-            Some(21) => format!("open {shown}: is a directory"),
-            _ => format!("open {shown}: {}", e.to_string().to_lowercase()),
-        }
-    })
+    std::fs::read(&path).map_err(|e| go_path_error("open", &path.to_string_lossy(), &e))
+}
+
+/// 官方 `os.ReadFile` / `os.WriteFile` 的 `*PathError` 文案：`open <path>: <原因>`。
+/// Rust 的 `io::Error` Display 是 `No such file or directory (os error 2)`，必须自己映射。
+pub(crate) fn go_path_error(op: &str, path: &str, e: &std::io::Error) -> String {
+    let reason = match e.raw_os_error() {
+        Some(2) => "no such file or directory".to_string(),
+        Some(13) => "permission denied".to_string(),
+        Some(21) => "is a directory".to_string(),
+        _ => e.to_string().to_lowercase(),
+    };
+    format!("{op} {path}: {reason}")
 }
 
 pub(crate) fn exe_dir() -> String {

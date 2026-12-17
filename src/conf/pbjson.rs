@@ -1098,7 +1098,13 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
                 }
             }
             _ if flag.starts_with('-') && flag.len() > 1 => {
-                return Err(crate::app::cli::undefined_flag(flag))
+                if crate::app::cli::is_help_flag(flag) {
+                    return Err(crate::app::cli::usage_error(
+                        "convert json",
+                        CONVERT_JSON_USAGE,
+                    ));
+                }
+                return Err(crate::app::cli::undefined_flag(flag));
             }
             _ => positional.push(a.to_string()),
         }
@@ -1226,7 +1232,10 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
             "d" | "debug" if flag.starts_with('-') => debug = true,
             "t" | "type" if flag.starts_with('-') => inject = true,
             _ if flag.starts_with('-') && flag.len() > 1 => {
-                return Err(crate::app::cli::undefined_flag(flag))
+                if crate::app::cli::is_help_flag(flag) {
+                    return Err(crate::app::cli::usage_error("convert pb", CONVERT_PB_USAGE));
+                }
+                return Err(crate::app::cli::undefined_flag(flag));
             }
             _ => positional.push(a.to_string()),
         }

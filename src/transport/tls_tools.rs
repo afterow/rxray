@@ -567,6 +567,12 @@ async fn run_tls_sub(argv: &[String], sub: &str) -> Result<(), String> {
                 };
                 match flag {
                     "-cert" | "--cert" => path = flag_value(argv, &mut i, inline, flag)?,
+                    other if crate::app::cli::is_help_flag(other) => {
+                        return Err(crate::app::cli::usage_error(
+                            &format!("tls {sub}"),
+                            tls_usage_line(sub),
+                        ))
+                    }
                     other => return Err(crate::app::cli::undefined_flag(other)),
                 }
                 i += 1;
@@ -610,6 +616,12 @@ async fn run_tls_sub(argv: &[String], sub: &str) -> Result<(), String> {
                             None => true,
                         };
                     }
+                    other if crate::app::cli::is_help_flag(other) => {
+                        return Err(crate::app::cli::usage_error(
+                            &format!("tls {sub}"),
+                            tls_usage_line(sub),
+                        ))
+                    }
                     other => return Err(crate::app::cli::undefined_flag(other)),
                 }
                 i += 1;
@@ -638,6 +650,12 @@ async fn run_tls_sub(argv: &[String], sub: &str) -> Result<(), String> {
                             None => true,
                         }
                     }
+                    other if crate::app::cli::is_help_flag(other) => {
+                        return Err(crate::app::cli::usage_error(
+                            &format!("tls {sub}"),
+                            tls_usage_line(sub),
+                        ))
+                    }
                     other => return Err(crate::app::cli::undefined_flag(other)),
                 }
                 i += 1;
@@ -658,6 +676,12 @@ async fn run_tls_sub(argv: &[String], sub: &str) -> Result<(), String> {
                 };
                 match flag {
                     "-ip" | "--ip" => opts.ip = flag_value(argv, &mut i, inline, flag)?,
+                    other if crate::app::cli::is_help_flag(other) => {
+                        return Err(crate::app::cli::usage_error(
+                            &format!("tls {sub}"),
+                            tls_usage_line(sub),
+                        ))
+                    }
                     other if other.starts_with('-') => {
                         return Err(crate::app::cli::undefined_flag(other))
                     }

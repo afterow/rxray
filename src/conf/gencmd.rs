@@ -243,13 +243,31 @@ fn gzip_compress(data: &[u8]) -> Result<Vec<u8>, String> {
     enc.finish().map_err(|e| e.to_string())
 }
 
+/// 官方 `common/base64.Decode` 的 gzip 分支错误链：
+/// `failed to decode input: common/base64: failed to decompress gzip > <Go gzip 错误>`。
+/// Go 的 `gzip.NewReader` 对空输入报 `EOF`，对截断报 `unexpected EOF`，
+/// magic 错报 `gzip: invalid header`；Rust flate2 的文案需要逐条映射。
 fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     use flate2::read::GzDecoder;
     use std::io::Read as _;
+    let wrap = |msg: &str| {
+        format!("failed to decode input: common/base64: failed to decompress gzip > {msg}")
+    };
+    if data.is_empty() {
+        return Err(wrap("EOF"));
+    }
     let mut out = Vec::new();
-    GzDecoder::new(data)
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
+    GzDecoder::new(data).read_to_end(&mut out).map_err(|e| {
+        let msg = e.to_string();
+        let go = if msg.contains("unexpected end of file") {
+            "unexpected EOF"
+        } else if msg.contains("invalid gzip header") || msg.contains("corrupt deflate stream") {
+            "gzip: invalid header"
+        } else {
+            msg.as_str()
+        };
+        wrap(go)
+    })?;
     Ok(out)
 }
 
@@ -275,9 +293,20 @@ pub fn cmd_base64_decode(value: &str, gzip: bool) -> Result<Vec<u8>, String> {
         }
         gzip
     };
-    let raw = STANDARD
-        .decode(&text)
-        .map_err(|e| format!("failed to decode input: {e}"))?;
+    let raw = match STANDARD.decode(&text) {
+        Ok(v) => v,
+        Err(_) => {
+            // 官方 `base64.StdEncoding.DecodeString` 失败时由 `common/base64.Decode`
+            // 包成 `failed to decode base64`，`.Base(err)` 追加 Go 的
+            // `illegal base64 data at input byte N`（N 是 Go 解码器算出的位置）。
+            let idx = crate::app::validate::go_b64_corrupt_index(text.as_bytes(), false, true)
+                .unwrap_or(0);
+            return Err(format!(
+                "failed to decode input: common/base64: failed to decode base64 > \
+illegal base64 data at input byte {idx}"
+            ));
+        }
+    };
     if gz {
         gzip_decompress(&raw)
     } else {
@@ -319,6 +348,9 @@ fn run_base64_sub(args: &[String], sub: &str, line: &str) -> Result<(), String> 
         match a.as_str() {
             "-gzip" | "--gzip" => gzip = true,
             "-" => positional.push("-".to_string()),
+            other if crate::app::cli::is_help_flag(other) => {
+                return Err(usage_error(&format!("base64 {sub}"), line))
+            }
             other if other.starts_with('-') => {
                 return Err(flag_err(
                     &format!("base64 {sub}"),
@@ -342,7 +374,12 @@ fn run_base64_sub(args: &[String], sub: &str, line: &str) -> Result<(), String> 
                     .map_err(|e| format!("failed to read input: {e}"))?;
                 buf
             } else {
-                std::fs::read(src).map_err(|e| format!("failed to read input: {e}"))?
+                std::fs::read(src).map_err(|e| {
+                    format!(
+                        "failed to read input: {}",
+                        crate::app::cli::go_path_error("open", src, &e)
+                    )
+                })?
             };
             let value = cmd_base64_encode(&data, gzip)?;
             println!("{value}");
@@ -363,8 +400,12 @@ fn run_base64_sub(args: &[String], sub: &str, line: &str) -> Result<(), String> 
             };
             let data = cmd_base64_decode(&value, gzip)?;
             if positional.len() == 2 && positional[1] != "-" {
-                std::fs::write(&positional[1], &data)
-                    .map_err(|e| format!("failed to write decoded output: {e}"))?;
+                std::fs::write(&positional[1], &data).map_err(|e| {
+                    format!(
+                        "failed to write decoded output: {}",
+                        crate::app::cli::go_path_error("open", &positional[1], &e)
+                    )
+                })?;
             } else {
                 use std::io::Write as _;
                 std::io::stdout()
@@ -555,6 +596,32 @@ mod tests {
 
         // 非 gzip 数据解码报错。
         assert!(gzip_decompress(b"not gzip data").is_err());
+    }
+
+    #[test]
+    fn gzip_decompress_errors_follow_go_wording() {
+        // 官方 `common/base64.Decode` 的 gzip 分支错误链。空输入在 Go 侧是
+        // `gzip.NewReader` 返回的 `EOF`，本仓必须带完整前缀而不是裸 io 文案。
+        assert_eq!(
+            gzip_decompress(b""),
+            Err(
+                "failed to decode input: common/base64: failed to decompress gzip > EOF"
+                    .to_string()
+            )
+        );
+        // 截断的 gzip 头 → Go 的 `unexpected EOF`。
+        let truncated = gzip_compress(b"hello").unwrap();
+        let err = gzip_decompress(&truncated[..6]).unwrap_err();
+        assert_eq!(
+            err,
+            "failed to decode input: common/base64: failed to decompress gzip > unexpected EOF"
+        );
+        // 魔数错误 → Go 的 `gzip: invalid header`。
+        let err = gzip_decompress(b"not gzip data").unwrap_err();
+        assert_eq!(
+            err,
+            "failed to decode input: common/base64: failed to decompress gzip > gzip: invalid header"
+        );
     }
 
     #[test]

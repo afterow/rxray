@@ -45,7 +45,13 @@ impl Flags {
             };
             let (canon, kind) = match defs.iter().find(|(n, _)| *n == name) {
                 Some((n, k)) => (*n, *k),
-                None => return Err(format!("flag provided but not defined: -{name}")),
+                None => {
+                    // Go `flag` 的 ErrHelp：未定义 `-h` / `-help` 只打印用法，不带错误行。
+                    if crate::app::cli::is_help_flag(a) {
+                        return Err(HELP_SENTINEL.to_string());
+                    }
+                    return Err(format!("flag provided but not defined: -{name}"));
+                }
             };
             match kind {
                 Kind::Bool => {
@@ -342,6 +348,9 @@ impl From<String> for ApiFail {
     }
 }
 
+/// `flag` 解析遇到 `-h` / `-help`（ErrHelp）的内部标记：只打印 usage，不打印错误行。
+const HELP_SENTINEL: &str = "\u{0}help";
+
 fn is_flag_error(text: &str) -> bool {
     text.starts_with("flag provided but not defined:")
         || text.starts_with("invalid boolean value")
@@ -401,6 +410,17 @@ pub async fn run(args: &[String]) -> Result<(), ApiFail> {
         }
     };
     result.map_err(|text| {
+        if text == HELP_SENTINEL {
+            let usage = usage_line(method);
+            return ApiFail {
+                text: if usage.is_empty() {
+                    format!("Run 'xray help api {method}' for details.")
+                } else {
+                    format!("{usage}\nRun 'xray help api {method}' for details.")
+                },
+                code: 2,
+            };
+        }
         if is_flag_error(&text) {
             let usage = usage_line(method);
             ApiFail {
