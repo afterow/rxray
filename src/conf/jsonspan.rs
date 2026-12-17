@@ -4891,6 +4891,23 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
         if let Some(msg) = stream_build_for(raw, fields, &tag, true) {
             return Some(msg);
         }
+        // 官方 `tun` 的 settings 反序列化成 `*conf.TunConfig`：非对象在 detour 阶段报
+        // `json: cannot unmarshal <kind> into Go value of type conf.TunConfig`（批次 464）。
+        if proto == "tun" {
+            if let Some(st) = fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("settings"))
+            {
+                if !is_null(&st.value) && !matches!(st.value.kind, Kind::Object(_)) {
+                    return Some(format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to load inbound detour config for protocol tun > \
+json: cannot unmarshal {} into Go value of type conf.TunConfig",
+                        kind_name(&st.value.kind)
+                    ));
+                }
+            }
+        }
         // `protocol` 为 null/缺失：detour 解析阶段（stream 之后）找不到配置 id（批次 324 调整顺序）
         let proto_null = fields
             .iter()
@@ -8602,10 +8619,14 @@ mod elem_tests {
             outbound_settings_error(r#"{"outbounds":[{"protocol":"freedom","settings":{}}]}"#)
                 .is_none()
         );
+        // `tun` 的 settings 非对象：detour 阶段报 `conf.TunConfig`。
+        let e = inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#)
+            .expect("tun settings shape");
         assert!(
-            inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#).is_none()
-                || inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#)
-                    .is_some()
+            e.ends_with(
+                "protocol tun > json: cannot unmarshal number into Go value of type conf.TunConfig"
+            ),
+            "{e}"
         );
     }
 }
