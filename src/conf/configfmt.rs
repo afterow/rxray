@@ -819,6 +819,54 @@ fn toml_value_to_json(v: &toml_edit::Value) -> Value {
 /// 措辞仍不同（不同解析库），只把形态对齐，便于错误链单行阅读。
 /// 批次 471：对官方 oracle 已取证的三类语法错（缺 `=`、重复键、非法裸值）做**定点文案/坐标
 /// 映射**，对齐 pelletier/go-toml/v2 的末句；其余解析错仍走通用兜底（开放大类）。
+/// 单个 toml token 的结束位置：引号串跳到配对引号，`[`/`{` 只取一字符（够判形态），
+/// 其余裸内容到空白为止。
+fn toml_token_end(line: &str, start: usize) -> usize {
+    let b = line.as_bytes();
+    match b.get(start) {
+        Some(b'"') | Some(b'\'') => {
+            let q = b[start];
+            let mut i = start + 1;
+            while i < b.len() {
+                if b[i] == b'\\' && q == b'"' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    return i + 1;
+                }
+                i += 1;
+            }
+            b.len()
+        }
+        Some(b'[') | Some(b'{') => start + 1,
+        _ => {
+            let mut i = start;
+            while i < b.len() && b[i] != b' ' && b[i] != b'\t' {
+                i += 1;
+            }
+            i
+        }
+    }
+}
+
+/// 行内第二个 token（含起止字节下标）；只有键名时返回 `None`。
+fn toml_second_token(line: &str) -> Option<(&str, usize, usize)> {
+    let b = line.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut i = toml_token_end(line, 0);
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    if i >= b.len() {
+        return None;
+    }
+    let end = toml_token_end(line, i);
+    Some((&line[i..end], i, end))
+}
+
 fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     let msg = e.message().to_string();
     let Some(sp) = e.span() else {
@@ -862,16 +910,31 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     // 官方列号是 1-based，且指向键后第一个 token（toml_edit span 起点即该 token，col0+1）。
     // 键后还有别的 token（`a b = 1`）时官方回显该 token；纯行尾（只有键名）才报 new lines。
     if msg.contains("key with no value") || msg.contains("was expecting token =") {
-        let toks: Vec<&str> = line_text.split_whitespace().collect();
-        if let Some(tok) = toks.get(1).filter(|t| !t.starts_with('=')) {
-            let col = line_text.find(tok).map(|i| i + 1).unwrap_or(col0 + 1);
-            return format!("({line}, {col}): was expecting token =, but got \"{tok}\" instead");
+        // 官方把「键后缺 `=`」的后续内容继续当键解析，回显分四种：
+        // `{` → `keys cannot contain { character`；`[` → `"["`；
+        // 键后 token 之后仍有内容（空白/注释/别的 token）→ `%q(token)`；
+        // token 就是行尾 → `keys cannot contain new lines`；整行只有键名 → `(line, 1) parsing error: …`。
+        if let Some((tok, start, end)) = toml_second_token(line_text) {
+            let col = start + 1;
+            if tok.starts_with('{') {
+                return format!(
+                    "({line}, {col}): was expecting token =, but got keys cannot contain {{ character instead"
+                );
+            }
+            if tok.starts_with('[') {
+                return format!("({line}, {col}): was expecting token =, but got \"[\" instead");
+            }
+            if end < line_text.len() {
+                return format!(
+                    "({line}, {col}): was expecting token =, but got \"{}\" instead",
+                    crate::app::dnsconf::go_quote(tok)
+                );
+            }
+            return format!(
+                "({line}, {col}): was expecting token =, but got keys cannot contain new lines instead"
+            );
         }
-        return format!(
-            "({}, {}): was expecting token =, but got keys cannot contain new lines instead",
-            line,
-            col0 + 1
-        );
+        return format!("({line}, 1): parsing error: keys cannot contain new lines");
     }
 
     // t2 重复键：toml_edit「duplicate key」→ 官方

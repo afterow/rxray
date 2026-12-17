@@ -324,19 +324,19 @@ def main():
             dump_detail.append(f"{cid}:{cond}")
         check("[cf-b471-a10-dump-no-outer]", dump_ok, " ".join(dump_detail))
 
-        # A11：-test 八例均有 Reading config 且 Format 与扩展名一致。
+        # A11：解析阶段就失败的七例**不**打 Reading config（官方该行是异步 logger，
+        # 失败退出时丢行）；t3 的类型错发生在解码成功之后，所以才有 Reading 且 Format 对。
         read_ok = True
         read_detail = []
-        for cid, p, _ in y_cases:
+        for cid, p, _ in y_cases + t_cases:
             rc, out, _ = rxray(["run", "-c", p, "-test"], cwd=tmp)
-            cond = rc == 23 and "Reading config: &{Name:" in out and "Format:yaml}" in out
+            cond = rc == 23 and "Reading config:" not in out
             read_ok = read_ok and cond
             read_detail.append(f"{cid}:{cond}")
-        for cid, p, _ in t_cases + [("t3", t3, "")]:
-            rc, out, _ = rxray(["run", "-c", p, "-test"], cwd=tmp)
-            cond = rc == 23 and "Reading config: &{Name:" in out and "Format:toml}" in out
-            read_ok = read_ok and cond
-            read_detail.append(f"{cid}:{cond}")
+        rc, out, _ = rxray(["run", "-c", t3, "-test"], cwd=tmp)
+        cond = rc == 23 and "Reading config: &{Name:" in out and "Format:toml}" in out
+        read_ok = read_ok and cond
+        read_detail.append(f"t3:{cond}")
         check("[cf-b471-a11-test-reading-format]", read_ok, " ".join(read_detail))
 
         # A12：YAML 官方诊断只有 `line N`、没有 `char M`（硬边界：不扩散到列号；

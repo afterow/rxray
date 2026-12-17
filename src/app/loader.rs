@@ -114,16 +114,26 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
 pub(crate) fn wrap_json_parse_err(e: String, p: &str, fmt: &str) -> String {
     match e.strip_prefix(&format!("parse {p}: ")) {
         Some(rest) => {
+            let prefix = crate::configfmt::json_error_prefix();
+            // 严格模式走官方 `json.Unmarshal`，任何错误都**不带**位置串。
+            let strict = prefix.ends_with("failed to parse remote JSON config");
             // Go 的位置串直接拼在后面（`failed to read config file at line 1 char 2 > …`），
             // 其余情形用 `> ` 分隔（`failed to read config file > unexpected EOF`）。
-            let sep = if rest.starts_with("at line ") {
-                " "
-            } else {
-                " > "
+            let (rest, sep) = match rest.strip_prefix("at line ") {
+                Some(tail) => {
+                    if strict {
+                        match tail.find(" > ") {
+                            Some(i) => (&tail[i + 3..], " > "),
+                            None => (rest, " > "),
+                        }
+                    } else {
+                        (rest, " ")
+                    }
+                }
+                None => (rest, " > "),
             };
             format!(
-                "infra/conf/serial: failed to decode config: &{{Name:{p} Format:{fmt}}} > {}{sep}{rest}",
-                crate::configfmt::json_error_prefix()
+                "infra/conf/serial: failed to decode config: &{{Name:{p} Format:{fmt}}} > {prefix}{sep}{rest}"
             )
         }
         None => e,
