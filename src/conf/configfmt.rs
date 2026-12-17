@@ -707,12 +707,51 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
         }
     })?;
     if pos < lines.len() {
-        return Err(format!(
-            "yaml: line {}: did not find expected node content",
-            pos + 1
-        ));
+        // 官方 `yaml.Unmarshal` 只解第一个文档：首行是完整 flow collection（`[…]`/`{…}`）
+        // 时后面还跟着别的节点会被直接忽略，不报「多余内容」。
+        if !is_single_line_flow(&lines[0].text) {
+            return Err(format!(
+                "yaml: line {}: did not find expected node content",
+                pos + 1
+            ));
+        }
     }
     Ok(v)
+}
+
+/// 整行是不是一个闭合的 flow collection（`[a, b]` / `{a: 1}`），字符串内容不计括号。
+fn is_single_line_flow(text: &str) -> bool {
+    let t = text.trim();
+    if !(t.starts_with('[') || t.starts_with('{')) {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    for (i, c) in t.char_indices() {
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '[' | '{' => depth += 1,
+            ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return t[i + c.len_utf8()..].trim().is_empty();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------- TOML

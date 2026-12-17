@@ -585,7 +585,6 @@ def builtin_cases() -> list[dict]:
         "-format yaml 读 toml 内容",
         {"a.json": '[log]\nloglevel = "info"\n'},
         ["-format", "yaml", "-c", "a.json"],
-        known="YAML flow 序列支持差异，报错阶段不同",
     )
     add_raw(
         "-format toml 读 JSON 内容",
@@ -1618,6 +1617,26 @@ def builtin_cases() -> list[dict]:
     add("JSON 语法错 数组元素后多余逗号撞对象闭符", '[1,}')
     add("JSON 语法错 顶层对象闭符", '}')
     add("JSON 语法错 顶层数组闭符", ']')
+    # ---- 顶层不是对象：`json: cannot unmarshal <type> into Go value of type conf.Config` ----
+    add("顶层为字符串", '"abc"')
+    add("顶层为整数", '123')
+    add("顶层为小数", '1.5')
+    add("顶层为布尔", 'true')
+    add("顶层为 null", 'null')
+    add("顶层为空数组", '[]')
+    add("顶层为数组", '[1,2]')
+    add("顶层数组前导空格", '  [1]')
+    add("顶层数组换行开头", '\n\n[1]')
+    add("顶层对象后跟数组", '{"a":1} [1]')
+    # ---- 扩展名不受支持：auto 报 `core: Failed to get format`，显式 -format 报 unsupported ----
+    add_raw("扩展名 txt 无 format", {"a.txt": '{"log":{"loglevel":"info"}}'}, ["-c", "a.txt"])
+    add_raw("扩展名 txt 指定 format", {"a.txt": '{"log":{"loglevel":"info"}}'}, ["-format", "yaml", "-c", "a.txt"])
+    add_raw("扩展名 abcd 无 format", {"a.abcd": '{"log":{"loglevel":"info"}}'}, ["-c", "a.abcd"])
+    add_raw("无扩展名 无 format", {"conf": '{"log":{"loglevel":"info"}}'}, ["-c", "conf"])
+    # ---- yaml 首行是完整 flow collection 时，官方只解第一个文档，忽略后续节点 ----
+    add_raw("yaml flow 序列后跟键", {"a.yaml": '[log]\nfoo: 1\n'}, ["-c", "a.yaml"])
+    add_raw("yaml flow 对象后跟键", {"a.yaml": '{a: 1}\nfoo: 2\n'}, ["-c", "a.yaml"])
+    add_raw("yaml flow 两个序列", {"a.yaml": '[a]\n[b]\n'}, ["-c", "a.yaml"])
     return cases
 
 

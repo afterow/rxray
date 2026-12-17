@@ -2901,6 +2901,43 @@ fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String> {
     ))
 }
 
+/// 顶层不是对象时的 Go 文案（`conf.Config` 是 struct）：
+/// `json: cannot unmarshal <type> into Go value of type conf.Config`。
+/// 实测只有数组带 `at line L char C`，且位置固定按输入偏移 1 换算（首个字节是换行时
+/// 报 `line 2 char 0`）。`null` 解成零值 Config，不报错。
+fn go_json_top_type_error(text: &str, value: &serde_json::Value) -> Option<String> {
+    let (go, with_pos) = match value {
+        serde_json::Value::Object(_) | serde_json::Value::Null => return None,
+        serde_json::Value::String(_) => ("string", false),
+        serde_json::Value::Number(_) => ("number", false),
+        serde_json::Value::Bool(_) => ("bool", false),
+        serde_json::Value::Array(_) => ("array", true),
+    };
+    let base = format!("json: cannot unmarshal {go} into Go value of type conf.Config");
+    if !with_pos {
+        return Some(base);
+    }
+    let (line, ch) = go_offset_pos(text, 1);
+    Some(format!("at line {line} char {ch} > {base}"))
+}
+
+/// Go 侧 `GetLineNumber(offset)`：`offset` 是从 1 起的字节偏移，
+/// 返回 1 起的行号与 0 起的行内字节位置。
+fn go_offset_pos(text: &str, offset: usize) -> (usize, usize) {
+    let b = text.as_bytes();
+    let mut line = 1;
+    let mut ch = 0;
+    for &x in b.iter().take(offset.min(b.len())) {
+        if x == b'\n' {
+            line += 1;
+            ch = 0;
+        } else {
+            ch += 1;
+        }
+    }
+    (line, ch)
+}
+
 /// `text` 里第 `line`（1 起）行之前的字节数。
 fn line_start(text: &str, line: usize) -> usize {
     text.split('\n')
@@ -3000,6 +3037,16 @@ impl Config {
                 let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
                 format!("parse {path}: {detail}")
             })?;
+        // 顶层必须是对象或 `null`（官方解成零值 Config）；其余类型是
+        // `json: cannot unmarshal <type> into Go value of type conf.Config`，
+        // 其中数组带 `at line L char C`（位置固定按 offset=1 算），标量不带。
+        if let Some(err) = go_json_top_type_error(&text, &value) {
+            return Err(format!("parse {path}: {err}"));
+        }
+        // 顶层 `null` 官方解成零值 Config（`Configuration OK.`）。
+        if value.is_null() {
+            value = serde_json::Value::Object(serde_json::Map::new());
+        }
         // 官方 `encoding/json` 的键名大小写不敏感（批次 354）：把结构体位置的键规范成
         // 官方标签后再进 serde，`PROTOCOL`/`RULES`/`PORT` 这类写法才有和官方一致的结果。
         crate::jsonspan::normalize_struct_keys(&mut value);

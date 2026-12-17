@@ -62,7 +62,18 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
             format!("infra/conf/serial: failed to decode config: &{{Name:{p} Format:{fmt}}} > {e}")
         })?;
         crate::print_serial_log(p);
-        return Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p));
+        return Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p, fmt));
+    }
+    // 官方按扩展名判断输入是否受支持：`-c` 指向未知扩展名时 `core.GetFormat` 直接失败；
+    // 显式给了 `-format` 时改在 confloader 阶段报 unsupported extension。
+    // `stdin:` 没有扩展名，一律按 json，不参与这项检查。
+    if !p.starts_with("stdin:") && crate::pbjson::format_of(p).is_empty() {
+        return match crate::configfmt::format_override() {
+            Some(_) => Err(format!(
+                "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > main/confloader/external: unsupported config file extension: {p}"
+            )),
+            None => Err(format!("core: Failed to get format of {p}")),
+        };
     }
     if fmt == "json" {
         let raw = crate::pbjson::read_input(p).map_err(|e| {
@@ -81,12 +92,12 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
                 )
             })?;
         crate::print_serial_log(p);
-        return Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p));
+        return Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p, fmt));
     }
     match crate::configfmt::read_config_json(p) {
         Ok((text, _)) => {
             crate::print_serial_log(p);
-            Config::load_text(text, p)
+            Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p, fmt))
         }
         Err(crate::configfmt::ConfigReadError::Open(e)) => Err(format!(
             "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > {e}"
@@ -100,7 +111,7 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
 /// `Config::load_text` 的 JSON 解析错误统一成官方错误链（批次 316）：
 /// `failed to decode config: &{Name:… Format:json} > failed to read config file|failed to parse remote JSON config > <serde>`
 /// （宽松/严格模式前缀不同；serde 措辞与 Go `encoding/json` 的差异一并记录在此）。
-pub(crate) fn wrap_json_parse_err(e: String, p: &str) -> String {
+pub(crate) fn wrap_json_parse_err(e: String, p: &str, fmt: &str) -> String {
     match e.strip_prefix(&format!("parse {p}: ")) {
         Some(rest) => {
             // Go 的位置串直接拼在后面（`failed to read config file at line 1 char 2 > …`），
@@ -111,7 +122,7 @@ pub(crate) fn wrap_json_parse_err(e: String, p: &str) -> String {
                 " > "
             };
             format!(
-                "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {}{sep}{rest}",
+                "infra/conf/serial: failed to decode config: &{{Name:{p} Format:{fmt}}} > {}{sep}{rest}",
                 crate::configfmt::json_error_prefix()
             )
         }
@@ -334,6 +345,7 @@ mod tests {
         let out = wrap_json_parse_err(
             "parse /tmp/c.json: unexpected token".to_string(),
             "/tmp/c.json",
+            "json",
         );
         assert!(out.starts_with(
             "infra/conf/serial: failed to decode config: &{Name:/tmp/c.json Format:json} > "
@@ -347,7 +359,7 @@ mod tests {
     #[test]
     fn wrap_json_parse_err_passthrough_without_prefix() {
         let e = "some other error".to_string();
-        assert_eq!(wrap_json_parse_err(e.clone(), "/tmp/c.json"), e);
+        assert_eq!(wrap_json_parse_err(e.clone(), "/tmp/c.json", "json"), e);
     }
 
     #[test]
