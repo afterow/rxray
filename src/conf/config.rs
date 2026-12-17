@@ -970,13 +970,15 @@ pub struct InSettings {
     #[serde(default)]
     pub desc: Option<String>,
     /// `tun` inbound: 官方 `TunConfig.gateway`（`[]string`，本端地址/前缀）。
-    #[serde(default)]
+    /// `null` 官方解成 nil（随后由 Build 期的 `autoSystemDnsToGateway` 检查报），
+    /// 元素类型由 `jsonspan` 在解码前按 `TunConfig.<字段>.<i>` 报，这里只做宽松兜底。
+    #[serde(default, deserialize_with = "de_lenient_string_list")]
     pub gateway: Vec<String>,
     /// `tun` inbound: 官方 `TunConfig.DNS`（`[]string`，自动写系统 DNS 的候选）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_string_list")]
     pub dns: Vec<String>,
     /// `tun` inbound: 官方 `TunConfig.autoSystemRoutingTable`。
-    #[serde(default, rename = "autoSystemRoutingTable")]
+    #[serde(default, rename = "autoSystemRoutingTable", deserialize_with = "de_lenient_string_list")]
     pub auto_system_routing_table: Vec<String>,
     /// `tun` inbound: 官方 `TunConfig.autoOutboundsInterface`（`*string`）。
     #[serde(default, rename = "autoOutboundsInterface")]
@@ -985,7 +987,7 @@ pub struct InSettings {
     #[serde(default, rename = "autoSystemDnsToGateway")]
     pub auto_system_dns_to_gateway: bool,
     /// `tun` inbound: 官方 `TunConfig.autoSystemWfpBlockLeak`（`[]string`）。
-    #[serde(default, rename = "autoSystemWfpBlockLeak")]
+    #[serde(default, rename = "autoSystemWfpBlockLeak", deserialize_with = "de_lenient_string_list")]
     pub auto_system_wfp_block_leak: Vec<String>,
     // ---- wireguard inbound（官方 `WireGuardConfig` 的 JSON 视图）----
     /// 本端私钥：64 位 hex 或 base64。

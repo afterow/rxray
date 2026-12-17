@@ -4765,6 +4765,13 @@ fn inbound_settings_fields_error(
                                                 kind_name(&one.kind)
                                             ));
                                         }
+                                    } else if !is_null(&c.value) {
+                                        // `allowedIPs` 本身不是数组：官方 detour 阶段报字段类型
+                                        // `WireGuardConfig.peers.{i}.allowedIPs of type []string`。
+                                        return Some(format!(
+                                            "{head}{detour}json: cannot unmarshal {} into Go struct field WireGuardConfig.peers.{i}.allowedIPs of type []string",
+                                            kind_name(&c.value.kind)
+                                        ));
                                     }
                                 }
                                 continue;

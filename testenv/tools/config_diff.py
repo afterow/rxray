@@ -1403,6 +1403,20 @@ def builtin_cases() -> list[dict]:
     add('masqueSettings host 为 bool', mq_settings(host=True))
     add('masqueSettings headers 的值为数字', mq_settings(headers={'a': 1}))
     add('masqueSettings xmux 为数字', mq_settings(xmux=5))
+    # ---- tun / wireguard 入站的 []string 字段：null 合法，其余类型在 detour 阶段报 ----
+    def tun_in(**kv):
+        st = {'name': 'xraytun', 'gateway': ['10.10.0.1/24'], 'autoSystemDnsToGateway': True}
+        st.update(kv)
+        return {'inbounds': [{'tag': 'tun-in', 'protocol': 'tun', 'settings': st}],
+                'outbounds': [{'protocol': 'freedom'}]}
+    add('tun gateway 为 null', tun_in(gateway=None))
+    add('tun gateway 为数字', tun_in(gateway=5))
+    add('tun dns 元素为数字', tun_in(dns=[1]))
+    add('wireguard 入站 allowedIPs 为数字', {'inbounds': [{'tag': 'wg-in', 'port': 51820, 'protocol': 'wireguard',
+        'settings': {'secretKey': 'WH9FOACWPrQUGBdLxGS9HqjF2kBMDqbt-lKmO0UQFfU', 'address': ['10.9.0.1/24'],
+                     'peers': [{'publicKey': 'gcdnGB5QycNM6YysNrBnpP6ADJn0qKreOAKfRiJpRto',
+                                'endpoint': 'peer.example.com:51820', 'allowedIPs': 2147483647}]}}],
+        'outbounds': [{'protocol': 'freedom'}]})
     # ---- 入站 settings.clients/users 为 null：官方当 nil ----
     add('vless clients null', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': None}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     # ---- xdrive + vless 缺 settings：先报 handler 的 decryption 提示 ----
