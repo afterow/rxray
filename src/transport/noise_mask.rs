@@ -90,6 +90,12 @@ impl NoiseCfg {
     /// 从 `finalmask.udp[].settings` 解析。字段与官方 `infra/conf.NoiseMask` 一致：
     /// `reset` / `noise[]`（`type` + `packet` / `rand` / `randRange` / `delay`）/ `script`。
     pub fn from_settings(settings: Option<&Value>) -> Result<Self, String> {
+        // 官方 `Mask.Build` 里 `settings := []byte("{}")`，缺失或 `null` 都按空对象走。
+        let empty = Value::Object(serde_json::Map::new());
+        let settings = match settings {
+            Some(v) if !v.is_null() => Some(v),
+            _ => Some(&empty),
+        };
         let Some(obj) = settings.and_then(|v| v.as_object()) else {
             return Err("noise: settings must be an object".to_string());
         };
@@ -711,10 +717,9 @@ mod tests {
         assert_eq!(order_range((-1, 3)), (-1, 3));
         assert_eq!(order_range((1, -2)), (-2, 1));
 
-        // 顶层必须是 object。
-        assert!(NoiseCfg::from_settings(None)
-            .unwrap_err()
-            .contains("must be an object"));
+        // 缺省 / null 的 settings 按官方 `Mask.Build` 的 `{}` 处理，不报错。
+        assert!(NoiseCfg::from_settings(None).is_ok());
+        assert!(NoiseCfg::from_settings(Some(&json!(null))).is_ok());
         assert!(NoiseCfg::from_settings(Some(&json!([1, 2])))
             .unwrap_err()
             .contains("must be an object"));

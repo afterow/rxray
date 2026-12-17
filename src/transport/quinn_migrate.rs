@@ -411,17 +411,17 @@ impl UdpHopSettings {
     /// 官方 `UDPHop.Build`：`mode` → `local/remote/remoteOnce`；`interval` 缺省 30-30 且 `From >= 5`；
     /// `remoteIPs` 必须是 prefix 或单地址（规范化为 `/32`、`/128`）。
     pub fn from_conf(settings: Option<&serde_json::Value>) -> Result<UdpHopSettings, String> {
+        // 官方 `Mask.Build` 对缺失/null 的 settings 用 `{}`，这里不能 unwrap 原 Option。
         let empty = serde_json::Value::Object(serde_json::Map::new());
-        let obj = match settings.unwrap_or(&empty) {
-            serde_json::Value::Null => &empty,
-            serde_json::Value::Object(_) => settings.unwrap(),
-            _ => {
+        let raw = settings.filter(|v| !v.is_null()).unwrap_or(&empty);
+        let map = match raw.as_object() {
+            Some(m) => m,
+            None => {
                 return Err(
                     "json: cannot unmarshal value into Go value of type conf.UDPHop".to_string(),
                 )
             }
         };
-        let map = obj.as_object().expect("object");
         let (mut local, mut remote, mut remote_once) = (false, false, false);
         let mode = map.get("mode").and_then(|v| v.as_str()).unwrap_or("");
         for part in mode.split(',') {
@@ -905,6 +905,25 @@ mod tests {
         assert_eq!(parse_ports(Some(&json!(""))).unwrap(), Vec::<u16>::new());
         assert_eq!(parse_ports(None).unwrap(), Vec::<u16>::new());
         assert_eq!(parse_ports(Some(&Value::Null)).unwrap(), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn udphop_settings_missing_is_empty_object() {
+        // 官方 `Mask.Build` 对缺失/null 的 settings 用 `{}`：mode 空串 → `invalid mode `
+        // （注意官方 `errors.New("invalid mode ", mode)` 带一个尾随空格）。
+        assert_eq!(
+            UdpHopSettings::from_conf(None).unwrap_err(),
+            "invalid mode "
+        );
+        assert_eq!(
+            UdpHopSettings::from_conf(Some(&Value::Null)).unwrap_err(),
+            "invalid mode "
+        );
+        // 非对象仍报 encoding/json 的类型错，不 panic。
+        assert_eq!(
+            UdpHopSettings::from_conf(Some(&json!(5))).unwrap_err(),
+            "json: cannot unmarshal value into Go value of type conf.UDPHop"
+        );
     }
 
     #[test]
