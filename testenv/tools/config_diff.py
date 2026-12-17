@@ -442,13 +442,8 @@ def builtin_cases() -> list[dict]:
         add(_n, {"inbounds": [{"protocol": "socks", "port": _v, "settings": {}}],
                  "outbounds": [freedom]})
     add("未知协议", {"inbounds": [socks_in], "outbounds": [{"protocol": "nope", "settings": {}}]})
-    # serde 与 Go 的 JSON 解码报错文案结构不同（Go 带非法字符、serde 带行列号），
-    # 退出码一致，纯文案差异，暂不追。
-    add(
-        "JSON 语法错",
-        '{"inbounds": [}',
-        known="serde 与 encoding/json 的报错文案不同",
-    )
+    # 官方流式 Decoder 的 Go 措辞（`char` 是行内字节偏移 +1；闭符类错误不带位置）。
+    add("JSON 语法错 值位置撞对象闭符", '{"inbounds": [}')
 
     # ---- masque 入站：Build 期 vs 创建期 ----
     def masque_in(settings: dict, stream=None) -> dict:
@@ -1604,6 +1599,25 @@ def builtin_cases() -> list[dict]:
     add('finalmask udp noise type 为对象', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'array', 'packet': 'aa'}, {'type': {'a': None}, 'packet': 'aa'}]}}]}}}]})
     add('finalmask udp noise 元素为数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [[]]}}]}}}]})
     add('vless fallbacks type unix 缺 dest', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'u', 'alpn': '', 'path': '/u', 'type': 'unix'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- JSON 语法错：官方流式 Decoder 的 Go 措辞（`char` 是行内字节偏移 +1） ----
+    add("JSON 语法错 对象被截断", '{"a":')
+    add("JSON 语法错 对象多余逗号", '{"a":1,}')
+    add("JSON 语法错 数组多余逗号", '[1,]')
+    add("JSON 语法错 对象缺冒号", '{"a" 1}')
+    add("JSON 语法错 字符串未闭合", '{"a":"b')
+    add("JSON 语法错 尾部垃圾只取首值", '{"a":1} x')
+    add("JSON 语法错 双冒号", '{"a"::1}')
+    add("JSON 语法错 多行缺冒号", '{\n "a": 1,\n "b" 2\n}')
+    add("JSON 语法错 裸标识符键", '{bad')
+    add("JSON 语法错 非 JSON 文本", 'l = 1\n')
+    add("JSON 语法错 对象值位置撞数组闭符", '{"a":]}')
+    add("JSON 语法错 对象值位置撞对象闭符", '{"a":}')
+    add("JSON 语法错 键位置撞数组闭符", '{"a":1,]')
+    add("JSON 语法错 键位置数字", '{1:2}')
+    add("JSON 语法错 键后逗号撞数组闭符", '{"a" ]}')
+    add("JSON 语法错 数组元素后多余逗号撞对象闭符", '[1,}')
+    add("JSON 语法错 顶层对象闭符", '}')
+    add("JSON 语法错 顶层数组闭符", ']')
     return cases
 
 

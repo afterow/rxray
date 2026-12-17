@@ -2821,6 +2821,134 @@ infra/conf/serial: failed to read config file {at}> {msg}"
     None
 }
 
+/// 把 `serde_json` 的语法错误映射成 Go `encoding/json` 的措辞。
+///
+/// 官方文案分两段：`failed to read config file at line L char C > invalid character 'x' …`
+/// （`char` 是行内字节偏移 + 1）。Go 的 scanner 在「期望键/值但撞到容器闭符」时用不带
+/// offset 的错误，此时**不打印** `at line`：对象键位置的 `}`/`]`、值位置的 `}`、
+/// 数组值位置的 `]`（`{"a":1,}`、`[1,]`、`{"inbounds": [}`）。输入被截断时报
+/// `failed to read config file > unexpected EOF`。无法等价映射时返回 `None`，
+/// 调用方退回 serde 原文。
+fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String> {
+    let msg = e.to_string();
+    let body = msg.split(" at line ").next().unwrap_or(&msg);
+    if body.starts_with("EOF while parsing") {
+        return Some("unexpected EOF".to_string());
+    }
+    let line_text = text
+        .split('\n')
+        .nth(e.line().saturating_sub(1))
+        .unwrap_or("");
+    let idx = e.column().saturating_sub(1);
+    let (byte_off, ch) = line_text
+        .char_indices()
+        .nth(idx)
+        .map(|(b, c)| (b, Some(c)))
+        .unwrap_or((line_text.len(), None));
+    // `trailing comma` 的字符是容器的闭符，措辞按所在容器定。
+    let kind = if body.starts_with("trailing comma") {
+        match innermost_container(text, line_start(text, e.line()) + byte_off) {
+            Some('{') => "looking for beginning of object key string",
+            Some('[') => "looking for beginning of value",
+            _ => return None,
+        }
+    } else if body.starts_with("key must be a string") {
+        "looking for beginning of object key string"
+    } else if body.starts_with("expected `,` or `}`") {
+        "after object key:value pair"
+    } else if body.starts_with("expected `,` or `]`") {
+        "after array element"
+    } else if body.starts_with("expected `:`") {
+        "after object key"
+    } else if body.starts_with("trailing characters") {
+        "after top-level value"
+    } else if body.starts_with("invalid escape") {
+        "in string escape code"
+    } else if body.starts_with("control character") || body.contains("while parsing a string") {
+        "in string literal"
+    } else if body.starts_with("invalid number") {
+        "in numeric literal"
+    } else if body.starts_with("expected value")
+        || body.starts_with("expected ident")
+        || body.starts_with("expected `true`")
+        || body.starts_with("expected `false`")
+        || body.starts_with("expected `null`")
+        || body.starts_with("expected `\"`")
+    {
+        "looking for beginning of value"
+    } else {
+        return None;
+    };
+    let is_key = kind == "looking for beginning of object key string";
+    let is_value = kind == "looking for beginning of value";
+    let no_pos = match ch {
+        Some('}') if is_key || is_value => true,
+        Some(']') if is_key => true,
+        Some(']') if is_value => !matches!(
+            innermost_container(text, line_start(text, e.line()) + byte_off),
+            Some('{')
+        ),
+        _ => false,
+    };
+    if no_pos {
+        return Some(format!("invalid character {} {kind}", go_char_lit(ch)));
+    }
+    Some(format!(
+        "at line {} char {} > invalid character {} {kind}",
+        e.line(),
+        byte_off + 1,
+        go_char_lit(ch)
+    ))
+}
+
+/// `text` 里第 `line`（1 起）行之前的字节数。
+fn line_start(text: &str, line: usize) -> usize {
+    text.split('\n')
+        .take(line.saturating_sub(1))
+        .map(|l| l.len() + 1)
+        .sum()
+}
+
+/// `pos` 之前（不含）未闭合的最内层容器：`{` 或 `[`。跳过字符串内容与转义。
+fn innermost_container(text: &str, pos: usize) -> Option<char> {
+    let b = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    for &c in b.iter().take(pos.min(b.len())) {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'[' | b'{' => stack.push(c),
+            b']' | b'}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    stack.last().map(|&c| c as char)
+}
+
+/// Go `SyntaxError` 里字符的显示形式（`'b'` / `'\x00'` / `'\\'`）。
+fn go_char_lit(c: Option<char>) -> String {
+    match c {
+        Some('\'') => "'\\''".to_string(),
+        Some('\\') => "'\\\\'".to_string(),
+        Some(c) if (c as u32) < 0x20 || c as u32 == 0x7f => format!("'\\x{:02x}'", c as u32),
+        Some(c) => format!("'{c}'"),
+        None => "'\\x00'".to_string(),
+    }
+}
+
 /// `inbounds[].port = null` 归官方 Build 期（`failed to build inbound config`）。
 fn inbound_port_build_only(text: &str) -> Option<String> {
     crate::jsonspan::inbound_port_error(text)
@@ -2864,8 +2992,14 @@ impl Config {
         if let Some(msg) = crate::jsonspan::outbound_settings_error(&text) {
             return Err(msg);
         }
-        let mut value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))?;
+        // 官方用流式 `json.Decoder`：只解第一个 JSON 值，尾部垃圾不校验
+        // （`{"a":1} x` 判 OK），语法错文案走 Go `encoding/json` 的措辞。
+        let mut de = serde_json::Deserializer::from_str(&text);
+        let mut value =
+            <serde_json::Value as serde::Deserialize>::deserialize(&mut de).map_err(|e| {
+                let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
+                format!("parse {path}: {detail}")
+            })?;
         // 官方 `encoding/json` 的键名大小写不敏感（批次 354）：把结构体位置的键规范成
         // 官方标签后再进 serde，`PROTOCOL`/`RULES`/`PORT` 这类写法才有和官方一致的结果。
         crate::jsonspan::normalize_struct_keys(&mut value);

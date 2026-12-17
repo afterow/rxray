@@ -102,10 +102,19 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
 /// （宽松/严格模式前缀不同；serde 措辞与 Go `encoding/json` 的差异一并记录在此）。
 pub(crate) fn wrap_json_parse_err(e: String, p: &str) -> String {
     match e.strip_prefix(&format!("parse {p}: ")) {
-        Some(rest) => format!(
-            "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {} > {rest}",
-            crate::configfmt::json_error_prefix()
-        ),
+        Some(rest) => {
+            // Go 的位置串直接拼在后面（`failed to read config file at line 1 char 2 > …`），
+            // 其余情形用 `> ` 分隔（`failed to read config file > unexpected EOF`）。
+            let sep = if rest.starts_with("at line ") {
+                " "
+            } else {
+                " > "
+            };
+            format!(
+                "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {}{sep}{rest}",
+                crate::configfmt::json_error_prefix()
+            )
+        }
         None => e,
     }
 }
