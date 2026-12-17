@@ -12590,7 +12590,7 @@ mod inbound_build_tests {
     }
 
     #[test]
-    fn inbound_xdrive_masque_protocol_restriction() {
+    fn inbound_xdrive_and_masque_protocol_restriction() {
         // xdrive 仅允许 VLESS。
         let e = err(r#"{"protocol":"socks","port":1080,"streamSettings":{"network":"xdrive"}}"#);
         assert!(
@@ -12602,13 +12602,11 @@ mod inbound_build_tests {
             r#"{"protocol":"vless","port":443,"streamSettings":{"network":"xdrive"}}"#
         ));
 
-        // masque 仅允许 masque inbound。
-        let e = err(r#"{"protocol":"vless","port":443,"streamSettings":{"network":"masque"}}"#);
-        assert!(
-            e.contains("the masque transport can only be used by the masque inbound"),
-            "{}",
-            e
-        );
+        // masque 的协议限制不在这一层抢跑：官方要先把 streamSettings 里的 warp 解完，
+        // 由 `confpb::build_inbound` 按 build 顺序报错，所以这里两种协议都放行。
+        assert!(ok(
+            r#"{"protocol":"vless","port":443,"streamSettings":{"network":"masque"}}"#
+        ));
         assert!(ok(
             r#"{"protocol":"masque","port":443,"streamSettings":{"network":"masque"}}"#
         ));

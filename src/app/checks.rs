@@ -2180,14 +2180,18 @@ mod tests {
     }
 
     #[test]
-    fn masque_warp_private_missing_oid() {
-        // 首字节 0x30 但不含 EC/P-256 OID 窗口。
+    fn masque_warp_private_truncated_sequence() {
+        // `SEQUENCE{INTEGER 0}`：PKCS#8 缺 AlgorithmIdentifier、SEC1 缺 privateKey，
+        // 官方两种解析都失败，报 neither。
         let w = config::MasqueWarpSettings {
             private_key: Some(warp_b64(&[0x30, 0x02, 0x01, 0x00])),
             ..Default::default()
         };
         let err = check_masque_warp(&warp_stream(Some(w), None, None)).unwrap_err();
-        assert!(err.contains("not an ECDSA P-256 key"), "{err}");
+        assert!(
+            err.contains("neither a PKCS #8 nor a SEC 1 private key"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2312,12 +2316,15 @@ mod tests {
     }
 
     #[test]
-    fn warp_private_key_pkcs8_p256_ok() {
+    fn warp_private_key_sec1_p256_ok() {
+        // `WARP_PK` 是 SEC1（`ECPrivateKey`）形态，不是 PKCS#8。
         assert_eq!(warp_private_key_check(&der_bytes(WARP_PK)), Ok(()));
         assert_eq!(
-            pkcs8_kind(&der_bytes(WARP_PK)),
-            WarpKeyKind::Ec(OID_PRIME256V1.to_string())
+            sec1_curve(&der_bytes(WARP_PK)).as_deref(),
+            Some(OID_PRIME256V1)
         );
+        // SEC1 有四项（version/privateKey/[0]/[1]），PKCS#8 口径必须拒绝。
+        assert_eq!(pkcs8_kind(&der_bytes(WARP_PK)), WarpKeyKind::Invalid);
     }
 
     #[test]
@@ -2334,13 +2341,21 @@ mod tests {
     }
 
     #[test]
-    fn warp_private_key_reports_not_p256_on_other_algorithms() {
-        // 最小合法 PKCS#8 外壳 + RSA 算法 OID → 结构可解析但不是 ECDSA。
-        let mut der = vec![0x30, 0x0f, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06, 0x09];
-        der.extend_from_slice(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]);
-        der.extend_from_slice(&[0x04, 0x00]);
-        assert_eq!(pkcs8_kind(&der), WarpKeyKind::NonEc);
-        assert_eq!(warp_private_key_check(&der), Err("not an ECDSA P-256 key"));
+    fn warp_private_key_reports_not_p256_on_p384() {
+        // P-384 的 PKCS#8：结构合法、算法合法，只是曲线不是 P-256。
+        // 密钥是一次性测试用，可公开。
+        const P384_PKCS8: &str = "MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAyvqjJ7aoRXlgv\
+tZmcsx7P7QylxXAWz8lvImgs50ow3cC6MAWdxJqjiWB2mRDtMzuhZANiAAQEImNf6nNGLwE+VnejJPrdtRk\
+16PAVS5KC2KmBlLtPplucNmRHVh21E/fOmJT8l5les0I87OgrW/mGvk5j+9eJFb9t3WDZfuBjdZ+cSi0RnIrY\
+j3Ve6cYejg0hY5Wq2fA=";
+        assert_eq!(
+            pkcs8_kind(&der_bytes(P384_PKCS8)),
+            WarpKeyKind::Ec("1.3.132.0.34".to_string())
+        );
+        assert_eq!(
+            warp_private_key_check(&der_bytes(P384_PKCS8)),
+            Err("not an ECDSA P-256 key")
+        );
     }
 
     #[test]
