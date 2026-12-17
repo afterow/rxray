@@ -590,7 +590,6 @@ def builtin_cases() -> list[dict]:
         "-format toml 读 JSON 内容",
         {"a.json": {"inbounds": [socks_in], "outbounds": [freedom]}},
         ["-format", "toml", "-c", "a.json"],
-        known="toml crate 与 BurntSushi/toml 的报错文案不同",
     )
 
     # ---- udphop ----
@@ -1637,6 +1636,13 @@ def builtin_cases() -> list[dict]:
     add_raw("yaml flow 序列后跟键", {"a.yaml": '[log]\nfoo: 1\n'}, ["-c", "a.yaml"])
     add_raw("yaml flow 对象后跟键", {"a.yaml": '{a: 1}\nfoo: 2\n'}, ["-c", "a.yaml"])
     add_raw("yaml flow 两个序列", {"a.yaml": '[a]\n[b]\n'}, ["-c", "a.yaml"])
+    # ---- toml 语法错文案对齐 BurntSushi/toml ----
+    add_raw("toml 语法错 JSON 内容", {"a.toml": '{bad'}, ["-c", "a.toml"])
+    add_raw("toml 语法错 缺值", {"a.toml": 'l = \n'}, ["-c", "a.toml"])
+    add_raw("toml 语法错 未闭合表头", {"a.toml": '[a\n'}, ["-c", "a.toml"])
+    add_raw("toml 语法错 重复键", {"a.toml": 'a = 1\na = 2\n'}, ["-c", "a.toml"])
+    add_raw("toml 语法错 键后多余 token", {"a.toml": 'a b = 1\n'}, ["-c", "a.toml"])
+    add_raw("toml 语法错 未闭合字符串", {"a.toml": 'a = "x\n'}, ["-c", "a.toml"])
     return cases
 
 

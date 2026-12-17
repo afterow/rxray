@@ -832,10 +832,41 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     };
     let line_text = text.lines().nth(line - 1).unwrap_or("");
 
-    // t1 缺等号：toml_edit「key with no value, expected `=`」→ 官方
+    // JSON 内容当 toml 解析：官方 `keys cannot contain { character`（列指向 `{`）。
+    if msg.contains("invalid key-value pair") {
+        if let Some(i) = line_text.find('{') {
+            return format!(
+                "({line}, {}): parsing error: keys cannot contain {{ character",
+                i + 1
+            );
+        }
+    }
+
+    // 未闭合的表头 `[a`：官方把 EOF 当「不是一个完整的表键」。
+    if msg.contains("unclosed table") {
+        return format!(
+            "({line}, {col0}): unexpected token unclosed table key, was expecting a table key"
+        );
+    }
+
+    // 未闭合的双引号：官方把行尾换行当控制字符报。
+    if msg.contains("invalid basic string")
+        && line_text.matches('"').count() % 2 == 1
+        && line_text.trim_end().len() == line_text.len()
+    {
+        return format!("({line}, {col0}): unescaped control character U+000A");
+    }
+
+    // 缺等号：toml_edit「key with no value, expected `=`」→ 官方
     // `(2, 10): was expecting token =, but got keys cannot contain new lines instead`。
     // 官方列号是 1-based，且指向键后第一个 token（toml_edit span 起点即该 token，col0+1）。
-    if msg.contains("key with no value") {
+    // 键后还有别的 token（`a b = 1`）时官方回显该 token；纯行尾（只有键名）才报 new lines。
+    if msg.contains("key with no value") || msg.contains("was expecting token =") {
+        let toks: Vec<&str> = line_text.split_whitespace().collect();
+        if let Some(tok) = toks.get(1).filter(|t| !t.starts_with('=')) {
+            let col = line_text.find(tok).map(|i| i + 1).unwrap_or(col0 + 1);
+            return format!("({line}, {col}): was expecting token =, but got \"{tok}\" instead");
+        }
         return format!(
             "({}, {}): was expecting token =, but got keys cannot contain new lines instead",
             line,
@@ -866,6 +897,15 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
             format!("{table}.{key}")
         };
         return format!("({line}, 1): The following key was defined twice: {qualified}");
+    }
+
+    // 缺值（`l = `）：官方 `(下一行, 1): expecting a value`。
+    if msg.contains("string values must be quoted") {
+        if let Some(eq) = line_text.find('=') {
+            if line_text[eq + 1..].trim().is_empty() {
+                return format!("({}, 1): expecting a value", line + 1);
+            }
+        }
     }
 
     // t4 非法裸值：toml_edit「string values must be quoted, expected literal string」→ 官方
