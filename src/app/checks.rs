@@ -244,6 +244,42 @@ pub(crate) fn check_xdrive_transport_out(
     Ok(())
 }
 
+/// Go `httpguts.ValidHeaderFieldValue`：除 `\t` 之外的控制字符非法。
+fn valid_header_field_value(s: &str) -> bool {
+    !s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+/// 近似 Go `url.Parse` + `u.Hostname()`：返回 hostname（去 userinfo、端口、IPv6 方括号）。
+/// 形态不合法（含空白/控制字符、scheme 非 http(s)、opaque、空主机、带凭据或查询/片段）
+/// 时返回 `None`。
+fn s3_endpoint_host(endpoint: &str) -> Option<String> {
+    if endpoint.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return None;
+    }
+    let (scheme, rest) = endpoint.split_once(':')?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let rest = rest.strip_prefix("//")?;
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..auth_end];
+    if auth.is_empty() || auth.contains('@') {
+        return None;
+    }
+    let host = match auth.strip_prefix('[') {
+        Some(v6) => v6.split_once(']')?.0.to_string(),
+        None => auth.split(':').next().unwrap_or("").to_string(),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let tail = &rest[auth_end..];
+    if tail.contains('?') || tail.contains('#') {
+        return None;
+    }
+    Some(host)
+}
+
 pub(crate) fn check_xdrive_build(ss: &config::StreamSettings) -> Result<(), String> {
     let Some(x) = ss.xdrive_settings.as_ref() else {
         return Ok(());
@@ -280,33 +316,82 @@ pub(crate) fn check_xdrive_build(ss: &config::StreamSettings) -> Result<(), Stri
             };
             let field = |k: &str| s3.get(k).and_then(|v| v.as_str()).unwrap_or("");
             let endpoint = field("endpoint");
-            let bad_url = !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
-                || endpoint.contains('@')
-                || endpoint.contains('?')
-                || endpoint.contains('#');
-            if bad_url {
+            // 官方 `url.Parse` 的形态 + `u.Hostname()` 非空，且无凭据/查询/片段/opaque。
+            let Some(host) = s3_endpoint_host(endpoint) else {
                 return Err(format!(
                     "{head}transport/internet/xdrive: S3 endpoint must be an http(s) URL without credentials, query or fragment"
                 ));
+            };
+            let region = field("region");
+            if !valid_header_field_value(region)
+                || region
+                    .chars()
+                    .any(|c| c == '/' || c == ',' || c == ' ' || c == '\t')
+            {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: invalid S3 signing region"
+                ));
             }
             let bucket = field("bucket");
-            if bucket.is_empty() || bucket.contains('/') {
+            if !crate::transport::xdrive_s3::valid_s3_name(bucket) || bucket.contains('/') {
                 return Err(format!(
                     "{head}transport/internet/xdrive: S3 needs a bucket name without path separators"
                 ));
             }
-            let folder = x.remote_folder.as_deref().unwrap_or("");
-            let bad = folder.is_empty()
-                || folder.starts_with('/')
-                || folder.split('/').any(|c| c.is_empty() || c == "." || c == "..");
-            if bad {
+            // 官方 conf 层 `PathStyle *bool` 缺省按 true（path-style）。
+            let path_style = s3
+                .get("pathStyle")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !path_style {
+                if host.parse::<std::net::IpAddr>().is_ok() {
+                    return Err(format!(
+                        "{head}transport/internet/xdrive: S3 virtual-hosted addressing requires a DNS endpoint"
+                    ));
+                }
+                let bad_chars = !bucket
+                    .trim_matches(|c: char| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.'
+                    })
+                    .is_empty();
+                if bad_chars
+                    || bucket.contains("..")
+                    || bucket.starts_with('.')
+                    || bucket.ends_with('.')
+                {
+                    return Err(format!(
+                        "{head}transport/internet/xdrive: S3 virtual-hosted addressing requires a DNS-compatible bucket name"
+                    ));
+                }
+            }
+            // 官方只去掉一个尾部 `/` 再按 name 规则校验。
+            let raw_folder = x.remote_folder.as_deref().unwrap_or("");
+            let folder = raw_folder.strip_suffix('/').unwrap_or(raw_folder);
+            if !crate::transport::xdrive_s3::valid_s3_name(folder) {
                 return Err(format!(
                     "{head}transport/internet/xdrive: S3 remoteFolder must be a nonempty relative prefix without empty, '.' or '..' components"
                 ));
             }
-            if x.secrets.len() < 2 {
+            if x.secrets.len() < 2
+                || x.secrets.len() > 3
+                || x.secrets[0].is_empty()
+                || x.secrets[1].is_empty()
+            {
                 return Err(format!(
-                    "{head}transport/internet/xdrive: S3 needs AccessKeyID, SecretAccessKey and optionally SessionToken in secret(s)"
+                    "{head}transport/internet/xdrive: S3 needs AccessKeyID, SecretAccessKey and optionally SessionToken in secrets"
+                ));
+            }
+            if x.secrets.iter().any(|v| !valid_header_field_value(v)) {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: invalid S3 secret"
+                ));
+            }
+            if x.secrets[0]
+                .chars()
+                .any(|c| c == '/' || c == ',' || c == ' ' || c == '\t')
+            {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: invalid S3 AccessKeyID"
                 ));
             }
         }

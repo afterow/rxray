@@ -1665,6 +1665,37 @@ def builtin_cases() -> list[dict]:
     add_raw("toml 语法错 重复键", {"a.toml": 'a = 1\na = 2\n'}, ["-c", "a.toml"])
     add_raw("toml 语法错 键后多余 token", {"a.toml": 'a b = 1\n'}, ["-c", "a.toml"])
     add_raw("toml 语法错 未闭合字符串", {"a.toml": 'a = "x\n'}, ["-c", "a.toml"])
+    # ---- xdrive s3：官方 `ValidateS3Config` 的逐项校验顺序与文案 ----
+    def xd(s3, secrets=("AK", "SK"), folder="a"):
+        return {
+            "inbounds": [{"tag": "in", "port": 1080, "protocol": "socks", "settings": {},
+                          "streamSettings": {"network": "tcp", "xdriveSettings": {
+                              "service": "s3", "remoteFolder": folder,
+                              "secrets": list(secrets), "s3": s3}}}],
+            "outbounds": [freedom],
+        }
+
+    add("xdrive s3 endpoint 空主机", xd({"endpoint": "http://", "bucket": "b", "pathStyle": True}))
+    add("xdrive s3 endpoint 带查询串", xd({"endpoint": "http://h?x", "bucket": "b", "pathStyle": True}))
+    add("xdrive s3 pathStyle false IP 端点",
+        xd({"endpoint": "http://127.0.0.1:9000", "bucket": "b", "pathStyle": False}))
+    add("xdrive s3 pathStyle false 桶名非 DNS",
+        xd({"endpoint": "http://h", "bucket": "Bad_Name", "pathStyle": False}))
+    add("xdrive s3 pathStyle false 桶名合法",
+        xd({"endpoint": "http://h", "bucket": "a.b-c9", "pathStyle": False}))
+    add("xdrive s3 桶名为点", xd({"endpoint": "http://h", "bucket": ".", "pathStyle": True}))
+    add("xdrive s3 remoteFolder 尾斜杠",
+        xd({"endpoint": "http://h", "bucket": "b", "pathStyle": True}, folder="a/"))
+    add("xdrive s3 secrets 空串",
+        xd({"endpoint": "http://h", "bucket": "b", "pathStyle": True}, secrets=("", "")))
+    add("xdrive s3 secrets 多于三个",
+        xd({"endpoint": "http://h", "bucket": "b", "pathStyle": True}, secrets=("A", "B", "C", "D")))
+    add("xdrive s3 AccessKeyID 带 tab",
+        xd({"endpoint": "http://h", "bucket": "b", "pathStyle": True}, secrets=("AK\t", "SK")))
+    add("xdrive s3 secret 带控制字符",
+        xd({"endpoint": "http://h", "bucket": "b", "pathStyle": True}, secrets=("AK", "SK\u0001")))
+    add("xdrive s3 region 带斜杠",
+        xd({"endpoint": "http://h", "bucket": "b", "pathStyle": True, "region": "a/b"}))
     # ---- YAML 跨行引号标量：flow scalar 折叠（单换行→空格，k 个空行→k 个换行） ----
     add_raw("yaml 跨行单引号折叠", {"a.yaml":
                                    "log:\n  access: 'a\n\n    b'\n"
