@@ -565,6 +565,18 @@ def builtin_cases() -> list[dict]:
         known="重复键+PortList 追加语义，Value 解析后已丢失重复键",
     )
 
+    # ---- `-dump` 走 `core.GetMergedConfig`：格式只按扩展名挑，`-format` 完全不参与 ----
+    add_raw(
+        "-dump -format toml 读 JSON 配置",
+        {"a.json": {"inbounds": [socks_in], "outbounds": [freedom]}},
+        ["-dump", "-format", "toml", "-c", "a.json"],
+    )
+    add_raw(
+        "-dump -format yaml 读 JSON 配置",
+        {"a.json": {"inbounds": [socks_in], "outbounds": [freedom]}},
+        ["-dump", "-format", "yaml", "-c", "a.json"],
+    )
+
     # ---- -format 全局覆盖 ----
     # JSON 是 YAML 1.2 的子集，官方 yaml.v3 直接吃 JSON；`-format yaml` + JSON 配置必须成功。
     add_raw(

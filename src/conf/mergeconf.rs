@@ -182,15 +182,37 @@ fn decode_error(path: &str, format: &str, err: &str) -> String {
 
 /// 读文件 → `serde_json::Value` → 合并；错误文案按官方 dump 的链复刻。
 pub fn load_merged(paths: &[String]) -> Result<Value, String> {
-    load_merged_logged(paths, false).map(|(v, _)| v)
+    load_merged_inner(paths, false, false).map(|(v, _)| v)
+}
+
+/// 官方 `core.GetMergedConfig`（`-dump`）：格式只按扩展名判断，`-format` 不参与。
+pub fn load_merged_by_ext(paths: &[String]) -> Result<Value, String> {
+    load_merged_inner(paths, false, true).map(|(v, _)| v)
 }
 
 /// 同上，但把 `Override` 期间的 Info 日志一并返回（`run`/`-test` 需要逐行打印）。
 pub fn load_merged_logged(paths: &[String], verbose: bool) -> Result<(Value, Vec<String>), String> {
+    load_merged_inner(paths, verbose, false)
+}
+
+fn load_merged_inner(
+    paths: &[String],
+    verbose: bool,
+    by_ext: bool,
+) -> Result<(Value, Vec<String>), String> {
     let mut files: Vec<(String, Value)> = Vec::with_capacity(paths.len());
     for p in paths {
-        let fmt = crate::configfmt::config_format(p);
-        let (json_text, fmt) = match crate::configfmt::read_config_json(p) {
+        let fmt = if by_ext {
+            crate::configfmt::config_format_by_ext(p)
+        } else {
+            crate::configfmt::config_format(p)
+        };
+        let read = if by_ext {
+            crate::configfmt::read_config_json_by_ext(p)
+        } else {
+            crate::configfmt::read_config_json(p)
+        };
+        let (json_text, fmt) = match read {
             Ok(x) => x,
             Err(crate::configfmt::ConfigReadError::Open(e)) => {
                 return Err(format!(

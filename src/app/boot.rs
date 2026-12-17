@@ -84,7 +84,8 @@ pub(crate) async fn async_main() {
                     )
                 })
                 .collect();
-            match crate::mergeconf::load_merged(&paths) {
+            // 官方 `-dump` 走 `core.GetMergedConfig`：格式只按扩展名挑，`-format` 不参与。
+            match crate::mergeconf::load_merged_by_ext(&paths) {
                 Ok(v) => print!("{}", crate::mergeconf::dump_text(&v)),
                 Err(e) => {
                     println!("{e}");

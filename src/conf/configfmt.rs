@@ -1032,6 +1032,19 @@ pub fn convert_text_to_json(text: &str, fmt: &str) -> Result<String, ConfigReadE
 
 pub fn read_config_json(path: &str) -> Result<(String, &'static str), ConfigReadError> {
     let fmt = config_format(path);
+    read_config_json_with(path, fmt)
+}
+
+/// 同上，但格式**只按扩展名**判断（官方 `core.GetMergedConfig`，`-dump` 走这条）。
+pub fn read_config_json_by_ext(path: &str) -> Result<(String, &'static str), ConfigReadError> {
+    let fmt = config_format_by_ext(path);
+    read_config_json_with(path, fmt)
+}
+
+fn read_config_json_with(
+    path: &str,
+    fmt: &'static str,
+) -> Result<(String, &'static str), ConfigReadError> {
     let raw = crate::pbjson::read_input(path).map_err(|e| {
         // `read_input` 自带 `failed to load config: ` 前缀，这里保留 `open <path>: <reason>`
         ConfigReadError::Open(
