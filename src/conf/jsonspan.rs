@@ -3989,6 +3989,16 @@ fn settings_shape_error(
                 &[("auth", "string"), ("level", "uint32"), ("email", "string")],
             ),
         ],
+        "masque" => &[
+            (
+                "users",
+                &[("pass", "string"), ("level", "uint32"), ("email", "string")],
+            ),
+            (
+                "clients",
+                &[("pass", "string"), ("level", "uint32"), ("email", "string")],
+            ),
+        ],
         "trojan" => &[(
             "clients",
             &[
@@ -4391,8 +4401,10 @@ fn inbound_settings_fields_error(
             if let Some(msg) = deferred {
                 return Some(msg);
             }
-            // `fallbacks[i].xver` 官方是 `uint64`：负数/浮点/非数字在 detour 层报类型错，
-            // 值 >2 才在 handler 层报 `invalid PROXY protocol version`（见 validate）。
+            // `fallbacks[i]` 的字段类型：官方 `VLessInboundFallback` 里 `Path`/`Alpn`/`Name`
+            // 是 string、`Xver` 是 uint64、`Dest` 是 `jsontext.Value`（任何类型都收）。
+            // 类型错在 detour 反序列化阶段报，Go 按 JSON 键出现顺序解，先撞上哪个报哪个；
+            // `xver` 值 >2 才在 handler 层报 `invalid PROXY protocol version`（见 validate）。
             if let Some(fb) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("fallbacks")) {
                 if let Kind::Array(items) = &fb.value.kind {
                     for (i, it) in items.iter().enumerate() {
@@ -4405,26 +4417,44 @@ fn inbound_settings_fields_error(
                             ));
                         }
                         let Kind::Object(cf) = &it.kind else { continue };
-                        let Some(x) = cf.iter().find(|f| f.key.eq_ignore_ascii_case("xver")) else {
-                            continue;
-                        };
-                        if is_null(&x.value) {
-                            continue;
-                        }
-                        if matches!(x.value.kind, Kind::Leaf("number"))
-                            && raw[x.value.start..x.value.end].parse::<u64>().is_ok()
-                        {
-                            continue;
-                        }
-                        let kind = match x.value.kind {
-                            Kind::Leaf("number") => {
-                                format!("number {}", &raw[x.value.start..x.value.end])
+                        for c in cf {
+                            let want = if c.key.eq_ignore_ascii_case("xver") {
+                                "uint64"
+                            } else if c.key.eq_ignore_ascii_case("path")
+                                || c.key.eq_ignore_ascii_case("alpn")
+                                || c.key.eq_ignore_ascii_case("name")
+                            {
+                                "string"
+                            } else {
+                                continue;
+                            };
+                            if is_null(&c.value) {
+                                continue;
                             }
-                            ref other => kind_name(other).to_string(),
-                        };
-                        return Some(format!(
-                            "{head}{detour}json: cannot unmarshal {kind} into Go struct field VLessInboundConfig.fallbacks.{i}.xver of type uint64"
-                        ));
+                            let ok = if want == "string" {
+                                matches!(c.value.kind, Kind::Leaf("string"))
+                            } else {
+                                matches!(c.value.kind, Kind::Leaf("number"))
+                                    && raw[c.value.start..c.value.end].parse::<u64>().is_ok()
+                            };
+                            if ok {
+                                continue;
+                            }
+                            let kind = if want == "string" {
+                                kind_name(&c.value.kind).to_string()
+                            } else {
+                                match c.value.kind {
+                                    Kind::Leaf("number") => {
+                                        format!("number {}", &raw[c.value.start..c.value.end])
+                                    }
+                                    ref other => kind_name(other).to_string(),
+                                }
+                            };
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {kind} into Go struct field VLessInboundConfig.fallbacks.{i}.{} of type {want}",
+                                c.key
+                            ));
+                        }
                     }
                 }
             }

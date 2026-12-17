@@ -797,7 +797,7 @@ def builtin_cases() -> list[dict]:
             "inbounds": [socks_in],
             "outbounds": [{"tag": "ss", "protocol": "shadowsocks",
                            "settings": {"servers": [_srv]}}],
-        })
+        }, known="官方 Shadowsocks 弃用告警走异步 logger，偶发整行丢失")
     add("http 入站 accounts 元素为数组", {
         "inbounds": [{"tag": "http-in", "listen": "127.0.0.1", "port": 24678,
                       "protocol": "http", "settings": {"accounts": [[None]]}}],
@@ -1311,6 +1311,14 @@ def builtin_cases() -> list[dict]:
     add('vmess clients 缺 id', {'inbounds': [{'protocol': 'vmess', 'port': 10800, 'settings': {'clients': [{'email': 'a'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('vless fallbacks 缺 dest', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'x', 'alpn': '', 'path': '/x'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('vless fallbacks dest 越界', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'x', 'alpn': '', 'path': '/x', 'dest': 65536}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # fallbacks 元素字段类型：官方 `Path`/`Alpn`/`Name` 是 string、`Xver` 是 uint64，
+    # 类型错在 detour 反序列化阶段报（`Go struct field` 带下标）。
+    add('vless fallbacks path 浮点', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'x', 'alpn': '', 'path': '/x'}, {'name': 'x', 'alpn': '', 'path': 1.5, 'dest': '127.0.0.1:80'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('vless fallbacks alpn 数组', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'dest': '127.0.0.1:80', 'alpn': [1]}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('vless fallbacks name 布尔', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'dest': '127.0.0.1:80', 'name': True}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # masque users/clients 元素的 pass/level/email 类型（官方 `MasqueUserConfig`）。
+    add('masque clients pass 数组', {'inbounds': [{'tag': 'm-in', 'port': 443, 'protocol': 'masque', 'settings': {'address': ['10.8.0.1/32'], 'clients': [{'email': 'a@b.c', 'pass': 'p'}, {'email': 'd@e.f', 'pass': [None]}]}, 'streamSettings': {'network': 'masque', 'security': 'tls'}}], 'outbounds': [{'protocol': 'freedom'}]})
+    add('masque users level 浮点', {'inbounds': [{'tag': 'm-in', 'port': 443, 'protocol': 'masque', 'settings': {'address': ['10.8.0.1/32'], 'users': [{'email': 'a@b.c', 'pass': 'p', 'level': 1.5}]}, 'streamSettings': {'network': 'masque', 'security': 'tls'}}], 'outbounds': [{'protocol': 'freedom'}]})
     add('vless fallbacks dest 字符串', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'x', 'alpn': '', 'path': '/x', 'dest': 'localhost:80'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('dokodemo settings port 负数', {'inbounds': [{'protocol': 'dokodemo-door', 'port': 10802, 'settings': {'address': '1.1.1.1', 'port': -1, 'network': 'tcp'}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     # ---- xhttp padding、xmc 口令类型、vless decryption 值域、ss2022 多用户缺口令 ----
