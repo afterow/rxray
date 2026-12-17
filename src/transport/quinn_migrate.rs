@@ -267,48 +267,144 @@ fn parse_range(v: Option<&serde_json::Value>) -> Result<(i64, i64), String> {
     }
 }
 
-/// 官方 `PortList`：数字、`"80,443"`、`"1000-2000"`，或这些元素的数组。
+/// 官方 `PortList.UnmarshalJSON`。数字形态直接落成 `Range{n,n}` 且**不校验 65535**
+/// （`70000` 是 Configuration OK），只有超出 `uint32` 才报 `encoding/json` 的错；
+/// 字符串形态逐段解析，单段走 `parseIntPort`、含 `-` 的走 `parseStringPort`。
 fn parse_ports(v: Option<&serde_json::Value>) -> Result<Vec<u16>, String> {
-    fn one(v: &serde_json::Value, out: &mut Vec<u16>) -> Result<(), String> {
-        match v {
-            serde_json::Value::Number(n) => {
-                let p = n.as_u64().ok_or_else(|| "invalid port".to_string())?;
-                out.push(u16::try_from(p).map_err(|_| format!("invalid port {p}"))?);
-                Ok(())
+    use serde_json::Value;
+    let Some(v) = v else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    match v {
+        Value::Null => {}
+        Value::Number(n) => match n.as_u64().filter(|u| *u <= u32::MAX as u64) {
+            // 数字 0 在官方等于「没写」（`number != 0` 才追加）；>65535 的端口
+            // 官方只在运行期截断，Build 期不拒绝，这里同样忽略。
+            Some(u) => {
+                if (1..=65535).contains(&u) {
+                    out.push(u as u16);
+                }
             }
-            serde_json::Value::String(s) => {
-                for part in s.split(',') {
-                    let part = part.trim();
-                    if part.is_empty() {
-                        continue;
-                    }
-                    if let Some((a, b)) = part.split_once('-') {
-                        let a: u16 = a.parse().map_err(|_| format!("invalid port {part}"))?;
-                        let b: u16 = b.parse().map_err(|_| format!("invalid port {part}"))?;
-                        for p in a..=b {
-                            out.push(p);
-                        }
-                    } else {
-                        let p: u16 = part.parse().map_err(|_| format!("invalid port {part}"))?;
+            None => {
+                let raw = n.to_string();
+                return Err(format!(
+                    "invalid port: {raw} > json: cannot unmarshal number {raw} into Go value of type uint32"
+                ));
+            }
+        },
+        Value::String(s) => {
+            for part in s.split(',') {
+                // 官方 `PortList.UnmarshalJSON` 对每段先 `strings.TrimSpace`。
+                let seg = part.trim();
+                if seg.is_empty() {
+                    continue;
+                }
+                if seg.contains('-') {
+                    let (a, b) = seg.split_once('-').unwrap_or((seg, ""));
+                    let from = port_from_string(a)
+                        .map_err(|e| format!("invalid port range: {seg} > {e}"))?;
+                    let to = port_from_string(b)
+                        .map_err(|e| format!("invalid port range: {seg} > {e}"))?;
+                    for p in from..=to {
                         out.push(p);
                     }
+                } else {
+                    let p =
+                        parse_int_port(seg).map_err(|e| format!("invalid port: {seg} > {e}"))?;
+                    out.push(p);
                 }
-                Ok(())
             }
-            serde_json::Value::Array(_) => {
-                // 官方 `PortList` 只接受 string / number，数组会被 base 覆盖掉真实原因。
-                Err(format!("invalid port: {}", v))
-            }
-            _ => Err("invalid port".to_string()),
         }
-    }
-    let mut out = Vec::new();
-    if let Some(v) = v {
-        if !v.is_null() {
-            one(v, &mut out)?;
+        // bool / array / object：`json.Unmarshal` 到 string 与 uint32 都失败，
+        // 官方只把后者的错挂在 `invalid port: <值>` 后面。官方拿到的片段已被重新
+        // 排版成 `{"a": 1, "b": [1, 2]}` 这种「逗号冒号后带空格」的形态，故走
+        // `go_json_spaced` 而不是 serde 的紧凑输出。
+        other => {
+            return Err(format!(
+                "invalid port: {} > json: cannot unmarshal {} into Go value of type uint32",
+                go_json_spaced(other),
+                json_kind(other)
+            ))
         }
     }
     Ok(out)
+}
+
+fn json_kind(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// 官方那段片段的重排版风格：`{"a": 1, "b": [1, 2], "c": "x"}`——逗号与冒号后各一个
+/// 空格，无换行。只用于错误文案，正常路径不走这里。
+fn go_json_spaced(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Array(items) => {
+            let body: Vec<String> = items.iter().map(go_json_spaced).collect();
+            format!("[{}]", body.join(", "))
+        }
+        serde_json::Value::Object(map) => {
+            let body: Vec<String> = map
+                .iter()
+                .map(|(k, v)| {
+                    let key = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into());
+                    format!("{key}: {}", go_json_spaced(v))
+                })
+                .collect();
+            format!("{{{}}}", body.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// 官方 `net.PortFromInt`：`> 65535` 时报 `common/net: invalid port range: <数值>`。
+fn port_from_int(u: u64) -> Result<u16, String> {
+    if u > 65535 {
+        return Err(format!("common/net: invalid port range: {u}"));
+    }
+    Ok(u as u16)
+}
+
+/// 官方 `net.PortFromString`：`strconv.ParseUint(s, 10, 32)` 失败直接报原文。
+fn port_from_string(s: &str) -> Result<u16, String> {
+    let bad = || format!("common/net: invalid port range: {s}");
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let n: u64 = s.parse().map_err(|_| bad())?;
+    if n > u32::MAX as u64 {
+        return Err(bad());
+    }
+    port_from_int(n)
+}
+
+/// 官方 `parseIntPort`：先按 `encoding/json` 解成 `uint32`，再 `PortFromInt`。
+fn parse_int_port(s: &str) -> Result<u16, String> {
+    use serde_json::Value;
+    match serde_json::from_str::<Value>(s) {
+        Ok(Value::Number(n)) => match n.as_u64().filter(|u| *u <= u32::MAX as u64) {
+            Some(u) => port_from_int(u),
+            None => Err(format!(
+                "json: cannot unmarshal number {s} into Go value of type uint32"
+            )),
+        },
+        Ok(v) => Err(format!(
+            "json: cannot unmarshal {} into Go value of type uint32",
+            json_kind(&v)
+        )),
+        // 官方 `encoding/json` 定位到第一个非法字符。
+        Err(_) => Err(format!(
+            "invalid character '{}' looking for beginning of value",
+            s.chars().next().unwrap_or(' ')
+        )),
+    }
 }
 
 impl UdpHopSettings {
@@ -809,6 +905,55 @@ mod tests {
         assert_eq!(parse_ports(Some(&json!(""))).unwrap(), Vec::<u16>::new());
         assert_eq!(parse_ports(None).unwrap(), Vec::<u16>::new());
         assert_eq!(parse_ports(Some(&Value::Null)).unwrap(), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn parse_ports_reports_official_port_list_errors() {
+        // 数字形态：Build 期不校验 65535，只有超出 uint32 才报 encoding/json 的错。
+        assert_eq!(parse_ports(Some(&json!(70000))).unwrap(), Vec::<u16>::new());
+        assert_eq!(
+            parse_ports(Some(&json!(-1))).unwrap_err(),
+            "invalid port: -1 > json: cannot unmarshal number -1 into Go value of type uint32"
+        );
+        assert_eq!(
+            parse_ports(Some(&json!(1.5))).unwrap_err(),
+            "invalid port: 1.5 > json: cannot unmarshal number 1.5 into Go value of type uint32"
+        );
+        assert_eq!(
+            parse_ports(Some(&json!(4294967296u64))).unwrap_err(),
+            "invalid port: 4294967296 > json: cannot unmarshal number 4294967296 into Go value of type uint32"
+        );
+        // 非数字形态：string 解不出来，基类是 uint32 的错。
+        assert_eq!(
+            parse_ports(Some(&json!(true))).unwrap_err(),
+            "invalid port: true > json: cannot unmarshal bool into Go value of type uint32"
+        );
+        assert_eq!(
+            parse_ports(Some(&json!([1]))).unwrap_err(),
+            "invalid port: [1] > json: cannot unmarshal array into Go value of type uint32"
+        );
+        assert_eq!(
+            parse_ports(Some(&json!({"a": 1}))).unwrap_err(),
+            "invalid port: {\"a\": 1} > json: cannot unmarshal object into Go value of type uint32"
+        );
+        assert_eq!(
+            parse_ports(Some(&json!({"a":1,"b":[1,2],"c":"x"}))).unwrap_err(),
+            "invalid port: {\"a\": 1, \"b\": [1, 2], \"c\": \"x\"} > json: cannot unmarshal object into Go value of type uint32"
+        );
+        // 字符串形态：单段超界报 `common/net: invalid port range: <数值>`；
+        // 非数字报 encoding/json 的首字符错。
+        assert_eq!(
+            parse_ports(Some(&json!("70000"))).unwrap_err(),
+            "invalid port: 70000 > common/net: invalid port range: 70000"
+        );
+        assert_eq!(
+            parse_ports(Some(&json!("1000-70000"))).unwrap_err(),
+            "invalid port range: 1000-70000 > common/net: invalid port range: 70000"
+        );
+        assert_eq!(
+            parse_ports(Some(&json!("abc"))).unwrap_err(),
+            "invalid port: abc > invalid character 'a' looking for beginning of value"
+        );
     }
 
     #[test]

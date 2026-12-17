@@ -6298,14 +6298,26 @@ fn port_ranges(v: Option<&Value>) -> Result<Vec<(u32, u32)>, String> {
                 }
             }
         }
+        // 官方 `PortList.UnmarshalJSON`：先解成 string，失败再解成 `uint32`，第二次的
+        // `encoding/json` 错误挂在 `invalid port: <原文>` 后面。
         Some(Value::Number(n)) => {
-            let n = n.as_i64().ok_or("invalid port")?;
-            if n < 0 || n > u32::MAX as i64 {
-                return Err(format!("invalid port: {n}"));
+            let raw = n.to_string();
+            match n.as_u64().filter(|u| *u <= u32::MAX as u64) {
+                Some(u) => number = u as u32,
+                None => {
+                    return Err(format!(
+                        "invalid port: {raw} > json: cannot unmarshal number {raw} into Go value of type uint32"
+                    ))
+                }
             }
-            number = n as u32;
         }
-        Some(_) => return Err("invalid port".to_string()),
+        Some(other) => {
+            return Err(format!(
+                "invalid port: {} > json: cannot unmarshal {} into Go value of type uint32",
+                serde_json::to_string(other).unwrap_or_default(),
+                crate::transport::hdr_custom_conf::json_kind_word(other)
+            ))
+        }
     }
     if number != 0 {
         ranges.push((number, number));
@@ -13228,11 +13240,27 @@ mod port_ranges_gap_tests {
         assert_eq!(port_ranges(Some(&json!(8080))), Ok(vec![(8080u32, 8080)]));
         // 数字 0 不产生端口段。
         assert_eq!(port_ranges(Some(&json!(0))), Ok(Vec::new()));
-        assert!(port_ranges(Some(&json!(-1))).is_err());
-        assert!(port_ranges(Some(&json!(4294967296u64))).is_err());
-        assert!(port_ranges(Some(&json!(true))).is_err());
-        assert!(port_ranges(Some(&json!([80]))).is_err());
-        assert!(port_ranges(Some(&json!({"a": 1}))).is_err());
+        // 数字解 uint32 失败时，官方把 `encoding/json` 的错挂在 `invalid port:` 后面。
+        assert_eq!(
+            port_ranges(Some(&json!(-1))).unwrap_err(),
+            "invalid port: -1 > json: cannot unmarshal number -1 into Go value of type uint32"
+        );
+        assert_eq!(
+            port_ranges(Some(&json!(4294967296u64))).unwrap_err(),
+            "invalid port: 4294967296 > json: cannot unmarshal number 4294967296 into Go value of type uint32"
+        );
+        assert_eq!(
+            port_ranges(Some(&json!(true))).unwrap_err(),
+            "invalid port: true > json: cannot unmarshal bool into Go value of type uint32"
+        );
+        assert_eq!(
+            port_ranges(Some(&json!([80]))).unwrap_err(),
+            "invalid port: [80] > json: cannot unmarshal array into Go value of type uint32"
+        );
+        assert_eq!(
+            port_ranges(Some(&json!({"a": 1}))).unwrap_err(),
+            "invalid port: {\"a\":1} > json: cannot unmarshal object into Go value of type uint32"
+        );
         // 字符串内非法端口传播错误。
         assert!(port_ranges(Some(&json!("abc"))).is_err());
         assert!(port_ranges(Some(&json!("70000"))).is_err());

@@ -614,6 +614,28 @@ def builtin_cases() -> list[dict]:
     add("udphop interval 太小", with_mask({"type": "udphop", "settings": {"mode": "intervallocal", "interval": 4}}))
     add("udphop interval 区间", with_mask({"type": "udphop", "settings": {"mode": "intervallocal", "interval": "10-20"}}))
     add("udphop remoteIPs 非法", with_mask({"type": "udphop", "settings": {"mode": "intervalremote", "remoteIPs": ["nope"]}}))
+    # remotePorts 是官方 `PortList`：数字形态不校验 65535，字符串形态逐段走
+    # `parseIntPort` / `parseStringPort`，非 string/number 则把 `encoding/json` 的
+    # uint32 错误挂在 `invalid port:` 后面。
+    for _name, _ports in [
+        ("null", None),
+        ("数字 70000", 70000),
+        ("数字 0", 0),
+        ("空串", ""),
+        ("true", True),
+        ("数组", [1]),
+        ("对象", {"a": 1, "b": [1, 2], "c": "x"}),
+        ("浮点", 1.5),
+        ("负数", -1),
+        ("超 uint32", 4294967296),
+        ("字符串超界", "70000"),
+        ("区间超界", "1000-70000"),
+        ("非数字", "abc"),
+    ]:
+        add(
+            f"udphop remotePorts {_name}",
+            with_mask({"type": "udphop", "settings": {"mode": "intervalremote", "remotePorts": _ports}}),
+        )
 
     # ---- 时长 / 数值口径 ----
     add("dns queryTimeout 裸 0", {
