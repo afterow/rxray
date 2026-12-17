@@ -169,10 +169,19 @@ fn parse_list(value: Option<&serde_json::Value>, field: &str) -> Result<Vec<IpRu
         ));
     };
     let mut out = Vec::new();
-    for item in items {
+    for (i, item) in items.iter().enumerate() {
+        // 官方 `[]string` 元素类型错在 `encoding/json` 解码期报（带下标、无 `Go struct field`）。
         let Some(text) = item.as_str() else {
+            let kind = match item {
+                serde_json::Value::Object(_) => "object",
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::Bool(_) => "bool",
+                serde_json::Value::String(_) => "string",
+                _ => "null",
+            };
             return Err(format!(
-                "invalid \"{field}\": json: cannot unmarshal value into Go value of type string"
+                "json: cannot unmarshal {kind} into Filter.{field}.{i} of type string"
             ));
         };
         // `!` 前缀：官方 `cutReversePrefix`，叠着翻转整条规则。
