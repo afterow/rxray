@@ -125,6 +125,11 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XmcConfig, 
             // 官方 `profiles []LoginProfile`：元素与字段的类型错都在 `encoding/json` 解码期报。
             for (i, p) in list.iter().enumerate() {
                 let Some(obj) = p.as_object() else {
+                    // `profiles []XMCProfile` 是值切片：`null` 元素解成零值结构，不报错，
+                    // 交给后面的 username 校验（官方 `invalid minecraft profile username: ""`）。
+                    if p.is_null() {
+                        continue;
+                    }
                     return Err(format!(
                         "json: cannot unmarshal {} into XMC.profiles.{i} of type conf.XMCProfile",
                         json_kind_word(p)
@@ -253,6 +258,24 @@ mod tests {
         assert_eq!(
             err,
             "build minecraft profile 0: incomplete minecraft profile textures"
+        );
+    }
+
+    #[test]
+    fn null_profile_element_decodes_to_zero_value() {
+        // 官方 `Profiles []XMCProfile` 是值切片，`null` 元素解成零值结构体，
+        // 不会报 `cannot unmarshal null`，而是在 Build 阶段撞到空 username。
+        let err =
+            from_settings(Some(&settings(r#"{"password":"p","profiles":[null]}"#))).unwrap_err();
+        assert_eq!(
+            err,
+            "build minecraft profile 0: invalid minecraft profile username: \"\""
+        );
+        // 非 null 的非对象元素仍然报类型错。
+        let err = from_settings(Some(&settings(r#"{"password":"p","profiles":[1]}"#))).unwrap_err();
+        assert_eq!(
+            err,
+            "json: cannot unmarshal number into XMC.profiles.0 of type conf.XMCProfile"
         );
     }
 

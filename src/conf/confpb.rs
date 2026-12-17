@@ -8121,9 +8121,14 @@ fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let public = pkix_public_der(&key);
     let mut profiles_out = Vec::new();
     for (idx, p) in profiles.iter().enumerate() {
-        let pobj = p
-            .as_object()
-            .ok_or("json: cannot unmarshal value into Go value of type conf.XMCProfile")?;
+        // `profiles []XMCProfile` 是值切片：`null` 元素解成零值结构，不报类型错。
+        let empty_obj = Map::new();
+        let pobj = if p.is_null() {
+            &empty_obj
+        } else {
+            p.as_object()
+                .ok_or("json: cannot unmarshal value into Go value of type conf.XMCProfile")?
+        };
         let username = pobj.get("username").and_then(|v| v.as_str()).unwrap_or("");
         let ok_username = username.len() >= 3
             && username.len() <= 16
@@ -30732,6 +30737,13 @@ mod xmc_mask_build_gap_tests {
     fn xm_profiles_null_errors() {
         let err = build_xmc_mask(&m(json!({"password": "pw", "profiles": null}))).unwrap_err();
         assert!(err.contains("minecraft profiles are required"), "{err}");
+    }
+
+    #[test]
+    fn xm_profiles_null_element_decodes_to_zero_value() {
+        // 值切片的 `null` 元素是零值结构体，报的是 Build 期的空 username。
+        let err = build_xmc_mask(&m(json!({"password": "pw", "profiles": [null]}))).unwrap_err();
+        assert!(err.contains("invalid minecraft profile username"), "{err}");
     }
 
     #[test]
