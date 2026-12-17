@@ -978,7 +978,11 @@ pub struct InSettings {
     #[serde(default, deserialize_with = "de_lenient_string_list")]
     pub dns: Vec<String>,
     /// `tun` inbound: 官方 `TunConfig.autoSystemRoutingTable`。
-    #[serde(default, rename = "autoSystemRoutingTable", deserialize_with = "de_lenient_string_list")]
+    #[serde(
+        default,
+        rename = "autoSystemRoutingTable",
+        deserialize_with = "de_lenient_string_list"
+    )]
     pub auto_system_routing_table: Vec<String>,
     /// `tun` inbound: 官方 `TunConfig.autoOutboundsInterface`（`*string`）。
     #[serde(default, rename = "autoOutboundsInterface")]
@@ -987,7 +991,11 @@ pub struct InSettings {
     #[serde(default, rename = "autoSystemDnsToGateway")]
     pub auto_system_dns_to_gateway: bool,
     /// `tun` inbound: 官方 `TunConfig.autoSystemWfpBlockLeak`（`[]string`）。
-    #[serde(default, rename = "autoSystemWfpBlockLeak", deserialize_with = "de_lenient_string_list")]
+    #[serde(
+        default,
+        rename = "autoSystemWfpBlockLeak",
+        deserialize_with = "de_lenient_string_list"
+    )]
     pub auto_system_wfp_block_leak: Vec<String>,
     // ---- wireguard inbound（官方 `WireGuardConfig` 的 JSON 视图）----
     /// 本端私钥：64 位 hex 或 base64。
