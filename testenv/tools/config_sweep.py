@@ -15,9 +15,11 @@
 """
 
 import argparse
+import json
 import os
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_RXRAY = os.path.join(ROOT, "target", "debug", "rxray")
@@ -53,6 +55,30 @@ def run(binary: str, path: str, flag: list[str]) -> tuple[int, str]:
     return proc.returncode, normalize(proc.stdout or "")
 
 
+def drop_none(v):
+    """TOML 没有 null：递归丢掉 None 字段（官方 conf 里缺省与显式 null 等价）。"""
+    if isinstance(v, dict):
+        return {k: drop_none(x) for k, x in v.items() if x is not None}
+    if isinstance(v, list):
+        return [drop_none(x) for x in v]
+    return v
+
+
+def convert_json(src: str, dst: str, fmt: str) -> None:
+    with open(src, encoding="utf-8") as f:
+        data = json.load(f)
+    if fmt == "yaml":
+        import yaml
+
+        with open(dst, "w", encoding="utf-8") as f:
+            yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
+        return
+    import tomli_w
+
+    with open(dst, "wb") as f:
+        tomli_w.dump(drop_none(data), f)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("dirs", nargs="*", default=None, help="要扫的目录（相对仓库根）")
@@ -60,6 +86,11 @@ def main() -> int:
     ap.add_argument("--rxray", default=DEFAULT_RXRAY)
     ap.add_argument("--official", default=DEFAULT_OFFICIAL)
     ap.add_argument("--dump", action="store_true", help="比 `-dump` 输出而不是 `-test` 结论")
+    ap.add_argument(
+        "--convert",
+        choices=["yaml", "toml"],
+        help="先把 JSON 配置转成该格式再比对（覆盖 yaml/toml 解析路径）",
+    )
     args = ap.parse_args()
 
     for p in (args.rxray, args.official):
@@ -79,6 +110,24 @@ def main() -> int:
             targets.append(os.path.join(base, name))
     if not targets:
         raise SystemExit("没有可扫的配置")
+
+    tmpdir = None
+    if args.convert:
+        targets = [t for t in targets if t.endswith(".json")]
+        tmpdir = tempfile.mkdtemp(prefix=f"cfg-sweep-{args.convert}-")
+        converted = []
+        for path in targets:
+            rel = os.path.relpath(path, ROOT)
+            dst = os.path.join(tmpdir, rel.replace(os.sep, "_") + f".{args.convert}")
+            try:
+                convert_json(path, dst, args.convert)
+            except Exception as e:  # 转换不了的配置（含 null/特殊类型）跳过
+                print(f"SKIP {rel}: {e}")
+                continue
+            converted.append(dst)
+        targets = converted
+        if not targets:
+            raise SystemExit("没有可转换的配置")
 
     diff = 0
     for path in targets:
