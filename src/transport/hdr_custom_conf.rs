@@ -880,10 +880,23 @@ HeaderCustomTCP.clients.0.0.transform.args.0.transform.op of type string"
             parse_byte_slice(Some(&json!(["x"])), "array").unwrap_err(),
             "json: cannot unmarshal string into .0 of type uint8"
         );
-        // array 形态却给字符串：官方报 `Go value of type []uint8`。
+        // array 形态却给字符串：官方按标准 base64 解，失败时在 `[]uint8` 文案后拼 base64 错误。
         assert_eq!(
             parse_byte_slice(Some(&json!("abc")), "").unwrap_err(),
-            "json: cannot unmarshal string into Go value of type []uint8"
+            "json: cannot unmarshal string into Go value of type []uint8: illegal base64 data at input byte 0"
+        );
+        assert_eq!(
+            parse_byte_slice(Some(&json!("!!!a")), "array").unwrap_err(),
+            "json: cannot unmarshal string into Go value of type []uint8: illegal base64 data at input byte 0"
+        );
+        // 合法 base64 直接解成字节。
+        assert_eq!(
+            parse_byte_slice(Some(&json!("YWJj")), "").unwrap(),
+            b"abc".to_vec()
+        );
+        assert_eq!(
+            parse_byte_slice(Some(&json!("")), "").unwrap(),
+            Vec::<u8>::new()
         );
         // str 形态：类型大小写不敏感，原样取字节；非字符串报错。
         assert_eq!(
