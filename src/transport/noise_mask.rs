@@ -117,6 +117,15 @@ impl NoiseCfg {
                             crate::transport::hdr_custom_conf::json_kind_word(raw)
                         ));
                     }
+                    // 官方 `NoiseItem.Type string`：字段类型在 `encoding/json` 解码期就报。
+                    if let Some(ty) = raw.get("type") {
+                        if !ty.is_null() && !ty.is_string() {
+                            return Err(format!(
+                                "json: cannot unmarshal {} into Go struct field NoiseMask.noise.{i}.type of type string",
+                                crate::transport::hdr_custom_conf::json_kind_word(ty)
+                            ));
+                        }
+                    }
                     items.push(parse_item(raw)?);
                 }
             }

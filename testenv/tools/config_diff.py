@@ -1387,6 +1387,7 @@ def builtin_cases() -> list[dict]:
     add('vless 出站 vnext users null', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [{'address': 'a.com', 'port': 443, 'users': None}]}}]})
     add('vless 出站 vnext users null 元素', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [{'address': 'a.com', 'port': 443, 'users': [None]}]}}]})
     # ---- finalmask udp 的 noise 元素必须是对象（解码期文案） ----
+    add('finalmask udp noise type 为对象', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'array', 'packet': 'aa'}, {'type': {'a': None}, 'packet': 'aa'}]}}]}}}]})
     add('finalmask udp noise 元素为数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [[]]}}]}}}]})
     add('vless fallbacks type unix 缺 dest', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'u', 'alpn': '', 'path': '/u', 'type': 'unix'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     return cases
