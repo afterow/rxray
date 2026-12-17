@@ -698,6 +698,14 @@ def builtin_cases() -> list[dict]:
                       "allowedIPs": []}]))
     add("wireguard 入站 peers 为空数组", wg_in(peers=[]))
 
+    # ---- finalmask 元素为 null（官方 `[]Mask` 值数组，null 解成零值 Mask{}）----
+    add("finalmask tcp 元素为 null", {"inbounds": [dict(socks_in, streamSettings={
+        "finalmask": {"tcp": [None]}})], "outbounds": [freedom]})
+    add("finalmask udp 元素为 null", {"inbounds": [dict(socks_in, streamSettings={
+        "finalmask": {"udp": [None]}})], "outbounds": [freedom]})
+    add("finalmask 出站 tcp 元素为 null", {"inbounds": [socks_in], "outbounds": [dict(
+        freedom, tag="o", streamSettings={"finalmask": {"tcp": [None]}})]})
+
     # ---- vless reverse（反向代理）：官方 `VLessReverseConfig.Build` 与入站 client 侧校验 ----
     def vless_rev_out(reverse):
         return {"inbounds": [socks_in], "outbounds": [{

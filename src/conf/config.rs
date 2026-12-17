@@ -2084,12 +2084,22 @@ pub struct TcpHeader {
     pub request: Option<serde_json::Value>,
 }
 
+/// 官方 `FinalMask.Tcp/Udp` 是**值数组** `[]Mask`：元素写 `null` 解成零值 `Mask{}`，
+/// 到 Build 期才报 `failed to build mask with type  > unknown config id: `。
+fn de_mask_entries<'de, D>(d: D) -> Result<Vec<MaskEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<Option<MaskEntry>> = Vec::deserialize(d)?;
+    Ok(raw.into_iter().map(Option::unwrap_or_default).collect())
+}
+
 /// 官方 `FinalMask`：`{"tcp":[{type,settings}], "udp":[...], "quicParams":{}}`。
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct FinalMaskSettings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_mask_entries")]
     pub tcp: Vec<MaskEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_mask_entries")]
     pub udp: Vec<MaskEntry>,
     #[serde(default, rename = "quicParams")]
     pub quic_params: Option<QuicParams>,
