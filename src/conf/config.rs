@@ -1911,8 +1911,32 @@ pub struct MasqueWarpSettings {
     pub private_key: Option<String>,
     #[serde(default, rename = "publicKey")]
     pub public_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_vec_null_empty")]
     pub address: Option<Vec<String>>,
+}
+
+/// 官方 `Address []string`：`null` 元素解成空串（Go 对 `string` 字段的零值语义），
+/// 之后由 Build 期的地址解析报 `invalid "address" in "warp": `。
+fn de_string_vec_null_empty<'de, D>(d: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                match it {
+                    serde_json::Value::Null => out.push(String::new()),
+                    serde_json::Value::String(s) => out.push(s),
+                    other => return Err(serde::de::Error::custom(other.to_string())),
+                }
+            }
+            Some(out)
+        }
+        Some(other) => return Err(serde::de::Error::custom(other.to_string())),
+    })
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
