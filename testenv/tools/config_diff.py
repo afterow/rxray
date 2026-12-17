@@ -1357,6 +1357,9 @@ def builtin_cases() -> list[dict]:
     for _fname, _fval in (('allowedSourceIPs', 65536), ('blockedSourceIPs', 'x')):
         add(f'filter {_fname} 类型错', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'tcp', 'tcpSettings': {'header': {'type': 'none'}}, 'finalMask': {'tcp': [{'type': 'filter', 'settings': {_fname: _fval}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('filter allowedSourceIPs 元素数字', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'filter', 'settings': {'allowedSourceIPs': [65536]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- freedom finalRules 的 blockDelay 是 *Int32Range：数字也合法 ----
+    add('finalRules blockDelay 数字单值', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {'finalRules': [{'action': 'block', 'blockDelay': 2147483647}]}}]})
+    add('finalRules blockDelay 数字区间', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {'finalRules': [{'action': 'block', 'blockDelay': '10-20'}]}}]})
     # ---- finalmask udp noise 的 packet 元素：非数字/越界按 UnmarshalTypeError.Value 报 ----
     add('noise packet 元素布尔', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'packet': [1, True]}]}}]}}}]})
     add('noise packet 元素越界', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'packet': [300]}]}}]}}}]})

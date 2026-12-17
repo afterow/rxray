@@ -479,6 +479,20 @@ where
     })
 }
 
+/// 官方 `FinalRule.BlockDelay` 是 `*Int32Range`：`2147483647`、`"30-90"` 都合法。
+/// 这里把数字按十进制原文收成字符串，交给 `parse_delay` 解析。
+fn de_lenient_duration_text<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        other => Some(other.to_string()),
+    })
+}
+
 fn de_lenient_string<'de, D>(d: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1513,7 +1527,11 @@ pub struct FinalRule {
     #[serde(default, deserialize_with = "de_string_list")]
     pub ip: Vec<String>,
     /// "30" | "30-90"：黑洞多少秒后再关闭连接。
-    #[serde(default, rename = "blockDelay")]
+    #[serde(
+        default,
+        rename = "blockDelay",
+        deserialize_with = "de_lenient_duration_text"
+    )]
     pub block_delay: Option<String>,
     /// 官方 `*Int32Range`：只在 block 规则里合法，值本身在 json 层解析（这里只判是否给出）。
     #[serde(default)]
