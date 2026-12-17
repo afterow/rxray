@@ -6148,6 +6148,17 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                         }
                     }
                 }
+                // 官方 `VLessOutboundConfig.Address *Address`：顶层 `address` 也走
+                // `SimpAddress` 解码，非字符串报 `invalid address: <原文>`。
+                "address" => {
+                    if !matches!(f.value.kind, Kind::Leaf("string")) {
+                        return Some(load(&format!(
+                            "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
+                            &raw[f.value.start..f.value.end],
+                            kind_name(&f.value.kind)
+                        )));
+                    }
+                }
                 "level" | "testpre" => {
                     if let Some(e) = num_lit("uint32") {
                         return Some(e);
