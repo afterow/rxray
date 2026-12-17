@@ -36,6 +36,8 @@ pub enum Kind {
     Addr,
     /// `json.RawMessage` / `map` / `interface{}`：原样
     Raw,
+    /// `*json.RawMessage`：nil / 缺失跳过，非 nil 原样
+    RawPtr,
     /// `[]string`：nil 跳过，空数组输出 `[]`
     StrList,
     /// `StringList`：接受 `"a,b"` 字符串或数组，统一输出数组
@@ -118,6 +120,12 @@ fn norm_port(v: &Value) -> Value {
         let t = s.trim();
         if t.is_empty() {
             return Value::String(String::new());
+        }
+        if t == "null" {
+            // `parseIntPort` 用 `json.Unmarshal([]byte(s), &p)` 解端口，Go 把 `null`
+            // 解成 no-op（p 保持 0）且不报错；随后这个 Range{0,0} 被无条件追加，
+            // dump 输出单个 `0`（与数字 0 输入不同，那条走 `number != 0` 不追加）。
+            return Value::from(0);
         }
         if let Some(parts) = t.split_once(',') {
             let _ = parts;
@@ -337,6 +345,9 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
                 );
             }
             (Kind::Raw, Some(x)) => {
+                out.insert(f.name.to_string(), x.clone());
+            }
+            (Kind::RawPtr, Some(x)) => {
                 out.insert(f.name.to_string(), x.clone());
             }
             (Kind::StrListFlex, Some(x)) => {
@@ -1372,14 +1383,28 @@ pub static QUIC_PARAMS: &[Field] = &[
     },
 ];
 
+/// 官方 `infra/conf.Mask`（`finalmask.tcp` / `finalmask.udp` 的元素）：
+/// `Type string` + `Settings *json.RawMessage`。settings 是 RawMessage，内部原样保留；
+/// settings 为 nil（缺失或显式 null）时整键省略。
+static MASK: &[Field] = &[
+    Field {
+        name: "type",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "settings",
+        kind: Kind::RawPtr,
+    },
+];
+
 pub static FINALMASK: &[Field] = &[
     Field {
         name: "tcp",
-        kind: Kind::Raw,
+        kind: Kind::ObjValList(MASK),
     },
     Field {
         name: "udp",
-        kind: Kind::Raw,
+        kind: Kind::ObjValList(MASK),
     },
     Field {
         name: "quicParams",
@@ -2069,6 +2094,9 @@ mod tests {
         assert_eq!(norm_port(&json!("")), json!(""));
         assert_eq!(norm_port(&json!("1000-2000,3000")), json!("1000-2000,3000"));
         assert_eq!(norm_port(&json!("443")), json!(443));
+        // `json.Unmarshal("null", &uint32)` 在 `parseIntPort` 里是 no-op（得 0），
+        // 这个 Range{0,0} 被无条件追加，dump 输出单个 0；数字 0 输入则不追加。
+        assert_eq!(norm_port(&json!("null")), json!(0));
     }
 
     #[test]
@@ -2366,5 +2394,41 @@ mod dumpnorm_lookup_tests {
             plain.get("hosts").and_then(|h| h.get("Hosts")).is_none(),
             "输入没有 hosts 段时不加 HostsWrapper 外壳"
         );
+    }
+
+    #[test]
+    fn finalmask_masks_keep_only_type_and_settings() {
+        // 官方 `FinalMask{ Tcp []Mask; Udp []Mask }`，`Mask{ Type string;
+        // Settings *json.RawMessage }`：元素上的未知键在 dump 时被丢弃，
+        // settings 是 RawMessage 内部原样，settings 为 nil 时整键省略。
+        let out = apply_schema(
+            &json!({
+                "tcp": [
+                    {"type": "fragment", "settings": {"lengths": ["10-20"]}, "zz": 1},
+                    {"type": "sudoku", "settings": null},
+                    null
+                ],
+                "udp": [{"zz": 2, "settings": {"password": "pw"}}],
+                "zzTop": 3
+            }),
+            FINALMASK,
+        );
+        assert_eq!(
+            out["tcp"][0],
+            json!({"type": "fragment", "settings": {"lengths": ["10-20"]}}),
+            "未知键丢弃，settings 原样"
+        );
+        assert_eq!(
+            out["tcp"][1],
+            json!({"type": "sudoku"}),
+            "显式 null 的 settings 整键省略"
+        );
+        assert_eq!(out["tcp"][2], json!({}), "值切片的 null 元素解成零值对象");
+        assert_eq!(
+            out["udp"][0],
+            json!({"settings": {"password": "pw"}}),
+            "type 缺失（空串）不落键"
+        );
+        assert!(out.get("zzTop").is_none(), "finalmask 上的未知键丢弃");
     }
 }

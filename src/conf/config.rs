@@ -2813,8 +2813,12 @@ pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
                 .map(|(l, c)| format!("at line {l} char {c} "))
                 .unwrap_or_default()
         } else {
+            // 官方 `findOffset(jsonContent.Bytes(), tErr.Offset)`：把**片段内**的
+            // `UnmarshalTypeError.Offset` 当成整份文件里的字节下标算行列（这是官方的
+            // 既有行为，片段偏移被误用在全文上），因此这里同样按全文偏移换算。
             char_override
-                .map(|c| format!("at line 1 char {c} "))
+                .and_then(|c| crate::jsonspan::line_char(text, c as usize))
+                .map(|(l, c)| format!("at line {l} char {c} "))
                 .unwrap_or_default()
         };
         // 官方回显输入键名（`Config.routing.RULES`）；这里按原文把路径重拼一遍（批次 354）。
