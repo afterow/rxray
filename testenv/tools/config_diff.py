@@ -265,6 +265,13 @@ def builtin_cases() -> list[dict]:
     add("noise 的 noise 为对象", _udp_mask({"type": "noise", "settings": {"noise": {"a": 1}}}))
     add("noise 的 noise 为字符串", _udp_mask({"type": "noise", "settings": {"noise": "x"}}))
     add("noise 的 noise 为 null", _udp_mask({"type": "noise", "settings": {"noise": None}}))
+    # `reset`/`delay`/`rand` 都是官方 `Int32Range`（int32），负数照收；只有 `randRange`
+    # 有 0-255 的区间校验（`invalid randRange`）。
+    for _r in (-5, "-5--1", -2147483648):
+        add(f"noise reset 为 {_r}", _udp_mask({"type": "noise", "settings": {"reset": _r}}))
+    for _fld, _val in (("delay", -5), ("rand", -5), ("randRange", -1), ("randRange", 300)):
+        add(f"noise 项 {_fld} 为 {_val}",
+            _udp_mask({"type": "noise", "settings": {"noise": [{"packet": [1, 2], _fld: _val}]}}))
 
     # header-custom 单条 item 的字段类型：官方 `TCPItem`/`UDPItem` 是 encoding/json 直解，
     # 字符串字段给非字符串要报 `Go struct field HeaderCustomTCP... of type string`。
@@ -331,6 +338,14 @@ def builtin_cases() -> list[dict]:
         _c = copy.deepcopy(_wg_out_base)
         _c["outbounds"][0]["settings"][_fld][0] = _val
         add(f"wireguard 出站 {_fld} 元素为 {_val}", _c)
+    # `wireguard.NewClient` 建 server 期逐个解析本端 `address`：先 `ParseAddr` 再
+    # `ParsePrefix`，都失败就抛出 prefix 的错误（不带包名前缀）。
+    for _a in ("999999999999999999999", "abc", "1.2.3.4/33", "a/32", "[::1]/64"):
+        _c = copy.deepcopy(_wg_out_base)
+        _c["outbounds"][0]["settings"]["address"] = [_a]
+        add(f"wireguard 出站 address 非法 {_a}", _c)
+    # 合法路径（IPv4+IPv6 混写）两边都会打 `Using built-in TCP/IP stack` 告警，但官方
+    # 那条走异步 logger，退出时偶发丢行，属于测量噪声，故不放进对拍（sweep 覆盖）。
 
     # 出站 address 空串与缺省的区别：官方只在字段缺省/`null` 时报 `"address" is not set`，
     # 空串会一路走到安全传输校验。

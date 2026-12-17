@@ -53,17 +53,17 @@ enum Seg {
 /// 一条噪声（官方 `noise.Item`）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Item {
-    rand: Option<(u64, u64)>,
+    rand: Option<(i64, i64)>,
     rand_range: Option<(u8, u8)>,
     packet: Option<Vec<u8>>,
-    delay: (u64, u64),
+    delay: (i64, i64),
     segments: Option<Vec<Seg>>,
 }
 
 /// 一份解析好的 noise 配置。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NoiseCfg {
-    reset: (u64, u64),
+    reset: (i64, i64),
     items: Vec<Item>,
 }
 
@@ -101,7 +101,7 @@ impl NoiseCfg {
             }
         }
         let reset = match obj.get("reset") {
-            Some(v) => clamp_range(crate::finalmask_udp::int32_range(v)?, "reset")?,
+            Some(v) => order_range(crate::finalmask_udp::int32_range(v)?),
             None => (0, 0),
         };
         let mut items = Vec::new();
@@ -150,7 +150,7 @@ impl NoiseCfg {
         }
         if let Some((min, max)) = item.rand {
             if max > 0 {
-                let mut buf = vec![0u8; rand_between(min, max) as usize];
+                let mut buf = vec![0u8; rand_between(nonneg_u64(min), nonneg_u64(max)) as usize];
                 let (rmin, rmax) = item.rand_range.unwrap_or((0, 255));
                 fill_range(&mut buf, rmin, rmax);
                 return buf;
@@ -207,11 +207,23 @@ fn build_seg(seg: &Seg) -> Vec<u8> {
 
 static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-fn clamp_range(r: (i64, i64), what: &str) -> Result<(u64, u64), String> {
-    if r.0 < 0 || r.1 < 0 {
-        return Err(format!("{what} must be non-negative"));
+/// 官方 `Int32Range.ensureOrder`：只保证 `From <= To`，**不**做非负校验
+/// （`reset`/`delay`/`rand` 都是 int32，负数照样进 `noise.Config`）。
+fn order_range(r: (i64, i64)) -> (i64, i64) {
+    if r.0 > r.1 {
+        (r.1, r.0)
+    } else {
+        r
     }
-    Ok((r.0 as u64, r.1.max(r.0) as u64))
+}
+
+/// 负数在运行期等价于「已过期/0 字节」，这里统一夹到 0。
+fn nonneg_u64(v: i64) -> u64 {
+    if v < 0 {
+        0
+    } else {
+        v as u64
+    }
 }
 
 fn parse_item(raw: &Value) -> Result<Item, String> {
@@ -224,7 +236,7 @@ fn parse_item(raw: &Value) -> Result<Item, String> {
         .unwrap_or("")
         .to_lowercase();
     let delay = match obj.get("delay") {
-        Some(v) => clamp_range(crate::finalmask_udp::int32_range(v)?, "delay")?,
+        Some(v) => order_range(crate::finalmask_udp::int32_range(v)?),
         None => (0, 0),
     };
     if ty == "exp" {
@@ -249,7 +261,7 @@ fn parse_item(raw: &Value) -> Result<Item, String> {
         });
     }
     let rand = match obj.get("rand") {
-        Some(v) => Some(clamp_range(crate::finalmask_udp::int32_range(v)?, "rand")?),
+        Some(v) => Some(order_range(crate::finalmask_udp::int32_range(v)?)),
         None => None,
     };
     let rand_range = match obj.get("randRange") {
@@ -530,7 +542,7 @@ impl NoiseSocket {
         };
         if due {
             let ttl = if self.cfg.reset.1 > 0 {
-                rand_between(self.cfg.reset.0, self.cfg.reset.1)
+                rand_between(nonneg_u64(self.cfg.reset.0), nonneg_u64(self.cfg.reset.1))
             } else {
                 0
             };
@@ -555,7 +567,10 @@ impl AsyncUdpSocket for NoiseSocket {
         let mut rest = Vec::new();
         for (i, item) in self.cfg.items.iter().enumerate() {
             let pkt = self.cfg.build_packet(item);
-            let delay = Duration::from_millis(rand_between(item.delay.0, item.delay.1));
+            let delay = Duration::from_millis(rand_between(
+                nonneg_u64(item.delay.0),
+                nonneg_u64(item.delay.1),
+            ));
             if i == 0 {
                 let t = Transmit {
                     destination: transmit.destination,
@@ -689,18 +704,12 @@ mod tests {
     }
 
     #[test]
-    fn clamp_range_and_settings_top_level() {
-        // clamp_range：负数拒绝；正常区间 second 不小于 first。
-        assert_eq!(clamp_range((1, 3), "reset").unwrap(), (1, 3));
-        assert_eq!(clamp_range((10, 3), "reset").unwrap(), (10, 10));
-        assert_eq!(
-            clamp_range((-1, 3), "reset").unwrap_err(),
-            "reset must be non-negative"
-        );
-        assert_eq!(
-            clamp_range((1, -2), "reset").unwrap_err(),
-            "reset must be non-negative"
-        );
+    fn order_range_and_settings_top_level() {
+        // 官方只做 From<=To 排序，负数照收（`reset`/`delay`/`rand` 都是 int32）。
+        assert_eq!(order_range((1, 3)), (1, 3));
+        assert_eq!(order_range((10, 3)), (3, 10));
+        assert_eq!(order_range((-1, 3)), (-1, 3));
+        assert_eq!(order_range((1, -2)), (-2, 1));
 
         // 顶层必须是 object。
         assert!(NoiseCfg::from_settings(None)
@@ -712,12 +721,13 @@ mod tests {
         // 空白 script 视为未设置，不报错。
         let cfg = NoiseCfg::from_settings(Some(&json!({"script": "   "}))).unwrap();
         assert!(cfg.items.is_empty());
-        // reset 解析与缺省。
+        // reset 解析与缺省（负数合法）。
         let cfg = NoiseCfg::from_settings(Some(&json!({"reset": "3-7"}))).unwrap();
         assert_eq!(cfg.reset, (3, 7));
         let cfg = NoiseCfg::from_settings(Some(&json!({}))).unwrap();
         assert_eq!(cfg.reset, (0, 0));
-        assert!(NoiseCfg::from_settings(Some(&json!({"reset": -5}))).is_err());
+        let cfg = NoiseCfg::from_settings(Some(&json!({"reset": -5}))).unwrap();
+        assert_eq!(cfg.reset, (-5, -5));
         // `noise` 是 `[]conf.NoiseItem`：null 当未设置，其余非数组按 encoding/json 原文报；
         // 数组内非 object 报错。
         let cfg =
@@ -745,15 +755,17 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("must be a string") && err.contains("number"));
 
-        // delay / rand 解析与负数拒绝。
+        // delay / rand 解析（负数合法）。
         let cfg = NoiseCfg::from_settings(Some(&json!({
             "noise": [{"delay": "1-2", "rand": "4-6"}]
         })))
         .unwrap();
         assert_eq!(cfg.items[0].delay, (1, 2));
         assert_eq!(cfg.items[0].rand, Some((4, 6)));
-        assert!(NoiseCfg::from_settings(Some(&json!({"noise": [{"delay": -1}]}))).is_err());
-        assert!(NoiseCfg::from_settings(Some(&json!({"noise": [{"rand": -1}]}))).is_err());
+        let cfg = NoiseCfg::from_settings(Some(&json!({"noise": [{"delay": -1}]}))).unwrap();
+        assert_eq!(cfg.items[0].delay, (-1, -1));
+        let cfg = NoiseCfg::from_settings(Some(&json!({"noise": [{"rand": -1}]}))).unwrap();
+        assert_eq!(cfg.items[0].rand, Some((-1, -1)));
 
         // randRange 负数拒绝；空 packet 与 rand 共存不冲突。
         assert!(NoiseCfg::from_settings(Some(&json!({"noise": [{"randRange": -5}]}))).is_err());

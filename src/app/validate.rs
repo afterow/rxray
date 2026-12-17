@@ -3043,6 +3043,17 @@ peer without endpoint"
                     );
                 }
             }
+            // 官方 `wireguard.NewClient`（client.go:85-98）：本端地址先按 `netip.ParseAddr`
+            // 解析，失败再按 `netip.ParsePrefix`，两者都失败就抛出 prefix 的错误（不带任何
+            // 包名前缀）。错误链首层是 create server。
+            for a in st.address.as_ref().map(|v| v.all()).unwrap_or_default() {
+                if crate::net::xicmp::netip::parse_addr(&a).is_ok() {
+                    continue;
+                }
+                if let Err(e) = crate::transport::masque::parse_server_addr(&a) {
+                    return Err(format!("CREATE_RAW:main: failed to create server > {e}"));
+                }
+            }
         }
     }
     if let Some(routing) = cfg.routing.as_ref() {
