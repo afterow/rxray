@@ -1814,7 +1814,13 @@ pub struct StreamSettings {
     pub port: Option<u16>,
     /// 官方 `internet.StreamConfig.QuicParams`：masque（h3）等 QUIC 传输的参数。
     /// 与 `finalmask.quicParams` 是两个不同的位置，官方 masque dialer 读的是这里。
-    #[serde(default, rename = "quicParams")]
+    /// 注意官方 `infra/conf.StreamConfig` 里**没有**这个键，所以任何形态（字符串、
+    /// 数字、数组、bool）都被 JSON 解码静默忽略，只有对象才当参数读。
+    #[serde(
+        default,
+        rename = "quicParams",
+        deserialize_with = "de_opt_object_lenient"
+    )]
     pub quic_params: Option<QuicParams>,
     #[serde(rename = "realitySettings")]
     pub reality_settings: Option<RealitySettings>,
@@ -2103,6 +2109,21 @@ pub struct FinalMaskSettings {
     pub udp: Vec<MaskEntry>,
     #[serde(default, rename = "quicParams")]
     pub quic_params: Option<QuicParams>,
+}
+
+/// 「只认对象」的宽松反序列化：非对象（字符串/数字/数组/bool/null）一律当缺省。
+/// 官方 JSON 解码遇到 struct 字段不支持的形态会报错，但官方结构体里根本没有该键时
+/// 是静默忽略——这个 helper 用于复刻后者。
+fn de_opt_object_lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let v: serde_json::Value = serde::Deserialize::deserialize(d)?;
+    if !v.is_object() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(v).ok())
 }
 
 /// 官方 `infra/conf.QuicParamsConfig`：只保留拥塞控制相关字段，其余（窗口/超时/
