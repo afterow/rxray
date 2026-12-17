@@ -1357,6 +1357,8 @@ def builtin_cases() -> list[dict]:
     for _fname, _fval in (('allowedSourceIPs', 65536), ('blockedSourceIPs', 'x')):
         add(f'filter {_fname} 类型错', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'tcp', 'tcpSettings': {'header': {'type': 'none'}}, 'finalMask': {'tcp': [{'type': 'filter', 'settings': {_fname: _fval}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('filter allowedSourceIPs 元素数字', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'filter', 'settings': {'allowedSourceIPs': [65536]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- downloadSettings 里再嵌的 xhttpSettings：字段类型错带完整路径 ----
+    add('downloadSettings 内 xhttp path 数字', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'xhttp', 'xhttpSettings': {'path': '/x', 'downloadSettings': {'network': 'xhttp', 'xhttpSettings': {'path': 1.5}}}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     # ---- 入站 settings.clients/users 为 null：官方当 nil ----
     add('vless clients null', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': None}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     # ---- xdrive + vless 缺 settings：先报 handler 的 decryption 提示 ----

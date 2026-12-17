@@ -2523,6 +2523,46 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                         ));
                     }
                 }
+                // 再下一层：`downloadSettings.xhttpSettings` 也是 `*SplitHTTPConfig`，
+                // 它的 string 字段同样在解码期报（路径继续往下拼）。
+                for inner in ["xhttpSettings", "splithttpSettings"] {
+                    let Some(ih) = dl_fields.iter().find(|f| f.key.eq_ignore_ascii_case(inner))
+                    else {
+                        continue;
+                    };
+                    if is_null(&ih.value) {
+                        continue;
+                    }
+                    let Kind::Object(ih_fields) = &ih.value.kind else {
+                        errs.push(type_err(
+                            &ih.value,
+                            &format!("{prefix}.{i}.streamSettings.{sub}.downloadSettings.{inner}"),
+                            "conf.SplitHTTPConfig",
+                            true,
+                        ));
+                        continue;
+                    };
+                    for (fname, gotype) in
+                        [("path", "string"), ("host", "string"), ("mode", "string")]
+                    {
+                        if let Some(fld) =
+                            ih_fields.iter().find(|f| f.key.eq_ignore_ascii_case(fname))
+                        {
+                            if !is_null(&fld.value)
+                                && !matches!(fld.value.kind, Kind::Leaf("string"))
+                            {
+                                errs.push(type_err(
+                                    &fld.value,
+                                    &format!(
+                                        "{prefix}.{i}.streamSettings.{sub}.downloadSettings.{inner}.{fname}"
+                                    ),
+                                    gotype,
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             // `xdriveSettings.s3` 是 `*conf.XDriveS3Config`：字段类型在解码期就校验，
             // 路径拼到 `…streamSettings.xdriveSettings.s3.<field>`。
