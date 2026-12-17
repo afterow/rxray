@@ -155,6 +155,9 @@ pub(crate) fn parse_gen_flags(
                 };
             }
             "std-encoding" if allow_std && flag.starts_with('-') => std_encoding = true,
+            // Go `flag.Parse`：第一个非 flag 参数出现即停止解析，其余全部忽略
+            // （`xray uuid help` 仍然生成 UUID，不报未定义 flag）。
+            _ if !flag.starts_with('-') => break,
             _ => return Err(flag_err(cmd, gen_usage_line(cmd), undefined_flag(flag))),
         }
         i += 1;
@@ -202,6 +205,9 @@ pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command
                 format_flag = take(&mut i, flag)?.to_ascii_lowercase()
             }
             "dump" if flag.starts_with('-') => dump = true,
+            // Go `flag.Parse` 语义：首个非 flag 参数之后的内容整体忽略
+            // （`xray run help` 会照常启动并用默认配置）。
+            _ if !flag.starts_with('-') => break,
             _ => return Err(flag_err("run", RUN_USAGE_LINE, undefined_flag(flag))),
         }
         i += 1;
@@ -226,8 +232,24 @@ pub(crate) fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
         return Ok(Command::Run(Vec::new()));
     };
     match first.as_str() {
-        "version" | "-version" | "--version" => Ok(Command::Version),
+        "version" | "-version" | "--version" => {
+            // 官方 `xray version` 也有 FlagSet（空表）：未定义 flag 报错，
+            // 位置参数按 Go `flag` 语义忽略。
+            // 只在第一个剩余参数是 flag 时报错：Go `flag.Parse` 遇到位置参数即停止，
+            // 后面的 `-x` 也就不会再被当成 flag。
+            if let Some(tok) = argv.get(1).filter(|t| t.starts_with('-')) {
+                return Err(flag_err("version", "xray version", undefined_flag(tok)));
+            }
+            Ok(Command::Version)
+        }
         "help" | "-h" | "--help" | "-help" => Ok(Command::Help(argv[1..].to_vec())),
+        // 官方子命令的 `cmd` 包把首个 `help` 当内建命令：`xray api help` 与
+        // `xray help api` 输出完全相同且 rc=0（`help <sub>` 递归到子命令用法）。
+        "convert" | "tls" | "api" | "base64" if argv.get(1).map(|s| s.as_str()) == Some("help") => {
+            let mut path = vec![first.clone()];
+            path.extend(argv[2..].iter().cloned());
+            Ok(Command::Help(path))
+        }
         "convert" => Ok(Command::Convert(argv[1..].to_vec())),
         "tls" => Ok(Command::Tls(argv[1..].to_vec())),
         "api" => Ok(Command::Api(argv[1..].to_vec())),
@@ -645,6 +667,53 @@ mod tests {
             parse_args_from(vec!["vlessenc".into()]),
             Ok(Command::VlessEnc(vec![]))
         );
+    }
+
+    #[test]
+    fn args_positional_args_ignored_like_go_flag() {
+        // Go `flag.Parse`：首个非 flag 参数之后整体忽略。
+        assert_eq!(
+            parse_args_from(vec!["uuid".into(), "help".into()]),
+            Ok(Command::Uuid(String::new()))
+        );
+        assert_eq!(
+            parse_args_from(vec!["wg".into(), "help".into(), "-i".into(), "k".into()]),
+            Ok(Command::Wg(String::new()))
+        );
+        assert_eq!(
+            parse_args_from(vec!["run".into(), "help".into()]),
+            Ok(Command::Run(Vec::new()))
+        );
+        // `version` 有 FlagSet：未定义 flag 报错，位置参数忽略。
+        assert_eq!(
+            parse_args_from(vec!["version".into(), "help".into()]),
+            Ok(Command::Version)
+        );
+        let err = parse_args_from(vec!["version".into(), "--bogus".into()]).unwrap_err();
+        assert_eq!(
+            err,
+            "flag provided but not defined: -bogus\nusage: xray version\nRun 'xray help version' for details."
+        );
+    }
+
+    #[test]
+    fn args_subcommand_help_forwarded_to_help_topic() {
+        // `xray api help` 与 `xray help api` 等价（官方 `cmd` 包的内建 help）。
+        assert_eq!(
+            parse_args_from(vec!["api".into(), "help".into()]),
+            Ok(Command::Help(vec!["api".into()]))
+        );
+        assert_eq!(
+            parse_args_from(vec!["api".into(), "help".into(), "stats".into()]),
+            Ok(Command::Help(vec!["api".into(), "stats".into()]))
+        );
+        for c in ["base64", "tls", "convert"] {
+            assert_eq!(
+                parse_args_from(vec![c.into(), "help".into()]),
+                Ok(Command::Help(vec![c.into()])),
+                "{c}"
+            );
+        }
     }
 
     #[test]
