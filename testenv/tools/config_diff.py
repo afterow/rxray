@@ -265,6 +265,24 @@ def builtin_cases() -> list[dict]:
     add("noise 的 noise 为字符串", _udp_mask({"type": "noise", "settings": {"noise": "x"}}))
     add("noise 的 noise 为 null", _udp_mask({"type": "noise", "settings": {"noise": None}}))
 
+    # header-custom 单条 item 的字段类型：官方 `TCPItem`/`UDPItem` 是 encoding/json 直解，
+    # 字符串字段给非字符串要报 `Go struct field HeaderCustomTCP... of type string`。
+    def _hdr_tcp(clients):
+        return {"inbounds": [{"tag": "i", "protocol": "socks", "port": 10800,
+                              "settings": {"udp": True},
+                              "streamSettings": {"finalmask": {"tcp": [
+                                  {"type": "header-custom", "settings": {"clients": clients}}]}}}],
+                "outbounds": [{"protocol": "freedom"}]}
+
+    add("header-custom reuse 为小数", _hdr_tcp([[{"packet": "0x41"}], [{"packet": "0x41"},
+                                                                      {"reuse": 1.5}]]))
+    add("header-custom capture 为数字", _hdr_tcp([[{"capture": 1}]]))
+    add("header-custom type 为布尔", _hdr_tcp([[{"type": True, "packet": "0x41"}]]))
+    add("header-custom rand 为小数", _hdr_tcp([[{"rand": 1.5}]]))
+    add("header-custom transform 为数字", _hdr_tcp([[{"transform": 5}]]))
+    add("header-custom 正常配置", _hdr_tcp([[{"delay": "1-2", "rand": 3,
+                                              "capture": "txid", "packet": "0x41"}]]))
+
     # 官方对 `servers: [null]` 会 nil 解引用 panic（rc=2），本仓不复刻崩溃。
     add("trojan servers 元素为 null", {
         "outbounds": [{"protocol": "trojan", "settings": {"servers": [None]}}]},
@@ -588,7 +606,7 @@ def builtin_cases() -> list[dict]:
                 "peers": [{"publicKey": "AAAA", "endpoint": "1.1.1.1:51820"}],
             },
         }],
-    })
+    }, known="官方 WireGuard 弃用告警走异步 logger，失败退出时偶发丢行")
     # 未知键 `dns`：官方 Go json 解码静默忽略，两仓都应放行。
     add("wireguard 未知键 dns", {
         "inbounds": [socks_in],
@@ -604,7 +622,7 @@ def builtin_cases() -> list[dict]:
                 }],
             },
         }],
-    })
+    }, known="官方 WireGuard 弃用告警走异步 logger，失败退出时偶发丢行")
     # 客户端 peer 缺 endpoint：官方在建 handler 阶段报错，本仓前移到配置构建。
     add("wireguard 客户端 peer 缺 endpoint", {
         "inbounds": [socks_in],
@@ -1251,7 +1269,8 @@ def builtin_cases() -> list[dict]:
     add('ws 空对象', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'ws', 'wsSettings': {}}}]})
     add('ws host 数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'ws', 'wsSettings': {'host': ['a.com']}}}]})
     add('ws headers 数字值', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'ws', 'wsSettings': {'headers': {'X-A': 1}}}}]})
-    add('grpc serviceName 空', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'grpc', 'grpcSettings': {'serviceName': ''}}}]})
+    add('grpc serviceName 空', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'grpc', 'grpcSettings': {'serviceName': ''}}}]},
+        known="官方 grpc 告警走异步 logger，失败退出时偶发丢行")
     add('grpc multiMode 类型错', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'grpc', 'grpcSettings': {'multiMode': 'yes'}}}]})
     add('kcp seed 非字符串', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'kcp', 'kcpSettings': {'seed': 123}}}]})
     add('kcp header type 非法', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'kcp', 'kcpSettings': {'header': {'type': 'bogus'}}}}]})

@@ -266,13 +266,38 @@ fn raw_item(v: &Value, path: &str, ty: &str) -> Result<RawItem, String> {
             ))
         }
     };
+    // 官方用 `encoding/json` 直解 `TCPItem`/`UDPItem`：字符串字段给非字符串立刻报
+    // `cannot unmarshal <kind> into Go struct field <结构路径>.<字段> of type string`。
+    for key in ["capture", "type", "reuse"] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() && !v.is_string() {
+                return Err(format!(
+                    "json: cannot unmarshal {} into Go struct field {path}.{key} of type string",
+                    json_kind_word(v)
+                ));
+            }
+        }
+    }
     let delay = match obj.get("delay") {
         Some(v) => crate::finalmask_udp::int32_range(v)?,
         None => (0, 0),
     };
+    // `rand int32`：只接受整数且在 i32 范围内。
     let rand = match obj.get("rand") {
         Some(Value::Null) | None => 0,
-        Some(v) => v.as_i64().unwrap_or(0) as i32,
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(x) if (i32::MIN as i64..=i32::MAX as i64).contains(&x) => x as i32,
+            _ => return Err(format!(
+                "json: cannot unmarshal number {} into Go struct field {path}.rand of type int32",
+                n
+            )),
+        },
+        Some(other) => {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go struct field {path}.rand of type int32",
+                json_kind_word(other)
+            ))
+        }
     };
     let rand_range = match obj.get("randRange") {
         Some(Value::Null) | None => None,
@@ -297,7 +322,15 @@ fn raw_item(v: &Value, path: &str, ty: &str) -> Result<RawItem, String> {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
-        transform: obj.get("transform").cloned().filter(|v| !v.is_null()),
+        transform: match obj.get("transform") {
+            Some(v) if !v.is_null() && !v.is_object() => {
+                return Err(format!(
+                    "json: cannot unmarshal {} into Go struct field {path}.transform of type conf.CustomTransform",
+                    json_kind_word(v)
+                ))
+            }
+            other => other.cloned().filter(|v| !v.is_null()),
+        },
         packet: obj.get("packet").cloned(),
     })
 }
