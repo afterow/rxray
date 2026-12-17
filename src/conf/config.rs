@@ -3969,7 +3969,11 @@ mod lenient_scalar_tests {
             "单字符串按 `,` 拆（官方 `StringList`）"
         );
         assert_eq!(parse::<StrList>(r#"{"v":"a,b"}"#).v, vec!["a", "b"]);
-        assert_eq!(parse::<StrList>(r#"{"v":""}"#).v, vec![""], "空串拆出一个空元素");
+        assert_eq!(
+            parse::<StrList>(r#"{"v":""}"#).v,
+            vec![""],
+            "空串拆出一个空元素"
+        );
         assert!(parse::<StrList>(r#"{"v":null}"#).v.is_empty());
 
         assert_eq!(
