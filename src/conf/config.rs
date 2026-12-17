@@ -3707,7 +3707,12 @@ mod lenient_decoders_gap_tests {
             w::<WStrList>(serde_json::json!({"v": ["a", 1, "b"]})).v,
             vec!["a", "b"]
         );
-        assert!(w::<WStrList>(serde_json::json!({"v": "a"})).v.is_empty());
+        // 官方 `StringList` 也收单个字符串（按 `,` 拆），不再是「非数组丢空」。
+        assert_eq!(w::<WStrList>(serde_json::json!({"v": "a"})).v, vec!["a"]);
+        assert_eq!(
+            w::<WStrList>(serde_json::json!({"v": "a,b"})).v,
+            vec!["a", "b"]
+        );
         let m = w::<WStrMap>(serde_json::json!({"v": {"a": "1", "b": 2}})).v;
         assert_eq!(m.len(), 1);
         assert_eq!(m["a"], "1");
@@ -3958,7 +3963,13 @@ mod lenient_scalar_tests {
             vec!["a", "b"],
             "非字符串元素跳过"
         );
-        assert!(parse::<StrList>(r#"{"v":"a"}"#).v.is_empty());
+        assert_eq!(
+            parse::<StrList>(r#"{"v":"a"}"#).v,
+            vec!["a"],
+            "单字符串按 `,` 拆（官方 `StringList`）"
+        );
+        assert_eq!(parse::<StrList>(r#"{"v":"a,b"}"#).v, vec!["a", "b"]);
+        assert_eq!(parse::<StrList>(r#"{"v":""}"#).v, vec![""], "空串拆出一个空元素");
         assert!(parse::<StrList>(r#"{"v":null}"#).v.is_empty());
 
         assert_eq!(
