@@ -2328,9 +2328,19 @@ pub struct XhttpSettings {
     #[serde(default)]
     #[serde(deserialize_with = "de_lenient_str_map")]
     pub headers: Option<std::collections::HashMap<String, String>>,
-    #[serde(default, rename = "noGRPCHeader", alias = "no_grpc_header")]
+    #[serde(
+        default,
+        rename = "noGRPCHeader",
+        alias = "no_grpc_header",
+        deserialize_with = "de_lenient_bool_false"
+    )]
     pub no_grpc_header: bool,
-    #[serde(default, rename = "noSSEHeader", alias = "no_sse_header")]
+    #[serde(
+        default,
+        rename = "noSSEHeader",
+        alias = "no_sse_header",
+        deserialize_with = "de_lenient_bool_false"
+    )]
     pub no_sse_header: bool,
     #[serde(default, rename = "scMaxEachPostBytes")]
     pub sc_max_each_post_bytes: Option<RangeConfig>,
