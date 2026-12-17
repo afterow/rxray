@@ -1402,6 +1402,9 @@ infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\"
             }
         }
         "trojan" => {
+            // 官方 `TrojanClientConfig.Build` 第一行就 `PrintNonRemovalDeprecatedFeatureWarning`，
+            // 早于 servers/address/port/password 的检查，所以 handler 报错时这行 Warning 照样出现。
+            warn_protocol("trojan");
             let servers = out_servers(&st);
             if servers.len() != 1 {
                 return Err(wrap(
@@ -1410,7 +1413,9 @@ infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\"
                 ));
             }
             let srv = &servers[0];
-            if srv.address.clone().unwrap_or_default().is_empty() {
+            // 官方判 `rec.Address == nil`：只有字段缺省/`null` 才算没写，空串是合法值
+            // （后面 `validateOutboundTransportSecurity` 把空串当非公网地址放行）。
+            if srv.address.is_none() {
                 return Err(wrap("Trojan server address is not set.".into()));
             }
             if srv.port.unwrap_or(0) == 0 {
@@ -2900,7 +2905,11 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
             ));
         }
         warn_transport(o.stream_settings.as_ref());
-        warn_protocol(&o.protocol);
+        // trojan 出站的弃用告警已在 handler 分支开头打（要早于 handler 自己的报错），
+        // 这里跳过避免重复。
+        if o.protocol != "trojan" {
+            warn_protocol(&o.protocol);
+        }
         warn_freedom_strategy(o);
     }
     // 官方 `proxy/wireguard.NewClient` 在建 server 期检查 peers 非空（config 全部构建完才轮到

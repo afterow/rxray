@@ -698,6 +698,16 @@ def builtin_cases() -> list[dict]:
                       "allowedIPs": []}]))
     add("wireguard 入站 peers 为空数组", wg_in(peers=[]))
 
+    # ---- trojan 出站 server 地址：官方判指针非 nil，空串合法 ----
+    def trojan_out(server):
+        return {"inbounds": [socks_in], "outbounds": [{
+            "tag": "trojan", "protocol": "trojan", "settings": {"servers": [server]}}]}
+
+    add("trojan 出站 server 地址为空串",
+        trojan_out({"address": "", "port": 443, "password": "p"}))
+    add("trojan 出站 server 地址缺省",
+        trojan_out({"port": 443, "password": "p"}))
+
     # ---- finalmask 元素为 null（官方 `[]Mask` 值数组，null 解成零值 Mask{}）----
     add("finalmask tcp 元素为 null", {"inbounds": [dict(socks_in, streamSettings={
         "finalmask": {"tcp": [None]}})], "outbounds": [freedom]})
@@ -1432,7 +1442,8 @@ def builtin_cases() -> list[dict]:
     add('blackhole response 类型错', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'blackhole', 'settings': {'response': {'type': 'bogus'}}}]})
     add('vless 缺 users', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [{'address': 'a.com', 'port': 443, 'users': []}]}}]})
     add('vless encryption 非法', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [{'address': 'a.com', 'port': 443, 'users': [{'id': '11111111-1111-1111-1111-111111111111', 'encryption': 'none'}]}]}}]})
-    add('trojan 缺 password', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'trojan', 'settings': {'servers': [{'address': 'a.com', 'port': 443}]}}]})
+    add('trojan 缺 password', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'trojan', 'settings': {'servers': [{'address': 'a.com', 'port': 443}]}}]},
+        known="官方 Trojan 弃用告警走异步 logger，这条错误路径下稳定丢行（地址类错误则稳定打出）")
     add('shadowsocks 缺 method', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'shadowsocks', 'settings': {'servers': [{'address': 'a.com', 'port': 443, 'password': 'x'}]}}]})
     add('socks 出站缺 servers', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'socks', 'settings': {}}]})
     add('dns 出站缺 rules', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'dns', 'settings': {}}]})
