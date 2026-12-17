@@ -127,6 +127,11 @@ pub(crate) async fn async_main() {
                     set_log_level(log_level_from(
                         cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
                     ));
+                    if let Some(e) = crate::app::validate::log_mask_create_error(&cfg) {
+                        flush_pending_warnings();
+                        println!("Failed to start: {e}");
+                        std::process::exit(23);
+                    }
                     flush_create_phase_warnings();
                     flush_pending_warnings();
                     log_line(LogLevel::Debug, "app/log: Logger started");
@@ -187,6 +192,10 @@ pub(crate) async fn async_main() {
             set_log_level(log_level_from(
                 cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
             ));
+            if let Some(e) = crate::app::validate::log_mask_create_error(&cfg) {
+                eprintln!("Failed to start: {e}");
+                std::process::exit(23);
+            }
             // 官方 `log.New` 在 `core.New` 之前：`access`/`error` 在这里落到文件句柄。
             if let Err(e) = crate::logsink::configure(cfg.log.as_ref()) {
                 eprintln!("Failed to start: main: failed to create server > {e}");

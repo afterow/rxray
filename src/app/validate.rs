@@ -615,6 +615,64 @@ pub(crate) fn check_inbound_filter(
     Ok(())
 }
 
+/// 官方 `app/log.ParseMaskAddress`：`log.maskAddress` 的值域校验，错误发生在
+/// `core.CreateServer`（`-test` 同样会走到），错误链只带 `main: failed to create server >`。
+///
+/// 取值：`half`/`quarter`/`full`/空串按预设；其余按 `+` 分成 v4/v6 两段，各段去掉前导 `/`
+/// 后走 `strconv.Atoi`。只有 v4 段做 `%8 == 0 && 0..=32` 校验。
+pub(crate) fn log_mask_create_error(cfg: &Config) -> Option<String> {
+    let raw = cfg.log.as_ref()?.mask_address.as_deref()?;
+    match parse_mask_address(raw) {
+        Ok(()) => None,
+        Err(inner) => Some(format!("main: failed to create server > {inner}")),
+    }
+}
+
+fn parse_mask_address(raw: &str) -> Result<(), String> {
+    let mut m4: i64 = 0;
+    match raw {
+        "half" => m4 = 16,
+        "quarter" => m4 = 8,
+        "full" => m4 = 0,
+        "" => {}
+        other => {
+            let parts: Vec<&str> = other.split('+').collect();
+            if let Some(p) = parts.first().filter(|p| !p.is_empty()) {
+                m4 = go_atoi(p.strip_prefix('/').unwrap_or(p))?;
+            }
+            if let Some(p) = parts.get(1).filter(|p| !p.is_empty()) {
+                go_atoi(p.strip_prefix('/').unwrap_or(p))?;
+            }
+        }
+    }
+    if m4 % 8 != 0 || !(0..=32).contains(&m4) {
+        return Err(
+            "app/log: Log Mask: ipv4 mask must be divisible by 8 and between 0-32".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Go `strconv.Atoi` 的错误文案（`parsing "x": invalid syntax` / `value out of range`）。
+/// Go 的 `int` 在 linux/amd64 上是 64 位，所以这里按 `i64` 解析。
+fn go_atoi(s: &str) -> Result<i64, String> {
+    match s.parse::<i64>() {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let why = match e.kind() {
+                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
+                    "value out of range"
+                }
+                _ => "invalid syntax",
+            };
+            Err(format!(
+                "strconv.Atoi: parsing \"{}\": {why}",
+                crate::app::dnsconf::go_quote(s)
+            ))
+        }
+    }
+}
+
 /// 官方 `proxy/masque.NewServer` 里的地址池校验：`-test` 也会走到「创建服务」这一步。
 pub(crate) fn check_masque_servers(cfg: &Config) -> Result<(), String> {
     for inb in cfg.inbounds.iter().filter(|i| i.protocol == "masque") {

@@ -1353,6 +1353,28 @@ def builtin_cases() -> list[dict]:
     add("log dnsLog 布尔", {"inbounds": [socks_in], "outbounds": [freedom], "log": {"dnsLog": True}})
     add("log maskAddress 形态", {"inbounds": [socks_in], "outbounds": [freedom],
                                 "log": {"maskAddress": "quarter"}})
+    for _ma, _label in [
+        ("1", "数字 1"),
+        ("8", "数字 8"),
+        ("/8", "前缀斜杠"),
+        ("half", "half"),
+        ("full", "full"),
+        ("", "空串"),
+        ("8+64", "两段"),
+        ("8+", "v6 段为空"),
+        ("x", "非法数字"),
+        ("8+x", "v6 段非法"),
+        ("half+1", "v4 段非法"),
+        ("1.5", "小数"),
+        ("99999999999", "超出 i32 的合法 i64"),
+        ("-8", "负数"),
+        ("32", "边界 32"),
+        ("40", "超界 40"),
+        ("16+0", "v6 为 0"),
+        ("8+500", "v6 超界"),
+    ]:
+        add(f"log maskAddress {_label}", {"inbounds": [socks_in], "outbounds": [freedom],
+                                         "log": {"maskAddress": _ma}})
     add("log 未知字段", {"inbounds": [socks_in], "outbounds": [freedom], "log": {"weird": 1}})
     add("dns queryStrategy 非法", {"inbounds": [socks_in], "outbounds": [freedom],
                                   "dns": {"servers": ["8.8.8.8"], "queryStrategy": "Sequential"}})
