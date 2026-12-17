@@ -70,6 +70,17 @@ fn parse_byte_slice(data: Option<&Value>, typ: &str) -> Result<Vec<u8>, String> 
                 }
                 Ok(out)
             }
+            // `encoding/json` 解 `[]byte` 时字符串按标准 base64 解，解码失败才报类型错。
+            Some(Value::String(text)) => {
+                use base64::Engine;
+                match base64::engine::general_purpose::STANDARD.decode(text) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(e) => Err(format!(
+                        "json: cannot unmarshal string into Go value of type []uint8: {}",
+                        crate::conf::confpb::go_base64_error(&e)
+                    )),
+                }
+            }
             Some(other) => Err(format!(
                 "json: cannot unmarshal {} into Go value of type []uint8",
                 json_kind_word(other)

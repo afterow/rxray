@@ -1643,6 +1643,9 @@ def builtin_cases() -> list[dict]:
     add_raw("toml 语法错 重复键", {"a.toml": 'a = 1\na = 2\n'}, ["-c", "a.toml"])
     add_raw("toml 语法错 键后多余 token", {"a.toml": 'a b = 1\n'}, ["-c", "a.toml"])
     add_raw("toml 语法错 未闭合字符串", {"a.toml": 'a = "x\n'}, ["-c", "a.toml"])
+    # ---- header-custom：`type` 为空时 packet 按 `[]byte` 解（字符串走 base64） ----
+    add('hc 服务端缺 type 但 packet 是 base64', {'inbounds': [{'tag': 'i', 'port': 1080, 'protocol': 'socks', 'settings': {}, 'streamSettings': {'network': 'tcp', 'finalmask': {'udp': [{'type': 'header-custom', 'settings': {'server': [[{'packet': '0a0b'}]]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('hc 服务端缺 type 且 packet 非法 base64', {'inbounds': [{'tag': 'i', 'port': 1080, 'protocol': 'socks', 'settings': {}, 'streamSettings': {'network': 'tcp', 'finalmask': {'udp': [{'type': 'header-custom', 'settings': {'server': [[{'packet': '!!!a'}]]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     return cases
 
 

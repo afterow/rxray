@@ -6226,12 +6226,28 @@ fn prase_byte_slice(v: Option<&Value>, typ: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Go `base64.CorruptInputError` 的文案：`illegal base64 data at input byte N`。
+pub(crate) fn go_base64_error(e: &base64::DecodeError) -> String {
+    let idx = match *e {
+        base64::DecodeError::InvalidByte(i, _) => i,
+        base64::DecodeError::InvalidLength(i) => i,
+        base64::DecodeError::InvalidLastSymbol(i, _) => i,
+        base64::DecodeError::InvalidPadding => 0,
+    };
+    format!("illegal base64 data at input byte {idx}")
+}
+
 /// Go 的 `json.Unmarshal` 到 `[]byte`：字符串按 base64（标准编码）解，数组按 0-255 整数收。
 fn go_byte_slice(v: &Value) -> Result<Vec<u8>, String> {
     match v {
         Value::String(s) => base64::engine::general_purpose::STANDARD
             .decode(s)
-            .map_err(|e| e.to_string()),
+            .map_err(|e| {
+                format!(
+                    "json: cannot unmarshal string into Go value of type []uint8: {}",
+                    go_base64_error(&e)
+                )
+            }),
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
@@ -6247,7 +6263,17 @@ fn go_byte_slice(v: &Value) -> Result<Vec<u8>, String> {
             }
             Ok(out)
         }
-        _ => Err("json: cannot unmarshal value into Go value of type []uint8".to_string()),
+        other => Err(format!(
+            "json: cannot unmarshal {} into Go value of type []uint8",
+            match other {
+                Value::Null => "null",
+                Value::Bool(_) => "bool",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            }
+        )),
     }
 }
 
