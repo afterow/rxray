@@ -6152,6 +6152,34 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                                     kind_name(&g.value.kind)
                                 )));
                             }
+                            // 官方 `VLessReverseConfig.sniffing *SniffingConfig`：内层
+                            // `destOverride`/`domainsExcluded`/`ipsExcluded` 是 `StringList`，
+                            // 元素不是字符串时报 `unknown format of a string list: <原文>`（批次 460）。
+                            if g.key.eq_ignore_ascii_case("sniffing")
+                                && matches!(g.value.kind, Kind::Object(_))
+                            {
+                                if let Kind::Object(snf) = &g.value.kind {
+                                    for h in snf {
+                                        if is_null(&h.value) {
+                                            continue;
+                                        }
+                                        if !["destoverride", "domainsexcluded", "ipsexcluded"]
+                                            .contains(&h.key.to_ascii_lowercase().as_str())
+                                        {
+                                            continue;
+                                        }
+                                        let ok = matches!(h.value.kind, Kind::Leaf("string"))
+                                            || matches!(&h.value.kind, Kind::Array(items)
+                                                if items.iter().all(|x| matches!(x.kind, Kind::Leaf("string"))));
+                                        if !ok {
+                                            return Some(load(&format!(
+                                                "infra/conf: unknown format of a string list: {}",
+                                                &raw[h.value.start..h.value.end]
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
