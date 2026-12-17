@@ -1389,6 +1389,20 @@ def builtin_cases() -> list[dict]:
     add('header-custom transform args 为数字', hc_transform({'op': 'add', 'args': 3}))
     add('header-custom transform arg u64 为负数', hc_transform({'op': 'add', 'args': [{'u64': -1}]}))
     add('header-custom 嵌套 transform op 为小数', hc_transform({'op': 'add', 'args': [{'transform': {'op': 1.5, 'args': [{'u64': 1}]}}]}))
+    # ---- masqueSettings 的字段类型走解码期口径 ----
+    def mq_settings(**kv):
+        ms = {'path': '/.well-known/masque/ip/*/*/'}
+        ms.update(kv)
+        return {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}],
+                'outbounds': [{'protocol': 'masque',
+                               'settings': {'address': '127.0.0.1', 'port': 12477, 'remoteDNS': ['1.1.1.1']},
+                               'streamSettings': {'network': 'masque', 'security': 'tls',
+                                                  'tlsSettings': {'serverName': 'localhost', 'alpn': ['h3']},
+                                                  'masqueSettings': ms}}]}
+    add('masqueSettings path 为数字', mq_settings(path=-1))
+    add('masqueSettings host 为 bool', mq_settings(host=True))
+    add('masqueSettings headers 的值为数字', mq_settings(headers={'a': 1}))
+    add('masqueSettings xmux 为数字', mq_settings(xmux=5))
     # ---- 入站 settings.clients/users 为 null：官方当 nil ----
     add('vless clients null', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': None}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     # ---- xdrive + vless 缺 settings：先报 handler 的 decryption 提示 ----

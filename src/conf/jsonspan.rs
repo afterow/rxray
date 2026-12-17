@@ -2403,7 +2403,15 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
         ),
         (
             "masqueSettings",
-            &[("warp", "conf.MasqueWarpConfig", "map")],
+            &[
+                ("host", "string", "string"),
+                ("path", "string", "string"),
+                ("user", "string", "string"),
+                ("pass", "string", "string"),
+                ("headers", "map[string]string", "mapstr"),
+                ("warp", "conf.MasqueWarpConfig", "map"),
+                ("xmux", "conf.XmuxConfig", "map"),
+            ],
         ),
         (
             "sockopt",
