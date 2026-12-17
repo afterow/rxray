@@ -4466,16 +4466,21 @@ fn inbound_settings_fields_error(
                         }
                         let Kind::Object(cf) = &it.kind else { continue };
                         for c in cf {
-                            let want = if c.key.eq_ignore_ascii_case("xver") {
-                                "uint64"
-                            } else if c.key.eq_ignore_ascii_case("path")
-                                || c.key.eq_ignore_ascii_case("alpn")
-                                || c.key.eq_ignore_ascii_case("name")
-                            {
-                                "string"
+                            // 规范 tag 名（官方回显 JSON tag，不回显输入键大小写）。
+                            let tag = if c.key.eq_ignore_ascii_case("xver") {
+                                "xver"
+                            } else if c.key.eq_ignore_ascii_case("path") {
+                                "path"
+                            } else if c.key.eq_ignore_ascii_case("alpn") {
+                                "alpn"
+                            } else if c.key.eq_ignore_ascii_case("name") {
+                                "name"
+                            } else if c.key.eq_ignore_ascii_case("type") {
+                                "type"
                             } else {
                                 continue;
                             };
+                            let want = if tag == "xver" { "uint64" } else { "string" };
                             if is_null(&c.value) {
                                 continue;
                             }
@@ -4499,8 +4504,7 @@ fn inbound_settings_fields_error(
                                 }
                             };
                             return Some(format!(
-                                "{head}{detour}json: cannot unmarshal {kind} into Go struct field VLessInboundConfig.fallbacks.{i}.{} of type {want}",
-                                c.key
+                                "{head}{detour}json: cannot unmarshal {kind} into Go struct field VLessInboundConfig.fallbacks.{i}.{tag} of type {want}"
                             ));
                         }
                     }
