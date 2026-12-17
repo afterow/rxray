@@ -4636,6 +4636,14 @@ fn inbound_settings_fields_error(
                 if !f.key.eq_ignore_ascii_case("peers") {
                     continue;
                 }
+                // `peers` 本身不是数组：官方 detour 阶段直接报字段类型（不带下标）。
+                if !matches!(f.value.kind, Kind::Array(_)) {
+                    return Some(format!(
+                        "{head}{detour}json: cannot unmarshal {} into Go struct field WireGuardConfig.{} of type []*conf.WireGuardPeerConfig",
+                        kind_name(&f.value.kind),
+                        f.key
+                    ));
+                }
                 if let Kind::Array(items) = &f.value.kind {
                     for (i, it) in items.iter().enumerate() {
                         if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
@@ -4973,6 +4981,23 @@ fn outbound_settings_shape_error(
             "strlist" => !string_list_ok(raw, &f.value),
             _ => false,
         };
+        // `[]string` 的元素：官方路径带下标（`WireGuardConfig.remoteDNS.0`），不带 `Go struct field`。
+        // 只有数组才可能走到元素校验；非数组已由 `bad` 报整字段类型。
+        if *form == "arr" && *want == "[]string" && !bad {
+            if let Kind::Array(items) = &f.value.kind {
+                for (j, it) in items.iter().enumerate() {
+                    if is_null(it) || matches!(it.kind, Kind::Leaf("string")) {
+                        continue;
+                    }
+                    return Some(format!(
+                        "{head}{detour}json: cannot unmarshal {} into {ty}.{}.{j} of type string",
+                        kind_name(&it.kind),
+                        f.key
+                    ));
+                }
+            }
+            continue;
+        }
         if !bad {
             continue;
         }

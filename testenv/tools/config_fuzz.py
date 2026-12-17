@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ DEFAULT_RXRAY = str(ROOT / "target" / "debug" / "rxray")
 DEFAULT_OFFICIAL = str(ROOT / "testenv" / "bin" / "xray")
 
 BANNER_SKIP = ("Xray ", "A unified", "2026/", "Rxray ")
+TS_RE = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s?")
 ODD_VALUES = [None, True, False, 0, -1, 65536, 1e9, "", "null", [], {}, [None], {"a": None}]
 
 
@@ -106,8 +108,20 @@ def run(binary: str, cfg: Path, dump: bool) -> tuple[int, list[str]]:
     except subprocess.TimeoutExpired:
         return -1, ["<超时>"]
     text = (p.stdout or "") + (p.stderr or "")
-    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
-    lines = [ln for ln in lines if not ln.startswith(BANNER_SKIP)]
+    # 与 config_diff.py 同一套归一化：时间戳、【可执行文件目录/资产目录】、Info 行。
+    # 证书相对路径、geo 文件报错会带绝对路径，两边 exe 目录天然不同，不归一必假差异。
+    dirs = [os.path.dirname(os.path.abspath(binary)), str(ROOT / "testenv" / "bin")]
+    lines: list[str] = []
+    for raw in text.splitlines():
+        ln = TS_RE.sub("", raw.rstrip())
+        for d in dirs:
+            if d:
+                ln = ln.replace(d, "<dirs>")
+        if ln.startswith(BANNER_SKIP) or ln.startswith("[Info] "):
+            continue
+        if not ln.strip():
+            continue
+        lines.append(ln)
     return p.returncode, lines
 
 

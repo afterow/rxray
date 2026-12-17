@@ -197,20 +197,9 @@ pub fn format_value(v: &Value) -> String {
         Value::Null => "<nil>".to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => {
-            // Go 把 JSON 数字解成 float64；%v 打印最短表示，整数不带小数点。
-            if let Some(i) = n.as_i64() {
-                if n.to_string()
-                    .parse::<f64>()
-                    .map(|f| f == i as f64)
-                    .unwrap_or(false)
-                {
-                    return i.to_string();
-                }
-            }
+            // Go 把 JSON 数字解成 float64，`%v` 就是 `%g` 最短表示：指数 ≥ 6 或 < -4
+            // 才用科学计数法（`-2147483648` → `-2.147483648e+09`）。
             if let Some(f) = n.as_f64() {
-                if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
-                    return format!("{}", f as i64);
-                }
                 return format_go_float(f);
             }
             n.to_string()
@@ -233,10 +222,74 @@ pub fn format_value(v: &Value) -> String {
     }
 }
 
+/// 复刻 Go `strconv.FormatFloat(f, 'g', -1, 64)`（即 `fmt` 对 float64 的 `%v`）。
+///
+/// 规则：取最短往返十进制数字串，指数 `exp`（= 小数点前的位数 - 1）满足
+/// `exp < -4 || exp >= 6` 时用科学计数法（指数至少两位），否则定点。
 fn format_go_float(f: f64) -> String {
-    // Go %v 用 %g 风格；这里覆盖常见量级即可。
-    let s = format!("{}", f);
-    s
+    if f == 0.0 {
+        return if f.is_sign_negative() {
+            "-0".to_string()
+        } else {
+            "0".to_string()
+        };
+    }
+    if f.is_nan() {
+        return "NaN".to_string();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "+Inf" } else { "-Inf" }.to_string();
+    }
+    // Rust 的 `LowerExp` 同样是「最短往返」表示，形如 `-2.147483648e9` / `1e9` / `1.5e0`。
+    let sci = format!("{:e}", f);
+    let (neg, body) = match sci.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, sci.as_str()),
+    };
+    let (mant, exp) = body.split_once('e').expect("LowerExp 必带指数");
+    let exp: i32 = exp.parse().expect("LowerExp 指数必为整数");
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let digits = digits.trim_end_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let n = digits.len() as i32;
+
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if !(-4..6).contains(&exp) {
+        out.push_str(&digits[..1]);
+        if n > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        out.push(if exp < 0 { '-' } else { '+' });
+        let a = exp.abs();
+        if a < 10 {
+            out.push('0');
+        }
+        out.push_str(&a.to_string());
+    } else if exp >= 0 {
+        let int_len = (exp + 1) as usize;
+        if digits.len() > int_len {
+            out.push_str(&digits[..int_len]);
+            out.push('.');
+            out.push_str(&digits[int_len..]);
+        } else {
+            out.push_str(digits);
+            for _ in 0..(int_len - digits.len()) {
+                out.push('0');
+            }
+        }
+    } else {
+        out.push_str("0.");
+        for _ in 0..(-exp - 1) {
+            out.push('0');
+        }
+        out.push_str(digits);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -303,6 +356,17 @@ mod tests {
         assert_eq!(format_value(&Value::Null), "<nil>");
         assert_eq!(format_value(&serde_json::json!([1, 2])), "[1 2]");
         assert_eq!(format_value(&serde_json::json!({"a": 1})), "map[a:1]");
+        // Go `%g` 最短表示：指数 ≥ 6 或 < -4 才用科学计数法，指数补两位。
+        assert_eq!(
+            format_value(&serde_json::json!(-2147483648i64)),
+            "-2.147483648e+09"
+        );
+        assert_eq!(format_value(&serde_json::json!(1000000)), "1e+06");
+        assert_eq!(format_value(&serde_json::json!(100000)), "100000");
+        assert_eq!(format_value(&serde_json::json!(1234567)), "1.234567e+06");
+        assert_eq!(format_value(&serde_json::json!(0.0001)), "0.0001");
+        assert_eq!(format_value(&serde_json::json!(0.00001)), "1e-05");
+        assert_eq!(format_value(&serde_json::json!(1e21)), "1e+21");
     }
 
     #[test]

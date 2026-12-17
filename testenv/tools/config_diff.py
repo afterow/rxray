@@ -23,6 +23,7 @@
 """
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -321,6 +322,15 @@ def builtin_cases() -> list[dict]:
     add("wireguard 出站 keepAlive 为负数", _wg_peer("keepAlive", -1))
     add("wireguard 出站 keepAlive 为字符串", _wg_peer("keepAlive", "25"))
     add("wireguard 出站 peer level 为小数", _wg_peer("level", 1.5))
+    # 出站 `remoteDNS`/`address` 是 `[]string`：元素类型错报 `WireGuardConfig.remoteDNS.0`。
+    _wg_out_base = {"outbounds": [{"tag": "wg-out", "protocol": "wireguard", "settings": {
+        "secretKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        "address": ["10.9.0.2/32"], "remoteDNS": ["1.1.1.1"],
+        "peers": [{"publicKey": _wgpk, "endpoint": "p.example.com:51820"}]}}]}
+    for _fld, _val in (("remoteDNS", 2147483647), ("remoteDNS", [1]), ("address", 1.5)):
+        _c = copy.deepcopy(_wg_out_base)
+        _c["outbounds"][0]["settings"][_fld][0] = _val
+        add(f"wireguard 出站 {_fld} 元素为 {_val}", _c)
 
     # 出站 address 空串与缺省的区别：官方只在字段缺省/`null` 时报 `"address" is not set`，
     # 空串会一路走到安全传输校验。
@@ -1040,6 +1050,13 @@ def builtin_cases() -> list[dict]:
         freedom, {"tag": "b", "protocol": "freedom", "settings": {}}], "routing": {
         "balancers": [{"tag": "bal", "selector": ["b"], "strategy": {"type": "leastLoad"}}],
         "rules": [{"type": "field", "network": "tcp", "balancerTag": "bal"}]}})
+    # duration 非字符串时官方报 `invalid duration: <%v>`，`%v` 对 float64 用 `%g`
+    # 最短表示：指数 ≥ 6 或 < -4 走科学计数法（`-2147483648` → `-2.147483648e+09`）。
+    for _dv in (-2147483648, 1234567, 1e9, 0.00001):
+        add(f"observatory probeInterval 为数字 {_dv}", {
+            "inbounds": [socks_in], "outbounds": [freedom],
+            "observatory": {"subjectSelector": ["proxy"], "probeUrl": "https://a",
+                            "probeInterval": _dv}})
     add("burstObservatory 缺 probeURL", {"inbounds": [socks_in], "outbounds": [freedom], "observatory": {
         "subjectSelector": ["proxy"], "probeUrl": "https://a",
         "burstObservatory": {"subjectSelector": ["proxy"]}}})
@@ -1104,6 +1121,8 @@ def builtin_cases() -> list[dict]:
     add("wireguard mtu 为字符串", _wg_in({"mtu": "9"}))
     add("wireguard remoteDNS 为字符串", _wg_in({"remoteDNS": "1.1.1.1"}))
     add("wireguard remoteDNS 元素为数字", _wg_in({"remoteDNS": [1]}))
+    add("wireguard 入站 peers 为字符串", _wg_in({"peers": "999999999999999999999"}))
+    add("wireguard 入站 peers 为对象", _wg_in({"peers": {"a": 1}}))
     add("wireguard remoteDNS 在前 address 在后", _wg_in({"remoteDNS": [1], "address": [True]}))
     add("wireguard address 在前 remoteDNS 在后", _wg_in({"address": [True], "remoteDNS": [1]}))
 
