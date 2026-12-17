@@ -2753,8 +2753,16 @@ invalid key: {pwd} > proxy/shadowsocks_2022: bad key"
                         .to_string(),
                 );
             }
-            // 客户端只能主动向有 endpoint 的 peer 握手，官方 `NewClient` 在建 server 期就拦。
+            // 客户端只能主动向有 endpoint 的 peer 握手，官方 `NewClient` 在建 server 期就拦；
+            // `publicKey` 的检查在 `endpoint` 之前（client.go 74-80）。
             for p in &peers {
+                if p.public_key.is_empty() {
+                    return Err(
+                        "CREATE_RAW:main: failed to create server > proxy/wireguard: \
+peer without publickey"
+                            .to_string(),
+                    );
+                }
                 if p.endpoint.as_deref().map(str::is_empty).unwrap_or(true) {
                     return Err(
                         "CREATE_RAW:main: failed to create server > proxy/wireguard: \
