@@ -1740,6 +1740,16 @@ def builtin_cases() -> list[dict]:
     add("masque warp 配置合法",
         mq({"privateKey": _w_pk, "publicKey": _w_pub,
             "address": ["172.16.0.2/32", "2606:4700::1/128"]}))
+    # 官方 `decodeWarpKey` 只用 `base64.StdEncoding`，位置由 Go 的四元组决定：
+    # 21 个合法字符（最后一个四元组只剩 1 字节）报 20，7 字符报 4。
+    add("masque warp publicKey 21 字符",
+        mq({"privateKey": _w_pk, "publicKey": "9" * 21, "address": ["172.16.0.2/32"]}))
+    add("masque warp privateKey 21 字符",
+        mq({"privateKey": "9" * 21, "publicKey": _w_pub, "address": ["172.16.0.2/32"]}))
+    add("masque warp privateKey 7 字符",
+        mq({"privateKey": "SGVsbG8", "publicKey": _w_pub, "address": ["172.16.0.2/32"]}))
+    add("masque warp privateKey 裸等号",
+        mq({"privateKey": "A===", "publicKey": _w_pub, "address": ["172.16.0.2/32"]}))
     # ---- xdrive s3：官方 `ValidateS3Config` 的逐项校验顺序与文案 ----
     def xd(s3, secrets=("AK", "SK"), folder="a"):
         return {

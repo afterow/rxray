@@ -38,16 +38,9 @@ pub(crate) fn warp_b64_illegal(s: &str) -> Option<usize> {
     if b.is_empty() {
         return Some(0);
     }
-    for (i, c) in b.iter().enumerate() {
-        let ok = c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/' || *c == b'=';
-        if !ok {
-            return Some(i);
-        }
-    }
-    if !b.len().is_multiple_of(4) {
-        return Some(0);
-    }
-    None
+    // 官方 `decodeWarpKey` 只用 `base64.StdEncoding`：非法字符与长度问题都由 Go 的
+    // decoder 自己定位（`len % 4 == 1` 落在最后一个四元组，如 21 个字符报到 20）。
+    crate::app::validate::go_b64_corrupt_index(b, false, true)
 }
 
 // 错误定位辅助，只在报错分支使用。
@@ -1180,7 +1173,8 @@ mod tests {
         assert_eq!(warp_b64_illegal(""), Some(0));
         assert_eq!(warp_b64_illegal("SGVsbG8="), None); // 长度 8，4 的倍数
         assert_eq!(warp_b64_illegal("ABCD"), None);
-        assert_eq!(warp_b64_illegal("A==="), None);
+        // `A===` 在 Go 里第二个字符就是裸 `=`，报 1。
+        assert_eq!(warp_b64_illegal("A==="), Some(1));
     }
 
     #[test]
@@ -1194,9 +1188,11 @@ mod tests {
     fn warp_b64_illegal_whitespace_and_length() {
         // 与 decode 不同：illegal 把空白也视为非法字符。
         assert_eq!(warp_b64_illegal("SGV bG8"), Some(3));
-        // 无非法字符但长度不是 4 的倍数，报 0。
-        assert_eq!(warp_b64_illegal("SGVsbG8"), Some(0));
+        // 没有非法字符时位置由 Go 的四元组决定：7 字符落在第二个四元组起点 4。
+        assert_eq!(warp_b64_illegal("SGVsbG8"), Some(4));
         assert_eq!(warp_b64_illegal("ABC"), Some(0));
+        // 21 个合法字符：最后一个四元组只剩 1 个字符，报 20。
+        assert_eq!(warp_b64_illegal(&"9".repeat(21)), Some(20));
     }
 
     #[test]
