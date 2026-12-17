@@ -343,10 +343,87 @@ fn raw_item(v: &Value, path: &str, ty: &str) -> Result<RawItem, String> {
                     json_kind_word(v)
                 ))
             }
-            other => other.cloned().filter(|v| !v.is_null()),
+            Some(v) => {
+                // `CustomTransform` / `CustomTransformArg` 的字段类型是解码期兜的，
+                // 建 mask 期才走到这里，所以先按官方路径把类型错误复刻一遍。
+                check_transform_types(v, &format!("{path}.transform"))?;
+                Some(v.clone())
+            }
+            None => None,
         },
         packet: obj.get("packet").cloned(),
     })
+}
+
+/// 官方 `CustomTransform` 的 JSON 解码：`op` 是 `string`，`args` 是
+/// `[]CustomTransformArg`，arg 里的 `type`/`reuse`/`metadata` 是 `string`、`u64` 是
+/// `uint64`、`transform` 递归。`path` 已经带 `.transform` 后缀。
+fn check_transform_types(v: &Value, path: &str) -> Result<(), String> {
+    let Some(obj) = v.as_object() else {
+        return Ok(());
+    };
+    if let Some(op) = obj.get("op") {
+        if !op.is_null() && !op.is_string() {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go struct field {path}.op of type string",
+                json_kind_word(op)
+            ));
+        }
+    }
+    let args = match obj.get("args") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(v) => v,
+    };
+    let Some(list) = args.as_array() else {
+        return Err(format!(
+            "json: cannot unmarshal {} into Go struct field {path}.args of type []conf.CustomTransformArg",
+            json_kind_word(args)
+        ));
+    };
+    for (i, arg) in list.iter().enumerate() {
+        let Some(aobj) = arg.as_object() else {
+            continue;
+        };
+        let apath = format!("{path}.args.{i}");
+        for key in ["type", "reuse", "metadata"] {
+            if let Some(v) = aobj.get(key) {
+                if !v.is_null() && !v.is_string() {
+                    return Err(format!(
+                        "json: cannot unmarshal {} into Go struct field {apath}.{key} of type string",
+                        json_kind_word(v)
+                    ));
+                }
+            }
+        }
+        // `*uint64`：数字要能落成无符号整数（负数、小数都算类型错误，文案带原字面量）。
+        if let Some(u) = aobj.get("u64") {
+            let bad = match u {
+                Value::Null => false,
+                Value::Number(_) => u.as_u64().is_none(),
+                _ => true,
+            };
+            if bad {
+                let what = match u {
+                    Value::Number(_) => format!("number {}", json_number_text(u)),
+                    other => json_kind_word(other).to_string(),
+                };
+                return Err(format!(
+                    "json: cannot unmarshal {what} into Go struct field {apath}.u64 of type uint64"
+                ));
+            }
+        }
+        if let Some(t) = aobj.get("transform") {
+            if t.is_object() {
+                check_transform_types(t, &format!("{apath}.transform"))?;
+            } else if !t.is_null() {
+                return Err(format!(
+                    "json: cannot unmarshal {} into Go struct field {apath}.transform of type conf.CustomTransform",
+                    json_kind_word(t)
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 官方 `buildCustomTransform`。
@@ -643,6 +720,35 @@ mod tests {
         assert_eq!(cfg.clients[0].items[1].delay_max, 10);
         assert_eq!(cfg.servers[0].items[0].var, "txid");
         assert_eq!(cfg.errors[0].items[0].packet, b"blocked");
+    }
+
+    #[test]
+    fn transform_field_types_are_checked_like_decoding() {
+        let bad_op = json!({"clients": [[{"transform": {"op": 1.5, "args": [{"u64": 1}]}}]]});
+        assert_eq!(
+            from_settings(Some(&bad_op)).unwrap_err(),
+            "json: cannot unmarshal number into Go struct field \
+HeaderCustomTCP.clients.0.0.transform.op of type string"
+        );
+        let bad_args = json!({"servers": [[{"transform": {"op": "add", "args": 3}}]]});
+        assert_eq!(
+            from_settings(Some(&bad_args)).unwrap_err(),
+            "json: cannot unmarshal number into Go struct field \
+HeaderCustomTCP.servers.0.0.transform.args of type []conf.CustomTransformArg"
+        );
+        let bad_u64 = json!({"errors": [[{"transform": {"op": "add", "args": [{"u64": -1}]}}]]});
+        assert_eq!(
+            from_settings(Some(&bad_u64)).unwrap_err(),
+            "json: cannot unmarshal number -1 into Go struct field \
+HeaderCustomTCP.errors.0.0.transform.args.0.u64 of type uint64"
+        );
+        let nested = json!({"clients": [[{"transform": {"op": "add",
+            "args": [{"transform": {"op": 1.5, "args": [{"u64": 1}]}}]}}]]});
+        assert_eq!(
+            from_settings(Some(&nested)).unwrap_err(),
+            "json: cannot unmarshal number into Go struct field \
+HeaderCustomTCP.clients.0.0.transform.args.0.transform.op of type string"
+        );
     }
 
     #[test]

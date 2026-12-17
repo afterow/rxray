@@ -1377,6 +1377,18 @@ def builtin_cases() -> list[dict]:
     add('dokodemo network 空数组', {'inbounds': [{'protocol': 'dokodemo-door', 'port': 10800, 'settings': {'address': '1.1.1.1', 'port': 53, 'network': []}}], 'outbounds': [{'protocol': 'freedom'}]})
     add('dokodemo network 缺省', {'inbounds': [{'protocol': 'dokodemo-door', 'port': 10800, 'settings': {'address': '1.1.1.1', 'port': 53}}], 'outbounds': [{'protocol': 'freedom'}]})
     add('dokodemo network 只含空串数组', {'inbounds': [{'protocol': 'dokodemo-door', 'port': 10800, 'settings': {'address': '1.1.1.1', 'port': 53, 'network': ['']}}], 'outbounds': [{'protocol': 'freedom'}]})
+    # ---- header-custom 的 transform 字段类型走解码期口径 ----
+    def hc_transform(transform):
+        return {'inbounds': [{'tag': 'i', 'protocol': 'socks', 'port': 10800,
+                              'settings': {'udp': True},
+                              'streamSettings': {'network': 'tcp', 'finalmask': {'tcp': [
+                                  {'type': 'header-custom',
+                                   'settings': {'clients': [[], [{}, {}, {'transform': transform}]]}}]}}}],
+                'outbounds': [{'protocol': 'freedom'}]}
+    add('header-custom transform op 为小数', hc_transform({'op': 1.5, 'args': [{'u64': 1}]}))
+    add('header-custom transform args 为数字', hc_transform({'op': 'add', 'args': 3}))
+    add('header-custom transform arg u64 为负数', hc_transform({'op': 'add', 'args': [{'u64': -1}]}))
+    add('header-custom 嵌套 transform op 为小数', hc_transform({'op': 'add', 'args': [{'transform': {'op': 1.5, 'args': [{'u64': 1}]}}]}))
     # ---- 入站 settings.clients/users 为 null：官方当 nil ----
     add('vless clients null', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': None}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     # ---- xdrive + vless 缺 settings：先报 handler 的 decryption 提示 ----
