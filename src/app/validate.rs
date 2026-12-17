@@ -1645,6 +1645,15 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
             if rec.address.is_none() {
                 return Err(wrap("VLESS vnext: \"address\" is not set".into()));
             }
+            // 简化写法（顶层 `address`）下官方在用户循环里调 `c.Reverse.Build()`，
+            // 位置早于 `uuid.ParseString`：`reverse` 存在但 `tag` 缺失/为空就报这条。
+            if st.address.is_some() {
+                if let Some(rev) = st.reverse.as_ref() {
+                    if rev.tag.as_deref().unwrap_or_default().is_empty() {
+                        return Err(wrap("VLESS reverse: \"tag\" can't be empty".into()));
+                    }
+                }
+            }
             if rec.users.len() != 1 {
                 return Err(wrap(
                     "VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead"
@@ -2154,12 +2163,25 @@ infra/conf: failed to build inbound handler for protocol vless > common/uuid: in
                         u.flow
                     )));
                 }
-                if u.encryption.as_deref().unwrap_or("").is_empty() {
-                    continue;
+                if !u.encryption.as_deref().unwrap_or("").is_empty() {
+                    return Err(handler_err(
+                        "VLESS users: \"encryption\" should not be in inbound settings",
+                    ));
                 }
-                return Err(handler_err(
-                    "VLESS users: \"encryption\" should not be in inbound settings",
-                ));
+                // 官方 client 循环的顺序是 flow → testseed → encryption → reverse：
+                // `reverse.tag` 为空先报，`reverse` 带 `sniffing` 再报（入站侧不允许）。
+                if let Some(rev) = u.reverse.as_ref() {
+                    if rev.tag.as_deref().unwrap_or_default().is_empty() {
+                        return Err(handler_err(
+                            "VLESS users: \"tag\" can't be empty for \"reverse\"",
+                        ));
+                    }
+                    if rev.sniffing.is_some() {
+                        return Err(handler_err(
+                            "VLESS users: inbound's \"reverse\" can't have \"sniffing\"",
+                        ));
+                    }
+                }
             }
             let dec = st.decryption.clone().unwrap_or_default();
             if crate::confpb::parse_mlkem(&dec, true).is_none() && dec != "none" {

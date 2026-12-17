@@ -6199,24 +6199,43 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                             if g.key.eq_ignore_ascii_case("tag")
                                 && !matches!(g.value.kind, Kind::Leaf("string"))
                             {
+                                // Go 的 `UnmarshalTypeError.Field` 用的是**输入键**原文
+                                // （`TAG`/`Tag`/`tag` 各回显自己），不是结构体字段名。
                                 return Some(load(&format!(
-                                    "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse.TAG of type string",
-                                    kind_name(&g.value.kind)
+                                    "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse.{} of type string",
+                                    kind_name(&g.value.kind),
+                                    g.key
                                 )));
                             }
-                            // 官方 `VLessReverseConfig.sniffing *SniffingConfig`：内层
+                            // 官方 `VLessReverseConfig.sniffing *SniffingConfig`：非对象报
+                            // `... reverse.sniffing of type conf.SniffingConfig`；内层
+                            // `enabled`/`metadataOnly`/`routeOnly` 是 bool（回显**输入键**大小写），
                             // `destOverride`/`domainsExcluded`/`ipsExcluded` 是 `StringList`，
                             // 元素不是字符串时报 `unknown format of a string list: <原文>`（批次 460）。
-                            if g.key.eq_ignore_ascii_case("sniffing")
-                                && matches!(g.value.kind, Kind::Object(_))
-                            {
+                            if g.key.eq_ignore_ascii_case("sniffing") {
+                                if !matches!(g.value.kind, Kind::Object(_)) {
+                                    return Some(load(&format!(
+                                        "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse.sniffing of type conf.SniffingConfig",
+                                        kind_name(&g.value.kind)
+                                    )));
+                                }
                                 if let Kind::Object(snf) = &g.value.kind {
                                     for h in snf {
                                         if is_null(&h.value) {
                                             continue;
                                         }
+                                        let hkey = h.key.to_ascii_lowercase();
+                                        if ["enabled", "metadataonly", "routeonly"].contains(&hkey.as_str())
+                                            && !matches!(h.value.kind, Kind::Leaf("bool"))
+                                        {
+                                            return Some(load(&format!(
+                                                "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse.sniffing.{} of type bool",
+                                                kind_name(&h.value.kind),
+                                                h.key
+                                            )));
+                                        }
                                         if !["destoverride", "domainsexcluded", "ipsexcluded"]
-                                            .contains(&h.key.to_ascii_lowercase().as_str())
+                                            .contains(&hkey.as_str())
                                         {
                                             continue;
                                         }

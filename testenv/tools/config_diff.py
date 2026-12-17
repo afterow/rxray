@@ -698,6 +698,46 @@ def builtin_cases() -> list[dict]:
                       "allowedIPs": []}]))
     add("wireguard 入站 peers 为空数组", wg_in(peers=[]))
 
+    # ---- vless reverse（反向代理）：官方 `VLessReverseConfig.Build` 与入站 client 侧校验 ----
+    def vless_rev_out(reverse):
+        return {"inbounds": [socks_in], "outbounds": [{
+            "tag": "vo", "protocol": "vless", "settings": {
+                "address": "127.0.0.1", "port": 443,
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none", "reverse": reverse,
+            },
+        }]}
+
+    add("vless 出站 reverse 空对象", vless_rev_out({}))
+    add("vless 出站 reverse tag 空串", vless_rev_out({"tag": ""}))
+    add("vless 出站 reverse 无 tag 键", vless_rev_out({"anything": None}))
+    add("vless 出站 reverse 为 null", vless_rev_out(None))
+    add("vless 出站 reverse tag 键大写", vless_rev_out({"TAG": "rv"}))
+    add("vless 出站 reverse tag 为数字", vless_rev_out({"tag": 1}))
+    add("vless 出站 reverse TAG 为数字", vless_rev_out({"TAG": 1}))
+    add("vless 出站 reverse sniffing.enabled 为字符串",
+        vless_rev_out({"tag": "rv", "sniffing": {"enabled": "y"}}))
+    add("vless 出站 reverse sniffing 键大写类型错",
+        vless_rev_out({"tag": "rv", "sniffing": {"METADATAONLY": 1}}))
+    add("vless 出站 reverse sniffing.routeOnly 为字符串",
+        vless_rev_out({"tag": "rv", "sniffing": {"routeOnly": "x"}}))
+    add("vless 出站 reverse sniffing 为数组",
+        vless_rev_out({"tag": "rv", "sniffing": []}))
+    add("vless 出站 reverse sniffing 为数字",
+        vless_rev_out({"tag": "rv", "sniffing": 1}))
+    add("vless 出站 reverse 未知键", vless_rev_out({"tag": "rv", "unknown": 1}))
+
+    def vless_rev_in(user_reverse):
+        return in_b("vless", {"decryption": "none", "clients": [
+            {"id": "b2c3d4e5-6789-4abc-8def-0123456789ab", "reverse": user_reverse},
+        ]}, "vless-in")
+
+    add("vless 入站 client reverse tag 空串", vless_rev_in({"tag": ""}))
+    add("vless 入站 client reverse 无 tag 键", vless_rev_in({"x": None}))
+    add("vless 入站 client reverse 带 sniffing",
+        vless_rev_in({"tag": "rv", "sniffing": {"enabled": True}}))
+    add("vless 入站 client reverse 正常", vless_rev_in({"tag": "rv"}))
+
     # ---- xhttp / finalmask 常见错 ----
     add("xhttp downloadSettings 在 stream-one", {
         "inbounds": [socks_in],

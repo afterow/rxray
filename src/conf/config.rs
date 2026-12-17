@@ -1764,15 +1764,42 @@ pub struct User {
     pub reverse: Option<ReverseCfg>,
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ReverseCfg {
     /// 官方 `Reverse.Tag`：入站侧表现为「一个可路由的出站」。
-    #[serde(default)]
     pub tag: Option<String>,
     /// 只有出站侧的 reverse 才有 `sniffing`；入站侧带它会报
     /// `VLESS users: inbound's "reverse" can't have "sniffing"`（由配置校验拦）。
-    #[serde(default)]
     pub sniffing: Option<serde_json::Value>,
+}
+
+/// Go 的 `encoding/json` 按**大小写不敏感**匹配结构体字段，serde 默认敏感：
+/// `{"TAG": "rv"}` 官方认成 `tag`，这里手写解码补上这个差异（类型错已由
+/// `jsonspan` 在解码前按官方文案拦，落在这里的只可能是合法形状）。
+impl<'de> serde::Deserialize<'de> for ReverseCfg {
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde_json::Value;
+        let mut out = ReverseCfg::default();
+        if let Value::Object(m) = Value::deserialize(d)? {
+            for (k, v) in m {
+                if k.eq_ignore_ascii_case("tag") {
+                    out.tag = match v {
+                        Value::String(s) => Some(s),
+                        _ => None,
+                    };
+                } else if k.eq_ignore_ascii_case("sniffing") {
+                    out.sniffing = match v {
+                        Value::Null => None,
+                        other => Some(other),
+                    };
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
