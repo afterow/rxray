@@ -1613,14 +1613,16 @@ tags = [\"a\", \"b\"]
 
     #[test]
     fn config_format_by_extension() {
-        assert_eq!(config_format("a.json"), "json");
-        assert_eq!(config_format("a.jsonc"), "json");
-        assert_eq!(config_format("a.yaml"), "yaml");
-        assert_eq!(config_format("a.yml"), "yaml");
-        assert_eq!(config_format("a.toml"), "toml");
-        assert_eq!(config_format("stdin:"), "json");
-        assert_eq!(config_format("a.txt"), "");
-        assert_eq!(config_format("nodot"), "");
+        // 只测纯扩展名口径：`config_format` 会先看 `-format` 全局覆盖，
+        // 那个全局在并行单测里会被别的测试改写，不适合在这里断言。
+        assert_eq!(config_format_by_ext("a.json"), "json");
+        assert_eq!(config_format_by_ext("a.jsonc"), "json");
+        assert_eq!(config_format_by_ext("a.yaml"), "yaml");
+        assert_eq!(config_format_by_ext("a.yml"), "yaml");
+        assert_eq!(config_format_by_ext("a.toml"), "toml");
+        assert_eq!(config_format_by_ext("stdin:"), "json");
+        assert_eq!(config_format_by_ext("a.txt"), "");
+        assert_eq!(config_format_by_ext("nodot"), "");
     }
 
     #[test]

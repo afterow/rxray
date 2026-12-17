@@ -4215,8 +4215,8 @@ mod lenient_scalar_tests {
     fn string_list_family() {
         assert_eq!(
             parse::<StrList>(r#"{"v":["a",1,"b",null]}"#).v,
-            vec!["a", "b"],
-            "非字符串元素跳过"
+            vec!["a", "b", ""],
+            "数字元素交给 jsonspan 预检；null 按 Go 零值保留成空串"
         );
         assert_eq!(
             parse::<StrList>(r#"{"v":"a"}"#).v,

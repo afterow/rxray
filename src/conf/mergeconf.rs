@@ -754,7 +754,7 @@ mod mergeconf_load_tests {
     fn missing_file_reports_open_error() {
         let dir = tmpdir("missing");
         let p = dir.join("nope.json").to_string_lossy().to_string();
-        let err = load_merged(std::slice::from_ref(&p)).unwrap_err();
+        let err = load_merged_by_ext(std::slice::from_ref(&p)).unwrap_err();
         assert_eq!(
             err,
             format!(
@@ -769,7 +769,7 @@ mod mergeconf_load_tests {
         // `format_of` 对不认识的扩展名返回空串，错误链里的 `Format:` 也就为空。
         let dir = tmpdir("ext");
         let p = dir.join("conf.cfg").to_string_lossy().to_string();
-        let err = load_merged(std::slice::from_ref(&p)).unwrap_err();
+        let err = load_merged_by_ext(std::slice::from_ref(&p)).unwrap_err();
         assert!(
             err.starts_with(&format!(
                 "infra/conf/serial: failed to read config: &{{Name:{p} Format:}}"
@@ -786,7 +786,7 @@ mod mergeconf_load_tests {
         }
         let dir = tmpdir("empty");
         let p = put(&dir, "empty.json", "");
-        let err = load_merged(std::slice::from_ref(&p)).unwrap_err();
+        let err = load_merged_by_ext(std::slice::from_ref(&p)).unwrap_err();
         assert_eq!(
             err,
             format!(
@@ -800,7 +800,7 @@ mod mergeconf_load_tests {
     fn comment_only_file_is_empty_config() {
         let dir = tmpdir("comment");
         let p = put(&dir, "c.json", "// 只有注释\n/* 块注释 */\n");
-        let v = load_merged(&[p]).unwrap();
+        let v = load_merged_by_ext(&[p]).unwrap();
         assert_eq!(v, json!({}));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -809,7 +809,7 @@ mod mergeconf_load_tests {
     fn invalid_json_reports_decode_error() {
         let dir = tmpdir("badjson");
         let p = put(&dir, "bad.json", "{\"log\": }");
-        let err = load_merged(std::slice::from_ref(&p)).unwrap_err();
+        let err = load_merged_by_ext(std::slice::from_ref(&p)).unwrap_err();
         assert!(err.starts_with(&format!(
             "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > "
         )));
@@ -849,7 +849,7 @@ mod mergeconf_load_tests {
             "unexpected: {logs:?}"
         );
         // 只要结果时日志被丢弃，内容一致。
-        assert_eq!(load_merged(&[a, b]).unwrap(), v);
+        assert_eq!(load_merged_by_ext(&[a, b]).unwrap(), v);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -857,7 +857,7 @@ mod mergeconf_load_tests {
     fn toml_file_is_loaded() {
         let dir = tmpdir("toml");
         let p = put(&dir, "c.toml", "[log]\nloglevel = \"warning\"\n");
-        let v = load_merged(&[p]).unwrap();
+        let v = load_merged_by_ext(&[p]).unwrap();
         assert_eq!(v, json!({"log": {"loglevel": "warning"}}));
         let _ = std::fs::remove_dir_all(&dir);
     }
