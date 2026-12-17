@@ -6759,6 +6759,30 @@ cannot be used with domains, skipFallback or finalQuery in server {i}"
         let Kind::Object(fields) = &item.kind else {
             continue;
         };
+        // 官方 `NameServerConfig.Build` 第一段就是 `geodata.ParseDomainRules(c.Domains, ...)`，
+        // `domains` 是 `StringList`（字符串按 `,` 拆），每条都要过 geosite code 校验。
+        if let Some(f) = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("domains"))
+            .filter(|f| !is_null(&f.value))
+        {
+            let rules: Vec<String> = match &f.value.kind {
+                Kind::Array(items) => items.iter().filter_map(|x| node_str(raw, x)).collect(),
+                Kind::Leaf("string") => node_str(raw, &f.value)
+                    .map(|v| v.split(',').map(str::to_string).collect())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            for v in rules {
+                if let Some(err) = domain_rule_error(&v) {
+                    return Some(format!(
+                        "infra/conf: failed to build DNS configuration > \
+infra/conf: failed to build nameserver > common/geodata: illegal domain rule: {v} > \
+common/geodata: {err}"
+                    ));
+                }
+            }
+        }
         // 批次 329：expectedIPs/unexpectedIPs 的元素 null 或空串 → geodata 报错。
         for f in fields
             .iter()
@@ -6785,7 +6809,13 @@ common/geodata: unsupported address family"
         let expected_empty = fields
             .iter()
             .find(|f| f.key.eq_ignore_ascii_case("expectedIPs"))
-            .map(|f| matches!(&f.value.kind, Kind::Array(items) if items.is_empty()))
+            .filter(|f| !is_null(&f.value))
+            .map(|f| match &f.value.kind {
+                Kind::Array(items) => items.is_empty(),
+                // 字符串形态按 `,` 拆后至少一个元素（空串会拆出一个空元素），故不算空。
+                Kind::Leaf("string") => false,
+                _ => true,
+            })
             .unwrap_or(true);
         let lists: Vec<&str> = if expected_empty {
             vec!["expectIPs", "unexpectedIPs"]
@@ -6796,13 +6826,17 @@ common/geodata: unsupported address family"
             let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case(key)) else {
                 continue;
             };
-            let Kind::Array(items) = &f.value.kind else {
-                continue;
+            let rules: Vec<String> = match &f.value.kind {
+                Kind::Array(items) => items
+                    .iter()
+                    .filter_map(|item| node_str(raw, item))
+                    .collect(),
+                Kind::Leaf("string") => node_str(raw, &f.value)
+                    .map(|v| v.split(',').map(str::to_string).collect())
+                    .unwrap_or_default(),
+                _ => continue,
             };
-            for item in items {
-                let Some(v) = node_str(raw, item) else {
-                    continue;
-                };
+            for v in rules {
                 if v == "*" {
                     continue;
                 }
