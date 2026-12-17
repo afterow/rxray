@@ -288,15 +288,25 @@ fn parse_packet(v: &Value, ty: &str) -> Result<Vec<u8>, String> {
             let arr = v.as_array().ok_or_else(|| go_unmarshal(v, "[]uint8"))?;
             let mut out = Vec::with_capacity(arr.len());
             for (i, item) in arr.iter().enumerate() {
-                let n = item
-                    .as_i64()
-                    .filter(|n| (0..=255).contains(n))
-                    .ok_or_else(|| {
-                        format!(
-                            "json: cannot unmarshal number {} into .{i} of type uint8",
-                            raw_number(item)
-                        )
-                    })?;
+                // 官方 `[]uint8` 的文案取 `UnmarshalTypeError.Value`：越界数字是
+                // `number <原文>`，非数字则是 Go 类型词（`bool` / `string` / …）。
+                let n = match item {
+                    Value::Number(n) => n.as_i64().filter(|n| (0..=255).contains(n)),
+                    _ => None,
+                };
+                let Some(n) = n else {
+                    let word = match item {
+                        Value::Number(_) => format!("number {}", raw_number(item)),
+                        Value::Bool(_) => "bool".to_string(),
+                        Value::String(_) => "string".to_string(),
+                        Value::Object(_) => "object".to_string(),
+                        Value::Array(_) => "array".to_string(),
+                        Value::Null => "null".to_string(),
+                    };
+                    return Err(format!(
+                        "json: cannot unmarshal {word} into .{i} of type uint8"
+                    ));
+                };
                 out.push(n as u8);
             }
             Ok(out)

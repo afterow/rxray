@@ -1357,6 +1357,9 @@ def builtin_cases() -> list[dict]:
     for _fname, _fval in (('allowedSourceIPs', 65536), ('blockedSourceIPs', 'x')):
         add(f'filter {_fname} 类型错', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'tcp', 'tcpSettings': {'header': {'type': 'none'}}, 'finalMask': {'tcp': [{'type': 'filter', 'settings': {_fname: _fval}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('filter allowedSourceIPs 元素数字', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'filter', 'settings': {'allowedSourceIPs': [65536]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- finalmask udp noise 的 packet 元素：非数字/越界按 UnmarshalTypeError.Value 报 ----
+    add('noise packet 元素布尔', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'packet': [1, True]}]}}]}}}]})
+    add('noise packet 元素越界', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'packet': [300]}]}}]}}}]})
     # ---- socks 入站 accounts 的 user/pass：官方 string 字段，null 解成空串 ----
     add('socks accounts user null', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'accounts': [{'user': None, 'pass': 'p'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     # ---- xmc profiles 元素字段类型（解码期，带下标） ----
