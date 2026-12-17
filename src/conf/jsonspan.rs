@@ -4960,11 +4960,10 @@ json: cannot unmarshal {} into Go value of type conf.TunConfig",
                             "infra/conf: failed to build inbound config with tag {tag} > infra/conf: the xdrive transport can only be used by VLESS"
                         ));
                     }
-                    if nw == "masque" && proto != "masque" {
-                        return Some(format!(
-                            "infra/conf: failed to build inbound config with tag {tag} > infra/conf: the masque transport can only be used by the masque inbound"
-                        ));
-                    }
+                    // masque 的协议限制**不**在这里抢跑：官方先 `buildStreamSettings`
+                    // （其中会校验 `masqueSettings.warp` 的密钥与地址），通过后才判
+                    // 「只能用于 masque 入站」。这里的预检会掩盖 warp 的报错，故留给
+                    // `confpb::build_inbound` 按官方顺序处理。
                 }
             }
         }

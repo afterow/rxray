@@ -1665,6 +1665,37 @@ def builtin_cases() -> list[dict]:
     add_raw("toml 语法错 重复键", {"a.toml": 'a = 1\na = 2\n'}, ["-c", "a.toml"])
     add_raw("toml 语法错 键后多余 token", {"a.toml": 'a b = 1\n'}, ["-c", "a.toml"])
     add_raw("toml 语法错 未闭合字符串", {"a.toml": 'a = "x\n'}, ["-c", "a.toml"])
+    # ---- masque warp：官方 `Config.Build` 的 privateKey/publicKey/address 逐项校验 ----
+    # 真实的 P-256 密钥对（测试用，可公开），让 warp 校验真的走到后续字段。
+    _w_pk = "MHcCAQEEIBg3VfDQ7/K7da943gjTcyocb2mIgXaSEsPX8c24wVtaoAoGCCqGSM49AwEHoUQDQgAE254ZpGBGPDxrqtUhn1mJnMSGT9AeTNUiIqChxA5LhnFKMYFYsdppZ1yb00AVEO0n3vaEhDqa4VS8NaLD4lj0OA=="
+    _w_pub = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE254ZpGBGPDxrqtUhn1mJnMSGT9AeTNUiIqChxA5LhnFKMYFYsdppZ1yb00AVEO0n3vaEhDqa4VS8NaLD4lj0OA=="
+
+    def mq(warp, extra=None):
+        ms = {"warp": warp}
+        if extra:
+            ms.update(extra)
+        return {
+            "inbounds": [{"tag": "in", "port": 1080, "protocol": "socks", "settings": {},
+                          "streamSettings": {"network": "masque", "masqueSettings": ms}}],
+            "outbounds": [freedom],
+        }
+
+    add("masque warp 与 user/pass 冲突",
+        mq({"privateKey": _w_pk, "publicKey": _w_pub, "address": ["172.16.0.2/32"]}, {"user": "u"}))
+    add("masque warp privateKey 为空", mq({"privateKey": "", "publicKey": _w_pub,
+                                          "address": ["172.16.0.2/32"]}))
+    add("masque warp privateKey 非 EC", mq({"privateKey": "MAUCAQE=", "publicKey": _w_pub,
+                                           "address": ["172.16.0.2/32"]}))
+    add("masque warp publicKey 非 PKIX", mq({"privateKey": _w_pk, "publicKey": "AAAA",
+                                            "address": ["172.16.0.2/32"]}))
+    add("masque warp address 两个 IPv4",
+        mq({"privateKey": _w_pk, "publicKey": _w_pub,
+            "address": ["172.16.0.2/32", "172.16.0.3/32"]}))
+    add("masque warp address 前缀越界",
+        mq({"privateKey": _w_pk, "publicKey": _w_pub, "address": ["172.16.0.2/33"]}))
+    add("masque warp 配置合法",
+        mq({"privateKey": _w_pk, "publicKey": _w_pub,
+            "address": ["172.16.0.2/32", "2606:4700::1/128"]}))
     # ---- xdrive s3：官方 `ValidateS3Config` 的逐项校验顺序与文案 ----
     def xd(s3, secrets=("AK", "SK"), folder="a"):
         return {

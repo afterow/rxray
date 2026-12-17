@@ -82,6 +82,290 @@ pub(crate) fn warp_pem_body(s: &str) -> String {
     b64
 }
 
+/// 解析一个 DER TLV，返回 `(tag, value, 整个 TLV 的长度)`。
+pub(crate) fn der_tlv(b: &[u8]) -> Option<(u8, &[u8], usize)> {
+    if b.len() < 2 {
+        return None;
+    }
+    let tag = b[0];
+    let mut i = 1;
+    let l0 = b[i];
+    i += 1;
+    let len = if l0 & 0x80 == 0 {
+        l0 as usize
+    } else {
+        let n = (l0 & 0x7f) as usize;
+        if n == 0 || n > 4 || b.len() < i + n {
+            return None;
+        }
+        let mut l = 0usize;
+        for k in 0..n {
+            l = (l << 8) | b[i + k] as usize;
+        }
+        i += n;
+        l
+    };
+    if b.len() < i + len {
+        return None;
+    }
+    Some((tag, &b[i..i + len], i + len))
+}
+
+/// 把一个 DER SEQUENCE 的 body 拆成 `(tag, value)` 列表。
+pub(crate) fn der_list(b: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let (t, v, n) = der_tlv(&b[i..])?;
+        if n == 0 {
+            return None;
+        }
+        out.push((t, v));
+        i += n;
+    }
+    Some(out)
+}
+
+/// DER OBJECT IDENTIFIER 转点分字符串。
+pub(crate) fn der_oid(v: &[u8]) -> Option<String> {
+    if v.is_empty() {
+        return None;
+    }
+    let mut parts = vec![(v[0] / 40) as u64, (v[0] % 40) as u64];
+    let mut cur: u64 = 0;
+    let mut open = false;
+    for &b in &v[1..] {
+        cur = (cur << 7) | (b & 0x7f) as u64;
+        open = true;
+        if b & 0x80 == 0 {
+            parts.push(cur);
+            cur = 0;
+            open = false;
+        }
+    }
+    if open {
+        return None;
+    }
+    Some(
+        parts
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join("."),
+    )
+}
+
+pub(crate) const OID_PRIME256V1: &str = "1.2.840.10045.3.1.7";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WarpKeyKind {
+    /// 结构不合法（Go 侧 `ParsePKCS8PrivateKey` 会失败）。
+    Invalid,
+    /// 结构合法但不是 ECDSA 私钥。
+    NonEc,
+    /// 结构合法且是 ECDSA 私钥，值为曲线 OID。
+    Ec(String),
+}
+
+/// SEC1 `ECPrivateKey` 的曲线判定；解析失败返回 `None`。
+/// 官方 `ParseECPrivateKey`：`version` 必须为 1，曲线 OID 缺省按 P-256 处理。
+pub(crate) fn curve_key_len(curve: &str) -> Option<usize> {
+    match curve {
+        OID_PRIME256V1 => Some(32),
+        "1.3.132.0.34" => Some(48),
+        "1.3.132.0.35" => Some(66),
+        _ => None,
+    }
+}
+
+pub(crate) fn sec1_curve(der: &[u8]) -> Option<String> {
+    let (curve, key_len) = sec1_curve_opt(der)?;
+    let curve = curve.unwrap_or_else(|| OID_PRIME256V1.to_string());
+    if curve_key_len(&curve)? != key_len {
+        return None;
+    }
+    Some(curve)
+}
+
+/// SEC1 `ECPrivateKey` 的 `(曲线 OID, 私钥长度)`，曲线字段缺省返回 `None`。
+pub(crate) fn sec1_curve_opt(der: &[u8]) -> Option<(Option<String>, usize)> {
+    let (t, body, _) = der_tlv(der)?;
+    if t != 0x30 {
+        return None;
+    }
+    let items = der_list(body)?;
+    if items.len() < 2 || items[0].0 != 0x02 || items[0].1 != [1] {
+        return None;
+    }
+    if items[1].0 != 0x04 {
+        return None;
+    }
+    let key = items[1].1;
+    let mut curve: Option<String> = None;
+    for &(t, v) in &items[2..] {
+        match t {
+            0xa0 => {
+                let inner = der_list(v)?;
+                if inner.len() != 1 || inner[0].0 != 0x06 {
+                    return None;
+                }
+                curve = Some(der_oid(inner[0].1)?);
+            }
+            0xa1 => {
+                let inner = der_list(v)?;
+                if inner.len() != 1 || inner[0].0 != 0x03 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((curve, key.len()))
+}
+
+/// 官方 `ParsePKCS8PrivateKey` 的最小口径：仅认 RSA/EC/Ed25519/X25519/Ed448/X448/ECDH。
+pub(crate) fn pkcs8_kind(der: &[u8]) -> WarpKeyKind {
+    let Some((t, body, _)) = der_tlv(der) else {
+        return WarpKeyKind::Invalid;
+    };
+    if t != 0x30 {
+        return WarpKeyKind::Invalid;
+    }
+    let Some(items) = der_list(body) else {
+        return WarpKeyKind::Invalid;
+    };
+    if items.len() != 3 || items[0].0 != 0x02 || items[1].0 != 0x30 || items[2].0 != 0x04 {
+        return WarpKeyKind::Invalid;
+    }
+    if !items[0].1.iter().all(|&b| b == 0) {
+        return WarpKeyKind::Invalid;
+    }
+    let Some(alg) = der_list(items[1].1) else {
+        return WarpKeyKind::Invalid;
+    };
+    if alg.is_empty() || alg[0].0 != 0x06 {
+        return WarpKeyKind::Invalid;
+    }
+    let Some(oid) = der_oid(alg[0].1) else {
+        return WarpKeyKind::Invalid;
+    };
+    match oid.as_str() {
+        "1.2.840.10045.2.1" => {
+            if alg.len() != 2 || alg[1].0 != 0x06 {
+                return WarpKeyKind::Invalid;
+            }
+            let Some(curve) = der_oid(alg[1].1) else {
+                return WarpKeyKind::Invalid;
+            };
+            // 内层 SEC1 也必须可解析；内层缺省曲线时按外层曲线处理。
+            match sec1_curve_opt(items[2].1) {
+                Some((None, len)) if curve_key_len(&curve) == Some(len) => WarpKeyKind::Ec(curve),
+                Some((Some(inner), len))
+                    if inner == curve && curve_key_len(&curve) == Some(len) =>
+                {
+                    WarpKeyKind::Ec(curve)
+                }
+                _ => WarpKeyKind::Invalid,
+            }
+        }
+        "1.2.840.113549.1.1.1"
+        | "1.3.101.112"
+        | "1.3.101.110"
+        | "1.3.101.113"
+        | "1.3.101.111"
+        | "1.3.132.1.12" => WarpKeyKind::NonEc,
+        _ => WarpKeyKind::Invalid,
+    }
+}
+
+/// 官方 `parseWarpPrivateKey` 的判定结果：`Ok` 为 P-256，`Err` 为上报文案。
+pub(crate) fn warp_private_key_check(der: &[u8]) -> Result<(), &'static str> {
+    const NOT_P256: &str = "not an ECDSA P-256 key";
+    const NEITHER: &str = "neither a PKCS #8 nor a SEC 1 private key";
+    match pkcs8_kind(der) {
+        WarpKeyKind::Ec(c) => {
+            if c == OID_PRIME256V1 {
+                Ok(())
+            } else {
+                Err(NOT_P256)
+            }
+        }
+        WarpKeyKind::NonEc => Err(NOT_P256),
+        WarpKeyKind::Invalid => match sec1_curve(der) {
+            Some(c) if c == OID_PRIME256V1 => Ok(()),
+            Some(_) => Err(NOT_P256),
+            None => Err(NEITHER),
+        },
+    }
+}
+
+/// 复刻 Go `encoding/asn1` 的 tag 不匹配报错（`structuralError` + 字段信息）。
+pub(crate) fn go_asn1_tag_mismatch(
+    expect: u8,
+    actual: u8,
+    actual_len: usize,
+    offset: usize,
+    field: &str,
+) -> String {
+    let class = actual >> 6;
+    let tag = actual & 0x1f;
+    let compound = actual & 0x20 != 0;
+    format!(
+        "asn1: structure error: tags don't match ({expect} vs {{class:{class} tag:{tag} length:{actual_len} isCompound:{compound}}}) \
+{{optional:false explicit:false application:false private:false defaultValue:<nil> tag:<nil> stringType:0 timeType:0 set:false omitEmpty:false}} {field} @{offset}"
+    )
+}
+
+/// 官方 `x509.ParsePKIXPublicKey` 的最小口径：只认结构合法的 SPKI，
+/// 算法限 RSA/ECDSA/Ed25519（与 Go `parsePublicKey` 一致）。
+pub(crate) fn warp_public_key_check(der: &[u8]) -> Result<(), String> {
+    const BAD: &str = "not a PKIX public key";
+    let Some((t, body, total)) = der_tlv(der) else {
+        return Err(BAD.to_string());
+    };
+    if t != 0x30 {
+        // 顶层不是 SEQUENCE：Go 在解 `x509.publicKeyInfo` 的第一个字段时报 tag 不匹配。
+        return Err(format!(
+            "{BAD} > {}",
+            // Go 先读 TLV 头（消耗两字节）再比对 tag，故偏移取头部长度。
+            go_asn1_tag_mismatch(16, t, body.len(), total - body.len(), "publicKeyInfo")
+        ));
+    }
+    let hdr = total.saturating_sub(body.len());
+    let Some((t0, v0, n0)) = der_tlv(body) else {
+        return Err(BAD.to_string());
+    };
+    if t0 != 0x30 {
+        return Err(format!(
+            "{BAD} > {}",
+            go_asn1_tag_mismatch(16, t0, v0.len(), hdr, "AlgorithmIdentifier")
+        ));
+    }
+    let tail = &body[n0..];
+    let Some((t1, _v1, _n1)) = der_tlv(tail) else {
+        return Err(BAD.to_string());
+    };
+    if t1 != 0x03 {
+        return Err(format!(
+            "{BAD} > {}",
+            go_asn1_tag_mismatch(3, t1, 0, hdr + n0, "PublicKey")
+        ));
+    }
+    let Some(alg) = der_list(v0) else {
+        return Err(BAD.to_string());
+    };
+    if alg.is_empty() || alg[0].0 != 0x06 {
+        return Err(BAD.to_string());
+    }
+    let Some(oid) = der_oid(alg[0].1) else {
+        return Err(BAD.to_string());
+    };
+    match oid.as_str() {
+        "1.2.840.113549.1.1.1" | "1.2.840.10045.2.1" | "1.3.101.112" => Ok(()),
+        _ => Err(format!("{BAD} > asn1: unknown public key algorithm")),
+    }
+}
+
 /// 官方 `MasqueConfig.Build` 的 `warp` 校验（批次 272 抓 `-test` 文本）：
 /// `privateKey` 必须是 ECDSA P-256 私钥（PKCS#8 或 SEC1 PEM），`publicKey` 必须是
 /// PKIX 公钥，`address` 必须给出（IPv4/IPv6 各至多一个）。
@@ -121,22 +405,10 @@ pub(crate) fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), Strin
         ));
     }
     let der = warp_b64_decode(&body).unwrap_or_default();
-    if der.first() != Some(&0x30) {
-        return fail(
-            "invalid \"privateKey\" in \"warp\" > infra/conf: neither a PKCS #8 nor a SEC 1 private key"
-                .to_string(),
-        );
-    }
-    let has_ec = der
-        .windows(9)
-        .any(|w| w == [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
-    let has_p256 = der
-        .windows(10)
-        .any(|w| w == [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
-    if !has_ec || !has_p256 {
-        return fail(
-            "invalid \"privateKey\" in \"warp\" > infra/conf: not an ECDSA P-256 key".to_string(),
-        );
+    if let Err(msg) = warp_private_key_check(&der) {
+        return fail(format!(
+            "invalid \"privateKey\" in \"warp\" > infra/conf: {msg}"
+        ));
     }
     // publicKey
     let pubk = w.public_key.clone().unwrap_or_default();
@@ -155,10 +427,10 @@ pub(crate) fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), Strin
         ));
     }
     let pder = warp_b64_decode(&pbody).unwrap_or_default();
-    if !pder.windows(4).any(|w| w == [0x03, 0x42, 0x00, 0x04]) {
-        return fail(
-            "invalid \"publicKey\" in \"warp\" > infra/conf: not a PKIX public key".to_string(),
-        );
+    if let Err(msg) = warp_public_key_check(&pder) {
+        return fail(format!(
+            "invalid \"publicKey\" in \"warp\" > infra/conf: {msg}"
+        ));
     }
     // address
     let addrs = w.address.clone().unwrap_or_default();
@@ -1799,17 +2071,17 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
-    /// 构造仅含 EC + P-256 OID 字节序列的伪私钥 DER（校验只做字节窗口匹配，不解析 ASN.1）。
+    /// 真实的 P-256 PKCS#8 私钥（测试固定值，可公开）——官方会做 `x509.ParsePKCS8PrivateKey`。
+    const WARP_PK: &str = "MHcCAQEEIBg3VfDQ7/K7da943gjTcyocb2mIgXaSEsPX8c24wVtaoAoGCCqGSM49AwEHoUQDQgAE254ZpGBGPDxrqtUhn1mJnMSGT9AeTNUiIqChxA5LhnFKMYFYsdppZ1yb00AVEO0n3vaEhDqa4VS8NaLD4lj0OA==";
+    /// 对应的 P-256 PKIX 公钥。
+    const WARP_PUB: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE254ZpGBGPDxrqtUhn1mJnMSGT9AeTNUiIqChxA5LhnFKMYFYsdppZ1yb00AVEO0n3vaEhDqa4VS8NaLD4lj0OA==";
+
     fn warp_private_key() -> String {
-        let mut der = vec![0x30u8, 0x00];
-        der.extend_from_slice(&[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
-        der.extend_from_slice(&[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
-        warp_b64(&der)
+        WARP_PK.to_string()
     }
 
-    /// 构造含 `03 42 00 04` 窗口的伪公钥字节。
     fn warp_public_key() -> String {
-        warp_b64(&[0x03, 0x42, 0x00, 0x04])
+        WARP_PUB.to_string()
     }
 
     fn warp_settings() -> config::MasqueWarpSettings {
@@ -2018,5 +2290,72 @@ mod tests {
     fn masque_warp_happy_path_prefix_boundaries() {
         // /32 与 /128 为 v4/v6 合法前缀上界。
         assert!(check_masque_warp(&warp_stream(Some(warp_settings()), None, None)).is_ok());
+    }
+
+    fn der_bytes(b64: &str) -> Vec<u8> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64")
+    }
+
+    #[test]
+    fn der_oid_decodes_dotted_form() {
+        // 1.2.840.10045.2.1 (ecPublicKey)
+        assert_eq!(
+            der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]).as_deref(),
+            Some("1.2.840.10045.2.1")
+        );
+        // 1.3.101.112 (Ed25519)
+        assert_eq!(der_oid(&[0x2b, 0x65, 0x70]).as_deref(), Some("1.3.101.112"));
+        assert_eq!(der_oid(&[]), None);
+    }
+
+    #[test]
+    fn warp_private_key_pkcs8_p256_ok() {
+        assert_eq!(warp_private_key_check(&der_bytes(WARP_PK)), Ok(()));
+        assert_eq!(
+            pkcs8_kind(&der_bytes(WARP_PK)),
+            WarpKeyKind::Ec(OID_PRIME256V1.to_string())
+        );
+    }
+
+    #[test]
+    fn warp_private_key_reports_neither_on_bogus_der() {
+        // 官方对「结构不合法的 DER」报 neither a PKCS #8 nor a SEC 1 private key。
+        assert_eq!(
+            warp_private_key_check(&der_bytes("MBMGByqGSM49AgEGCCqGSM49AwEH")),
+            Err("neither a PKCS #8 nor a SEC 1 private key")
+        );
+        assert_eq!(
+            warp_private_key_check(&[]),
+            Err("neither a PKCS #8 nor a SEC 1 private key")
+        );
+    }
+
+    #[test]
+    fn warp_private_key_reports_not_p256_on_other_algorithms() {
+        // 最小合法 PKCS#8 外壳 + RSA 算法 OID → 结构可解析但不是 ECDSA。
+        let mut der = vec![0x30, 0x0f, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06, 0x09];
+        der.extend_from_slice(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]);
+        der.extend_from_slice(&[0x04, 0x00]);
+        assert_eq!(pkcs8_kind(&der), WarpKeyKind::NonEc);
+        assert_eq!(warp_private_key_check(&der), Err("not an ECDSA P-256 key"));
+    }
+
+    #[test]
+    fn warp_public_key_accepts_pkix_and_reports_tag_mismatch() {
+        assert_eq!(warp_public_key_check(&der_bytes(WARP_PUB)), Ok(()));
+        // 顶层不是 SEQUENCE：Go 报 `publicKeyInfo @<头长>`。
+        assert_eq!(
+            warp_public_key_check(&[0x00, 0x00, 0x00]),
+            Err(
+                "not a PKIX public key > asn1: structure error: tags don't match (16 vs \
+{class:0 tag:0 length:0 isCompound:false}) \
+{optional:false explicit:false application:false private:false defaultValue:<nil> tag:<nil> \
+stringType:0 timeType:0 set:false omitEmpty:false} publicKeyInfo @2"
+                    .to_string()
+            )
+        );
     }
 }

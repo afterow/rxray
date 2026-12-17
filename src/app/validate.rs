@@ -2665,6 +2665,18 @@ infra/conf: failed to build inbound handler for protocol tun > {e}"
                 ));
             }
         }
+        // 官方 `MasqueConfig.Build` 在入站侧同样校验 `warp`（私钥/公钥/address），
+        // 错误链只有 inbound config 一层，没有 handler 那层包装。校验发生在
+        // `buildStreamSettings` 期间，早于「masque 传输只能用于 masque 入站」的判定，
+        // 所以这里不限定 handler 协议，只要 stream 是 masque 就先跑。
+        if let Some(ss) = i.stream_settings.as_ref() {
+            if let Err(e) = check_masque_warp(ss) {
+                let itag = i.tag.clone().unwrap_or_default();
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {itag} > {e}"
+                ));
+            }
+        }
         // masque 入站：官方在 Build 期就校验 users / address 前缀 / mtu。
         if i.protocol == "masque" {
             let settings = i.settings.clone().unwrap_or_default();
@@ -2683,18 +2695,6 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
                     )
                 },
             )?;
-        }
-        // 官方 `MasqueConfig.Build` 在入站侧同样校验 `warp`（私钥/公钥/address），
-        // 错误链只有 inbound config 一层，没有 handler 那层包装。
-        if i.protocol == "masque" {
-            if let Some(ss) = i.stream_settings.as_ref() {
-                if let Err(e) = check_masque_warp(ss) {
-                    let itag = i.tag.clone().unwrap_or_default();
-                    return Err(format!(
-                        "infra/conf: failed to build inbound config with tag {itag} > {e}"
-                    ));
-                }
-            }
         }
         // 官方 `infra/conf/xray.go:212-215`：handler 建完后，若 stream 是 masque 传输
         // 而 handler 不是 `*masque.ServerConfig`，直接报（load 期）。
