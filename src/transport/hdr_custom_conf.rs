@@ -76,7 +76,11 @@ fn parse_byte_slice(data: Option<&Value>, typ: &str) -> Result<Vec<u8>, String> 
             )),
         },
         "str" => match data {
-            None | Some(Value::Null) => Ok(Vec::new()),
+            // 官方 `PraseByteSlice` 直接把 `json.RawMessage` 交给 `json.Unmarshal`：
+            // 字段缺失时 RawMessage 为空，解出 `unexpected end of JSON input`；
+            // 显式 `null` 是合法 JSON，解成零值字符串。
+            None => Err("unexpected end of JSON input".to_string()),
+            Some(Value::Null) => Ok(Vec::new()),
             Some(Value::String(s)) => Ok(s.as_bytes().to_vec()),
             Some(other) => Err(format!(
                 "json: cannot unmarshal {} into Go value of type string",
@@ -84,7 +88,11 @@ fn parse_byte_slice(data: Option<&Value>, typ: &str) -> Result<Vec<u8>, String> 
             )),
         },
         "hex" => match data {
-            None | Some(Value::Null) => Ok(Vec::new()),
+            // 官方 `PraseByteSlice` 直接把 `json.RawMessage` 交给 `json.Unmarshal`：
+            // 字段缺失时 RawMessage 为空，解出 `unexpected end of JSON input`；
+            // 显式 `null` 是合法 JSON，解成零值字符串。
+            None => Err("unexpected end of JSON input".to_string()),
+            Some(Value::Null) => Ok(Vec::new()),
             Some(Value::String(s)) => decode_hex(s),
             Some(other) => Err(format!(
                 "json: cannot unmarshal {} into Go value of type string",
@@ -92,7 +100,11 @@ fn parse_byte_slice(data: Option<&Value>, typ: &str) -> Result<Vec<u8>, String> 
             )),
         },
         "base64" => match data {
-            None | Some(Value::Null) => Ok(Vec::new()),
+            // 官方 `PraseByteSlice` 直接把 `json.RawMessage` 交给 `json.Unmarshal`：
+            // 字段缺失时 RawMessage 为空，解出 `unexpected end of JSON input`；
+            // 显式 `null` 是合法 JSON，解成零值字符串。
+            None => Err("unexpected end of JSON input".to_string()),
+            Some(Value::Null) => Ok(Vec::new()),
             Some(Value::String(s)) => decode_base64(s),
             Some(other) => Err(format!(
                 "json: cannot unmarshal {} into Go value of type string",
@@ -287,10 +299,12 @@ fn raw_item(v: &Value, path: &str, ty: &str) -> Result<RawItem, String> {
         Some(Value::Null) | None => 0,
         Some(Value::Number(n)) => match n.as_i64() {
             Some(x) if (i32::MIN as i64..=i32::MAX as i64).contains(&x) => x as i32,
-            _ => return Err(format!(
+            _ => {
+                return Err(format!(
                 "json: cannot unmarshal number {} into Go struct field {path}.rand of type int32",
                 n
-            )),
+            ))
+            }
         },
         Some(other) => {
             return Err(format!(

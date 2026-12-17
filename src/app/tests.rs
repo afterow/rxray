@@ -827,6 +827,7 @@ mod fallback_validate_tests {
             dest: dest.to_string(),
             xver,
             path: path.map(|p| p.to_string()),
+            kind: None,
             name: None,
             alpn: None,
         }

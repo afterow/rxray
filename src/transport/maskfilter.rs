@@ -156,8 +156,16 @@ fn parse_list(value: Option<&serde_json::Value>, field: &str) -> Result<Vec<IpRu
         return Ok(Vec::new());
     }
     let Some(items) = v.as_array() else {
+        // 官方 `Filter` 字段是 `[]string`：非数组在 `encoding/json` 解码阶段报类型错。
+        let kind = match v {
+            serde_json::Value::Object(_) => "object",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::Bool(_) => "bool",
+            _ => "null",
+        };
         return Err(format!(
-            "invalid \"{field}\": json: cannot unmarshal value into Go value of type []string"
+            "json: cannot unmarshal {kind} into Go struct field Filter.{field} of type []string"
         ));
     };
     let mut out = Vec::new();

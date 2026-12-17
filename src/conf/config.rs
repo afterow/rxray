@@ -103,6 +103,19 @@ where
     Ok(v.unwrap_or_default().into_iter().flatten().collect())
 }
 
+/// 出站 `vnext[].users`：官方是 `[]json.RawMessage`，`null` 解成 nil（长度 0，随后由
+/// Build 报成员数文案），`[null]` 保留成空元素（随后报 `common/uuid: invalid UUID: `）。
+fn de_vec_user_keep_null<'de, D>(d: D) -> Result<Vec<User>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<Vec<Option<User>>>::deserialize(d)?;
+    Ok(v.unwrap_or_default()
+        .into_iter()
+        .map(|u| u.unwrap_or_default())
+        .collect())
+}
+
 fn de_null_vec_servers<'de, D>(d: D) -> Result<Vec<serde_json::Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1567,6 +1580,10 @@ pub struct Fallback {
     pub xver: u64,
     #[serde(default)]
     pub path: Option<String>,
+    /// 官方 `VLessInboundFallback.Type`：显式给出时（`unix` / `tcp` / `serve` …）就不再
+    /// 按 `dest` 推断，`dest` 缺失也放行（官方只判 `Type == ""`）。
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
     #[serde(default)]
     pub alpn: Option<String>,
     #[serde(default)]
@@ -1621,7 +1638,7 @@ pub struct VNext {
     /// 官方 `uint16`；`null` 解成 0（批次 333）
     #[serde(default, deserialize_with = "de_lenient_u16_zero")]
     pub port: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_vec_user_keep_null")]
     pub users: Vec<User>,
 }
 

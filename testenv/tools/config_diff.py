@@ -1353,6 +1353,23 @@ def builtin_cases() -> list[dict]:
     add('inbound port 字符串 true', {'inbounds': [{'protocol': 'socks', 'port': 'true', 'listen': '127.0.0.1', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('wireguard settings 非对象', {'inbounds': [{'protocol': 'wireguard', 'port': 10800, 'settings': 1.5}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('masque 出站缺 path', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'masque', 'settings': {'address': 'a.com', 'port': 443}}]})
+    # ---- filter 的 []string 字段解错（encoding/json 阶段，无 `infra/conf: ` 前缀） ----
+    for _fname, _fval in (('allowedSourceIPs', 65536), ('blockedSourceIPs', 'x')):
+        add(f'filter {_fname} 类型错', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'tcp', 'tcpSettings': {'header': {'type': 'none'}}, 'finalMask': {'tcp': [{'type': 'filter', 'settings': {_fname: _fval}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- vmess vnext 成员的校验顺序：先 users 数量、后 address ----
+    add('vmess vnext 空对象', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vmess', 'settings': {'vnext': [{}]}}]})
+    add('vmess vnext users 空数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vmess', 'settings': {'vnext': [{'address': 'a.com', 'port': 443, 'users': []}]}}]})
+    # ---- header-custom 服务端项给了 type 但缺 packet：`PraseByteSlice` 报 JSON 解码错 ----
+    add('hc 服务端缺 packet(hex)', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'tcp', 'tcpSettings': {'header': {}, 'finalMask': {'tcp': [{'type': 'header-custom', 'settings': {'servers': [{'type': 'hex'}]}}]}}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- wireguard peers 元素的 email 是 string ----
+    add('wireguard peers email 数字', {'inbounds': [{'protocol': 'wireguard', 'port': 10800, 'settings': {'secretKey': 'aGVsbG8=', 'address': ['10.0.0.1/32'], 'peers': [{'publicKey': 'aGVsbG8=', 'endpoint': '1.2.3.4:51820', 'email': 2147483647}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- vless fallback 显式 type 时缺 dest 放行（官方只判 `Type == ""`） ----
+    # ---- 出站 vnext users 为 null：官方当 nil（报成员数），`[null]` 元素报 uuid 错 ----
+    add('vless 出站 vnext users null', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [{'address': 'a.com', 'port': 443, 'users': None}]}}]})
+    add('vless 出站 vnext users null 元素', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [{'address': 'a.com', 'port': 443, 'users': [None]}]}}]})
+    # ---- finalmask udp 的 noise 元素必须是对象（解码期文案） ----
+    add('finalmask udp noise 元素为数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [[]]}}]}}}]})
+    add('vless fallbacks type unix 缺 dest', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'u', 'alpn': '', 'path': '/u', 'type': 'unix'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     return cases
 
 

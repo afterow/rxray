@@ -64,7 +64,10 @@ pub(crate) fn validate_fallbacks(fallbacks: &[config::Fallback]) -> Result<(), S
                 );
             }
         }
-        if fallback_dest_kind(&fb.dest).is_none() {
+        // 官方只判 `Type == ""`：显式给了 `type`（`unix`/`tcp`/`serve`…）时即使 `dest`
+        // 缺失/无法解析也放行。
+        let type_given = fb.kind.as_deref().is_some_and(|t| !t.is_empty());
+        if !type_given && fallback_dest_kind(&fb.dest).is_none() {
             return Err(
                 "VLESS fallbacks: please fill in a valid value for every \"dest\"".to_string(),
             );
@@ -220,7 +223,16 @@ pub(crate) fn validate_mask_chain(
             // （逐层过筛，逻辑与）；这里逐条校验，运行期由 maskfilter 叠加。
             // 官方客户端侧 filter 也走 Build（只是运行期不生效），这里同样校验。
             maskfilter::MaskFilter::from_settings(entry.settings.as_ref()).map_err(|e| {
-                format!("{mask_prefix} > infra/conf: failed to build mask with type filter > infra/conf: {e}")
+                // `Filter` 的 `[]string` 字段解错属 `encoding/json`，官方不套 `infra/conf: `；
+                // Build 里的 `invalid "blockedSourceIPs"` 才带。
+                let sep = if e.starts_with("json: cannot unmarshal") {
+                    ""
+                } else {
+                    "infra/conf: "
+                };
+                format!(
+                    "{mask_prefix} > infra/conf: failed to build mask with type filter > {sep}{e}"
+                )
             })?;
             continue;
         }
@@ -303,6 +315,7 @@ pub(crate) fn validate_mask_chain(
                 if e.starts_with("json: ")
                     || e.starts_with("encoding/hex: ")
                     || e.starts_with("illegal base64")
+                    || e.starts_with("unexpected end of JSON input")
                 {
                     format!("{mask_prefix} > infra/conf: failed to build mask with type header-custom > {e}")
                 } else {

@@ -1461,6 +1461,31 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
         return Err("VMess settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VMess outbounds and routing balancer instead".into());
     }
     let rec = vnext[0].as_object().cloned().unwrap_or_default();
+    // 官方 `VMessOutboundConfig.Build` 的顺序是：vnext 数量 → `users` 数量 → `address`。
+    // 简化写法（顶层 `address` 非 null）时官方自己塞 `Users: [{}]`，算 1 个成员；
+    // 显式写了 `vnext` 却没带 `users` 时 `len(nil) != 1`，直接报 users 那条。
+    let simplified = obj.get("address").map(|v| !v.is_null()).unwrap_or(false);
+    let users = rec.get("users").and_then(|v| v.as_array());
+    let users_ok = match users {
+        Some(list) => list.len() == 1,
+        None => simplified,
+    };
+    if !users_ok {
+        return Err("VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead".into());
+    }
+    let mut user_obj: Map<String, Value> = Map::new();
+    match users {
+        Some(list) => {
+            user_obj = list[0].as_object().cloned().unwrap_or_default();
+        }
+        None => {
+            for key in ["id", "security", "experiments", "level", "email"] {
+                if let Some(v) = obj.get(key) {
+                    user_obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+    }
     let address = rec
         .get("address")
         .and_then(|v| v.as_str())
@@ -1476,23 +1501,6 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_u64())
         .or_else(|| obj.get("port").and_then(|v| v.as_u64()))
         .unwrap_or(0);
-    let users = rec.get("users").and_then(|v| v.as_array());
-    let mut user_obj: Map<String, Value> = Map::new();
-    match users {
-        Some(list) => {
-            if list.len() != 1 {
-                return Err("VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead".into());
-            }
-            user_obj = list[0].as_object().cloned().unwrap_or_default();
-        }
-        None => {
-            for key in ["id", "security", "experiments", "level", "email"] {
-                if let Some(v) = obj.get(key) {
-                    user_obj.insert(key.to_string(), v.clone());
-                }
-            }
-        }
-    }
     let mut server = Map::new();
     server.insert("address".into(), json!(address));
     if port > 0 {
@@ -6412,6 +6420,24 @@ fn empty_mask_obj() -> &'static Map<String, Value> {
 }
 
 fn build_filter_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    // 官方 `Filter` 的 `blockedSourceIPs`/`allowedSourceIPs` 是 `[]string`：写成非数组时
+    // 在 `encoding/json` 解码阶段就报类型错（早于 Build 里的 `invalid "..."` 前缀）。
+    for key in ["blockedSourceIPs", "allowedSourceIPs"] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_array() {
+                let kind = match v {
+                    Value::Object(_) => "object",
+                    Value::String(_) => "string",
+                    Value::Number(_) => "number",
+                    Value::Bool(_) => "bool",
+                    _ => "null",
+                };
+                return Err(format!(
+                    "json: cannot unmarshal {kind} into Go struct field Filter.{key} of type []string"
+                ));
+            }
+        }
+    }
     let blocked = match obj.get("blockedSourceIPs") {
         Some(v) => {
             build_ip_rules(Some(v)).map_err(|e| format!("invalid \"blockedSourceIPs\": {e}"))?

@@ -109,7 +109,14 @@ impl NoiseCfg {
             // 官方 `Noise []NoiseItem`：null 解成 nil，其余非数组按 `encoding/json` 原文报。
             None | Some(Value::Null) => {}
             Some(Value::Array(list)) => {
-                for raw in list {
+                for (i, raw) in list.iter().enumerate() {
+                    // 官方 `noise []NoiseItem`：元素非对象在 `encoding/json` 解码期报。
+                    if !raw.is_object() {
+                        return Err(format!(
+                            "json: cannot unmarshal {} into NoiseMask.noise.{i} of type conf.NoiseItem",
+                            crate::transport::hdr_custom_conf::json_kind_word(raw)
+                        ));
+                    }
                     items.push(parse_item(raw)?);
                 }
             }

@@ -1302,6 +1302,7 @@ mod tests {
             name: name.map(|s| s.to_string()),
             alpn: alpn.map(|s| s.to_string()),
             path: path.map(|s| s.to_string()),
+            kind: None,
         }
     }
 

@@ -113,7 +113,9 @@ def run(binary: str, cfg: Path, dump: bool) -> tuple[int, list[str]]:
     dirs = [os.path.dirname(os.path.abspath(binary)), str(ROOT / "testenv" / "bin")]
     lines: list[str] = []
     for raw in text.splitlines():
-        ln = TS_RE.sub("", raw.rstrip())
+        # 带时间戳的行是运行期日志（warning/Info），官方走异步 logger，行序与存在性
+        # 本身就不稳定，整行丢弃；只比结论行。
+        ln = raw.rstrip()
         for d in dirs:
             if d:
                 ln = ln.replace(d, "<dirs>")

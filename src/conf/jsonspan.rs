@@ -4479,6 +4479,16 @@ fn inbound_settings_fields_error(
                 if let Kind::Array(items) = &fb.value.kind {
                     for it in items {
                         let Kind::Object(cf) = &it.kind else { continue };
+                        // 显式写 `type`（`unix` / `tcp` / `serve`…）时官方只判 `Type == ""`：
+                        // 不再按 `dest` 推断，`dest` 缺失也放行（`infra/conf/vless.go`）。
+                        let type_given = cf
+                            .iter()
+                            .find(|f| f.key.eq_ignore_ascii_case("type"))
+                            .and_then(|f| node_str(raw, &f.value))
+                            .is_some_and(|t| !t.is_empty());
+                        if type_given {
+                            continue;
+                        }
                         let ok = match cf.iter().find(|f| f.key.eq_ignore_ascii_case("dest")) {
                             None => false,
                             Some(f) if is_null(&f.value) => true,
@@ -4653,49 +4663,64 @@ fn inbound_settings_fields_error(
                             ));
                         }
                         let Kind::Object(cf) = &it.kind else { continue };
-                        // `endpoint` 是 `string`：数字只报 `number`（目标是 string 时不带字面量）。
-                        if let Some(c) = cf.iter().find(|c| c.key.eq_ignore_ascii_case("endpoint"))
-                        {
-                            if !is_null(&c.value) && !matches!(c.value.kind, Kind::Leaf("string")) {
-                                let kind = go_kind_text(raw, &c.value, "string");
-                                return Some(format!(
-                                    "{head}{detour}json: cannot unmarshal {kind} into Go struct field WireGuardConfig.peers.{i}.endpoint of type string"
-                                ));
-                            }
-                        }
-                        // `keepAlive` 是 `uint32`：负数/浮点/越界/非数字都带字面量报错。
-                        if let Some(c) = cf.iter().find(|c| c.key.eq_ignore_ascii_case("keepAlive"))
-                        {
-                            if !is_null(&c.value) {
-                                let ok = matches!(c.value.kind, Kind::Leaf("number"))
-                                    && raw[c.value.start..c.value.end].parse::<u32>().is_ok();
-                                if !ok {
-                                    let kind = match c.value.kind {
-                                        Kind::Leaf("number") => {
-                                            format!("number {}", &raw[c.value.start..c.value.end])
+                        // 官方 `WireGuardPeerConfig`：publicKey / preSharedKey / endpoint / email
+                        // 是 string，keepAlive / level 是 uint32，allowedIPs 是 []string。
+                        // Go 按 JSON 键出现顺序解码，先撞上哪个报哪个。
+                        for c in cf {
+                            let want = if c.key.eq_ignore_ascii_case("keepAlive")
+                                || c.key.eq_ignore_ascii_case("level")
+                            {
+                                "uint32"
+                            } else if c.key.eq_ignore_ascii_case("publicKey")
+                                || c.key.eq_ignore_ascii_case("preSharedKey")
+                                || c.key.eq_ignore_ascii_case("endpoint")
+                                || c.key.eq_ignore_ascii_case("email")
+                            {
+                                "string"
+                            } else {
+                                if c.key.eq_ignore_ascii_case("allowedIPs") {
+                                    if let Kind::Array(ips) = &c.value.kind {
+                                        for (j, one) in ips.iter().enumerate() {
+                                            if is_null(one)
+                                                || matches!(one.kind, Kind::Leaf("string"))
+                                            {
+                                                continue;
+                                            }
+                                            return Some(format!(
+                                                "{head}{detour}json: cannot unmarshal {} into WireGuardConfig.peers.{i}.allowedIPs.{j} of type string",
+                                                kind_name(&one.kind)
+                                            ));
                                         }
-                                        ref other => kind_name(other).to_string(),
-                                    };
-                                    return Some(format!(
-                                        "{head}{detour}json: cannot unmarshal {kind} into Go struct field WireGuardConfig.peers.{i}.keepAlive of type uint32"
-                                    ));
-                                }
-                            }
-                        }
-                        if let Some(c) =
-                            cf.iter().find(|c| c.key.eq_ignore_ascii_case("allowedIPs"))
-                        {
-                            if let Kind::Array(ips) = &c.value.kind {
-                                for (j, one) in ips.iter().enumerate() {
-                                    if is_null(one) || matches!(one.kind, Kind::Leaf("string")) {
-                                        continue;
                                     }
-                                    return Some(format!(
-                                        "{head}{detour}json: cannot unmarshal {} into WireGuardConfig.peers.{i}.allowedIPs.{j} of type string",
-                                        kind_name(&one.kind)
-                                    ));
                                 }
+                                continue;
+                            };
+                            if is_null(&c.value) {
+                                continue;
                             }
+                            let ok = if want == "string" {
+                                matches!(c.value.kind, Kind::Leaf("string"))
+                            } else {
+                                matches!(c.value.kind, Kind::Leaf("number"))
+                                    && raw[c.value.start..c.value.end].parse::<u32>().is_ok()
+                            };
+                            if ok {
+                                continue;
+                            }
+                            let kind = if want == "string" {
+                                kind_name(&c.value.kind).to_string()
+                            } else {
+                                match c.value.kind {
+                                    Kind::Leaf("number") => {
+                                        format!("number {}", &raw[c.value.start..c.value.end])
+                                    }
+                                    ref other => kind_name(other).to_string(),
+                                }
+                            };
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {kind} into Go struct field WireGuardConfig.peers.{i}.{} of type {want}",
+                                c.key
+                            ));
                         }
                     }
                 }
@@ -6151,6 +6176,32 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                 kind_name(&item.kind)
             )));
         };
+        // 官方 `VMessOutboundConfig.Build` 的每个 vnext 成员先断言 `len(Users) == 1`，
+        // 再判 `Address == nil`；VLESS 相反（先地址后用户）。顶层 `address` 非空时
+        // 官方把 receivers 覆盖成单个 target，`users` 固定 1 个，不参与校验。
+        if proto == "vmess" {
+            let simplified = sf
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("address"))
+                .map(|f| !is_null(&f.value))
+                .unwrap_or(false);
+            if !simplified {
+                let count = match ef
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("users"))
+                    .map(|f| &f.value.kind)
+                {
+                    None => Some(0usize),
+                    Some(Kind::Array(u)) => Some(u.len()),
+                    _ => None,
+                };
+                if let Some(n) = count {
+                    if n != 1 {
+                        return Some(handler("infra/conf: VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead"));
+                    }
+                }
+            }
+        }
         for f in ef {
             match f.key.as_str() {
                 "address" => {
