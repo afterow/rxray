@@ -583,10 +583,15 @@ where
 {
     let v = Option::<serde_json::Value>::deserialize(d)?;
     Ok(match v {
+        // Go 的 `json.Unmarshal` 把 `null` 解到 `string` 当零值空串（no-op），
+        // 元素因此保留在列表里并要求后续校验报错（例如 tun 的
+        // `unknown autoSystemWfpBlockLeak value: `）。非字符串的其它类型由
+        // `jsonspan` 在预检阶段按 Go 的 `cannot unmarshal ...` 报警，这里跳过。
         Some(serde_json::Value::Array(items)) => items
             .into_iter()
             .filter_map(|x| match x {
                 serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Null => Some(String::new()),
                 _ => None,
             })
             .collect(),
@@ -600,6 +605,30 @@ where
 
 /// 宽松版 `map[string]string`：非对象丢成空，值非字符串跳过。
 /// 官方 `map[string]string`：值出现 `null` 时按空串（批次 327）。
+/// 与 [`de_lenient_string_list`] 同语义，但保留「字段缺省 / 显式 null」的
+/// `None`，供 `Option<Vec<String>>` 字段（如证书的 `certificate`）使用。
+fn de_lenient_string_list_opt<'de, D>(d: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) => Some(
+            items
+                .into_iter()
+                .filter_map(|x| match x {
+                    serde_json::Value::String(s) => Some(s),
+                    serde_json::Value::Null => Some(String::new()),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Some(serde_json::Value::String(s)) => Some(s.split(',').map(str::to_string).collect()),
+        Some(_) => Some(Vec::new()),
+    })
+}
+
 fn de_lenient_str_map<'de, D>(
     d: D,
 ) -> Result<Option<std::collections::HashMap<String, String>>, D::Error>
@@ -2676,7 +2705,7 @@ pub struct GrpcSettings {
 #[derive(Debug, Deserialize, Clone)]
 pub struct TlsCertificate {
     /// 官方 `[]string`：证书/公钥的 base64 字节（与 `certificateFile` 二选一）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_string_list_opt")]
     pub certificate: Option<Vec<String>>,
     #[serde(rename = "certificateFile")]
     pub certificate_file: Option<String>,
@@ -3438,6 +3467,36 @@ mod policy_tests {
         assert!(parse_wfp_leak("foo/80").is_none()); // 未知协议名带端口
         assert!(parse_wfp_leak("[192.168.1.0/24]:tcp/80").is_none()); // 括号却给 v4
         assert!(parse_wfp_leak("2001:db8::/64:tcp/80").is_none()); // v6 未加括号
+    }
+
+    /// Go 的 `json.Unmarshal` 把 `null` 解到 `string` 当零值空串，元素保留；
+    /// tun 的 `autoSystemWfpBlockLeak` 因此会在展开时报
+    /// `unknown autoSystemWfpBlockLeak value: `（空值），而不是被静默丢弃。
+    #[test]
+    fn string_list_null_element_becomes_empty_string() {
+        #[derive(serde::Deserialize)]
+        struct W {
+            #[serde(default, deserialize_with = "de_lenient_string_list")]
+            list: Vec<String>,
+            #[serde(default, deserialize_with = "de_lenient_string_list_opt")]
+            opt: Option<Vec<String>>,
+        }
+
+        let w: W = serde_json::from_str(r#"{"list":["dns",null,"[::/0]:icmp"]}"#).unwrap();
+        assert_eq!(w.list, vec!["dns", "", "[::/0]:icmp"]);
+        assert!(w.opt.is_none());
+
+        // 显式 null 与缺省都保持 None。
+        let w: W = serde_json::from_str(r#"{"opt":null}"#).unwrap();
+        assert!(w.opt.is_none());
+
+        // 元素级 null 保留成空串（证书 `certificate: [null]` 的官方语义）。
+        let w: W = serde_json::from_str(r#"{"opt":[null]}"#).unwrap();
+        assert_eq!(w.opt, Some(vec![String::new()]));
+
+        // 单个字符串按 `,` 拆分（官方 `StringList` 的第二条分支）。
+        let w: W = serde_json::from_str(r#"{"list":"a,b"}"#).unwrap();
+        assert_eq!(w.list, vec!["a", "b"]);
     }
 
     #[test]
