@@ -4385,6 +4385,20 @@ fn inbound_settings_fields_error(
                                 id.key
                             ));
                         }
+                        // 官方 `uuid.ParseString` 接受任意非空字符串，只有空串报
+                        // `common/uuid: invalid UUID: `（批次 462）。
+                        if node_str(raw, &id.value)
+                            .map(|t| t.is_empty())
+                            .unwrap_or(false)
+                        {
+                            if proto == "vmess" {
+                                crate::deprecation(
+                                    "VMess (with no Forward Secrecy, etc.)",
+                                    "VLESS Encryption",
+                                );
+                            }
+                            return Some(format!("{head}{handler}common/uuid: invalid UUID: "));
+                        }
                         // 用户对象的其余字段。官方先把整个 `clients` 解成
                         // `[]*protocol.User`（`level` / `email` 属于这一层），再逐用户
                         // 解 account（`flow` / `encryption`），所以后者要延后报。
