@@ -329,7 +329,13 @@ pub(crate) fn validate_mask_chain(
             // 取值范围校验全部在 Build 期完成（`-test` 就会报）。
             if !is_udp {
                 fragment_stream::FragConfig::from_settings(entry.settings.as_ref()).map_err(|e| {
-                    format!("{mask_prefix} > infra/conf: failed to build mask with type fragment > infra/conf: {e}")
+                    // `packets` 的 string 类型错来自 `encoding/json`，官方不套 `infra/conf: `。
+                    let sep = if e.starts_with("json: cannot unmarshal") {
+                        ""
+                    } else {
+                        "infra/conf: "
+                    };
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type fragment > {sep}{e}")
                 })?;
                 continue;
             }

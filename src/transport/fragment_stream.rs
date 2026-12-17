@@ -50,6 +50,15 @@ impl FragConfig {
                 .as_object()
                 .ok_or_else(|| "fragment settings must be an object".to_string())?,
         };
+        // 官方 `FragmentMask.Packets string`：类型错在 `encoding/json` 解码期就报。
+        if let Some(p) = obj.get("packets") {
+            if !p.is_null() && !p.is_string() {
+                return Err(format!(
+                    "json: cannot unmarshal {} into Go struct field FragmentMask.packets of type string",
+                    crate::transport::hdr_custom_conf::json_kind_word(p)
+                ));
+            }
+        }
         let packets = obj
             .get("packets")
             .and_then(|v| v.as_str())
