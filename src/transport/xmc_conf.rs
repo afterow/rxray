@@ -126,7 +126,7 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XmcConfig, 
             for (i, p) in list.iter().enumerate() {
                 let Some(obj) = p.as_object() else {
                     return Err(format!(
-                        "json: cannot unmarshal {} into XMC.profiles.{i} of type conf.LoginProfile",
+                        "json: cannot unmarshal {} into XMC.profiles.{i} of type conf.XMCProfile",
                         json_kind_word(p)
                     ));
                 };
@@ -150,7 +150,7 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XmcConfig, 
         }
         Some(other) => {
             return Err(format!(
-                "json: cannot unmarshal {} into Go struct field XMC.profiles of type []conf.LoginProfile",
+                "json: cannot unmarshal {} into Go struct field XMC.profiles of type []conf.XMCProfile",
                 json_kind_word(other)
             ));
         }
@@ -355,7 +355,7 @@ mod tests {
         // `profiles` 非数组属解码期错误（官方 `[]LoginProfile`）。
         assert_eq!(
             from_settings(Some(&settings(r#"{"profiles":{}}"#))).unwrap_err(),
-            "json: cannot unmarshal object into Go struct field XMC.profiles of type []conf.LoginProfile"
+            "json: cannot unmarshal object into Go struct field XMC.profiles of type []conf.XMCProfile"
         );
         assert_eq!(
             from_settings(Some(&settings(r#"{"profiles":[]}"#))).unwrap_err(),

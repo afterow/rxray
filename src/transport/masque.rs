@@ -599,6 +599,12 @@ impl MasqueServerSettings {
                 raw: a.clone(),
             });
         }
+        // 官方 `Build()` 末尾：`users`、`address` 之后才校验 `mtu` 范围（批次 458）。
+        if let Some(mtu) = s.mtu {
+            if mtu != 0 && !(1280..=65535).contains(&mtu) {
+                return Err(r#"MASQUE: "mtu" must be between 1280 and 65535"#.to_string());
+            }
+        }
         // 官方 `NewServer`（创建期，不在 `Build` 期）：先要求传输是 masque，再要求
         // security=tls。用 `CREATE:` 前缀让上层包成
         // `main: failed to create server > proxy/masque: …`。`users`/`address` 这些
@@ -626,9 +632,6 @@ impl MasqueServerSettings {
             .unwrap_or_else(|| DEFAULT_PATH.to_string());
         let (path, path_query) = split_path_and_query(&raw_path);
         let mtu = s.mtu.unwrap_or(0);
-        if mtu != 0 && !(1280..=65535).contains(&mtu) {
-            return Err(r#"MASQUE: "mtu" must be between 1280 and 65535"#.to_string());
-        }
         // 官方 `proxy/masque.NewServer`：`mtu == 0` 时回落到 `masque.MinPacketSize`（1280）。
         // 配置构建期不报错（`-test` 对 mtu=0 仍是 `Configuration OK.`），运行时才取默认值。
         let mtu = if mtu == 0 {
