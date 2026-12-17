@@ -2390,6 +2390,19 @@ infra/conf: Failed to build Hysteria config. > infra/conf: UdpIdleTimeout must b
                 ));
             }
         }
+        // 官方 `proxy/dokodemo.(*DokodemoDoor).Init` 在建 server 期要求 allowedNetworks 非空，
+        // 只有显式写 `network: []` 才会空（缺省 / `""` / `[""]` 都落默认 TCP，实测过）。
+        if i.protocol == "dokodemo-door"
+            && i.settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .is_some_and(|n| n == config::NETWORK_EMPTY_ARRAY)
+        {
+            pending_create.get_or_insert_with(|| {
+                "CREATE_RAW:main: failed to create server > proxy/dokodemo: no network specified"
+                    .to_string()
+            });
+        }
         // `tun` 的 MTU 不做区间校验：官方 `TunConfig.Build` 原样透传（实测 0/40/65536
         // 都过 `-test`），越界在起核建 TUN 设备时才由系统报错。
         if i.protocol == "tun" {

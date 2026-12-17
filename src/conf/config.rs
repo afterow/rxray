@@ -503,6 +503,38 @@ where
     })
 }
 
+/// 入站 `settings.network` 显式写成空数组时的哨兵值。官方 `NetworkList.Build`
+/// 对空数组返回空列表，`dokodemo-door` 建 server 期因此报 `no network specified`；
+/// 而「缺省」和「空字符串 / 只含空串的数组」都落官方默认 `TCP`，必须区分开。
+pub(crate) const NETWORK_EMPTY_ARRAY: &str = "\u{0}network-empty-array";
+
+/// 入站 `settings.network`：`StringList`（字符串或字符串数组）。这里把「显式空数组」
+/// 折成 [`NETWORK_EMPTY_ARRAY`] 哨兵，其余非字符串形态沿用宽松丢弃（由 `jsonspan` 报解码期文案）。
+fn de_inbound_network<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<serde_json::Value>::deserialize(d)? {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Array(items)) => {
+            if items.is_empty() {
+                Some(NETWORK_EMPTY_ARRAY.to_string())
+            } else {
+                let list: Vec<String> = items
+                    .into_iter()
+                    .filter_map(|x| match x {
+                        serde_json::Value::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                Some(list.join(","))
+            }
+        }
+        _ => None,
+    })
+}
+
 /// 宽松版 `u32`：非无符号整数一律丢成 `None`，由 `jsonspan` 报官方解码期文案。
 /// 保留「键存在但值为 null」：`Option<Value>` 会把 null 折成 None（批次 328）。
 fn de_present_value<'de, D>(d: D) -> Result<Option<serde_json::Value>, D::Error>
@@ -913,9 +945,10 @@ pub struct InSettings {
     pub address: Option<AddressValue>,
     #[serde(default)]
     pub port: Option<u16>,
-    /// shadowsocks 的 `network` 是 `StringList`（字符串或数组），非字符串时由
-    /// `jsonspan` 的 Build 期检查报官方文案，这里宽松丢弃（批次 322）。
-    #[serde(default, deserialize_with = "de_lenient_string")]
+    /// shadowsocks / dokodemo-door 的 `network` 是 `StringList`（字符串或数组），非字符串时由
+    /// `jsonspan` 的 Build 期检查报官方文案；这里只把「显式空数组」保留成哨兵，
+    /// 因为官方 dokodemo 建 server 期要靠它报 `no network specified`。
+    #[serde(default, deserialize_with = "de_inbound_network")]
     pub network: Option<String>,
     /// 官方 `DokodemoConfig.PortMap map[string]string`：键是本地端口，值是 `host:port`。
     #[serde(default, rename = "portMap")]
