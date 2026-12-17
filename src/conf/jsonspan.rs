@@ -11287,7 +11287,14 @@ mod proto_settings_tests {
             "{}",
             e
         );
+        // Go 的 `UnmarshalTypeError.Field` 回显**输入键**原文（`tag` 就报 `tag`）。
         let e = err(r#"{"reverse":{"tag":123}}"#, "vless", "t");
+        assert!(
+            e.contains("VLessOutboundConfig.reverse.tag of type string"),
+            "{}",
+            e
+        );
+        let e = err(r#"{"reverse":{"TAG":123}}"#, "vless", "t");
         assert!(
             e.contains("VLessOutboundConfig.reverse.TAG of type string"),
             "{}",
