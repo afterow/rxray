@@ -2004,21 +2004,6 @@ infra/conf: unable to listen on domain address: {listen}"
                     i.tag.clone().unwrap_or_default()
                 ));
             }
-            // 官方在 handler 层要求 xdrive 的 VLESS 入站必须带真实 `decryption`（批次 282）。
-            if iss.network.as_deref() == Some("xdrive") && i.protocol == "vless" {
-                let dec = i
-                    .settings
-                    .as_ref()
-                    .and_then(|s| s.decryption.as_deref())
-                    .unwrap_or("");
-                if dec.is_empty() || dec == "none" {
-                    return Err(format!(
-                        "infra/conf: failed to build inbound config with tag {} > \
-infra/conf: the xdrive transport needs VLESS \"decryption\", run \"xray vlessenc\" to get one",
-                        i.tag.clone().unwrap_or_default()
-                    ));
-                }
-            }
         }
         if !known_in.contains(&i.protocol.as_str()) {
             return Err(format!(
@@ -2166,6 +2151,20 @@ infra/conf: failed to build inbound handler for protocol vless > common/uuid: in
 infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}"
                 )
             })?;
+            // 官方的 xdrive 对 VLESS `decryption` 的要求在 handler `Build` 末尾判定，
+            // 晚于 `decryption` 合法性（`please add/set ...`）与 fallbacks 校验。
+            if i.stream_settings
+                .as_ref()
+                .and_then(|ss| ss.network.as_deref())
+                == Some("xdrive")
+            {
+                let dec = st.decryption.as_deref().unwrap_or("");
+                if dec.is_empty() || dec == "none" {
+                    return Err(handler_err(
+                        "the xdrive transport needs VLESS \"decryption\", run \"xray vlessenc\" to get one",
+                    ));
+                }
+            }
         }
         // trojan 入站：官方 `TrojanServerConfig.Build` 先打弃用提示，再逐 client 拒 `flow`
         // （`Flow for Trojan` 已移除），错误链只到 handler 层。

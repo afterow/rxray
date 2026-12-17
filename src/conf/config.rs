@@ -896,10 +896,11 @@ pub struct InSettings {
     pub email: Option<String>,
     #[serde(default, rename = "level")]
     pub level: Option<u32>,
-    #[serde(default)]
+    /// 官方 `clients []UserConfig`：`null` 解成 nil（随后由各协议 Build 报用户态错误）。
+    #[serde(default, deserialize_with = "de_vec_user_keep_null")]
     pub clients: Vec<User>,
     /// masque 入站的 `users[]`（官方 `Clients` 非空时覆盖 `Users`）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_vec_user_keep_null")]
     pub users: Vec<User>,
     #[serde(default, deserialize_with = "de_lenient_string")]
     pub dest: Option<String>,

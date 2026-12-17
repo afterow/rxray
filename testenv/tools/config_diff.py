@@ -1357,6 +1357,10 @@ def builtin_cases() -> list[dict]:
     for _fname, _fval in (('allowedSourceIPs', 65536), ('blockedSourceIPs', 'x')):
         add(f'filter {_fname} 类型错', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'tcp', 'tcpSettings': {'header': {'type': 'none'}}, 'finalMask': {'tcp': [{'type': 'filter', 'settings': {_fname: _fval}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('filter allowedSourceIPs 元素数字', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'filter', 'settings': {'allowedSourceIPs': [65536]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- 入站 settings.clients/users 为 null：官方当 nil ----
+    add('vless clients null', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': None}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- xdrive + vless 缺 settings：先报 handler 的 decryption 提示 ----
+    add('xdrive vless 缺 settings', {'inbounds': [{'tag': 'in', 'protocol': 'vless', 'port': 443, 'streamSettings': {'network': 'xdrive', 'security': 'reality', 'realitySettings': {'serverName': 'a.com', 'privateKey': 'aGVsbG8='}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     # ---- freedom finalRules 的 blockDelay 是 *Int32Range：数字也合法 ----
     add('finalRules blockDelay 数字单值', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {'finalRules': [{'action': 'block', 'blockDelay': 2147483647}]}}]})
     add('finalRules blockDelay 数字区间', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {'finalRules': [{'action': 'block', 'blockDelay': '10-20'}]}}]})
