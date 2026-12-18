@@ -582,6 +582,34 @@ def builtin_cases() -> list[dict]:
         known="重复键+PortList 追加语义，Value 解析后已丢失重复键",
     )
 
+    # ---- YAML 输入：锚点/别名/merge 键（官方 go-yaml v3 全支持）----
+    add_raw(
+        "yaml 锚点+merge",
+        {"c.yaml": "base: &b\n  port: 10800\n  protocol: socks\ninbounds:\n  - <<: *b\n    tag: in\noutbounds:\n  - protocol: freedom\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 序列项锚点",
+        {"c.yaml": "inbounds:\n  - &ib\n    port: 10800\n    protocol: socks\n    settings: {}\noutbounds:\n  - protocol: freedom\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml flow 序列多别名",
+        {"c.yaml": "b1: &b1\n  port: 10800\n  protocol: socks\nb2: &b2\n  port: 10801\ninbounds:\n  - <<: [*b1, *b2]\n    settings: {}\noutbounds:\n  - protocol: freedom\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 标量锚点",
+        {"c.yaml": "a: &x 5\nb: *x\noutbounds:\n  - protocol: freedom\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw("yaml 未知别名", {"c.yaml": "a: *nope\n"}, ["-c", "c.yaml"])
+    add_raw(
+        "yaml 块状基本形态",
+        {"c.yaml": "log:\n  loglevel: warning\noutbounds:\n  - protocol: freedom\n    tag: direct\n"},
+        ["-c", "c.yaml"],
+    )
+
     # ---- 多配置合并（多个 `-c`）：官方 `mergeconf` 按给定顺序合并，后者覆盖前者 ----
     _socks_m = {"inbounds": [{"tag": "in", "port": 10800, "protocol": "socks", "settings": {}}]}
     _free_m = {"outbounds": [{"tag": "direct", "protocol": "freedom"}]}

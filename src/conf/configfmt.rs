@@ -626,7 +626,74 @@ fn yaml_key(k: &str) -> Result<String, String> {
     Ok(t.to_string())
 }
 
-fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Value, String> {
+/// YAML 锚点表：`&name` 定义、`*name` 引用、`<<: *name` 合并。
+type YAnchors = std::collections::HashMap<String, Value>;
+
+/// 拆出 `&name` 定义前缀，返回 (锚点名, 余下内容)。
+fn split_anchor_def(s: &str) -> (Option<String>, String) {
+    let t = s.trim_start();
+    if let Some(rest) = t.strip_prefix('&') {
+        let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+        let name = rest[..end].to_string();
+        if !name.is_empty() {
+            return (Some(name), rest[end..].trim_start().to_string());
+        }
+    }
+    (None, s.to_string())
+}
+
+/// `<<` 合并键：显式键优先，多个来源按出现顺序先到先得（go-yaml 语义）。
+fn merge_into_map(map: &mut Map<String, Value>, v: Value) {
+    match v {
+        Value::Object(m) => {
+            for (k, val) in m {
+                if !map.contains_key(&k) {
+                    map.insert(k, val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for it in items {
+                merge_into_map(map, it);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 解析值 token，额外支持 flow 序列里的别名（`<<: [*a, *b]`）。
+fn parse_value_token(s: &str, anchors: &YAnchors) -> Result<Value, String> {
+    let t = s.trim();
+    if t.starts_with('[') && t.trim_end().ends_with(']') {
+        let inner = &t.trim_end()[1..t.trim_end().len() - 1];
+        let items = split_flow(inner)?;
+        let mut arr = Vec::new();
+        for it in items {
+            let it = it.trim();
+            if it.is_empty() {
+                continue;
+            }
+            if let Some(name) = it.strip_prefix('*') {
+                let name = name.trim();
+                let Some(v) = anchors.get(name).cloned() else {
+                    return Err(format!("yaml: unknown anchor '{name}' referenced"));
+                };
+                arr.push(v);
+            } else {
+                arr.push(parse_scalar_token(it)?);
+            }
+        }
+        return Ok(Value::Array(arr));
+    }
+    parse_scalar_token(t)
+}
+
+fn parse_node(
+    lines: &[YLine],
+    pos: &mut usize,
+    min_indent: usize,
+    anchors: &mut YAnchors,
+) -> Result<Value, String> {
     if *pos >= lines.len() {
         return Ok(Value::Null);
     }
@@ -640,16 +707,31 @@ fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Val
         while *pos < lines.len() && lines[*pos].indent == ind && is_dash_item(&lines[*pos].text) {
             let line = lines[*pos].clone();
             let after_raw = &line.text[1..];
-            let after = after_raw.trim_start();
-            let spaces = after_raw.chars().count() - after.chars().count();
+            let after_trim = after_raw.trim_start();
+            let spaces = after_raw.chars().count() - after_trim.chars().count();
             let item_indent = ind + 1 + spaces;
+            let (anchor, after_owned) = split_anchor_def(after_trim);
+            let after = after_owned.as_str();
             if after.is_empty() {
                 *pos += 1;
-                if *pos < lines.len() && lines[*pos].indent > ind {
-                    arr.push(parse_node(lines, pos, ind + 1)?);
+                let v = if *pos < lines.len() && lines[*pos].indent > ind {
+                    parse_node(lines, pos, ind + 1, anchors)?
                 } else {
-                    arr.push(Value::Null);
+                    Value::Null
+                };
+                if let Some(name) = anchor {
+                    anchors.insert(name, v.clone());
                 }
+                arr.push(v);
+                continue;
+            }
+            if let Some(name) = after.strip_prefix('*') {
+                let name = name.trim();
+                let Some(v) = anchors.get(name).cloned() else {
+                    return Err(format!("yaml: unknown anchor '{name}' referenced"));
+                };
+                *pos += 1;
+                arr.push(v);
                 continue;
             }
             let mut sub: Vec<YLine> = vec![YLine {
@@ -674,7 +756,7 @@ fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Val
             }
             *pos = j;
             let mut sub_pos = 0usize;
-            arr.push(parse_node(&sub, &mut sub_pos, 0)?);
+            arr.push(parse_node(&sub, &mut sub_pos, 0, anchors)?);
         }
         return Ok(Value::Array(arr));
     }
@@ -706,7 +788,8 @@ fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Val
             ));
         };
         let key = yaml_key(k).map_err(|e| with_yaml_line(line.line, e))?;
-        let rest = rest.to_string();
+        let (anchor, rest_owned) = split_anchor_def(rest);
+        let rest = rest_owned;
         *pos += 1;
         let value = if rest == "|"
             || rest == "|-"
@@ -756,20 +839,33 @@ fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Val
         } else if rest.is_empty() {
             if *pos < lines.len() && lines[*pos].indent > ind {
                 let next_ind = lines[*pos].indent;
-                parse_node(lines, pos, next_ind)?
+                parse_node(lines, pos, next_ind, anchors)?
             } else if *pos < lines.len()
                 && lines[*pos].indent == ind
                 && is_dash_item(&lines[*pos].text)
             {
                 // YAML 的无缩进序列（pyyaml 默认输出形态）
-                parse_node(lines, pos, ind)?
+                parse_node(lines, pos, ind, anchors)?
             } else {
                 Value::Null
             }
+        } else if let Some(name) = rest.strip_prefix('*') {
+            let name = name.trim();
+            let Some(v) = anchors.get(name).cloned() else {
+                return Err(format!("yaml: unknown anchor '{name}' referenced"));
+            };
+            v
         } else {
-            parse_scalar_token(&rest).map_err(|e| with_yaml_line(line.line, e))?
+            parse_value_token(&rest, anchors).map_err(|e| with_yaml_line(line.line, e))?
         };
-        map.insert(key, value);
+        if let Some(name) = anchor {
+            anchors.insert(name, value.clone());
+        }
+        if key == "<<" {
+            merge_into_map(&mut map, value);
+        } else {
+            map.insert(key, value);
+        }
     }
     Ok(Value::Object(map))
 }
@@ -789,7 +885,8 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     }
     let mut pos = 0usize;
     let indent = lines[0].indent;
-    let v = parse_node(&lines, &mut pos, indent).map_err(|e| {
+    let mut anchors: YAnchors = YAnchors::new();
+    let v = parse_node(&lines, &mut pos, indent, &mut anchors).map_err(|e| {
         // 批次 471（官方 y2-unclosed-quote）：未闭合引号在 go-yaml 里报到 EOF 行
         // （末内容行 +1），而不是引号所在行；这里统一覆盖成 EOF 行号。
         if e.contains("found unexpected end of stream") {
@@ -2009,6 +2106,37 @@ mod configfmt_yaml_node_gap_tests {
             Err(e) => e,
             Ok(_) => panic!("expected yaml error for {text}"),
         }
+    }
+
+    #[test]
+    fn yaml_to_json_resolves_anchors_aliases_and_merge_keys() {
+        // `&name` 定义 → `*name` 引用 → `<<: *name` 合并；显式键优先，多来源先到先得。
+        let v = yaml_to_json(
+            "base: &b\n  port: 10800\n  protocol: socks\ninbounds:\n  - <<: *b\n    tag: in\n",
+        )
+        .unwrap();
+        let ib = &v["inbounds"][0];
+        assert_eq!(ib["port"], serde_json::json!(10800));
+        assert_eq!(ib["protocol"], "socks");
+        assert_eq!(ib["tag"], "in");
+
+        // 标量锚点 + 别名
+        let v = yaml_to_json("a: &x 5\nb: *x\n").unwrap();
+        assert_eq!(v["b"], serde_json::json!(5));
+
+        // flow 序列里的多个别名，先到先得
+        let v =
+            yaml_to_json("b1: &b1\n  port: 1\nb2: &b2\n  port: 2\ninbounds:\n  - <<: [*b1, *b2]\n")
+                .unwrap();
+        assert_eq!(v["inbounds"][0]["port"], serde_json::json!(1));
+
+        // 显式键优先于 merge
+        let v = yaml_to_json("b: &b\n  port: 1\ninbounds:\n  - <<: *b\n    port: 9\n").unwrap();
+        assert_eq!(v["inbounds"][0]["port"], serde_json::json!(9));
+
+        // 未知别名按 go-yaml 文案报错
+        let e = yaml_to_json("a: *nope\n").unwrap_err();
+        assert!(e.contains("unknown anchor 'nope' referenced"), "{e}");
     }
 
     #[test]
