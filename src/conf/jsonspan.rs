@@ -3905,6 +3905,35 @@ infra/conf: Failed to unmarshal \"extra\". > "
         }
     }
     let _ = raw;
+    if !inbound {
+        // 官方 `SplitHTTPConfig.Build` 收尾那条：`stream-one` 不允许 `downloadSettings`。
+        for key in ["xhttpSettings", "splithttpSettings"] {
+            let Some(o) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case(key)) else {
+                continue;
+            };
+            let Kind::Object(of) = &o.value.kind else {
+                continue;
+            };
+            let mode = of
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("mode"))
+                .and_then(|f| node_str(raw, &f.value))
+                .unwrap_or_default();
+            if mode != "stream-one" {
+                continue;
+            }
+            if let Some(d) = of
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("downloadSettings"))
+            {
+                if !is_null(&d.value) {
+                    return Some(format!(
+                        "{head}infra/conf: Failed to build XHTTP config. > infra/conf: Can not use \"downloadSettings\" in \"stream-one\" mode."
+                    ));
+                }
+            }
+        }
+    }
     None
 }
 
@@ -5218,15 +5247,66 @@ fn outbound_handler_required_error(
     tag: &str,
     proto: &str,
 ) -> Option<String> {
-    if proto != "shadowsocks" {
-        return None;
-    }
     let st = fields
         .iter()
         .find(|f| f.key.eq_ignore_ascii_case("settings"))?;
     let Kind::Object(sf) = &st.value.kind else {
         return None;
     };
+    if proto == "vless" {
+        // 官方 `VLessOutboundConfig.Build`：每个 vnext 的每个 user 都要有
+        // `encryption: "none"`（或缺省时由顶层补齐）。
+        let top_enc = sf
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("encryption"))
+            .and_then(|f| node_str(raw, &f.value))
+            .unwrap_or_default();
+        let mut users: Vec<&Node> = Vec::new();
+        if let Some(v) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("vnext")) {
+            if let Kind::Array(items) = &v.value.kind {
+                for it in items {
+                    if let Kind::Object(vf) = &it.kind {
+                        if let Some(u) = vf.iter().find(|f| f.key.eq_ignore_ascii_case("users")) {
+                            if let Kind::Array(us) = &u.value.kind {
+                                users.extend(us.iter());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(u) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("users")) {
+            if let Kind::Array(us) = &u.value.kind {
+                users.extend(us.iter());
+            }
+        }
+        // 成员数不为 1 时官方的报错是「users should have one and only one member」，
+        // 那条由 validate 负责，这里不抢跑。
+        if users.len() != 1 {
+            return None;
+        }
+        for u in users {
+            let enc = match &u.kind {
+                Kind::Object(uf) => uf
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("encryption"))
+                    .and_then(|f| node_str(raw, &f.value))
+                    .unwrap_or_else(|| top_enc.clone()),
+                _ => top_enc.clone(),
+            };
+            if enc.is_empty() {
+                return Some(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol vless > \
+infra/conf: VLESS users: please add/set \"encryption\":\"none\" for every user"
+                ));
+            }
+        }
+        return None;
+    }
+    if proto != "shadowsocks" {
+        return None;
+    }
     // 两种形态：`servers: [{address,port,method,password}]` 与扁平写法。
     let target: Vec<&Field> = match sf.iter().find(|f| f.key.eq_ignore_ascii_case("servers")) {
         Some(s) => match &s.value.kind {
