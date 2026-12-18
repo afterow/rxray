@@ -5328,7 +5328,7 @@ fn outbound_handler_required_error(
     let Kind::Object(sf) = &st.value.kind else {
         return None;
     };
-    if proto == "vless" {
+    if proto == "vless" || proto == "vmess" {
         // 官方 `VLessOutboundConfig.Build`：每个 vnext 的每个 user 都要有
         // `encryption: "none"`（或缺省时由顶层补齐）。
         let top_enc = sf
@@ -5367,7 +5367,7 @@ fn outbound_handler_required_error(
                 if !uf.iter().any(|f| f.key.eq_ignore_ascii_case("id")) {
                     return Some(format!(
                         "infra/conf: failed to build outbound config with tag {tag} > \
-infra/conf: failed to build outbound handler for protocol vless > \
+infra/conf: failed to build outbound handler for protocol {proto} > \
 common/uuid: invalid UUID: "
                     ));
                 }
@@ -5380,7 +5380,7 @@ common/uuid: invalid UUID: "
                     .unwrap_or_else(|| top_enc.clone()),
                 _ => top_enc.clone(),
             };
-            if enc.is_empty() {
+            if enc.is_empty() && proto == "vless" {
                 return Some(format!(
                     "infra/conf: failed to build outbound config with tag {tag} > \
 infra/conf: failed to build outbound handler for protocol vless > \
