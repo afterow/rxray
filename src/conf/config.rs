@@ -4799,28 +4799,18 @@ mod json_position_tests {
         // 官方 `findOffset` 在 `Offset >= len(b)` 时返回 nil，于是不打印位置；
         // 闭符恰是文件最后一个字节就属于这种情况。
         for t in [r#"{"a":1,}"#, "[1,]", r#"{"inbounds": [}"#] {
+            // `load_text` 这一层只带 `parse <path>: ` 前缀，`failed to read config file`
+            // 由 loader 包装；这里只关心位置串是否出现。
             let e = err(t);
-            assert!(
-                e.contains("failed to read config file > invalid character"),
-                "{t} => {e}"
-            );
+            assert!(e.contains("invalid character"), "{t} => {e}");
             assert!(!e.contains("at line"), "{t} => {e}");
         }
         // 闭符后面还有内容：照常打印位置，且位置是该字符的 1 起字节偏移。
         let e = err(r#"{"outbounds":[{"protocol":"freedom"},]}"#);
-        assert!(
-            e.contains("failed to read config file at line 1 char 38 >"),
-            "{e}"
-        );
+        assert!(e.contains("at line 1 char 38 >"), "{e}");
         let e = err(r#"{"log":{},"outbounds":[{"protocol":"freedom"},]}"#);
-        assert!(
-            e.contains("failed to read config file at line 1 char 47 >"),
-            "{e}"
-        );
+        assert!(e.contains("at line 1 char 47 >"), "{e}");
         let e = err(r#"{"a":1,}x"#);
-        assert!(
-            e.contains("failed to read config file at line 1 char 8 >"),
-            "{e}"
-        );
+        assert!(e.contains("at line 1 char 8 >"), "{e}");
     }
 }
