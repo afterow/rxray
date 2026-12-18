@@ -3341,6 +3341,34 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
                     "{head}infra/conf: REALITY only supports RAW, XHTTP and gRPC for now."
                 ));
             }
+            // 官方 `REALITYConfig.Build` 的字段校验也在 stream 构建期（早于 handler），
+            // 复用 `confpb` 的同一套文案：`privateKey` / `shortIds` 缺失、`shortId` 混用等。
+            let rs = ss_fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("realitySettings"));
+            let rs = match rs {
+                None => {
+                    return Some(format!(
+                        "{head}infra/conf: REALITY: Empty \"realitySettings\"."
+                    ))
+                }
+                Some(f) if is_null(&f.value) => {
+                    return Some(format!(
+                        "{head}infra/conf: REALITY: Empty \"realitySettings\"."
+                    ))
+                }
+                Some(f) => f,
+            };
+            if let Kind::Object(_) = rs.value.kind {
+                let text = &raw[rs.value.start..rs.value.end];
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+                    if let Err(e) = crate::confpb::build_reality_config(&v) {
+                        return Some(format!(
+                            "{head}infra/conf: Failed to build REALITY config. > infra/conf: {e}"
+                        ));
+                    }
+                }
+            }
         }
     }
     if let Some(obj) = ss_fields
@@ -4902,6 +4930,17 @@ fn inbound_tls_cert_error(raw: &str, fields: &[Field], tag: &str) -> Option<Stri
     let Kind::Object(sf) = &ss.value.kind else {
         return None;
     };
+    // 官方 `StreamConfig.Build` 只在 `security == "tls"` 时构建 TLS 配置（读证书）；
+    // `security` 空 / `none` 时 `tlsSettings` 整段被忽略，证书文件不打开。
+    let security = sf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("security"))
+        .and_then(|f| node_str(raw, &f.value))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if security.is_empty() || security == "none" {
+        return None;
+    }
     let ts = sf
         .iter()
         .find(|f| f.key.eq_ignore_ascii_case("tlsSettings"))?;
