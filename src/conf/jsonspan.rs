@@ -6701,6 +6701,16 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
             kind_name(&node.kind)
         )));
     };
+    // 官方解码阶段先把 `vnext` 逐元素解成 `[]*Vnext`（元素非对象即类型错），
+    // 之后 `Build` 才判成员数——所以元素形态检查要排在数量检查之前。
+    for (i, item) in items.iter().enumerate() {
+        if !is_null(item) && !matches!(item.kind, Kind::Object(_)) {
+            return Some(load(&format!(
+                "json: cannot unmarshal {} into {struct_ty}.{key}.{i} of type {elem_ty}",
+                kind_name(&item.kind)
+            )));
+        }
+    }
     // 官方 `VMess/VLessOutboundConfig.Build` 先判 `vnext` 成员数，再逐成员解 users：
     // 成员数不为 1 时，users 里的类型错根本不会露出来。
     if matches!(proto, "vmess" | "vless") && items.len() != 1 {
