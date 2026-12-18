@@ -278,6 +278,16 @@ def main():
                    0, "Configuration OK.")
         _yaml_case("cf-yaml-end-marker-only", b"# c\n...\n",
                    23, "yaml: line 1: did not find expected node content")
+        _yaml_case("cf-yaml-tag-str", b"log:\n  loglevel: !!str 5\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-tag-int", b'log:\n  loglevel: !!int "5"\n',
+                   23, "json: cannot unmarshal number into Go struct field Config.log.loglevel of type string")
+        _yaml_case("cf-yaml-tag-bool", b"log:\n  loglevel: !!bool true\n",
+                   23, "json: cannot unmarshal bool into Go struct field Config.log.loglevel of type string")
+        _yaml_case("cf-yaml-tag-null", b"log:\n  loglevel: !!null\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-multi-doc", b"log:\n  loglevel: warning\n---\nlog: 1\n",
+                   0, "Configuration OK.")
 
         # ===== TOML：值后多余 token、Inf/NaN 拒绝 =====
         def _toml_case(label, body, needle):

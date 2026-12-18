@@ -214,6 +214,10 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             continue;
         }
         if trimmed == "---" {
+            // 多文档：go-yaml 的 Unmarshal 只取第一个文档，第二个 `---` 起全部忽略。
+            if seen_content {
+                break;
+            }
             seen_doc_start = true;
             continue;
         }
@@ -710,6 +714,59 @@ fn merge_into_map(map: &mut Map<String, Value>, v: Value) {
 /// 解析值 token，额外支持 flow 序列里的别名（`<<: [*a, *b]`）。
 fn parse_value_token(s: &str, anchors: &YAnchors) -> Result<Value, String> {
     let t = s.trim();
+    // 显式 tag（`!!str`/`!!int`/`!!float`/`!!bool`/`!!null`）：go-yaml 会按 tag 转类型，
+    // 例如 `loglevel: !!int "5"` 解出来是数字，随后 json 解码报类型错。
+    if let Some(rest) = t.strip_prefix("!!") {
+        let (tag, body) = match rest.find(char::is_whitespace) {
+            Some(i) => (&rest[..i], rest[i..].trim()),
+            None => (rest, ""),
+        };
+        let bare = |b: &str| -> String {
+            let b = b.trim();
+            if (b.starts_with('"') && b.ends_with('"') && b.len() >= 2)
+                || (b.starts_with('\'') && b.ends_with('\'') && b.len() >= 2)
+            {
+                b[1..b.len() - 1].to_string()
+            } else {
+                b.to_string()
+            }
+        };
+        match tag {
+            "str" => return Ok(Value::String(bare(body))),
+            "int" => {
+                let v = bare(body);
+                if let Ok(i) = v.parse::<i64>() {
+                    return Ok(Value::from(i));
+                }
+                return Ok(Value::String(v));
+            }
+            "float" => {
+                let v = bare(body);
+                if let Ok(f) = v.parse::<f64>() {
+                    // Go `json.Marshal` 对 float64 整数值输出不带 `.0`（`!!float 1` → `1`）。
+                    return Ok(toml_number(f));
+                }
+                return Ok(Value::String(v));
+            }
+            "bool" => {
+                let v = bare(body).to_ascii_lowercase();
+                if v == "true" {
+                    return Ok(Value::Bool(true));
+                }
+                if v == "false" {
+                    return Ok(Value::Bool(false));
+                }
+                return Ok(Value::String(bare(body)));
+            }
+            "null" => return Ok(Value::Null),
+            _ => {}
+        }
+        // 其余 tag（`!!seq`/`!!map`/自定义）忽略 tag 解析余下内容。
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        return parse_value_token(body, anchors);
+    }
     if t.starts_with('[') && t.trim_end().ends_with(']') {
         let inner = &t.trim_end()[1..t.trim_end().len() - 1];
         let items = split_flow(inner)?;
@@ -3438,6 +3495,55 @@ mod configfmt_yaml_scalar_gap_tests {
         assert_eq!(
             yaml_to_json("%YAML 1.3\n---\na: 1\n").unwrap_err(),
             "yaml: found incompatible YAML document"
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod configfmt_yaml_tag_gap_tests {
+    use super::*;
+
+    fn pv(t: &str) -> Result<Value, String> {
+        parse_value_token(t, &YAnchors::new())
+    }
+
+    /// 显式 tag：go-yaml 按 tag 转类型，未知 tag 忽略后照常解析。
+    #[test]
+    fn explicit_tags_follow_go_yaml() {
+        assert_eq!(pv("!!str 5").unwrap(), Value::String("5".into()));
+        assert_eq!(
+            pv("!!str warning").unwrap(),
+            Value::String("warning".into())
+        );
+        assert_eq!(pv("!!str \"5\"").unwrap(), Value::String("5".into()));
+        assert_eq!(pv("!!int 5").unwrap(), Value::from(5));
+        assert_eq!(pv("!!int \"5\"").unwrap(), Value::from(5));
+        assert_eq!(pv("!!bool true").unwrap(), Value::Bool(true));
+        assert_eq!(pv("!!bool \"false\"").unwrap(), Value::Bool(false));
+        assert_eq!(pv("!!null").unwrap(), Value::Null);
+        assert_eq!(pv("!!null x").unwrap(), Value::Null);
+        assert_eq!(pv("!foo bar").unwrap(), Value::String("bar".into()));
+        // `!!float` 整数值按 Go `json.Marshal(float64)` 输出为整数形态。
+        assert_eq!(pv("!!float 1").unwrap(), Value::from(1));
+        assert_eq!(pv("!!float 1.5").unwrap().as_f64(), Some(1.5));
+    }
+
+    fn j(t: &str) -> Value {
+        yaml_to_json(t).expect("应能解码")
+    }
+
+    /// 多文档：`Unmarshal` 只取第一个文档，第二个 `---` 之后全部忽略。
+    #[test]
+    fn only_first_document_is_decoded() {
+        assert_eq!(
+            j("log:\n  loglevel: warning\n---\nlog: 1\n")["log"]["loglevel"],
+            Value::String("warning".into())
+        );
+        // 第二个文档即使语法坏掉也不影响。
+        assert_eq!(
+            j("---\nlog:\n  loglevel: warning\n---\n[bad\n")["log"]["loglevel"],
+            Value::String("warning".into())
         );
     }
 }

@@ -618,6 +618,52 @@ def builtin_cases() -> list[dict]:
         {"c.yaml": "log:\n  loglevel: warning\noutbounds:\n  - protocol: freedom\n    tag: direct\n"},
         ["-c", "c.yaml"],
     )
+    # ---- YAML 显式 tag（`!!str/!!int/!!float/!!bool/!!null`）：go-yaml 按 tag 转类型 ----
+    add_raw(
+        "yaml !!str tag",
+        {"c.yaml": "log:\n  loglevel: !!str 5\noutbounds:\n  - protocol: freedom\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml !!str tag dump",
+        {"c.yaml": "log:\n  loglevel: !!str warning\noutbounds:\n  - protocol: freedom\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml !!int tag 数字类型",
+        {"c.yaml": "log:\n  loglevel: !!int \"5\"\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml !!float tag 整数值",
+        {"c.yaml": "log:\n  loglevel: !!float 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml !!bool tag",
+        {"c.yaml": "log:\n  loglevel: !!bool true\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml !!null tag",
+        {"c.yaml": "log:\n  loglevel: !!null\noutbounds:\n  - protocol: freedom\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 未知名 tag 忽略",
+        {"c.yaml": "log:\n  loglevel: !foo bar\noutbounds:\n  - protocol: freedom\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 多文档只取第一个",
+        {"c.yaml": "log:\n  loglevel: warning\n---\nlog: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 多文档第二文档坏掉",
+        {"c.yaml": "---\nlog:\n  loglevel: warning\n---\n[bad\n"},
+        ["-c", "c.yaml"],
+    )
 
     # ---- 多配置合并（多个 `-c`）：官方 `mergeconf` 按给定顺序合并，后者覆盖前者 ----
     _socks_m = {"inbounds": [{"tag": "in", "port": 10800, "protocol": "socks", "settings": {}}]}
