@@ -876,7 +876,7 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     let head = text.trim_start();
     if head.starts_with('{') || head.starts_with('[') {
         if let Ok(v) = serde_json::from_str::<Value>(head) {
-            return Ok(v);
+            return Ok(sort_keys_deep(&v));
         }
     }
     let lines = yaml_lines(text)?;
@@ -906,7 +906,7 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
             ));
         }
     }
-    Ok(v)
+    Ok(sort_keys_deep(&v))
 }
 
 /// 整行是不是一个闭合的 flow collection（`[a, b]` / `{a: 1}`），字符串内容不计括号。
@@ -1298,11 +1298,30 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     format!("({line}, {col0}): {msg}")
 }
 
+/// 官方 YAML/TOML 走「先解到 `map[string]interface{}`，再 `json.Marshal`」：
+/// Go 序列化 map 时键按字节序重排，因此转换后的 JSON 文本里**每一层对象**都是字母序。
+/// 这一步决定 `-dump` 中 `json.RawMessage` 子树（settings / rules …）的键序。
+fn sort_keys_deep(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for k in keys {
+                out.insert(k.clone(), sort_keys_deep(&m[k]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sort_keys_deep).collect()),
+        other => other.clone(),
+    }
+}
+
 pub fn toml_to_json(text: &str) -> Result<Value, String> {
     let doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|e: toml_edit::TomlError| toml_error_text(&e, text))?;
-    Ok(toml_table_to_json(doc.as_table()))
+    Ok(sort_keys_deep(&toml_table_to_json(doc.as_table())))
 }
 
 // ---------------------------------------------------------------- 加载
@@ -2443,5 +2462,26 @@ mod configfmt_toml_error_gap_tests {
         for (src, want) in cases {
             assert_eq!(&err(src), want, "源码={src:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod configfmt_key_order_gap_tests {
+    use super::*;
+
+    /// yaml/toml 转 json 后，每层对象的键按字节序（官方 `map[string]interface{}` →
+    /// `json.Marshal` 的行为），`-dump` 的 raw 子树键序即由此决定。
+    #[test]
+    fn yaml_and_toml_exports_sort_object_keys() {
+        let v = yaml_to_json("b: 1\na:\n  d: 2\n  c: 3\n").unwrap();
+        assert_eq!(v.to_string(), r#"{"a":{"c":3,"d":2},"b":1}"#);
+        let v = toml_to_json("[t]\ny = 1\nx = 2\n").unwrap();
+        assert_eq!(v.to_string(), r#"{"t":{"x":2,"y":1}}"#);
+        // `-format yaml` 吃 JSON 文本时同样走 map 序列化，键也重排。
+        let v = yaml_to_json("{\"b\":{\"d\":1,\"c\":2}}").unwrap();
+        assert_eq!(v.to_string(), r#"{"b":{"c":2,"d":1}}"#);
+        // 数组保持原序。
+        let v = yaml_to_json("l:\n  - b: 1\n    a: 2\n").unwrap();
+        assert_eq!(v.to_string(), r#"{"l":[{"a":2,"b":1}]}"#);
     }
 }

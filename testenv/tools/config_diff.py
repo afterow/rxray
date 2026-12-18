@@ -1814,6 +1814,103 @@ def builtin_cases() -> list[dict]:
     add_raw("toml 语法错 重复表头", {"a.toml": "[a]\nb = 1\n[a]\n"}, ["-c", "a.toml"])
     add_raw("toml 语法错 非法布尔", {"a.toml": "a = tru"}, ["-c", "a.toml"])
     add_raw("toml 语法错 第二行未闭字符串", {"a.toml": '[a]\nb = "x"\nc = "y'}, ["-c", "a.toml"])
+    # ---- 同语义配置的 yaml/toml 输入：转换后键按字母序（Go map → json.Marshal），
+    # 因此 `-dump` 里 raw 子树（settings/rules/tcpSettings.header）也是字母序 ----
+    add_raw("yaml dump 键序 路由规则", {"a.yaml": """log:
+  loglevel: warning
+inbounds:
+  - port: 1080
+    protocol: socks
+    settings:
+      udp: true
+outbounds:
+  - protocol: freedom
+routing:
+  rules:
+    - type: field
+      outboundTag: o
+      domain:
+        - geosite:cn
+"""}, ["-dump", "-c", "a.yaml"])
+    add_raw("toml dump 键序 vless 客户端", {"a.toml": """[[inbounds]]
+port = 1080
+protocol = "vless"
+[[inbounds.settings.clients]]
+id = "3b3c3d3e-0000-4000-8000-000000000001"
+flow = "xtls-rprx-vision"
+[inbounds.settings]
+decryption = "none"
+[[outbounds]]
+protocol = "freedom"
+"""}, ["-dump", "-c", "a.toml"])
+    add_raw("yaml dump 键序 tcp header", {"a.yaml": """inbounds:
+  - port: 9090
+    protocol: vmess
+    settings:
+      clients:
+        - id: 3b3c3d3e-0000-4000-8000-00000000000d
+    streamSettings:
+      network: tcp
+      tcpSettings:
+        acceptProxyProtocol: true
+        header:
+          type: http
+          request:
+            path:
+              - /p
+            headers:
+              Host:
+                - h.example.com
+outbounds:
+  - protocol: freedom
+"""}, ["-dump", "-c", "a.yaml"])
+    add_raw("toml dump 键序 sockopt 与 mux", {"a.toml": """[[inbounds]]
+port = 443
+protocol = "vless"
+[inbounds.settings]
+decryption = "none"
+[inbounds.streamSettings]
+network = "tcp"
+[inbounds.streamSettings.sockopt]
+tcpFastOpen = true
+mark = 255
+tcpMptcp = false
+[[outbounds]]
+protocol = "freedom"
+[outbounds.mux]
+enabled = true
+concurrency = 8
+xudpConcurrency = 16
+"""}, ["-dump", "-c", "a.toml"])
+    add_raw("yaml dump 键序 api 与 balancers", {"a.yaml": """api:
+  tag: api
+  services:
+    - HandlerService
+balancers:
+  - tag: bal
+    selector:
+      - o1
+    strategy:
+      type: leastPing
+inbounds:
+  - port: 1080
+    protocol: socks
+    settings: {}
+outbounds:
+  - tag: o1
+    protocol: freedom
+"""}, ["-dump", "-c", "a.yaml"])
+    add_raw("toml dump 键序 dns 与 hosts", {"a.toml": """[dns]
+servers = ["8.8.8.8", "localhost"]
+[dns.hosts]
+"domain:a.example.com" = "127.0.0.1"
+[[inbounds]]
+port = 1080
+protocol = "socks"
+[inbounds.settings]
+[[outbounds]]
+protocol = "freedom"
+"""}, ["-dump", "-c", "a.toml"])
     add_raw("toml 标量被 dotted 表扩展", {"a.toml": "a = 1\n[a.b]\nc = 2"}, ["-c", "a.toml"],
         known="官方回显 Go 内部类型 %#v（*toml.tomlValue 结构体），措辞与位置均不可移植，暂不追")
     # ---- masque warp：官方 `Config.Build` 的 privateKey/publicKey/address 逐项校验 ----
