@@ -7525,6 +7525,23 @@ common/geodata: {inner}"
                 }
             }
         }
+        // 官方 `RoutingConfig.Build` 逐条规则先定 TargetTag：两个 tag 都空直接报，
+        // 且这条属于 routing 段，必须早于出站构建（否则出站的 freedom/gRPC 错会抢跑）。
+        let tag_of = |k: &str| {
+            fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case(k))
+                .and_then(|f| node_str(raw, &f.value))
+                .unwrap_or_default()
+        };
+        if tag_of("outboundTag").is_empty() && tag_of("balancerTag").is_empty() {
+            return Some(
+                "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > \
+infra/conf: neither outboundTag nor balancerTag is specified in routing rule"
+                    .to_string(),
+            );
+        }
     }
     None
 }
