@@ -2685,7 +2685,7 @@ mod configfmt_yaml_lines_gap_tests {
 
     #[test]
     fn yaml_lines_skips_blank_comments_directives_and_keeps_indent_line() {
-        let text = "# 注释\n\n---\n%YAML 1.2\n...\n  a: 1\n    b: 2 # 行内注释\n";
+        let text = "# 注释\n\n---\n%YAML 1.1\n...\n  a: 1\n    b: 2 # 行内注释\n";
         let lines = yaml_lines(text).unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "a: 1");
@@ -2702,8 +2702,9 @@ mod configfmt_yaml_lines_gap_tests {
             Err(e) => e,
             Ok(_) => panic!("expected yaml error for {text}"),
         };
+        // 首个 token 位置上的 tab：官方 problem mark 为空，不带行号。
         let err = yaml_err("\ta: 1");
-        assert!(err.contains("yaml: line 1"), "{}", err);
+        assert_eq!(err, "yaml: found character that cannot start any token");
         // 多行中第二行 tab：错误行号透传为 line 2。
         let err = yaml_err("a: 1\n\tb: 2");
         assert!(err.contains("yaml: line 2"), "{}", err);
@@ -2951,7 +2952,11 @@ mod configfmt_yaml_node_gap_tests {
     fn yaml_to_json_rejects_unexpected_indent_and_missing_colon() {
         // 标量键之后出现更深缩进的行：意外的 key 缩进。
         let e = yaml_err("a: 1\n  b: 2\n");
-        assert!(e.contains("did not find expected key"), "{}", e);
+        assert!(
+            e.contains("mapping values are not allowed in this context"),
+            "{}",
+            e
+        );
 
         // 映射块里出现无冒号的非序列行。
         let e = yaml_err("a: 1\nbareline\n");
@@ -3368,7 +3373,7 @@ mod configfmt_yaml_scalar_gap_tests {
         );
         assert_eq!(
             yaml_to_json("a: 1\n\nb: 2\n- c\n").unwrap_err(),
-            "yaml: line 2: did not find expected key"
+            "yaml: line 3: did not find expected key"
         );
     }
 
