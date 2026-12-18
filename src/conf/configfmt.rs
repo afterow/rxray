@@ -1447,7 +1447,7 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
         if msg.contains("unclosed table") {
             // 交给下面的通用分支（官方同形态，文案已对齐）。
         } else if msg.contains("unquoted keys cannot be empty") {
-            let rest = line_text.trim_start().trim_start_matches('[');
+            let rest = line_text.trim_start().strip_prefix('[').unwrap_or("");
             if rest.trim_start().starts_with(']') {
                 return format!("({line}, 2): unexpected token \"]\", was expecting a table key");
             }
@@ -1670,7 +1670,12 @@ fn toml_drop_trailing_dotted_header(text: &str) -> Option<String> {
     if !(hdr.starts_with('[') && hdr.ends_with(']') && !hdr.starts_with("[[")) {
         return None;
     }
-    let name = hdr.trim_start_matches('[').trim_end_matches(']').trim();
+    let name = hdr
+        .strip_prefix('[')
+        .unwrap_or(hdr)
+        .strip_suffix(']')
+        .unwrap_or(hdr)
+        .trim();
     if name.is_empty() {
         return None;
     }
@@ -3460,9 +3465,9 @@ mod configfmt_toml_misplaced_gap_tests {
         assert_eq!(toml_non_finite_tag("log = 1.5\n"), None);
         match convert_text_to_json("log = inf\n", "toml") {
             Err(e) => assert!(
-                e.to_string()
+                format!("{e:?}")
                     .contains("failed to convert map to json > json: unsupported value: +Inf"),
-                "{e}"
+                "{e:?}"
             ),
             Ok(v) => panic!("unexpected ok: {v}"),
         }
@@ -3489,7 +3494,7 @@ mod configfmt_toml_misplaced_gap_tests {
         );
         // dotted key 隐式建表后，再显式声明同名空表头是合法的。
         let v = toml_to_json("log.level = 1\n[log]\n").unwrap();
-        assert_eq!(v["log"]["level"], json!(1));
+        assert_eq!(v["log"]["level"], Value::from(1));
     }
 
     /// 值后多余 token 的完整诊断（列号 1-based，String/`[` 再 +1）。
