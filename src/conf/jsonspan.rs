@@ -6770,16 +6770,19 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                     }
                     // 官方 `VLessOutboundConfig.Build` 对每个 vnext 先判 `v.Address == nil`
                     // 再解用户，所以地址缺失时要压过 `users[].id` 的错误。
-                    if proto == "vless" {
+                    if matches!(proto, "vmess" | "vless") {
                         let bad = ef
                             .iter()
                             .find(|f| f.key.eq_ignore_ascii_case("address"))
                             .map(|f| is_null(&f.value))
                             .unwrap_or(true);
                         if bad {
-                            return Some(handler(
-                                "infra/conf: VLESS vnext: \"address\" is not set",
-                            ));
+                            let msg = if proto == "vmess" {
+                                "infra/conf: VMess vnext: \"address\" is not set"
+                            } else {
+                                "infra/conf: VLESS vnext: \"address\" is not set"
+                            };
+                            return Some(handler(msg));
                         }
                     }
                     let Kind::Array(users) = &f.value.kind else {
