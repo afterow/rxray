@@ -9492,7 +9492,10 @@ mod observatory_tests {
         let msgs: Vec<String> = got.iter().map(|(_, m)| m.clone()).collect();
         for k in ["httpMethod", "connectivity", "outboundTag"] {
             let want = format!("Config.burstObservatory.pingConfig.{k} of type string");
-            assert!(msgs.iter().any(|m| m.contains(&want)), "缺 {want}: {msgs:?}");
+            assert!(
+                msgs.iter().any(|m| m.contains(&want)),
+                "缺 {want}: {msgs:?}"
+            );
         }
     }
 
