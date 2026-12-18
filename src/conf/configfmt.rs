@@ -1151,8 +1151,8 @@ fn toml_value_span(s: &str) -> usize {
 fn toml_misplaced_desc(tok: &str) -> (String, bool) {
     let low = tok.to_ascii_lowercase();
     let bare = low.trim_start_matches(['+', '-']);
-    if tok.starts_with('[') {
-        let inner = tok[1..].trim_end_matches(']').trim();
+    if let Some(inner) = tok.strip_prefix('[') {
+        let inner = inner.trim_end_matches(']').trim();
         if inner.is_empty() {
             return ("\"]\", was expecting a table key".to_string(), true);
         }
