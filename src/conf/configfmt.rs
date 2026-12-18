@@ -1430,10 +1430,9 @@ invalid character '\\ufeff' looking for beginning of value"
         let t = cleaned.trim_end();
         match t.strip_suffix('\u{feff}') {
             Some(rest) => cleaned = rest.to_string(),
-            None => {
-                cleaned.truncate(t.len());
-                break;
-            }
+            // 不裁尾随空白：官方 `TeeReader` 记录的是完整剥后字节，
+            // `findOffset` 的位置串长度按它算（末尾换行会让「闭符是最后一字节」的判定翻面）。
+            None => break,
         }
     }
     if cleaned.trim().is_empty() {

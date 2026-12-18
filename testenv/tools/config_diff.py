@@ -85,6 +85,8 @@ def run_case(binary: str, case: dict, workroot: str) -> tuple[int, list[str]]:
     name = re.sub(r"[^A-Za-z0-9_.-]", "_", case["name"])[:40]
     d = tempfile.mkdtemp(prefix=f"cfgdiff-{name}-", dir=workroot)
     def write(path: str, body) -> None:
+        # confdir 用例需要在临时目录里建子目录。
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         # `bytes` 原文用于非法 UTF-8 这类必须按字节构造的样例。
         if isinstance(body, (bytes, bytearray)):
             with open(path, "wb") as f:
@@ -2071,6 +2073,23 @@ protocol = "freedom"
             ["-dump", "-c", "a.json"])
     add_raw("jsonc 前后块注释包裹", {"a.json": b'/* a */ {"log":{"loglevel":"w"}} /* b */'},
             ["-dump", "-c", "a.json"])
+    # ---- 多文件合并 / confdir：逐文件错链与「语法错优先于类型错」 ----
+    _ok = b'{"inbounds":[{"protocol":"socks","port":10800,"settings":{}}],"outbounds":[{"protocol":"freedom","settings":{}}]}'
+    for _name, _bad in [
+        ("多文件第二个纯注释", b"// only\n"),
+        ("多文件第二个注释内非法字节", b"{\"log\": /* x */ \xff}"),
+        ("多文件第二个语法错压类型错", b'{\n// c\n"log": "a",\n// d\n}\n'),
+        ("多文件第二个尾部注释后非法字节", b'{"log":{"loglevel":"w"}}\n// tail\n\xff'),
+    ]:
+        add_raw(_name, {"a.json": _ok, "b.json": _bad}, ["-test", "-c", "a.json", "-c", "b.json"])
+        add_raw(_name + "（dump）", {"a.json": _ok, "b.json": _bad},
+                ["-dump", "-c", "a.json", "-c", "b.json"])
+    add_raw("多文件首个空文件", {"a.json": b"", "b.json": _ok}, ["-test", "-c", "a.json", "-c", "b.json"])
+    add_raw("confdir 内含纯注释文件", {"d/01.json": _ok, "d/02.json": b"// only\n"},
+            ["-test", "-c", "d/"])
+    add_raw("confdir 内含语法错文件（dump）",
+            {"d/01.json": _ok, "d/02.json": b'{\n// c\n"log": "a",\n// d\n}\n'},
+            ["-dump", "-c", "d/"])
     return cases
 
 

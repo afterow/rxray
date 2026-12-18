@@ -2960,11 +2960,19 @@ pub fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String>
         .nth(e.line().saturating_sub(1))
         .unwrap_or("");
     let idx = e.column().saturating_sub(1);
-    let (byte_off, ch) = line_text
+    let (mut byte_off, mut ch) = line_text
         .char_indices()
         .nth(idx)
         .map(|(b, c)| (b, Some(c)))
         .unwrap_or((line_text.len(), None));
+    // serde 的 `trailing comma` 有时把列指到该行**行尾之后**（闭符后面还有换行时），
+    // 而 Go 报的是闭符本身的位置，回退到行内最后一个字符。
+    if ch.is_none() && body.starts_with("trailing comma") {
+        if let Some((b, c)) = line_text.char_indices().last() {
+            byte_off = b;
+            ch = Some(c);
+        }
+    }
     // `trailing comma` 的字符是容器的闭符，措辞按所在容器定。
     let kind = if body.starts_with("trailing comma") {
         match innermost_container(text, line_start(text, e.line()) + byte_off) {
@@ -3003,16 +3011,38 @@ pub fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String>
     // `SyntaxError.Offset` 是**错误字符的 1 起字节偏移**。所以「闭符恰是文件最后一个字节」
     // 时不打印位置（`{"a":1,}`、`[1,]`、`{"inbounds": [}`），而闭符后面还有内容时照常打印
     // （`{"outbounds":[{},]}` 报 `at line 1 char 38`）。位置与容器类型无关。
-    let abs = line_start(text, e.line()) + byte_off;
+    let mut abs = line_start(text, e.line()) + byte_off;
+    let mut final_ch = ch;
+    if body.starts_with("trailing comma") {
+        // serde 的列可能指到闭符之后（闭符后还有换行/空白时），Go 报的始终是闭符本身：
+        // 从候选位置向前找对应的闭符，再反算行列。
+        let close = if kind == "looking for beginning of object key string" {
+            '}'
+        } else {
+            ']'
+        };
+        let upto = abs.min(text.len());
+        if let Some((i, c)) = text[..upto].char_indices().rev().find(|&(_, c)| c == close) {
+            abs = i;
+            final_ch = Some(c);
+        }
+    }
     let no_pos = abs + 1 >= text.len();
     if no_pos {
-        return Some(format!("invalid character {} {kind}", go_char_lit(ch)));
+        return Some(format!(
+            "invalid character {} {kind}",
+            go_char_lit(final_ch)
+        ));
     }
+    let (line_no, char_no) = if body.starts_with("trailing comma") {
+        let l = 1 + text[..abs].matches('\n').count();
+        (l, abs - line_start(text, l) + 1)
+    } else {
+        (e.line(), byte_off + 1)
+    };
     Some(format!(
-        "at line {} char {} > invalid character {} {kind}",
-        e.line(),
-        byte_off + 1,
-        go_char_lit(ch)
+        "at line {line_no} char {char_no} > invalid character {} {kind}",
+        go_char_lit(final_ch)
     ))
 }
 
@@ -3117,6 +3147,17 @@ impl Config {
     /// `load` 的文本入口：多配置合并后的文本走同一套解码期/Build 期检查（批次 312）。
     /// `path` 只用于错误文案里的 `Name:` 与格式推断。
     pub(crate) fn load_text(text: String, path: &str) -> Result<Self, String> {
+        // 语法错优先于一切解码期/Build 期错误：官方 `encoding/json` 的扫描阶段遇到
+        // 语法错直接 panic 返回，之前 `saveError` 存下的类型错会被丢掉
+        // （`{"log": "a",\n}` 官方报 `line 2 char 1 invalid character '}' looking for
+        // beginning of object key string`，而不是 log 的类型错）。
+        // 流式 `Deserializer` 只解第一个 JSON 值，尾部垃圾不校验（`{"a":1} x` 判 OK）。
+        let mut de = serde_json::Deserializer::from_str(&text);
+        let mut value =
+            <serde_json::Value as serde::Deserialize>::deserialize(&mut de).map_err(|e| {
+                let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
+                format!("parse {path}: {detail}")
+            })?;
         // 官方按 JSON 键出现顺序解码：观测器的 duration 字段若排在 `inbounds` /
         // `outbounds` 之前，它的 `invalid duration` 先于主数组的类型错报出。
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -3156,14 +3197,6 @@ impl Config {
         if let Some(msg) = crate::jsonspan::outbound_settings_error(&text) {
             return Err(msg);
         }
-        // 官方用流式 `json.Decoder`：只解第一个 JSON 值，尾部垃圾不校验
-        // （`{"a":1} x` 判 OK），语法错文案走 Go `encoding/json` 的措辞。
-        let mut de = serde_json::Deserializer::from_str(&text);
-        let mut value =
-            <serde_json::Value as serde::Deserialize>::deserialize(&mut de).map_err(|e| {
-                let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
-                format!("parse {path}: {detail}")
-            })?;
         // 顶层必须是对象或 `null`（官方解成零值 Config）；其余类型是
         // `json: cannot unmarshal <type> into Go value of type conf.Config`，
         // 其中数组带 `at line L char C`（位置固定按 offset=1 算），标量不带。
@@ -4792,6 +4825,23 @@ mod json_position_tests {
             Err(e) => e,
             Ok(_) => panic!("这条配置应当报错：{text}"),
         }
+    }
+
+    /// 语法错优先于解码期的类型错：官方 `encoding/json` 的扫描阶段遇语法错直接
+    /// 返回，之前 `saveError` 存的类型错被丢掉（`{"log": "a",\n}` 报的是 `}` 的错）。
+    #[test]
+    fn syntax_error_beats_type_error() {
+        let e = err("{\n\"log\": \"a\",\n}\n");
+        assert_eq!(
+            e,
+            "parse 0.json: at line 3 char 1 > invalid character '}' looking for beginning of object key string"
+        );
+        // 语法合法时类型错照常报出。
+        let e = err("{\"log\":\"a\"}");
+        assert!(
+            e.contains("json: cannot unmarshal string into Go struct field Config.log"),
+            "{e}"
+        );
     }
 
     #[test]

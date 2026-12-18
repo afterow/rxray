@@ -231,9 +231,7 @@ fn load_merged_inner(
         // YAML/TOML 的报错形态不同（位置基于各自语法），暂不在此覆盖。
         // yaml/toml 也是「先转成 JSON 再 Unmarshal」（官方的 `YAMLToJSON`/`TOML→map`），
         // 因此同一套解码期检查作用在转换后的 JSON 文本上，`Format:` 仍是原格式。
-        if let Some(msg) = crate::config::decode_span_error(&cleaned, p) {
-            return Err(msg);
-        }
+        // 语法错优先（同 `load_text`）：官方扫描阶段直接返回语法错，类型错被覆盖。
         // 官方用流式 `json.Decoder`：只解第一个 JSON 值，尾部垃圾不校验。
         let mut de = serde_json::Deserializer::from_str(&cleaned);
         let v: Value = <Value as serde::Deserialize>::deserialize(&mut de).map_err(|e| {
@@ -259,6 +257,10 @@ fn load_merged_inner(
             };
             decode_error(p, fmt, &body)
         })?;
+        // 语法合法后再判解码期的 Go 类型错误（解码期检查批次 236/245/279/318）。
+        if let Some(msg) = crate::config::decode_span_error(&cleaned, p) {
+            return Err(msg);
+        }
         // 顶层不是对象（`conf.Config` 是 struct）：官方 dump 与 `-test` 共用同一解码链，
         // 错误串是 `failed to read config file[ at line L char C] > json: cannot unmarshal …`。
         if let Some(msg) = crate::config::go_json_top_type_error(&cleaned, &v) {
