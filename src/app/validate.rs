@@ -2379,8 +2379,9 @@ infra/conf: failed to build inbound handler for protocol vless > common/uuid: in
 infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}"
                 )
             })?;
-            // 官方的 xdrive 对 VLESS `decryption` 的要求在 handler `Build` 末尾判定，
-            // 晚于 `decryption` 合法性（`please add/set ...`）与 fallbacks 校验。
+            // 官方的 xdrive 对 VLESS `decryption` 的要求晚于 `decryption` 合法性
+            // （`please add/set ...`）与 fallbacks 校验，且错误链只到 inbound config 层
+            // （实测不带 `failed to build inbound handler for protocol vless` 段）。
             if i.stream_settings
                 .as_ref()
                 .and_then(|ss| ss.network.as_deref())
@@ -2388,8 +2389,9 @@ infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}
             {
                 let dec = st.decryption.as_deref().unwrap_or("");
                 if dec.is_empty() || dec == "none" {
-                    return Err(handler_err(
-                        "the xdrive transport needs VLESS \"decryption\", run \"xray vlessenc\" to get one",
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: the xdrive transport needs VLESS \"decryption\", run \"xray vlessenc\" to get one"
                     ));
                 }
             }
