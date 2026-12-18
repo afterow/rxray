@@ -2766,6 +2766,22 @@ pub struct TlsCertificate {
     pub build_chain: bool,
 }
 
+/// 观测器 duration 错在 `serial.LoadConfig` 阶段的完整错误链。
+fn observatory_decode_chain(err: String, path: &str) -> String {
+    let format = {
+        let f = crate::pbjson::format_of(path);
+        if f.is_empty() {
+            "json"
+        } else {
+            f
+        }
+    };
+    format!(
+        "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
+infra/conf/serial: failed to read config file > {err}"
+    )
+}
+
 /// 官方 `duration.Duration.UnmarshalJSON`：字符串走 `time.ParseDuration`，其余类型报
 /// `invalid duration: <%v>`。只覆盖 observatory / burstObservatory 里的 interval 类字段。
 fn duration_field(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
@@ -2794,8 +2810,21 @@ fn duration_field(obj: &serde_json::Map<String, serde_json::Value>) -> Option<St
 /// Go 的字段解码顺序（文档顺序）检查 duration 字段。返回第一条错误文案。
 /// 观察器的 `duration.Duration` 解码期错误（`-dump` 也触发，批次 318）。
 pub(crate) fn observatory_decode_error(root: &serde_json::Value) -> Option<String> {
+    observatory_scan(root, false)
+}
+
+/// 官方按 JSON 键出现顺序解码：`inbounds` / `outbounds` 位置靠前时，它们的类型错
+/// 先于观测器的 duration 错报出。这里在扫描到这两个键时提前收手。
+fn observatory_doc_order_error(root: &serde_json::Value) -> Option<String> {
+    observatory_scan(root, true)
+}
+
+fn observatory_scan(root: &serde_json::Value, stop_at_main_lists: bool) -> Option<String> {
     let obj = root.as_object()?;
     for (k, v) in obj {
+        if stop_at_main_lists && matches!(k.as_str(), "inbounds" | "outbounds") {
+            return None;
+        }
         match k.as_str() {
             "observatory" => {
                 if let Some(o) = v.as_object() {
@@ -3093,6 +3122,13 @@ impl Config {
     /// `load` 的文本入口：多配置合并后的文本走同一套解码期/Build 期检查（批次 312）。
     /// `path` 只用于错误文案里的 `Name:` 与格式推断。
     pub(crate) fn load_text(text: String, path: &str) -> Result<Self, String> {
+        // 官方按 JSON 键出现顺序解码：观测器的 duration 字段若排在 `inbounds` /
+        // `outbounds` 之前，它的 `invalid duration` 先于主数组的类型错报出。
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(err) = observatory_doc_order_error(&v) {
+                return Err(observatory_decode_chain(err, path));
+            }
+        }
         // 解码期的 Go 类型错误（批次 236/245/279/318）；`-dump` 走同一个函数。
         if let Some(msg) = decode_span_error(&text, path) {
             return Err(msg);
@@ -3152,18 +3188,7 @@ impl Config {
         // `UnmarshalJSON`（observatory / burstObservatory 的 interval 类字段），
         // 报错链是 `failed to decode config: &{Name:x Format:json} > failed to read config file > …`。
         if let Some(err) = observatory_decode_error(&value) {
-            let format = {
-                let f = crate::pbjson::format_of(path);
-                if f.is_empty() {
-                    "json"
-                } else {
-                    f
-                }
-            };
-            return Err(format!(
-                "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
-infra/conf/serial: failed to read config file > {err}"
-            ));
+            return Err(observatory_decode_chain(err, path));
         }
         let counts: Vec<Option<usize>> = value
             .get("inbounds")
@@ -3652,6 +3677,19 @@ mod util_tests {
         assert!(parse_reality_pubkey("AAAA").is_err());
         // 空串同样长度不足。
         assert!(parse_reality_pubkey("").is_err());
+    }
+
+    #[test]
+    fn observatory_duration_precedes_main_lists_in_doc_order() {
+        // 官方按 JSON 键顺序解码：观测器排在主数组之前时先报 duration 错。
+        let v = json!({"burstObservatory": {"pingConfig": {"timeout": [null]}}, "outbounds": [-1]});
+        assert_eq!(
+            observatory_doc_order_error(&v).as_deref(),
+            Some("invalid duration: [<nil>]")
+        );
+        // 主数组在前时不抢跑，交给主数组自身的类型错。
+        let v = json!({"outbounds": [-1], "burstObservatory": {"pingConfig": {"timeout": [null]}}});
+        assert_eq!(observatory_doc_order_error(&v), None);
     }
 
     #[test]
