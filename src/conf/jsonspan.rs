@@ -5022,6 +5022,22 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
                     "infra/conf: failed to build inbound config with tag {tag} > {msg}"
                 ));
             }
+            // 官方 `InboundDetourConfig.Build` 在端口之后解析 `listen`：非 IP、非
+            // `localhost` 的域名地址直接报错（这条也要早于出站段）。
+            let listen = fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("listen"))
+                .and_then(|f| node_str(raw, &f.value))
+                .unwrap_or_default();
+            if !listen.is_empty()
+                && listen != "localhost"
+                && listen.parse::<std::net::IpAddr>().is_err()
+            {
+                return Some(format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: unable to listen on domain address: {listen}"
+                ));
+            }
         }
         // 官方 `StreamConfig.Build` 会先把 `tlsSettings` 建成 TLS 配置（读证书文件），
         // 再处理 `tcpSettings.header` / `xhttpSettings.extra` / `sockopt`。所以证书文件
