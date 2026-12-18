@@ -425,6 +425,27 @@ where
     })
 }
 
+/// freedom `finalRules[].ip` 专用：对非字符串元素宽容丢弃，类型/语法错由 jsonspan
+/// 的 freedom 段按官方文案补报（与 `de_string_list` 的严格语义分开，避免影响路由规则）。
+fn de_string_list_lenient<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(serde_json::Value::String(s)) => vec![s],
+        Some(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|it| match it {
+                serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Null => Some(String::new()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
 /// `null` → 空串（官方 `string` 字段对 `null` 解成零值，批次 326）。
 fn de_string_or_empty<'de, D>(d: D) -> Result<String, D::Error>
 where
@@ -1626,7 +1647,9 @@ pub struct FinalRule {
     pub port: Option<PortSpec>,
     /// 官方 `*StringList`：单个字符串或字符串数组都合法（`null` 元素按空串）。
     /// 语法同路由 `ip`（`geoip:*` / `ext:*` 同样走 geodata 解析）。
-    #[serde(default, deserialize_with = "de_string_list")]
+    /// 非字符串元素宽容丢弃：官方只在 freedom 的 Build 期报
+    /// `unknown format of a string list: [...]`，protocol 未知时根本不碰 settings。
+    #[serde(default, deserialize_with = "de_string_list_lenient")]
     pub ip: Vec<String>,
     /// "30" | "30-90"：黑洞多少秒后再关闭连接。
     #[serde(
