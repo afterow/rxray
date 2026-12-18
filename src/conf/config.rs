@@ -3020,7 +3020,7 @@ fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String> {
 /// `json: cannot unmarshal <type> into Go value of type conf.Config`。
 /// 实测只有数组带 `at line L char C`，且位置固定按输入偏移 1 换算（首个字节是换行时
 /// 报 `line 2 char 0`）。`null` 解成零值 Config，不报错。
-fn go_json_top_type_error(text: &str, value: &serde_json::Value) -> Option<String> {
+pub fn go_json_top_type_error(text: &str, value: &serde_json::Value) -> Option<String> {
     let (go, with_pos) = match value {
         serde_json::Value::Object(_) | serde_json::Value::Null => return None,
         serde_json::Value::String(_) => ("string", false),

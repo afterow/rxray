@@ -241,6 +241,16 @@ fn load_merged_inner(
                 &format!("{} > {e}", crate::configfmt::json_error_prefix()),
             )
         })?;
+        // 顶层不是对象（`conf.Config` 是 struct）：官方 dump 与 `-test` 共用同一解码链，
+        // 错误串是 `failed to read config file[ at line L char C] > json: cannot unmarshal …`。
+        if let Some(msg) = crate::config::go_json_top_type_error(&cleaned, &v) {
+            let body = if msg.starts_with("at line ") {
+                format!("infra/conf/serial: failed to read config file {msg}")
+            } else {
+                format!("infra/conf/serial: failed to read config file > {msg}")
+            };
+            return Err(decode_error(p, fmt, &body));
+        }
         if let Some(err) = crate::config::observatory_decode_error(&v) {
             return Err(decode_error(
                 p,

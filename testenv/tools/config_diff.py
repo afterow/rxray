@@ -1911,6 +1911,16 @@ protocol = "socks"
 [[outbounds]]
 protocol = "freedom"
 """}, ["-dump", "-c", "a.toml"])
+    # ---- `-dump` 顶层非对象：官方 GetMergedConfig 也走同一解码链 ----
+    add_raw("dump 顶层数组 json", {"a.json": "[1,2]"}, ["-dump", "-c", "a.json"])
+    add_raw("dump 顶层字符串 json", {"a.json": '"str"'}, ["-dump", "-c", "a.json"])
+    add_raw("dump 顶层数字 json", {"a.json": "1"}, ["-dump", "-c", "a.json"])
+    add_raw("dump 顶层布尔 json", {"a.json": "true"}, ["-dump", "-c", "a.json"])
+    add_raw("dump 顶层数组 yaml", {"a.yaml": "[1,2]"}, ["-dump", "-c", "a.yaml"])
+    add_raw("dump 顶层 null", {"a.json": "null"}, ["-dump", "-c", "a.json"])
+    add_raw("dump 多文件其一带数组", {"a.json": '{"a":1}', "b.json": "[1]"}, ["-dump", "-d", "a.json,b.json"])
+    add_raw("dump 忽略 format 只按扩展名", {"a.yaml": "[log]\nloglevel = \"warning\"\n"},
+        ["-dump", "-format", "toml", "-c", "a.yaml"])
     add_raw("toml 标量被 dotted 表扩展", {"a.toml": "a = 1\n[a.b]\nc = 2"}, ["-c", "a.toml"],
         known="官方回显 Go 内部类型 %#v（*toml.tomlValue 结构体），措辞与位置均不可移植，暂不追")
     # ---- masque warp：官方 `Config.Build` 的 privateKey/publicKey/address 逐项校验 ----
