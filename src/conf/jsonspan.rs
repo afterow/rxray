@@ -4422,6 +4422,29 @@ fn inbound_settings_fields_error(
             } else {
                 ("invalid VMess user", "VMessAccount")
             };
+            // 官方按 JSON 键出现顺序解码：`fallbacks` 排在 `decryption` 之前时，
+            // fallbacks 元素的形状错误先于 decryption 的类型错误报出。
+            if proto == "vless" {
+                if let (Some(fi), Some(di)) = (
+                    sf.iter()
+                        .position(|f| f.key.eq_ignore_ascii_case("fallbacks")),
+                    sf.iter()
+                        .position(|f| f.key.eq_ignore_ascii_case("decryption")),
+                ) {
+                    if fi < di {
+                        if let Kind::Array(items) = &sf[fi].value.kind {
+                            for (i, it) in items.iter().enumerate() {
+                                if !is_null(it) && !matches!(it.kind, Kind::Object(_)) {
+                                    return Some(format!(
+                                        "{head}{detour}json: cannot unmarshal {} into VLessInboundConfig.fallbacks.{i} of type conf.VLessInboundFallback",
+                                        kind_name(&it.kind)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(d) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("decryption")) {
                 if is_null(&d.value) {
                     return Some(format!(
@@ -7792,6 +7815,27 @@ Config.routing.balancers.0.strategy.type of type string"
                 format!("{h}{proto} > common/uuid: invalid UUID: ")
             );
         }
+    }
+
+    #[test]
+    fn vless_fallbacks_shape_precedes_decryption_in_key_order() {
+        // Go 按 JSON 键出现顺序解码，先撞上哪个错报哪个。
+        let fb_first = r#"{"inbounds":[{"tag":"t","protocol":"vless","port":443,"settings":{"users":[],"fallbacks":[{},{"dest":80},[]],"decryption":true}}]}"#;
+        let m = inbound_build_error(fb_first).unwrap();
+        assert!(
+            m.ends_with(
+                "json: cannot unmarshal array into VLessInboundConfig.fallbacks.2 of type conf.VLessInboundFallback"
+            ),
+            "{m}"
+        );
+        let dec_first = r#"{"inbounds":[{"tag":"t","protocol":"vless","port":443,"settings":{"users":[],"decryption":true,"fallbacks":[{},{"dest":80},[]]}}]}"#;
+        let m = inbound_build_error(dec_first).unwrap();
+        assert!(
+            m.ends_with(
+                "json: cannot unmarshal bool into Go struct field VLessInboundConfig.decryption of type string"
+            ),
+            "{m}"
+        );
     }
 
     #[test]
