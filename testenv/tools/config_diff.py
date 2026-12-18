@@ -2058,6 +2058,19 @@ protocol = "freedom"
             ["-test", "-c", "a.json"])
     add_raw("jsonc 语法错优先（dump）", {"a.json": b'{\n// c\n"a": 1,\n// d\n}\n\xff'},
             ["-dump", "-c", "a.json"])
+    # ---- JSONC 注释与字符串字面量的边界：字符串内的 `//`、`/*`、`#` 不被剥 ----
+    for _name, _body in [
+        ("jsonc 字符串内双斜杠", b'{"log":{"loglevel":"http://x//y"}}'),
+        ("jsonc 字符串内块注释形态", b'{"log":{"loglevel":"/* not */"},"inbounds":[{"protocol":"socks","port":10800,"settings":{}}],"outbounds":[{"protocol":"freedom","settings":{}}]}'),
+        ("jsonc 字符串内井号", b'{"log":{"loglevel":"# c"}}'),
+        ("jsonc 单引号按官方当字符串起始", b"{'a':1}"),
+    ]:
+        add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"])
+        add_raw(_name + "（dump）", {"a.json": _body}, ["-dump", "-c", "a.json"])
+    add_raw("jsonc 尾部注释后仍是完整配置", {"a.json": b'{"log":{"loglevel":"a"} /* t */}\n// end\n'},
+            ["-dump", "-c", "a.json"])
+    add_raw("jsonc 前后块注释包裹", {"a.json": b'/* a */ {"log":{"loglevel":"w"}} /* b */'},
+            ["-dump", "-c", "a.json"])
     return cases
 
 
