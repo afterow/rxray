@@ -3740,7 +3740,8 @@ mod configfmt_yaml_tag_gap_tests {
         );
         // tag 与 anchor 可任意顺序。
         assert_eq!(split_tag_prefix("!!str &x 5").0.as_deref(), Some("str"));
-        assert_eq!(split_tag_prefix("!foo bar").0.as_deref(), Some("foo"));
+        // 单感叹号 tag 不是标准命名空间，带 `!` 前缀返回以示区别。
+        assert_eq!(split_tag_prefix("!foo bar").0.as_deref(), Some("!foo"));
         assert_eq!(split_tag_prefix("!<verbatim> x").0, None);
         assert_eq!(split_tag_prefix("plain").0, None);
         // `!!float` 整数值按 Go `json.Marshal(float64)` 输出为整数形态。
