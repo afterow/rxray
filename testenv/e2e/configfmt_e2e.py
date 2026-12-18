@@ -302,6 +302,8 @@ def main():
                    0, "Configuration OK.")
         _yaml_case("cf-yaml-block-inner-hash", b"log:\n  loglevel: |\n    # c\n",
                    0, "Configuration OK.")
+        _yaml_case("cf-yaml-block-in-seq", b"a:\n- |+\n  x\n\nb: 1\n",
+                   0, "Configuration OK.")
 
         # ===== TOML：值后多余 token、Inf/NaN 拒绝 =====
         def _toml_case(label, body, needle):

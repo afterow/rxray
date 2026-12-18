@@ -881,6 +881,65 @@ fn parse_value_token(s: &str, anchors: &YAnchors) -> Result<Value, String> {
     parse_scalar_token(t)
 }
 
+/// 收集 `|`/`>` 块标量的内容（已解析出指示符）。`ind` 是块头所在行的缩进。
+fn parse_block_scalar(
+    lines: &[YLine],
+    pos: &mut usize,
+    ind: usize,
+    head_line: usize,
+    fold: bool,
+    strip_tail: bool,
+    keep: bool,
+    hint: Option<usize>,
+) -> Result<Value, String> {
+    let block_indent = match hint {
+        // 显式缩进指示符：块缩进 = 块头行缩进 + N。
+        Some(n) => ind + n,
+        None => {
+            if *pos < lines.len() && lines[*pos].indent > ind {
+                lines[*pos].indent
+            } else {
+                0
+            }
+        }
+    };
+    let mut parts: Vec<String> = Vec::new();
+    while *pos < lines.len() && lines[*pos].indent > ind {
+        let raw_line = &lines[*pos];
+        if hint.is_some() && raw_line.indent < block_indent && !raw_line.text.is_empty() {
+            // 内容行没达到显式缩进指示符要求的列，go-yaml 在块头行报错。
+            return Err(format!("yaml: line {head_line}: did not find expected key"));
+        }
+        let pad = raw_line.indent.saturating_sub(block_indent);
+        let mut s = " ".repeat(pad);
+        s.push_str(&raw_line.text);
+        parts.push(s);
+        *pos += 1;
+    }
+    // 尾部空行单独计数：clip 砍掉、strip 砍掉、keep 原样保留。
+    let mut tail_blank = 0usize;
+    while parts.last().is_some_and(|p| p.trim().is_empty()) {
+        parts.pop();
+        tail_blank += 1;
+    }
+    let mut joined = if fold {
+        parts.join(" ")
+    } else {
+        parts.join("\n")
+    };
+    if keep {
+        joined.push('\n');
+        joined.push_str(&"\n".repeat(tail_blank));
+    } else if strip_tail {
+        while joined.ends_with('\n') || joined.ends_with('\r') {
+            joined.pop();
+        }
+    } else if !joined.is_empty() {
+        joined.push('\n');
+    }
+    Ok(Value::String(joined))
+}
+
 fn parse_node(
     lines: &[YLine],
     pos: &mut usize,
@@ -905,6 +964,17 @@ fn parse_node(
             let item_indent = ind + 1 + spaces;
             let (anchor, after_owned) = split_anchor_def(after_trim);
             let after = after_owned.as_str();
+            if let Some((fold, strip_tail, keep, hint)) = parse_block_indicator(after) {
+                // `- |`：序列项本身是块标量。
+                *pos += 1;
+                let v =
+                    parse_block_scalar(lines, pos, ind, line.line, fold, strip_tail, keep, hint)?;
+                if let Some(name) = anchor {
+                    anchors.insert(name, v.clone());
+                }
+                arr.push(v);
+                continue;
+            }
             if after.is_empty() {
                 *pos += 1;
                 let v = if *pos < lines.len() && lines[*pos].indent > ind {
@@ -938,7 +1008,7 @@ fn parse_node(
                 // `- ` 之后的列（item_indent）或更深；落在 `(ind, item_indent)` 区间
                 // （如 `- protocol: x` 下一行只缩进 3 列、而首键在第 4 列）是非法缩进，
                 // go-yaml 在 dash 行报 `did not find expected '-' indicator`。
-                if lines[j].indent < item_indent {
+                if lines[j].indent < item_indent && !lines[j].text.is_empty() {
                     return Err(format!(
                         "yaml: line {}: did not find expected '-' indicator",
                         line.line
@@ -1060,55 +1130,7 @@ fn parse_node(
         };
         *pos += 1;
         let value = if let Some((fold, strip_tail, keep, hint)) = parse_block_indicator(&rest) {
-            let block_indent = match hint {
-                // 显式缩进指示符：块缩进 = 块头行缩进 + N。
-                Some(n) => ind + n,
-                None => {
-                    if *pos < lines.len() && lines[*pos].indent > ind {
-                        lines[*pos].indent
-                    } else {
-                        0
-                    }
-                }
-            };
-            let mut parts: Vec<String> = Vec::new();
-            while *pos < lines.len() && lines[*pos].indent > ind {
-                let raw_line = &lines[*pos];
-                if hint.is_some() && raw_line.indent < block_indent {
-                    // 内容行没达到显式缩进指示符要求的列，go-yaml 在块头行报错。
-                    return Err(format!(
-                        "yaml: line {}: did not find expected key",
-                        line.line
-                    ));
-                }
-                let pad = raw_line.indent.saturating_sub(block_indent);
-                let mut s = " ".repeat(pad);
-                s.push_str(&raw_line.text);
-                parts.push(s);
-                *pos += 1;
-            }
-            // 尾部空行单独计数：clip 砍掉、strip 砍掉、keep 原样保留。
-            let mut tail_blank = 0usize;
-            while parts.last().is_some_and(|p| p.trim().is_empty()) {
-                parts.pop();
-                tail_blank += 1;
-            }
-            let mut joined = if fold {
-                parts.join(" ")
-            } else {
-                parts.join("\n")
-            };
-            if keep {
-                joined.push('\n');
-                joined.push_str(&"\n".repeat(tail_blank));
-            } else if strip_tail {
-                while joined.ends_with('\n') || joined.ends_with('\r') {
-                    joined.pop();
-                }
-            } else if !joined.is_empty() {
-                joined.push('\n');
-            }
-            Value::String(joined)
+            parse_block_scalar(lines, pos, ind, line.line, fold, strip_tail, keep, hint)?
         } else if rest.is_empty() {
             if *pos < lines.len() && lines[*pos].indent > ind {
                 let next_ind = lines[*pos].indent;

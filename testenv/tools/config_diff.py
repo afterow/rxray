@@ -685,6 +685,16 @@ def builtin_cases() -> list[dict]:
         {"c.yaml": "log:\n  loglevel: |\n  \twarning\n"},
         ["-c", "c.yaml"],
     )
+    # ---- 序列项本身是块标量（`- |`）----
+    add_raw("yaml 序列项块标量", {"c.yaml": "a:\n- |\n  x\n"}, ["-c", "c.yaml"])
+    add_raw("yaml 序列项块标量 keep", {"c.yaml": "a:\n- |+\n  x\n\nb: 1\n"}, ["-c", "c.yaml"])
+    add_raw("yaml 序列项折叠块标量", {"c.yaml": "a:\n- >-\n  x\n  y\n"}, ["-c", "c.yaml"])
+    add_raw(
+        "yaml 嵌套序列项块标量",
+        {"c.yaml": "inbounds:\n  - protocol: socks\n    port: 10800\n    settings:\n      - |\n        x\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw("yaml 序列项块标量无尾换行", {"c.yaml": "a:\n- |\n    x\n"}, ["-c", "c.yaml"])
     # ---- YAML 显式键 `? key`：值在紧随的 `: value` 行 ----
     add_raw("yaml 显式键带值", {"c.yaml": "? a\n: 1\n"}, ["-c", "c.yaml"])
     add_raw("yaml flow 显式键", {"c.yaml": "{? a: 1}\n"}, ["-c", "c.yaml"])
