@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import random
@@ -90,11 +91,11 @@ def mutate(root, rng: random.Random) -> tuple[object, str]:
             parent.pop(key)
         return root, f"删 {label}"
     if kind == "retype":
-        parent[key] = rng.choice(ODD_VALUES)
+        parent[key] = copy.deepcopy(rng.choice(ODD_VALUES))
         return root, f"{label} = {json.dumps(parent[key], ensure_ascii=False)}"
     if kind == "unknown":
         if isinstance(parent, dict):
-            parent["xUnknownKey"] = rng.choice(ODD_VALUES)
+            parent["xUnknownKey"] = copy.deepcopy(rng.choice(ODD_VALUES))
             return root, f"{label} 旁加未知键"
         parent.append({"xUnknownKey": 1})
         return root, f"{label} 后加元素"
@@ -173,7 +174,12 @@ def main() -> int:
             labels.append(label)
         label = " + ".join(labels)
         cfg = tmpdir / f"m{i}.json"
-        cfg.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
+        try:
+            text = json.dumps(mutated, ensure_ascii=False)
+        except (ValueError, RecursionError):
+            # 多次变异可能把共享常量插成自引用，跳过这一例。
+            continue
+        cfg.write_text(text, encoding="utf-8")
         rc_a, out_a = run(args.rxray, cfg, args.dump)
         rc_b, out_b = run(args.official, cfg, args.dump)
         if rc_a == rc_b and out_a == out_b:
