@@ -1506,6 +1506,184 @@ pub fn read_config_json_by_ext(path: &str) -> Result<(String, &'static str), Con
     read_config_json_with(path, fmt)
 }
 
+/// 非法 UTF-8 字节在「值位置」时，Go 的 `encoding/json` 报
+/// `invalid character '\xNN' looking for beginning of value`，位置按**原始字节**偏移算。
+/// 本仓此前用 `String::from_utf8_lossy` 后交给 serde，字节被替换成 U+FFFD，
+/// 字符与位置串都会偏。这里在转换前按原始字节复刻。
+pub fn json_non_utf8_error(raw: &[u8], fmt: &str) -> Option<String> {
+    if fmt != "json" && fmt != "jsonc" {
+        return None;
+    }
+    let err = std::str::from_utf8(raw).err()?;
+    let pos = err.valid_up_to();
+    // 非法字节落在字符串字面量里时 Go 直接接受（Unmarshal 到 string 会替换为 U+FFFD）。
+    if json_string_open(&raw[..pos]) {
+        return None;
+    }
+    // 非法字节之前已经是完整的 JSON 值：官方 `json.Decoder` 只解第一个值，
+    // 尾部垃圾（含非法字节）不校验（`{"a":1}\xff` 判 OK）。
+    if serde_json::from_slice::<Value>(&raw[..pos]).is_ok() {
+        return None;
+    }
+    let byte = raw[pos];
+    let phrase = json_state_phrase(&raw[..pos]);
+    let base = format!("invalid character '\\x{byte:02x}' {phrase}");
+    let off = pos + 1;
+    let Some(msg) = (off < raw.len()).then(|| {
+        let mut line = 1usize;
+        let mut ch = 0usize;
+        for &x in raw.iter().take(off) {
+            if x == b'\n' {
+                line += 1;
+                ch = 0;
+            } else {
+                ch += 1;
+            }
+        }
+        format!("at line {line} char {ch} > {base}")
+    }) else {
+        return Some(format!("{} > {base}", json_error_prefix()));
+    };
+    Some(format!("{} {msg}", json_error_prefix()))
+}
+
+/// 前缀末尾的解析状态（Go `encoding/json` scanner 的 state 分支），决定
+/// `invalid character '\xNN' <限定语>` 里的限定语。
+fn json_state_phrase(b: &[u8]) -> &'static str {
+    #[derive(PartialEq, Clone, Copy)]
+    enum St {
+        Value,
+        AfterValue,
+        KeyOrEnd,
+        AfterKey,
+    }
+    let mut stack: Vec<u8> = Vec::new();
+    let mut st = St::Value;
+    let mut i = 0usize;
+    let skip_string = |i: &mut usize| {
+        // 跳过已闭合的字符串（调用时 b[*i] == '"'）
+        *i += 1;
+        while *i < b.len() {
+            match b[*i] {
+                b'\\' => *i += 2,
+                b'"' => {
+                    *i += 1;
+                    return;
+                }
+                _ => *i += 1,
+            }
+        }
+    };
+    while i < b.len() {
+        let c = b[i];
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            i += 1;
+            continue;
+        }
+        // 简易注释跳过（jsonc）：`//` 到行尾、`/* */` 到闭合
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        match st {
+            St::Value => match c {
+                b'{' => {
+                    stack.push(b'{');
+                    st = St::KeyOrEnd;
+                    i += 1;
+                }
+                b'[' => {
+                    stack.push(b'[');
+                    st = St::Value;
+                    i += 1;
+                }
+                b'"' => {
+                    skip_string(&mut i);
+                    st = St::AfterValue;
+                }
+                _ => {
+                    while i < b.len()
+                        && !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+                    {
+                        i += 1;
+                    }
+                    st = St::AfterValue;
+                }
+            },
+            St::KeyOrEnd => {
+                if c == b'"' {
+                    skip_string(&mut i);
+                    st = St::AfterKey;
+                } else {
+                    stack.pop();
+                    st = St::AfterValue;
+                    i += 1;
+                }
+            }
+            St::AfterKey => {
+                st = St::Value;
+                i += 1;
+            }
+            St::AfterValue => match c {
+                b',' => {
+                    st = if stack.last() == Some(&b'{') {
+                        St::KeyOrEnd
+                    } else {
+                        St::Value
+                    };
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    stack.pop();
+                    st = St::AfterValue;
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    match st {
+        St::Value => "looking for beginning of value",
+        St::KeyOrEnd => "looking for beginning of object key string",
+        St::AfterKey => "after object key",
+        St::AfterValue => match stack.last() {
+            Some(b'{') => "after object key:value pair",
+            Some(_) => "after array element",
+            None => "after top-level value",
+        },
+    }
+}
+
+/// 前缀里是否还有未闭合的 JSON 字符串（引号配对 + 转义）。
+fn json_string_open(b: &[u8]) -> bool {
+    let mut in_str = false;
+    let mut esc = false;
+    for &c in b {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+        } else if c == b'"' {
+            in_str = true;
+        }
+    }
+    in_str
+}
+
 fn read_config_json_with(
     path: &str,
     fmt: &'static str,
@@ -1518,6 +1696,9 @@ fn read_config_json_with(
                 .unwrap_or(e),
         )
     })?;
+    if let Some(msg) = json_non_utf8_error(&raw, fmt) {
+        return Err(ConfigReadError::Decode(msg));
+    }
     let text = String::from_utf8_lossy(&raw).to_string();
     let json_text = convert_text_to_json(&text, fmt)?;
     Ok((json_text, fmt))
@@ -2483,5 +2664,47 @@ mod configfmt_key_order_gap_tests {
         // 数组保持原序。
         let v = yaml_to_json("l:\n  - b: 1\n    a: 2\n").unwrap();
         assert_eq!(v.to_string(), r#"{"l":[{"a":2,"b":1}]}"#);
+    }
+}
+
+#[cfg(test)]
+mod configfmt_non_utf8_gap_tests {
+    use super::*;
+
+    fn err(raw: &[u8]) -> String {
+        json_non_utf8_error(raw, "json").unwrap_or_default()
+    }
+
+    /// 非法 UTF-8 字节按原始字节报错，限定语由前缀的 JSON 状态决定（Go scanner 口径）。
+    #[test]
+    fn json_non_utf8_error_matches_go_scanner_phrases() {
+        assert_eq!(
+            err(b"\xff"),
+            "infra/conf/serial: failed to read config file > invalid character '\\xff' looking for beginning of value"
+        );
+        assert_eq!(
+            err(b"{\"a\":\xff}"),
+            "infra/conf/serial: failed to read config file at line 1 char 6 > invalid character '\\xff' looking for beginning of value"
+        );
+        assert_eq!(
+            err(b"{\"a\":1\xff}"),
+            "infra/conf/serial: failed to read config file at line 1 char 7 > invalid character '\\xff' after object key:value pair"
+        );
+        assert_eq!(
+            err(b"[1\xff]"),
+            "infra/conf/serial: failed to read config file at line 1 char 3 > invalid character '\\xff' after array element"
+        );
+        assert_eq!(
+            err(b"{\n\"a\":1,\n\xff}"),
+            "infra/conf/serial: failed to read config file at line 3 char 1 > invalid character '\\xff' looking for beginning of object key string"
+        );
+        assert_eq!(
+            err(b"{\"a\"\xff}"),
+            "infra/conf/serial: failed to read config file at line 1 char 5 > invalid character '\\xff' after object key"
+        );
+        // 字符串字面量内的非法字节官方接受；尾部垃圾也不校验。
+        assert!(json_non_utf8_error(b"{\"a\":\"\xff\"}", "json").is_none());
+        assert!(json_non_utf8_error(b"{\"a\":1}\xff", "json").is_none());
+        assert!(json_non_utf8_error(b"{\"a\":1}", "json").is_none());
     }
 }

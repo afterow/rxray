@@ -83,6 +83,12 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
                 .to_string();
             format!("infra/conf/serial: failed to read config: &{{Name:{p} Format:json}} > {inner}")
         })?;
+        // 非法 UTF-8 字节在值位置：按原始字节报 Go 的 `invalid character '\xNN' …`。
+        if let Some(msg) = crate::configfmt::json_non_utf8_error(&raw, "json") {
+            return Err(format!(
+                "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {msg}"
+            ));
+        }
         // 空文件/空 stdin → `failed to read config file > EOF`；纯注释 → `{}`（批次 314）；
         // `xray.json.strict=true` 时不剥注释、空输入报 `failed to parse remote JSON config`（批次 316）
         let text =

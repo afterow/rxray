@@ -234,11 +234,16 @@ fn load_merged_inner(
         if let Some(msg) = crate::config::decode_span_error(&cleaned, p) {
             return Err(msg);
         }
-        let v: Value = serde_json::from_str(&cleaned).map_err(|e| {
+        // 官方用流式 `json.Decoder`：只解第一个 JSON 值，尾部垃圾不校验。
+        let mut de = serde_json::Deserializer::from_str(&cleaned);
+        let v: Value = <Value as serde::Deserialize>::deserialize(&mut de).map_err(|e| {
+            // 与 `-test` 共用 Go `encoding/json` 的措辞（位置串按 findOffset 语义）。
+            let detail =
+                crate::config::go_json_syntax_error(&cleaned, &e).unwrap_or_else(|| e.to_string());
             decode_error(
                 p,
                 fmt,
-                &format!("{} > {e}", crate::configfmt::json_error_prefix()),
+                &format!("{} > {detail}", crate::configfmt::json_error_prefix()),
             )
         })?;
         // 顶层不是对象（`conf.Config` 是 struct）：官方 dump 与 `-test` 共用同一解码链，

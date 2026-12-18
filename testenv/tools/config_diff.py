@@ -84,16 +84,23 @@ def run(binary: str, config_path: str, extra: list[str], tmpdir: str) -> tuple[i
 def run_case(binary: str, case: dict, workroot: str) -> tuple[int, list[str]]:
     name = re.sub(r"[^A-Za-z0-9_.-]", "_", case["name"])[:40]
     d = tempfile.mkdtemp(prefix=f"cfgdiff-{name}-", dir=workroot)
+    def write(path: str, body) -> None:
+        # `bytes` 原文用于非法 UTF-8 这类必须按字节构造的样例。
+        if isinstance(body, (bytes, bytearray)):
+            with open(path, "wb") as f:
+                f.write(body)
+            return
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body if isinstance(body, str) else json.dumps(body))
+
     if "files" in case:
         for fname, body in case["files"].items():
-            with open(os.path.join(d, fname), "w", encoding="utf-8") as f:
-                f.write(body if isinstance(body, str) else json.dumps(body))
+            write(os.path.join(d, fname), body)
         extra = case.get("args", [])
     else:
         cfg = os.path.join(d, "config.json")
         body = case["config"]
-        with open(cfg, "w", encoding="utf-8") as f:
-            f.write(body if isinstance(body, str) else json.dumps(body))
+        write(cfg, body)
         extra = case.get("args", ["-c", cfg])
     return run(binary, "", extra, d)
 
@@ -1911,6 +1918,15 @@ protocol = "socks"
 [[outbounds]]
 protocol = "freedom"
 """}, ["-dump", "-c", "a.toml"])
+    # ---- 非法 UTF-8 字节：Go `encoding/json` 按原始字节报 `invalid character '\xNN' <限定语>` ----
+    add_raw("非法字节 开头", {"a.json": b"\xff"}, ["-c", "a.json"])
+    add_raw("非法字节 值位置", {"a.json": b'{"a":\xff}'}, ["-c", "a.json"])
+    add_raw("非法字节 对象成员后", {"a.json": b'{"a":1\xff}'}, ["-c", "a.json"])
+    add_raw("非法字节 数组元素后", {"a.json": b"[1\xff]"}, ["-c", "a.json"])
+    add_raw("非法字节 对象内期望键", {"a.json": b'{\n"a":1,\n\xff}'}, ["-c", "a.json"])
+    add_raw("非法字节 字符串内接受", {"a.json": b'{"a":"\xff"}'}, ["-c", "a.json"])
+    add_raw("非法字节 尾部垃圾 dump 忽略", {"a.json": b'{"a":1}\xff'}, ["-dump", "-c", "a.json"])
+    add_raw("非法字节 dump 报错", {"a.json": b'{"a":\xff}'}, ["-dump", "-c", "a.json"])
     # ---- `-dump` 顶层非对象：官方 GetMergedConfig 也走同一解码链 ----
     add_raw("dump 顶层数组 json", {"a.json": "[1,2]"}, ["-dump", "-c", "a.json"])
     add_raw("dump 顶层字符串 json", {"a.json": '"str"'}, ["-dump", "-c", "a.json"])

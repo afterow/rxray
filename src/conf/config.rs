@@ -2949,7 +2949,7 @@ infra/conf/serial: {prefix} {at}> {msg}"
 /// 数组值位置的 `]`（`{"a":1,}`、`[1,]`、`{"inbounds": [}`）。输入被截断时报
 /// `failed to read config file > unexpected EOF`。无法等价映射时返回 `None`，
 /// 调用方退回 serde 原文。
-fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String> {
+pub fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String> {
     let msg = e.to_string();
     let body = msg.split(" at line ").next().unwrap_or(&msg);
     if body.starts_with("EOF while parsing") {
