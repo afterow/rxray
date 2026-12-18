@@ -2086,8 +2086,22 @@ protocol = "freedom"
         ("yaml 多行 plain scalar（注释加 json）", b'// c\n{"log":1}\n'),
         ("yaml 多行 plain scalar（两行文本）", b"plain text\nsecond line\n"),
         ("yaml 单行标量", b"just a scalar\n"),
+        # plain scalar 的缩进续行被 go-yaml 折叠成 `a b`
+        ("yaml 内联标量缩进续行折叠", b"log:\n  loglevel: a\n    b\n"),
     ]:
         add_raw(_name, {"a.yaml": _body}, ["-dump", "-c", "a.yaml"])
+    add_raw("yaml 内联标量缩进续行折叠（test）",
+            {"a.yaml": b"log:\n  loglevel: a\n    b\n"}, ["-test", "-c", "a.yaml"])
+    # ---- YAML：map 里冒出序列项 / %YAML 版本指令 ----
+    for _name, _body in [
+        ("yaml map 后接序列项（行号取前一行）", b"a: 1\n- c\n"),
+        ("yaml 嵌套 map 后接序列项", b"a:\n  b: 1\n- c\n"),
+        ("yaml 多键后接序列项（中间空行）", b"a: 1\n\nb: 2\n- c\n"),
+        ("yaml %YAML 1.2 不兼容", b"%YAML 1.2\n---\nlog:\n  loglevel: warning\n"),
+        ("yaml %YAML 1.3 不兼容", b"%YAML 1.3\n---\na: 1\n"),
+        ("yaml %YAML 1.1 可用", b"%YAML 1.1\n---\nlog:\n  loglevel: warning\n"),
+    ]:
+        add_raw(_name, {"a.yaml": _body}, ["-test", "-c", "a.yaml"])
 
     # ---- 多文件合并 / confdir：逐文件错链与「语法错优先于类型错」 ----
     _ok = b'{"inbounds":[{"protocol":"socks","port":10800,"settings":{}}],"outbounds":[{"protocol":"freedom","settings":{}}]}'

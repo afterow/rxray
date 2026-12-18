@@ -178,6 +178,14 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             continue;
         }
         let trimmed = t.trim_start();
+        if trimmed.starts_with("%YAML") {
+            // go-yaml（v3）只接受 1.1 版本的指令，`%YAML 1.2` 直接报 incompatible。
+            let ver = trimmed.trim_start_matches("%YAML").trim();
+            if ver != "1.1" {
+                return Err("yaml: found incompatible YAML document".to_string());
+            }
+            continue;
+        }
         if trimmed == "---" || trimmed == "..." || trimmed.starts_with('%') {
             continue;
         }
@@ -768,12 +776,25 @@ fn parse_node(
     }
 
     let mut map = Map::new();
+    // 上一个键以及它的值是否是「内联标量」（只有这种值能吃缩进续行）。
+    let mut last: Option<(String, bool)> = None;
     while *pos < lines.len() {
         let line = lines[*pos].clone();
         if line.indent < ind {
             break;
         }
         if line.indent > ind {
+            // plain scalar 的缩进续行：`loglevel: a\n    b` → `a b`（go-yaml 折叠）。
+            if let Some((k, true)) = &last {
+                if split_key_colon(&line.text).is_none() && !is_dash_item(&line.text) {
+                    if let Some(Value::String(s)) = map.get_mut(k) {
+                        s.push(' ');
+                        s.push_str(line.text.trim());
+                        *pos += 1;
+                        continue;
+                    }
+                }
+            }
             // 上一个值已是内联标量时，更深的 `key: value` 行是 go-yaml 的
             // `mapping values are not allowed in this context`（`log:\n  a\n  b: 1`）。
             if split_key_colon(&line.text).is_some() {
@@ -788,6 +809,12 @@ fn parse_node(
             ));
         }
         if is_dash_item(&line.text) {
+            // 同一个 mapping 里已经有过键，又冒出序列项：go-yaml 在上一个键行报
+            // `did not find expected key`（`log:\n  x: a\n- b` → line 2）。
+            if !map.is_empty() {
+                let n = line.line.saturating_sub(1).max(1);
+                return Err(format!("yaml: line {n}: did not find expected key"));
+            }
             break;
         }
         let Some((k, rest)) = split_key_colon(&line.text) else {
@@ -871,11 +898,19 @@ fn parse_node(
         if let Some(name) = anchor {
             anchors.insert(name, value.clone());
         }
+        // 内联标量（非块标量、非别名、非引用）才允许吃缩进续行。
+        let inline_scalar = matches!(value, Value::String(_))
+            && !rest.is_empty()
+            && !rest.starts_with('|')
+            && !rest.starts_with('>')
+            && !rest.starts_with('*')
+            && !rest.starts_with('&');
         if key == "<<" {
-            merge_into_map(&mut map, value);
+            merge_into_map(&mut map, value.clone());
         } else {
-            map.insert(key, value);
+            map.insert(key.clone(), value);
         }
+        last = Some((key, inline_scalar));
     }
     Ok(Value::Object(map))
 }
@@ -2374,7 +2409,7 @@ mod configfmt_yaml_lines_gap_tests {
 }
 
 #[cfg(test)]
-mod configfmt_yaml_scalar_gap_tests {
+mod configfmt_fold_scalar_gap_tests {
     use super::*;
     use serde_json::{json, Value};
 
@@ -2993,6 +3028,44 @@ mod configfmt_yaml_scalar_gap_tests {
         assert_eq!(
             yaml_to_json("[bad\n").unwrap_err(),
             "yaml: line 1: did not find expected ',' or ']'"
+        );
+    }
+
+    /// plain scalar 的缩进续行按空格折叠进上一个值（go-yaml 的 flow scalar 语义）。
+    #[test]
+    fn inline_scalar_folds_indented_continuation() {
+        let v = yaml_to_json("log:\n  loglevel: a\n    b\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], Value::String("a b".into()));
+    }
+
+    /// mapping 里冒出序列项：报「冲突行的前一源行」`did not find expected key`。
+    #[test]
+    fn seq_item_inside_mapping_reports_previous_line() {
+        assert_eq!(
+            yaml_to_json("a: 1\n- c\n").unwrap_err(),
+            "yaml: line 1: did not find expected key"
+        );
+        assert_eq!(
+            yaml_to_json("a:\n  b: 1\n- c\n").unwrap_err(),
+            "yaml: line 2: did not find expected key"
+        );
+        assert_eq!(
+            yaml_to_json("a: 1\n\nb: 2\n- c\n").unwrap_err(),
+            "yaml: line 2: did not find expected key"
+        );
+    }
+
+    /// `%YAML` 指令只接受 1.1，其余版本 go-yaml 报 incompatible。
+    #[test]
+    fn yaml_directive_version_must_be_11() {
+        assert!(yaml_to_json("%YAML 1.1\n---\na: 1\n").is_ok());
+        assert_eq!(
+            yaml_to_json("%YAML 1.2\n---\na: 1\n").unwrap_err(),
+            "yaml: found incompatible YAML document"
+        );
+        assert_eq!(
+            yaml_to_json("%YAML 1.3\n---\na: 1\n").unwrap_err(),
+            "yaml: found incompatible YAML document"
         );
     }
 }

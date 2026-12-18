@@ -254,6 +254,23 @@ def main():
         _strict_case("cf-strict-bom", b'\xef\xbb\xbf// c\n',
                      "invalid character '\\ufeff' looking for beginning of value")
 
+        # ===== YAML：plain scalar 缩进续行折叠、map 后接序列项、%YAML 版本指令 =====
+        def _yaml_case(label, body, want_rc, needle):
+            q = os.path.join(tmp, label + ".yaml")
+            with open(q, "wb") as f:
+                f.write(body)
+            rc, out, _ = rxray(["run", "-c", q, "-test"], cwd=tmp)
+            check(f"[{label}]", rc == want_rc and needle in out, f"rc={rc} {out}")
+
+        _yaml_case("cf-yaml-fold-continuation", b"log:\n  loglevel: a\n    b\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-map-then-seq", b"a: 1\n- c\n",
+                   23, "yaml: line 1: did not find expected key")
+        _yaml_case("cf-yaml-yaml12", b"%YAML 1.2\n---\na: 1\n",
+                   23, "yaml: found incompatible YAML document")
+        _yaml_case("cf-yaml-yaml11-ok", b"%YAML 1.1\n---\nlog:\n  loglevel: warning\n",
+                   0, "Configuration OK.")
+
         # ===== 批次 471：YAML/TOML 语法错末句与位置（矩阵 A1–A10，纯配置期）=====
         def write_b471(name, text):
             p = os.path.join(tmp, name)
