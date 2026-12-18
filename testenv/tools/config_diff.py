@@ -582,6 +582,34 @@ def builtin_cases() -> list[dict]:
         known="重复键+PortList 追加语义，Value 解析后已丢失重复键",
     )
 
+    # ---- 语法错的位置串：官方 `findOffset` 只在 `Offset >= len` 时返回 nil ----
+    # 闭符恰是文件最后一个字节（`{"a":1,}`、`[1,]`、`{"inbounds": [}`）时报错不带
+    # `at line L char C`；闭符后面还有内容时照常带，位置与该字符的 1 起字节偏移一致。
+    add_raw("尾逗号（对象末尾）", {"0.json": '{"a":1,}'}, ["-c", "0.json"])
+    add_raw("尾逗号（顶层数组）", {"0.json": "[1,]"}, ["-c", "0.json"])
+    add_raw("值位置闭符", {"0.json": '{"inbounds": [}'}, ["-c", "0.json"])
+    add_raw(
+        "嵌套数组尾逗号带位置",
+        {"0.json": '{"outbounds":[{"protocol":"freedom"},]}'},
+        ["-c", "0.json"],
+    )
+    add_raw(
+        "嵌套对象尾逗号带位置",
+        {"0.json": '{"log":{},"outbounds":[{"protocol":"freedom"},]}'},
+        ["-c", "0.json"],
+    )
+    add_raw("闭符后还有字符", {"0.json": '{"a":1,}x'}, ["-c", "0.json"])
+    add_raw(
+        "双重尾逗号",
+        {"0.json": '{"outbounds":[{"protocol":"freedom"},],}'},
+        ["-c", "0.json"],
+    )
+    add_raw(
+        "嵌套对象尾逗号后接键",
+        {"0.json": '{"a":{"b":1,},"c":2}'},
+        ["-c", "0.json"],
+    )
+
     # ---- `-dump` 走 `core.GetMergedConfig`：格式只按扩展名挑，`-format` 完全不参与 ----
     add_raw(
         "-dump -format toml 读 JSON 配置",

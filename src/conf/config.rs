@@ -2999,17 +2999,12 @@ fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String> {
     } else {
         return None;
     };
-    let is_key = kind == "looking for beginning of object key string";
-    let is_value = kind == "looking for beginning of value";
-    let no_pos = match ch {
-        Some('}') if is_key || is_value => true,
-        Some(']') if is_key => true,
-        Some(']') if is_value => !matches!(
-            innermost_container(text, line_start(text, e.line()) + byte_off),
-            Some('{')
-        ),
-        _ => false,
-    };
+    // 官方 `findOffset` 只在 `offset >= len(b)` 或 `offset < 0` 时返回 `nil`（不打印位置）；
+    // `SyntaxError.Offset` 是**错误字符的 1 起字节偏移**。所以「闭符恰是文件最后一个字节」
+    // 时不打印位置（`{"a":1,}`、`[1,]`、`{"inbounds": [}`），而闭符后面还有内容时照常打印
+    // （`{"outbounds":[{},]}` 报 `at line 1 char 38`）。位置与容器类型无关。
+    let abs = line_start(text, e.line()) + byte_off;
+    let no_pos = abs + 1 >= text.len();
     if no_pos {
         return Some(format!("invalid character {} {kind}", go_char_lit(ch)));
     }
@@ -4785,5 +4780,47 @@ mod lenient_misc_tests {
         let ok = r#"{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[]}"#;
         assert_eq!(inbound_port_build_only(ok), None);
         assert_eq!(inbound_port_build_only("not json"), None);
+    }
+}
+
+#[cfg(test)]
+mod json_position_tests {
+    use super::Config;
+
+    fn err(text: &str) -> String {
+        match Config::load_text(text.to_string(), "0.json") {
+            Err(e) => e,
+            Ok(_) => panic!("这条配置应当报错：{text}"),
+        }
+    }
+
+    #[test]
+    fn syntax_error_position_follows_go_offset_rule() {
+        // 官方 `findOffset` 在 `Offset >= len(b)` 时返回 nil，于是不打印位置；
+        // 闭符恰是文件最后一个字节就属于这种情况。
+        for t in [r#"{"a":1,}"#, "[1,]", r#"{"inbounds": [}"#] {
+            let e = err(t);
+            assert!(
+                e.contains("failed to read config file > invalid character"),
+                "{t} => {e}"
+            );
+            assert!(!e.contains("at line"), "{t} => {e}");
+        }
+        // 闭符后面还有内容：照常打印位置，且位置是该字符的 1 起字节偏移。
+        let e = err(r#"{"outbounds":[{"protocol":"freedom"},]}"#);
+        assert!(
+            e.contains("failed to read config file at line 1 char 38 >"),
+            "{e}"
+        );
+        let e = err(r#"{"log":{},"outbounds":[{"protocol":"freedom"},]}"#);
+        assert!(
+            e.contains("failed to read config file at line 1 char 47 >"),
+            "{e}"
+        );
+        let e = err(r#"{"a":1,}x"#);
+        assert!(
+            e.contains("failed to read config file at line 1 char 8 >"),
+            "{e}"
+        );
     }
 }
