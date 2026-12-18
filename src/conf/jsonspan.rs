@@ -5097,28 +5097,8 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
             .and_then(|f| node_str(raw, &f.value))
             .unwrap_or_default();
         if proto != "tun" {
-            let port_missing = fields
-                .iter()
-                .find(|f| f.key.eq_ignore_ascii_case("port"))
-                .map(|f| is_null(&f.value))
-                .unwrap_or(true);
-            if port_missing {
-                let listen = fields
-                    .iter()
-                    .find(|f| f.key.eq_ignore_ascii_case("listen"))
-                    .and_then(|f| node_str(raw, &f.value))
-                    .unwrap_or_default();
-                let msg = if listen.is_empty() {
-                    "infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
-                } else {
-                    "infra/conf: Listen on specific ip without port in InboundDetour."
-                };
-                return Some(format!(
-                    "infra/conf: failed to build inbound config with tag {tag} > {msg}"
-                ));
-            }
-            // 官方 `InboundDetourConfig.Build` 在端口之后解析 `listen`：非 IP、非
-            // `localhost` 的域名地址直接报错（这条也要早于出站段）。
+            // 官方先解析 `listen`，再判端口是否缺失：非 IP、非 `localhost` 的域名地址
+            // 直接报 `unable to listen on domain address`（比缺端口更早）。
             let listen = fields
                 .iter()
                 .find(|f| f.key.eq_ignore_ascii_case("listen"))
@@ -5131,6 +5111,21 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
                 return Some(format!(
                     "infra/conf: failed to build inbound config with tag {tag} > \
 infra/conf: unable to listen on domain address: {listen}"
+                ));
+            }
+            let port_missing = fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("port"))
+                .map(|f| is_null(&f.value))
+                .unwrap_or(true);
+            if port_missing {
+                let msg = if listen.is_empty() {
+                    "infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
+                } else {
+                    "infra/conf: Listen on specific ip without port in InboundDetour."
+                };
+                return Some(format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > {msg}"
                 ));
             }
         }
@@ -7407,19 +7402,22 @@ pub fn rules_build_error(raw: &str) -> Option<String> {
     let Kind::Array(items) = &rules.kind else {
         return None;
     };
+    let empty_rule: Vec<Field> = Vec::new();
     for item in items {
         // 官方 `rules` 是 `[]jsontext.Value`，逐条 `json.Unmarshal` 进 `RouterRule`：
-        // 元素不是对象时落到 `invalid router rule`（`null` 解成空规则，继续走字段校验）。
-        let Kind::Object(fields) = &item.kind else {
-            if is_null(item) {
-                continue;
-            }
-            return Some(format!(
-                "infra/conf: failed to build routing configuration > \
+        // 元素不是对象时落到 `invalid router rule`；`null` 解成空规则，继续走字段校验
+        // （两个 tag 都空 → `neither outboundTag nor balancerTag`）。
+        let fields: &[Field] = match &item.kind {
+            Kind::Object(f) => f,
+            Kind::Leaf("null") => &empty_rule,
+            _ => {
+                return Some(format!(
+                    "infra/conf: failed to build routing configuration > \
 infra/conf: invalid router rule > json: cannot unmarshal {} into Go value of type \
 conf.RouterRule",
-                go_kind_text(raw, item, "conf.RouterRule")
-            ));
+                    go_kind_text(raw, item, "conf.RouterRule")
+                ));
+            }
         };
         // 批次 256：`attrs` 是非对象时，官方在规则 unmarshal 阶段就报（文案无任何前缀、无 at）。
         if let Some(f) = fields
@@ -7910,6 +7908,36 @@ Config.routing.balancers.0.strategy.type of type string"
             m.ends_with(
                 "infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"
             ),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn rules_null_element_reports_neither_tag() {
+        // `rules[null]` 官方解成空规则，两个 tag 都空 → neither。
+        let m = rules_build_error(r#"{"routing":{"rules":[null]}}"#).unwrap();
+        assert!(
+            m.ends_with(
+                "infra/conf: neither outboundTag nor balancerTag is specified in routing rule"
+            ),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn inbound_domain_listen_precedes_missing_port() {
+        // 域名 listen 的解析早于「缺端口」判定。
+        let m =
+            inbound_build_error(r#"{"inbounds":[{"tag":"t","protocol":"socks","listen":"abc"}]}"#)
+                .unwrap();
+        assert!(
+            m.ends_with("infra/conf: unable to listen on domain address: abc"),
+            "{m}"
+        );
+        // 空 listen + 缺端口仍是 AnyIP 文案。
+        let m = inbound_build_error(r#"{"inbounds":[{"tag":"t","protocol":"socks"}]}"#).unwrap();
+        assert!(
+            m.ends_with("infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."),
             "{m}"
         );
     }
