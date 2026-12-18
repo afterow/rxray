@@ -686,6 +686,31 @@ def builtin_cases() -> list[dict]:
         ["-c", "c.yaml"],
     )
     add_raw(
+        "yaml 块标量 keep 保留尾空行",
+        {"c.yaml": "log:\n  loglevel: |+\n    a\n\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 块标量 keep 两尾空行",
+        {"c.yaml": "log:\n  loglevel: |+\n    a\n\n\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 块标量中间空行",
+        {"c.yaml": "log:\n  loglevel: |\n    a\n\n    b\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 块标量内井号是字面内容",
+        {"c.yaml": "log:\n  loglevel: |\n    # c\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 块标量行内井号保留",
+        {"c.yaml": "log:\n  loglevel: |\n    a  # tail\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
         "yaml 块标量 tab-only 行",
         {"c.yaml": "log:\n  loglevel: |\n    a\n\t\n"},
         ["-c", "c.yaml"],

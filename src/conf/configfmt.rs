@@ -179,7 +179,9 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
     // 跨行的引号标量（`- 'a\n\n  b'`，pyyaml 对多行字符串的默认写法）先按 flow scalar
     // 折叠规则拼成一条逻辑行，否则会被当未闭合引号报 `unexpected end of stream`。
     for (line_no, raw, folded) in fold_quoted_scalars(text) {
-        let stripped = if folded {
+        let in_block = block_bi.is_some();
+        // 块标量内容里 `#` 是字面内容、空行是内容的一部分，都不能按 YAML 注释剥掉。
+        let stripped = if folded || in_block {
             raw.clone()
         } else {
             strip_yaml_comment(&raw)
@@ -217,6 +219,14 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             }
         }
         if t.trim().is_empty() {
+            if in_block {
+                // 块标量里的空行是内容（`|+` 要保留、`|` 中间空行要保留），带着行号入列。
+                out.push(YLine {
+                    indent: block_bi.unwrap_or(0) + 1,
+                    text: String::new(),
+                    line: line_no,
+                });
+            }
             continue;
         }
         let trimmed = t.trim_start();
@@ -1038,25 +1048,26 @@ fn parse_node(
                 parts.push(s);
                 *pos += 1;
             }
+            // 尾部空行单独计数：clip 砍掉、strip 砍掉、keep 原样保留。
+            let mut tail_blank = 0usize;
+            while parts.last().is_some_and(|p| p.trim().is_empty()) {
+                parts.pop();
+                tail_blank += 1;
+            }
             let mut joined = if fold {
-                let mut o = String::new();
-                for (i, p) in parts.iter().enumerate() {
-                    if i > 0 {
-                        o.push(' ');
-                    }
-                    o.push_str(p);
-                }
-                o
+                parts.join(" ")
             } else {
                 parts.join("\n")
             };
-            if !keep {
+            if keep {
                 joined.push('\n');
-            }
-            if strip_tail {
+                joined.push_str(&"\n".repeat(tail_blank));
+            } else if strip_tail {
                 while joined.ends_with('\n') || joined.ends_with('\r') {
                     joined.pop();
                 }
+            } else if !joined.is_empty() {
+                joined.push('\n');
             }
             Value::String(joined)
         } else if rest.is_empty() {
@@ -3655,6 +3666,24 @@ mod configfmt_yaml_tag_gap_tests {
 
     fn j(t: &str) -> Value {
         yaml_to_json(t).expect("应能解码")
+    }
+
+    /// 块标量：`#` 在内容里是字面量、空行属内容，尾部按 clip/strip/keep 收口。
+    #[test]
+    fn block_scalar_chomp_and_literal_hash() {
+        let lv = |t: &str| {
+            yaml_to_json(t).unwrap()["log"]["loglevel"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        };
+        assert_eq!(lv("log:\n  loglevel: |\n    a\n\n"), "a\n");
+        assert_eq!(lv("log:\n  loglevel: |+\n    a\n\n"), "a\n\n");
+        assert_eq!(lv("log:\n  loglevel: |+\n    a\n\n\n"), "a\n\n\n");
+        assert_eq!(lv("log:\n  loglevel: |-\n    a\n\n"), "a");
+        assert_eq!(lv("log:\n  loglevel: |\n    a\n\n    b\n"), "a\n\nb\n");
+        assert_eq!(lv("log:\n  loglevel: |\n    # c\n"), "# c\n");
+        assert_eq!(lv("log:\n  loglevel: |\n    a  # tail\n"), "a  # tail\n");
     }
 
     /// 多文档：`Unmarshal` 只取第一个文档，第二个 `---` 之后全部忽略。
