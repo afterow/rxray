@@ -2073,6 +2073,22 @@ protocol = "freedom"
             ["-dump", "-c", "a.json"])
     add_raw("jsonc 前后块注释包裹", {"a.json": b'/* a */ {"log":{"loglevel":"w"}} /* b */'},
             ["-dump", "-c", "a.json"])
+    # ---- YAML：缺冒号报下一行、mapping values 上下文、多行 plain scalar 折叠 ----
+    for _name, _body in [
+        ("yaml 缺冒号报下一行（缩进项）", b"log:\n  loglevel: warning\n  bad\n"),
+        ("yaml 缺冒号报下一行（顶层）", b"a: 1\nb\nc: 2\n"),
+        ("yaml 缺冒号报下一行（flow 开头）", b"log:\n  loglevel: warning\n[bad\n"),
+        ("yaml mapping values 上下文", b"log:\n  a\n  b: 1\n"),
+        ("yaml 顶层未闭合 flow 带行号", b"[bad\n"),
+    ]:
+        add_raw(_name, {"a.yaml": _body}, ["-test", "-c", "a.yaml"])
+    for _name, _body in [
+        ("yaml 多行 plain scalar（注释加 json）", b'// c\n{"log":1}\n'),
+        ("yaml 多行 plain scalar（两行文本）", b"plain text\nsecond line\n"),
+        ("yaml 单行标量", b"just a scalar\n"),
+    ]:
+        add_raw(_name, {"a.yaml": _body}, ["-dump", "-c", "a.yaml"])
+
     # ---- 多文件合并 / confdir：逐文件错链与「语法错优先于类型错」 ----
     _ok = b'{"inbounds":[{"protocol":"socks","port":10800,"settings":{}}],"outbounds":[{"protocol":"freedom","settings":{}}]}'
     for _name, _bad in [

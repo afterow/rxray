@@ -763,7 +763,8 @@ fn parse_node(
 
     if split_key_colon(&cur.text).is_none() {
         *pos += 1;
-        return parse_scalar_token(&cur.text);
+        // go-yaml 的 flow 诊断（`did not find expected ',' or ']'`）也带行号。
+        return parse_scalar_token(&cur.text).map_err(|e| with_yaml_line(cur.line, e));
     }
 
     let mut map = Map::new();
@@ -773,6 +774,14 @@ fn parse_node(
             break;
         }
         if line.indent > ind {
+            // 上一个值已是内联标量时，更深的 `key: value` 行是 go-yaml 的
+            // `mapping values are not allowed in this context`（`log:\n  a\n  b: 1`）。
+            if split_key_colon(&line.text).is_some() {
+                return Err(format!(
+                    "yaml: line {}: mapping values are not allowed in this context",
+                    line.line
+                ));
+            }
             return Err(format!(
                 "yaml: line {}: did not find expected key",
                 *pos + 1
@@ -782,9 +791,10 @@ fn parse_node(
             break;
         }
         let Some((k, rest)) = split_key_colon(&line.text) else {
+            // go-yaml 在扫描到该行之后的换行才报错，行号是错误行 + 1。
             return Err(format!(
                 "yaml: line {}: could not find expected ':'",
-                *pos + 1
+                line.line + 1
             ));
         };
         let key = yaml_key(k).map_err(|e| with_yaml_line(line.line, e))?;
@@ -896,6 +906,29 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
             e
         }
     })?;
+    // 首节点是标量时，后续行按 plain scalar 折叠规则并进来（换行折成空格），
+    // 整份文档仍是一个字符串标量（`// c\n{...}` → `"// c {...}"`）。
+    let mut v = v;
+    if pos < lines.len() && !v.is_object() && !v.is_array() && !is_single_line_flow(&lines[0].text)
+    {
+        let mut buf = match &v {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        while pos < lines.len() {
+            let t = lines[pos].text.trim();
+            pos += 1;
+            if t.is_empty() {
+                continue;
+            }
+            if !buf.is_empty() {
+                buf.push(' ');
+            }
+            buf.push_str(t);
+        }
+        v = Value::String(buf);
+    }
     if pos < lines.len() {
         // 官方 `yaml.Unmarshal` 只解第一个文档：首行是完整 flow collection（`[…]`/`{…}`）
         // 时后面还跟着别的节点会被直接忽略，不报「多余内容」。
@@ -2920,6 +2953,46 @@ mod configfmt_jsonc_comment_gap_tests {
         assert!(
             e.contains("failed to read config file > invalid character '\\ufeff'"),
             "{e}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod configfmt_yaml_scalar_gap_tests {
+    use super::*;
+
+    /// 首节点是标量时，后续行按 plain scalar 折叠成一条字符串（换行 → 空格）。
+    #[test]
+    fn plain_scalar_multiline_folds_to_string() {
+        assert_eq!(
+            yaml_to_json("plain text\nsecond line\n").unwrap(),
+            Value::String("plain text second line".into())
+        );
+        // JSONC 注释行 + JSON 正文在 YAML 里是一个标量，不是一份配置。
+        assert_eq!(
+            yaml_to_json("// c\n{\"log\":1}\n").unwrap(),
+            Value::String("// c {\"log\":1}".into())
+        );
+    }
+
+    /// go-yaml 的诊断行号：缺冒号报到「错误行 + 1」，mapping values 与 flow 用当行。
+    #[test]
+    fn yaml_diagnostics_follow_go_yaml_lines() {
+        assert_eq!(
+            yaml_to_json("log:\n  loglevel: warning\n  bad\n").unwrap_err(),
+            "yaml: line 4: could not find expected ':'"
+        );
+        assert_eq!(
+            yaml_to_json("a: 1\nb\nc: 2\n").unwrap_err(),
+            "yaml: line 3: could not find expected ':'"
+        );
+        assert_eq!(
+            yaml_to_json("log:\n  a\n  b: 1\n").unwrap_err(),
+            "yaml: line 3: mapping values are not allowed in this context"
+        );
+        assert_eq!(
+            yaml_to_json("[bad\n").unwrap_err(),
+            "yaml: line 1: did not find expected ',' or ']'"
         );
     }
 }
