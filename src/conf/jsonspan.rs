@@ -5054,6 +5054,23 @@ pub fn api_build_error(raw: &str) -> Option<String> {
     None
 }
 
+/// 官方已知的入站协议 id（`infra/conf` 的 inbound 注册表）。
+const KNOWN_INBOUND: [&str; 13] = [
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "socks",
+    "http",
+    "mixed",
+    "dokodemo-door",
+    "tunnel",
+    "tun",
+    "wireguard",
+    "masque",
+    "hysteria",
+];
+
 pub fn inbound_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let inbounds = field(&root, "inbounds")?;
@@ -5063,7 +5080,7 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
     // 官方 `[]InboundDetourConfig` 里 `null` 元素解成零值结构体（不是跳过），
     // 于是它照样进 Build，先报 `Listen on AnyIP but no Port(s) set in InboundDetour.`。
     let empty: Vec<Field> = Vec::new();
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
         let fields: &[Field] = match &item.kind {
             Kind::Object(f) => f,
             Kind::Leaf("null") => &empty,
@@ -5153,6 +5170,27 @@ json: cannot unmarshal {} into Go value of type conf.TunConfig",
             emit_stream_warning(raw, fields);
             return Some(format!(
                 "infra/conf: failed to build inbound config with tag {tag} > infra/conf: failed to load inbound detour config for protocol  > infra/conf: unknown config id: "
+            ));
+        }
+        // 未知协议：官方 detour 阶段按 protocol 找配置 id，找不到即 `unknown config id`。
+        // 这条属入站段，必须早于出站段；前置入站已完整构建，其弃用提示先输出。
+        if !KNOWN_INBOUND.contains(&proto.as_str()) {
+            for prev in &items[..idx] {
+                if let Kind::Object(pf) = &prev.kind {
+                    if let Some(p) = pf
+                        .iter()
+                        .find(|f| f.key.eq_ignore_ascii_case("protocol"))
+                        .and_then(|f| node_str(raw, &f.value))
+                    {
+                        crate::app::log::warn_protocol(&p);
+                    }
+                }
+            }
+            emit_stream_warning(raw, fields);
+            return Some(format!(
+                "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to load inbound detour config for protocol {proto} > \
+infra/conf: unknown config id: {proto}"
             ));
         }
         if let Some(msg) = inbound_settings_fields_error(raw, fields, &tag, &proto) {
