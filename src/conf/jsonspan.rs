@@ -6891,6 +6891,11 @@ Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routin
                                 go_kind_text(raw, &k.value, ftype)
                             )));
                         }
+                        // 缺 `id` 键：官方解出零值 Account，handler 层先做 uuid 解析，
+                        // 报空 UUID；这条比 encryption 之类的用户级检查更早。
+                        if !uf.iter().any(|f| f.key.eq_ignore_ascii_case("id")) {
+                            return Some(handler("common/uuid: invalid UUID: "));
+                        }
                     }
                 }
                 _ => {}
@@ -7771,6 +7776,22 @@ Config.routing.balancers.0.strategy of type conf.StrategyConfig"
             "json: cannot unmarshal number into Go struct field \
 Config.routing.balancers.0.strategy.type of type string"
         );
+    }
+
+    #[test]
+    fn vless_vmess_user_without_id_reports_empty_uuid() {
+        // 官方把 users 元素解成零值 Account（`id` 缺席即空串），出站 handler 先做
+        // uuid 解析，报 `invalid UUID: `；这条早于用户级 encryption 等检查。
+        let h = "infra/conf: failed to build outbound config with tag  > infra/conf: failed to build outbound handler for protocol ";
+        for (proto, users) in [("vless", r#"[{"level":0}]"#), ("vmess", r#"[{"level":0}]"#)] {
+            let cfg = format!(
+                r#"{{"outbounds":[{{"protocol":"{proto}","settings":{{"vnext":[{{"address":"1.2.3.4","port":443,"users":{users}}}]}}}}]}}"#
+            );
+            assert_eq!(
+                outbound_settings_error(&cfg).unwrap(),
+                format!("{h}{proto} > common/uuid: invalid UUID: ")
+            );
+        }
     }
 
     #[test]
