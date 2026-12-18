@@ -6701,6 +6701,15 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
             kind_name(&node.kind)
         )));
     };
+    // 官方 `VMess/VLessOutboundConfig.Build` 先判 `vnext` 成员数，再逐成员解 users：
+    // 成员数不为 1 时，users 里的类型错根本不会露出来。
+    if matches!(proto, "vmess" | "vless") && items.len() != 1 {
+        let label = if proto == "vmess" { "VMess" } else { "VLESS" };
+        return Some(handler(&format!(
+            "infra/conf: {label} settings: \"vnext\" should have one and only one member. \
+Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routing balancer instead"
+        )));
+    }
     for (i, item) in items.iter().enumerate() {
         if is_null(item) {
             continue; // 官方 nil 解引用崩溃，不复刻
@@ -10050,6 +10059,15 @@ mod batch322_tests {
         )
         .unwrap()
         .ends_with("VLessOutboundConfig.vnext.0.users of type []jsontext.Value"));
+        // vnext 成员数不为 1：官方 Build 先判数量、再逐成员解 users，
+        // 后面成员里的 users 类型错不会露头
+        assert!(
+            outbound_settings_error(
+                r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[]},{"address":"1.2.3.4","port":443,"users":[5]}]}}]}"#
+            )
+            .unwrap()
+            .contains("VMess settings: \"vnext\" should have one and only one member")
+        );
         assert!(outbound_settings_error(
             r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[null]}]}}]}"#
         )
