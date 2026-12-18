@@ -3373,6 +3373,11 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
                 }
             }
         }
+        // 官方 `StreamConfig.Build` 的 security 分派：空 / `none` / `tls` / `reality` / `xtls`
+        // 之外一律 `Unknown security`，且属于 streamSettings 构建期，早于协议层 settings。
+        if !matches!(sec.as_str(), "" | "none" | "tls" | "reality" | "xtls") {
+            return Some(format!("{head}infra/conf: Unknown security \"{sec}\"."));
+        }
     }
     if let Some(obj) = ss_fields
         .iter()
@@ -14079,6 +14084,25 @@ mod jsonspan_stream_network_tests {
             );
             if let Some(msg) = inbound_build_error(&cfg) {
                 assert!(!msg.contains("REALITY only supports"), "{net}: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_security_rejected_in_stream_build() {
+        // 官方 `StreamConfig.Build` 的 security 分派：空 / none / tls / reality / xtls 之外
+        // 一律 `Unknown security`，且属 streamSettings 构建期，早于协议层 settings 与后续出站。
+        let msg = err_of_inbound(r#"{"security":"999999999999999999999"}"#);
+        assert_eq!(
+            msg,
+            format!("{HEAD}infra/conf: Unknown security \"999999999999999999999\".")
+        );
+        for sec in ["", "none", "tls"] {
+            let cfg = format!(
+                "{{\"inbounds\":[{{\"tag\":\"t\",\"protocol\":\"vless\",\"port\":1,\"streamSettings\":{{\"security\":\"{sec}\"}}}}]}}"
+            );
+            if let Some(m) = inbound_build_error(&cfg) {
+                assert!(!m.contains("Unknown security"), "{sec}: {m}");
             }
         }
     }
