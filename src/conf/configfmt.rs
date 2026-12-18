@@ -748,15 +748,31 @@ fn split_tag_prefix(s: &str) -> (Option<String>, String) {
     let Some(body) = t.strip_prefix('!') else {
         return (None, s.to_string());
     };
+    let double = body.starts_with('!');
     let body = body.strip_prefix('!').unwrap_or(body);
-    if body.is_empty() || body.starts_with('<') {
+    if body.is_empty() {
         return (None, s.to_string());
+    }
+    // 逐字 tag `!<uri>`：标准 yaml.org 的 URI 映射回短名（`str`/`int`/…），
+    // 其余一律视为未知 tag。
+    if let Some(inner) = body.strip_prefix('<') {
+        let Some(end) = inner.find('>') else {
+            return (None, s.to_string());
+        };
+        let uri = &inner[..end];
+        let name = match uri.strip_prefix("tag:yaml.org,2002:") {
+            Some(k) => k.to_string(),
+            None => format!("!<{uri}>"),
+        };
+        return (Some(name), inner[end + 1..].trim_start().to_string());
     }
     let end = body
         .find(|c: char| c.is_whitespace() || c == '&' || c == '*')
         .unwrap_or(body.len());
     let name = body[..end].to_string();
     let rest = body[end..].trim_start().to_string();
+    // 单感叹号的 tag 不是标准命名空间，带 `!` 前缀返回以示区别。
+    let name = if double { name } else { format!("!{name}") };
     (Some(name), rest)
 }
 
@@ -851,11 +867,18 @@ fn parse_value_token(s: &str, anchors: &YAnchors) -> Result<Value, String> {
             }
             _ => {}
         }
-        // 其余 tag（`!!seq`/`!!map`/自定义）忽略 tag 解析余下内容。
+        // 标准集合 tag：继续解析余下内容。
+        if matches!(tag, "seq" | "map" | "set" | "omap" | "pairs") {
+            if body.is_empty() {
+                return Ok(Value::Null);
+            }
+            return parse_value_token(body, anchors);
+        }
+        // 其余未知 tag：go-yaml 不做类型解析，值按字符串落地（`!foo 5` → `"5"`）。
         if body.is_empty() {
             return Ok(Value::Null);
         }
-        return parse_value_token(body, anchors);
+        return Ok(Value::String(bare(body)));
     }
     if t.starts_with('[') && t.trim_end().ends_with(']') {
         let inner = &t.trim_end()[1..t.trim_end().len() - 1];
@@ -3727,6 +3750,28 @@ mod configfmt_yaml_tag_gap_tests {
 
     fn j(t: &str) -> Value {
         yaml_to_json(t).expect("应能解码")
+    }
+
+    /// 逐字 tag：标准 yaml.org URI 映射短名并按类型解析，其它一律字符串化。
+    #[test]
+    fn verbatim_and_unknown_tags_stringify() {
+        assert_eq!(
+            pv("!<tag:yaml.org,2002:str> 5").unwrap(),
+            Value::String("5".into())
+        );
+        assert_eq!(pv("!<tag:yaml.org,2002:int> 5").unwrap(), Value::from(5));
+        assert_eq!(
+            pv("!<tag:yaml.org,2002:bool> true").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(pv("!<x> 5").unwrap(), Value::String("5".into()));
+        assert_eq!(pv("!foo 5").unwrap(), Value::String("5".into()));
+        assert_eq!(pv("!foo bar").unwrap(), Value::String("bar".into()));
+        assert_eq!(
+            split_tag_prefix("!<tag:yaml.org,2002:float>").0.as_deref(),
+            Some("float")
+        );
+        assert_eq!(split_tag_prefix("!<x> 1").0.as_deref(), Some("!<x>"));
     }
 
     /// 显式键 `? key`：值取紧随的 `: value` 行，缺省为 null。

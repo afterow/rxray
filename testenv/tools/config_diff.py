@@ -685,6 +685,37 @@ def builtin_cases() -> list[dict]:
         {"c.yaml": "log:\n  loglevel: |\n  \twarning\n"},
         ["-c", "c.yaml"],
     )
+    # ---- 逐字 tag `!<uri>` 与未知 tag 的字符串化 ----
+    add_raw(
+        "yaml verbatim str tag",
+        {"c.yaml": "log:\n  loglevel: !<tag:yaml.org,2002:str> 5\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml verbatim int tag",
+        {"c.yaml": "log:\n  loglevel: !<tag:yaml.org,2002:int> 5\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml verbatim bool tag",
+        {"c.yaml": "log:\n  loglevel: !<tag:yaml.org,2002:bool> true\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 未知 verbatim tag 值按字符串",
+        {"c.yaml": "log:\n  loglevel: !<x> 5\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 未知单感叹号 tag 值按字符串",
+        {"c.yaml": "log:\n  loglevel: !foo 5\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml %TAG 指令下的本地 tag",
+        {"c.yaml": "%TAG !e! tag:example.com,2000:\n---\nlog:\n  loglevel: !e!foo bar\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
     # ---- 序列项本身是块标量（`- |`）----
     add_raw("yaml 序列项块标量", {"c.yaml": "a:\n- |\n  x\n"}, ["-c", "c.yaml"])
     add_raw("yaml 序列项块标量 keep", {"c.yaml": "a:\n- |+\n  x\n\nb: 1\n"}, ["-c", "c.yaml"])
