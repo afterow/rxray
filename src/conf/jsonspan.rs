@@ -6715,6 +6715,23 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                 kind_name(&item.kind)
             )));
         }
+        // detour 阶段逐成员解析 `address`（`*Address`）：非字符串立即报
+        // `invalid address: <原文>`，比 handler 的成员数校验更早。
+        if let Kind::Object(ef) = &item.kind {
+            if let Some(f) = ef
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("address"))
+                .filter(|f| !is_null(&f.value))
+            {
+                if !matches!(f.value.kind, Kind::Leaf("string")) {
+                    return Some(load(&format!(
+                        "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
+                        &raw[f.value.start..f.value.end],
+                        kind_name(&f.value.kind)
+                    )));
+                }
+            }
+        }
     }
     // 官方 `VMess/VLessOutboundConfig.Build` 先判 `vnext` 成员数，再逐成员解 users：
     // 成员数不为 1 时，users 里的类型错根本不会露出来。
