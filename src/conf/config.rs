@@ -554,6 +554,21 @@ where
 
 /// 宽松 `uint16`：非无符号数字或越界一律不当场报错（`None`），交给 `jsonspan`
 /// 的字段检查按官方 `json: cannot unmarshal number -1 into … of type uint16` 报。
+fn de_lenient_final_rules<'de, D>(d: D) -> Result<Option<Vec<FinalRule>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    match v {
+        Some(serde_json::Value::Array(items)) => {
+            let parsed: Vec<FinalRule> = serde_json::from_value(serde_json::Value::Array(items))
+                .map_err(serde::de::Error::custom)?;
+            Ok(Some(parsed))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn de_lenient_u16<'de, D>(d: D) -> Result<Option<u16>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1420,7 +1435,16 @@ pub struct OutSettings {
     #[serde(default)]
     pub response: Option<BlackholeResponse>,
     /// freedom 出站：末段放行 / 阻断规则，按顺序匹配。
-    #[serde(default, rename = "finalRules")]
+    ///
+    /// 官方 `FreedomConfig.FinalRules` 是 `[]*FreedomFinalRuleConfig`，但它只在
+    /// protocol 命中 freedom 的 Build 期才被解码——`protocol` 为未知值时官方根本
+    /// 不碰 `settings`，直接报 `unknown config id`。所以这里对非数组值宽容落 None，
+    /// 由 `jsonspan` 的 freedom 段按官方文案补报。
+    #[serde(
+        default,
+        rename = "finalRules",
+        deserialize_with = "de_lenient_final_rules"
+    )]
     pub final_rules: Option<Vec<FinalRule>>,
     /// freedom outbound: 已移除的 `ipsBlocked`（Build 期打迁移 warning）。
     #[serde(default, rename = "ipsBlocked")]
