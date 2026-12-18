@@ -13579,6 +13579,21 @@ mod rules_build_gap_tests {
     use super::*;
 
     fn wrap(rule: &str) -> String {
+        // 官方 `RoutingConfig.Build` 要求每条规则都有 outboundTag 或 balancerTag。
+        // 这些片段单测只关心字段级错误，缺 tag 时补一个默认出站，免得被 tag 校验拦下。
+        let rule = if rule.contains("outboundTag") || rule.contains("balancerTag") {
+            rule.to_string()
+        } else if let Some(rest) = rule.trim_start().strip_prefix('{') {
+            let rest = rest.trim_start();
+            let body = if rest.starts_with('}') {
+                format!(r#""outboundTag":"d"{rest}"#)
+            } else {
+                format!(r#""outboundTag":"d",{rest}"#)
+            };
+            format!("{{{body}")
+        } else {
+            rule.to_string()
+        };
         format!(r#"{{"routing":{{"rules":[{rule}]}}}}"#)
     }
 
