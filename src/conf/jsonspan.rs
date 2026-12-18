@@ -5111,30 +5111,6 @@ json: cannot unmarshal {} into Go value of type {go}",
         if let Some(msg) = inbound_handler_required_error(raw, fields, &tag, &proto) {
             return Some(msg);
         }
-        // 官方在 detour 解析阶段按 protocol 查注册表：未知 id 报 `unknown config id`。
-        // 这里必须留在入站循环内，否则会被后置的出站段抢跑。
-        const KNOWN_IN: [&str; 13] = [
-            "vless",
-            "vmess",
-            "trojan",
-            "shadowsocks",
-            "socks",
-            "http",
-            "mixed",
-            "dokodemo-door",
-            "tunnel",
-            "tun",
-            "wireguard",
-            "masque",
-            "hysteria",
-        ];
-        if !KNOWN_IN.contains(&proto.as_str()) {
-            return Some(format!(
-                "infra/conf: failed to build inbound config with tag {tag} > \
-infra/conf: failed to load inbound detour config for protocol {proto} > \
-infra/conf: unknown config id: {proto}"
-            ));
-        }
     }
     None
 }

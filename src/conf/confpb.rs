@@ -2898,7 +2898,11 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
             .collect(),
         Some(Value::Array(arr)) => arr
             .iter()
-            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .filter_map(|x| match x {
+                Value::Null => Some(String::new()),
+                Value::String(s) => Some(s.clone()),
+                _ => None,
+            })
             .collect(),
         _ => Vec::new(),
     }
