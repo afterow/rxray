@@ -4033,34 +4033,7 @@ fn parse_client_version(text: &str, ctx: &str) -> Result<Vec<u8>, String> {
 
 pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("realitySettings 必须是对象")?;
-    strict_keys(
-        obj,
-        &[
-            "masterKeyLog",
-            "show",
-            "target",
-            "dest",
-            "type",
-            "xver",
-            "serverNames",
-            "privateKey",
-            "minClientVer",
-            "maxClientVer",
-            "maxTimeDiff",
-            "shortIds",
-            "mldsa65Seed",
-            "limitFallbackUpload",
-            "limitFallbackDownload",
-            "fingerprint",
-            "serverName",
-            "password",
-            "publicKey",
-            "shortId",
-            "mldsa65Verify",
-            "spiderX",
-        ],
-        "realitySettings",
-    )?;
+    // 官方 `REALITYConfig` 是普通结构体解码：未知键直接忽略，不报错。
     let mut out = Map::new();
     if let Some(text) = obj.get("masterKeyLog").and_then(|v| v.as_str()) {
         if !text.is_empty() {
