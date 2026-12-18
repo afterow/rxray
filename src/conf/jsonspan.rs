@@ -4989,9 +4989,13 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
     let Kind::Array(items) = &inbounds.kind else {
         return None;
     };
+    // 官方 `[]InboundDetourConfig` 里 `null` 元素解成零值结构体（不是跳过），
+    // 于是它照样进 Build，先报 `Listen on AnyIP but no Port(s) set in InboundDetour.`。
+    let empty: Vec<Field> = Vec::new();
     for item in items {
-        let fields = match &item.kind {
+        let fields: &[Field] = match &item.kind {
             Kind::Object(f) => f,
+            Kind::Leaf("null") => &empty,
             _ => continue,
         };
         let proto = fields
@@ -8928,6 +8932,16 @@ mod elem_tests {
             )
             .unwrap(),
             "infra/conf: failed to build inbound config with tag a > infra/conf: failed to build inbound handler for protocol shadowsocks > infra/conf: unknown cipher method: "
+        );
+    }
+
+    #[test]
+    fn inbound_null_element_builds_as_zero_value() {
+        // 官方 `[]InboundDetourConfig` 里的 `null` 元素解成零值结构体，照样进 Build，
+        // 先报「AnyIP 无端口」，不会被跳过而让出站段抢先。
+        assert_eq!(
+            inbound_build_error(r#"{"inbounds":[null]}"#).unwrap(),
+            "infra/conf: failed to build inbound config with tag  > infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
         );
     }
 
