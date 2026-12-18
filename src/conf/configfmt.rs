@@ -787,11 +787,9 @@ fn parse_value_token(s: &str, anchors: &YAnchors) -> Result<Value, String> {
     let t = s.trim();
     // 显式 tag（`!!str`/`!!int`/`!!float`/`!!bool`/`!!null`）：go-yaml 会按 tag 转类型，
     // 例如 `loglevel: !!int "5"` 解出来是数字，随后 json 解码报类型错。
-    if let Some(rest) = t.strip_prefix("!!") {
-        let (tag, body) = match rest.find(char::is_whitespace) {
-            Some(i) => (&rest[..i], rest[i..].trim()),
-            None => (rest, ""),
-        };
+    if let (Some(tag_owned), body_owned) = split_tag_prefix(t) {
+        let tag = tag_owned.as_str();
+        let body = body_owned.as_str();
         let bare = |b: &str| -> String {
             let b = b.trim();
             if (b.starts_with('"') && b.ends_with('"') && b.len() >= 2)
@@ -2861,15 +2859,18 @@ mod configfmt_yaml_lines_gap_tests {
 
     #[test]
     fn yaml_lines_skips_blank_comments_directives_and_keeps_indent_line() {
-        let text = "# 注释\n\n---\n%YAML 1.1\n...\n  a: 1\n    b: 2 # 行内注释\n";
+        let text = "# 注释\n\n---\n%YAML 1.1\n  a: 1\n    b: 2 # 行内注释\n";
         let lines = yaml_lines(text).unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "a: 1");
         assert_eq!(lines[0].indent, 2);
-        assert_eq!(lines[0].line, 6); // 源文件 1-based 行号
+        assert_eq!(lines[0].line, 5); // 源文件 1-based 行号
         assert_eq!(lines[1].text, "b: 2");
         assert_eq!(lines[1].indent, 4);
-        assert_eq!(lines[1].line, 7);
+        assert_eq!(lines[1].line, 6);
+        // `...` 结束首个文档，其后的内容一律忽略（官方 dump 为 `{}`）。
+        let ended = yaml_lines("# 注释\n\n---\n%YAML 1.1\n...\n  a: 1\n").unwrap();
+        assert!(ended.is_empty());
     }
 
     #[test]
