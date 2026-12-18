@@ -4842,7 +4842,7 @@ mod lenient_misc_tests {
 
 #[cfg(test)]
 mod json_position_tests {
-    use super::Config;
+    use super::{go_char_lit, strip_position, Config};
 
     fn err(text: &str) -> String {
         match Config::load_text(text.to_string(), "0.json") {
