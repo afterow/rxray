@@ -17289,8 +17289,8 @@ mod reality_config_gap_tests {
             let err = build_reality_config(&v).unwrap_err();
             assert!(err.contains("realitySettings 必须是对象"), "{err}");
         }
-        let err = build_reality_config(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
+        // 官方 `REALITYConfig` 是普通结构体解码：未知键直接忽略，不报错。
+        assert!(build_reality_config(&json!({"bogus": 1})).is_ok());
     }
 
     #[test]

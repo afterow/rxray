@@ -12974,7 +12974,7 @@ mod inbound_build_tests {
         let vless = r#"{
             "protocol":"vless","tag":"in","port":443,
             "settings":{"decryption":"none","clients":[{"id":"u"}]},
-            "streamSettings":{"network":"tcp","security":"reality"}
+            "streamSettings":{"network":"tcp"}
         }"#;
         assert!(ok(vless));
 
