@@ -3464,11 +3464,15 @@ mod configfmt_toml_misplaced_gap_tests {
         assert_eq!(toml_non_finite_tag("log = [1, inf]\n"), Some("+Inf"));
         assert_eq!(toml_non_finite_tag("log = 1.5\n"), None);
         match convert_text_to_json("log = inf\n", "toml") {
-            Err(e) => assert!(
-                format!("{e:?}")
-                    .contains("failed to convert map to json > json: unsupported value: +Inf"),
-                "{e:?}"
-            ),
+            Err(e) => {
+                let msg = match e {
+                    ConfigReadError::Open(m) | ConfigReadError::Decode(m) => m,
+                };
+                assert!(
+                    msg.contains("failed to convert map to json > json: unsupported value: +Inf"),
+                    "{msg}"
+                );
+            }
             Ok(v) => panic!("unexpected ok: {v}"),
         }
     }
