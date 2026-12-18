@@ -233,6 +233,27 @@ def main():
         check("[cf-strict-multi]",
               rc == 23 and "failed to parse remote JSON config >" in out, f"rc={rc} {out}")
 
+        # strict 走官方 `json.Unmarshal`：不剥注释、整个输入必须恰好一个值、错误不带位置串。
+        def _strict_case(label, body, needle):
+            q = os.path.join(tmp, label + ".json")
+            with open(q, "wb") as f:
+                f.write(body)
+            rc, out, _ = rxray(["run", "-c", q, "-test"], cwd=tmp, extra_env=strict)
+            check(f"[{label}]", rc == 23 and needle in out, f"rc={rc} {out}")
+
+        _strict_case("cf-strict-comment-token", b'{"inbounds": /* x */ \xff}',
+                     "failed to parse remote JSON config > invalid character '/' looking for beginning of value")
+        _strict_case("cf-strict-trailing-comment",
+                     b'{"inbounds":[{"protocol":"socks","port":10800,"settings":{}}],'
+                     b'"outbounds":[{"protocol":"freedom","settings":{}}]}\n// t\n\xff',
+                     "failed to parse remote JSON config > invalid character '/' after top-level value")
+        _strict_case("cf-strict-trailing-byte",
+                     b'{"inbounds":[{"protocol":"socks","port":10800,"settings":{}}],'
+                     b'"outbounds":[{"protocol":"freedom","settings":{}}]}\xff',
+                     "failed to parse remote JSON config > invalid character '\\xff' after top-level value")
+        _strict_case("cf-strict-bom", b'\xef\xbb\xbf// c\n',
+                     "invalid character '\\ufeff' looking for beginning of value")
+
         # ===== 批次 471：YAML/TOML 语法错末句与位置（矩阵 A1–A10，纯配置期）=====
         def write_b471(name, text):
             p = os.path.join(tmp, name)

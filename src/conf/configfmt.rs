@@ -1580,7 +1580,13 @@ pub fn json_non_utf8_error(raw: &[u8], fmt: &str) -> Option<String> {
     std::str::from_utf8(raw).err()?;
     // 位置串按**剥注释后**的字节算：官方 `DecodeJSONConfig` 用 `io.TeeReader`
     // 记录的是 `json_reader.Reader` 的输出，`findOffset` 也在那份字节上走。
-    let stripped = strip_json_comments(raw);
+    // strict 模式走 `json.Unmarshal`：不剥注释，注释本身就算语法错。
+    let strict = strict_json_enabled();
+    let stripped = if strict {
+        raw.to_vec()
+    } else {
+        strip_json_comments(raw)
+    };
     let err = std::str::from_utf8(&stripped).err()?;
     let pos = err.valid_up_to();
     let prefix = stripped[..pos].to_vec();
@@ -1594,7 +1600,18 @@ pub fn json_non_utf8_error(raw: &[u8], fmt: &str) -> Option<String> {
     // Decoder 会继续读到非法字节，交给下面的报文；前缀本身已有语法错 → 官方在到达
     // 非法字节前就失败，语法错优先，这里不插手（返回 None 由正常解析路径报）。
     match serde_json::from_slice::<Value>(&prefix) {
-        Ok(_) => return None,
+        Ok(_) => {
+            if strict {
+                // strict 下 `json.Unmarshal` 校验整个输入：完整值后面还有非法字节时
+                // 报 `invalid character '\xNN' after top-level value`（无位置串）。
+                let byte = stripped[pos];
+                return Some(format!(
+                    "{} > invalid character '\\x{byte:02x}' after top-level value",
+                    json_error_prefix()
+                ));
+            }
+            return None;
+        }
         Err(e) if e.classify() != serde_json::error::Category::Eof => return None,
         Err(_) => {}
     }

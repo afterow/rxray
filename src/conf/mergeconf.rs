@@ -257,6 +257,23 @@ fn load_merged_inner(
             };
             decode_error(p, fmt, &body)
         })?;
+        // strict 走官方 `json.Unmarshal`：整个输入必须恰好是一个值，尾部多出的 token 报
+        // `<前缀> > invalid character '/' after top-level value`，且不带位置串。
+        if crate::configfmt::strict_json_enabled() {
+            de.end().map_err(|e| {
+                let detail = crate::config::go_json_syntax_error(&cleaned, &e)
+                    .unwrap_or_else(|| e.to_string());
+                let tail = detail
+                    .split_once(" > ")
+                    .map(|(_, t)| t.to_string())
+                    .unwrap_or(detail);
+                decode_error(
+                    p,
+                    fmt,
+                    &format!("{} > {tail}", crate::configfmt::json_error_prefix()),
+                )
+            })?;
+        }
         // 语法合法后再判解码期的 Go 类型错误（解码期检查批次 236/245/279/318）。
         if let Some(msg) = crate::config::decode_span_error(&cleaned, p) {
             return Err(msg);

@@ -3121,11 +3121,21 @@ fn innermost_container(text: &str, pos: usize) -> Option<char> {
 }
 
 /// Go `SyntaxError` 里字符的显示形式（`'b'` / `'\x00'` / `'\\'`）。
+/// 去掉 Go 位置串前缀（strict 模式的 `json.Unmarshal` 错误不带 `at line/char`）。
+fn strip_position(detail: &str) -> String {
+    match detail.split_once(" > ") {
+        Some((head, tail)) if head.starts_with("at line ") => tail.to_string(),
+        _ => detail.to_string(),
+    }
+}
+
 fn go_char_lit(c: Option<char>) -> String {
     match c {
         Some('\'') => "'\\''".to_string(),
         Some('\\') => "'\\\\'".to_string(),
         Some(c) if (c as u32) < 0x20 || c as u32 == 0x7f => format!("'\\x{:02x}'", c as u32),
+        // Go 的 `%q` 把 U+FEFF 这类不可打印字符转义成 `\ufeff`。
+        Some('\u{feff}') => "'\\ufeff'".to_string(),
         Some(c) => format!("'{c}'"),
         None => "'\\x00'".to_string(),
     }
@@ -3152,12 +3162,26 @@ impl Config {
         // （`{"log": "a",\n}` 官方报 `line 2 char 1 invalid character '}' looking for
         // beginning of object key string`，而不是 log 的类型错）。
         // 流式 `Deserializer` 只解第一个 JSON 值，尾部垃圾不校验（`{"a":1} x` 判 OK）。
+        let strict_json = crate::configfmt::strict_json_enabled();
         let mut de = serde_json::Deserializer::from_str(&text);
         let mut value =
             <serde_json::Value as serde::Deserialize>::deserialize(&mut de).map_err(|e| {
                 let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
+                let detail = if strict_json {
+                    strip_position(&detail)
+                } else {
+                    detail
+                };
                 format!("parse {path}: {detail}")
             })?;
+        // strict 走官方 `json.Unmarshal`：整个输入必须恰好是一个值，尾部多出的 token
+        // （含注释的 `/`）报 `invalid character '/' after top-level value`，且不带位置串。
+        if strict_json {
+            de.end().map_err(|e| {
+                let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
+                format!("parse {path}: {}", strip_position(&detail))
+            })?;
+        }
         // 官方按 JSON 键出现顺序解码：观测器的 duration 字段若排在 `inbounds` /
         // `outbounds` 之前，它的 `invalid duration` 先于主数组的类型错报出。
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -4825,6 +4849,17 @@ mod json_position_tests {
             Err(e) => e,
             Ok(_) => panic!("这条配置应当报错：{text}"),
         }
+    }
+
+    /// strict（`json.Unmarshal`）的错误不带位置串；BOM 按 Go `%q` 转义成 `\ufeff`。
+    #[test]
+    fn strict_detail_has_no_position_and_bom_is_escaped() {
+        assert_eq!(
+            strip_position("at line 1 char 2 > invalid character '/' after top-level value"),
+            "invalid character '/' after top-level value"
+        );
+        assert_eq!(strip_position("unexpected EOF"), "unexpected EOF");
+        assert_eq!(go_char_lit(Some('\u{feff}')), "'\\ufeff'");
     }
 
     /// 语法错优先于解码期的类型错：官方 `encoding/json` 的扫描阶段遇语法错直接
