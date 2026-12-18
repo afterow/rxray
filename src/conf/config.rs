@@ -3050,6 +3050,11 @@ impl Config {
         if let Some(msg) = decode_span_error(&text, path) {
             return Err(msg);
         }
+        // 官方 `Config.Build` 的第一个配置段就是 `api`，`APIConfig.Build` 只校验
+        // `tag` 非空；它要压过后面入站/出站的错误。
+        if let Some(msg) = crate::jsonspan::api_build_error(&text) {
+            return Err(msg);
+        }
         // `inbounds[].port = null` 这类只在 Build 期报的错（`-dump` 不触发）。
         if let Some(msg) = inbound_port_build_only(&text) {
             return Err(msg);

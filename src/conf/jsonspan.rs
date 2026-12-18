@@ -4916,6 +4916,31 @@ fn inbound_tls_cert_error(raw: &str, fields: &[Field], tag: &str) -> Option<Stri
     ))
 }
 
+/// 官方 `Config.Build` 里 `api` 是**最先**构建的配置段（xray.go）：`APIConfig.Build`
+/// 只校验 `tag` 不为空，`services` 写未知服务反而放行。
+pub fn api_build_error(raw: &str) -> Option<String> {
+    let root = parse(raw)?;
+    let api = field(&root, "api")?;
+    if is_null(api) {
+        return None;
+    }
+    let Kind::Object(fields) = &api.kind else {
+        return None;
+    };
+    let tag = fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("tag"))
+        .and_then(|f| node_str(raw, &f.value))
+        .unwrap_or_default();
+    if tag.is_empty() {
+        return Some(
+            "infra/conf: failed to build API configuration > infra/conf: API tag can't be empty."
+                .to_string(),
+        );
+    }
+    None
+}
+
 pub fn inbound_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let inbounds = field(&root, "inbounds")?;
@@ -5047,19 +5072,44 @@ json: cannot unmarshal {} into Go value of type {go}",
         if let Some(msg) = inbound_handler_required_error(raw, fields, &tag, &proto) {
             return Some(msg);
         }
+        // 官方在 detour 解析阶段按 protocol 查注册表：未知 id 报 `unknown config id`。
+        // 这里必须留在入站循环内，否则会被后置的出站段抢跑。
+        const KNOWN_IN: [&str; 13] = [
+            "vless",
+            "vmess",
+            "trojan",
+            "shadowsocks",
+            "socks",
+            "http",
+            "mixed",
+            "dokodemo-door",
+            "tunnel",
+            "tun",
+            "wireguard",
+            "masque",
+            "hysteria",
+        ];
+        if !KNOWN_IN.contains(&proto.as_str()) {
+            return Some(format!(
+                "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to load inbound detour config for protocol {proto} > \
+infra/conf: unknown config id: {proto}"
+            ));
+        }
     }
     None
 }
 
-/// `settings` 缺省时的 handler 期必填字段（目前只有 shadowsocks / trojan 的 `password`）。
-/// SS2022 的空口令官方落 `bad key`（还要打协议告警），这里不抢跑，留给 handler 侧。
+/// `settings` 缺省时的 handler 期必填字段（目前只有 shadowsocks 的 `password`）。
+/// trojan 是**不**校验顶层口令的（`TrojanServerConfig.Build` 空口令照样 `Configuration OK.`），
+/// SS2022 的空口令官方落 `bad key`（还要打协议告警），两者都不在这里抢跑。
 fn inbound_handler_required_error(
     raw: &str,
     fields: &[Field],
     tag: &str,
     proto: &str,
 ) -> Option<String> {
-    if proto != "shadowsocks" && proto != "trojan" {
+    if proto != "shadowsocks" {
         return None;
     }
     let empty = Node {
@@ -5081,51 +5131,45 @@ fn inbound_handler_required_error(
     let Kind::Object(sf) = &st_value.kind else {
         return None;
     };
+    // 多用户形态（`clients`/`users`）的顶层口令不是必填，逐个用户校验。
     let non_empty_list = |key: &str| {
         sf.iter()
             .find(|f| f.key.eq_ignore_ascii_case(key))
             .map(|f| matches!(&f.value.kind, Kind::Array(items) if !items.is_empty()))
             .unwrap_or(false)
     };
+    if non_empty_list("clients") || non_empty_list("users") {
+        return None;
+    }
     let password = sf
         .iter()
         .find(|f| f.key.eq_ignore_ascii_case("password"))
         .and_then(|f| node_str(raw, &f.value))
         .unwrap_or_default();
-    if !password.is_empty() {
-        return None;
-    }
+    let method = sf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("method"))
+        .and_then(|f| node_str(raw, &f.value))
+        .unwrap_or_default();
+    let is_2022 = crate::ss2022::Method::parse(&method).is_some();
     let head = format!("infra/conf: failed to build inbound config with tag {tag} > ");
-    match proto {
-        "shadowsocks" => {
-            // 多用户形态的顶层口令不是必填（逐个用户校验）。
-            if non_empty_list("clients") || non_empty_list("users") {
-                return None;
-            }
-            let method = sf
-                .iter()
-                .find(|f| f.key.eq_ignore_ascii_case("method"))
-                .and_then(|f| node_str(raw, &f.value))
-                .unwrap_or_default();
-            if crate::ss2022::Method::parse(&method).is_some() {
-                return None;
-            }
-            Some(format!(
-                "{head}infra/conf: failed to build inbound handler for protocol shadowsocks > \
-infra/conf: Shadowsocks password is not specified."
-            ))
+    let handler = "infra/conf: failed to build inbound handler for protocol shadowsocks > ";
+    if password.is_empty() {
+        // 2022 的空口令走 `bad key`（还要打协议告警），不在这里抢跑。
+        if is_2022 {
+            return None;
         }
-        _ => {
-            // trojan 同样支持 `clients[]` 形态：有用户列表时顶层 `password` 不是必填。
-            if non_empty_list("clients") || non_empty_list("users") {
-                return None;
-            }
-            Some(format!(
-                "{head}infra/conf: failed to build inbound handler for protocol trojan > \
-infra/conf: Trojan password is not specified."
-            ))
-        }
+        return Some(format!(
+            "{head}{handler}infra/conf: Shadowsocks password is not specified."
+        ));
     }
+    // 官方单密码形态：口令检查在前，`CipherType == UNKNOWN` 在后。
+    if !is_2022 && crate::shadowsocks::Method::parse(&method).is_none() {
+        return Some(format!(
+            "{head}{handler}infra/conf: unknown cipher method: {method}"
+        ));
+    }
+    None
 }
 
 /// `outbounds[]` 的 Build 期 settings 类型错误（官方在 inbounds 之后处理 outbounds）。
@@ -6547,6 +6591,20 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                 "users" if matches!(proto, "vmess" | "vless") => {
                     if is_null(&f.value) {
                         continue;
+                    }
+                    // 官方 `VLessOutboundConfig.Build` 对每个 vnext 先判 `v.Address == nil`
+                    // 再解用户，所以地址缺失时要压过 `users[].id` 的错误。
+                    if proto == "vless" {
+                        let bad = ef
+                            .iter()
+                            .find(|f| f.key.eq_ignore_ascii_case("address"))
+                            .map(|f| is_null(&f.value))
+                            .unwrap_or(true);
+                        if bad {
+                            return Some(handler(
+                                "infra/conf: VLESS vnext: \"address\" is not set",
+                            ));
+                        }
                     }
                     let Kind::Array(users) = &f.value.kind else {
                         return Some(load(&format!(
@@ -8820,6 +8878,32 @@ mod elem_tests {
     }
 
     #[test]
+    fn api_and_inbound_protocol_checks_come_first() {
+        // `api` 是官方 Config.Build 的第一个配置段，只要 tag 空就报，压过入站/出站。
+        assert_eq!(
+            api_build_error(r#"{"api":{}}"#).unwrap(),
+            "infra/conf: failed to build API configuration > infra/conf: API tag can't be empty."
+        );
+        assert!(api_build_error(r#"{"api":null}"#).is_none());
+        assert!(api_build_error(r#"{"api":{"tag":"t","services":["HandlerService"]}}"#).is_none());
+        assert!(api_build_error(r#"{}"#).is_none());
+        // 入站也认不出的 protocol id：Build 期 `unknown config id`（要早于出站段）。
+        assert_eq!(
+            inbound_build_error(r#"{"inbounds":[{"tag":"x","port":1,"protocol":"bogus"}]}"#)
+                .unwrap(),
+            "infra/conf: failed to build inbound config with tag x > infra/conf: failed to load inbound detour config for protocol bogus > infra/conf: unknown config id: bogus"
+        );
+        // 口令有值但 cipher 非法：官方在口令检查之后报 `unknown cipher method: `（含尾随空格）。
+        assert_eq!(
+            inbound_build_error(
+                r#"{"inbounds":[{"tag":"a","port":1,"protocol":"shadowsocks","settings":{"method":"","password":"p"}}]}"#
+            )
+            .unwrap(),
+            "infra/conf: failed to build inbound config with tag a > infra/conf: failed to build inbound handler for protocol shadowsocks > infra/conf: unknown cipher method: "
+        );
+    }
+
+    #[test]
     fn inbound_handler_required_fields_when_settings_missing() {
         // 官方 `InboundDetourConfig.Build`：detour 之后立刻 build handler，`settings`
         // 缺省时是零值结构体，必填口令照样报错——这条要早于出站段。
@@ -8828,20 +8912,16 @@ mod elem_tests {
                 .unwrap(),
             "infra/conf: failed to build inbound config with tag a > infra/conf: failed to build inbound handler for protocol shadowsocks > infra/conf: Shadowsocks password is not specified."
         );
-        assert_eq!(
-            inbound_build_error(r#"{"inbounds":[{"tag":"t","port":1,"protocol":"trojan"}]}"#)
-                .unwrap(),
-            "infra/conf: failed to build inbound config with tag t > infra/conf: failed to build inbound handler for protocol trojan > infra/conf: Trojan password is not specified."
-        );
         // `clients` 形态下顶层口令不是必填。
         assert!(inbound_build_error(
             r#"{"inbounds":[{"tag":"a","port":1,"protocol":"shadowsocks","settings":{"clients":[{"password":"p"}]}}]}"#
         )
         .is_none());
-        assert!(inbound_build_error(
-            r#"{"inbounds":[{"tag":"t","port":1,"protocol":"trojan","settings":{"clients":[{"password":"p"}]}}]}"#
-        )
-        .is_none());
+        // trojan 顶层口令不是必填：空口令官方照样 `Configuration OK.`。
+        assert!(
+            inbound_build_error(r#"{"inbounds":[{"tag":"t","port":1,"protocol":"trojan"}]}"#)
+                .is_none()
+        );
         // SS2022 的空口令官方落 `bad key`（带协议告警），这里不抢跑。
         assert!(inbound_build_error(
             r#"{"inbounds":[{"tag":"a","port":1,"protocol":"shadowsocks","settings":{"method":"2022-blake3-aes-128-gcm"}}]}"#
