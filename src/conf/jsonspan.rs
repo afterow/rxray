@@ -5361,6 +5361,17 @@ fn outbound_handler_required_error(
             return None;
         }
         for u in users {
+            // 官方 handler 先按 `Account.ID` 做 uuid 解析：`id` 缺席即空串，
+            // 报空 UUID，早于用户级 encryption 检查。
+            if let Kind::Object(uf) = &u.kind {
+                if !uf.iter().any(|f| f.key.eq_ignore_ascii_case("id")) {
+                    return Some(format!(
+                        "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol vless > \
+common/uuid: invalid UUID: "
+                    ));
+                }
+            }
             let enc = match &u.kind {
                 Kind::Object(uf) => uf
                     .iter()
