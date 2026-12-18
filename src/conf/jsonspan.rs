@@ -13306,8 +13306,15 @@ mod inbound_build_tests {
 
         // masque 的协议限制不在这一层抢跑：官方要先把 streamSettings 里的 warp 解完，
         // 由 `confpb::build_inbound` 按 build 顺序报错，所以这里两种协议都放行。
+        // VLESS 侧先撞上缺 decryption；masque 侧留给 handler 的 address 校验。
+        let e = err(r#"{"protocol":"vless","port":443,"streamSettings":{"network":"masque"}}"#);
+        assert!(
+            e.contains("please add/set \"decryption\":\"none\""),
+            "{}",
+            e
+        );
         assert!(ok(
-            r#"{"protocol":"vless","port":443,"streamSettings":{"network":"masque"}}"#
+            r#"{"protocol":"masque","port":443,"streamSettings":{"network":"masque"}}"#
         ));
         assert!(ok(
             r#"{"protocol":"masque","port":443,"streamSettings":{"network":"masque"}}"#
