@@ -4703,6 +4703,13 @@ fn inbound_settings_fields_error(
                     }
                 }
             }
+            // `decryption` 键完全缺席：官方 handler 层要求 `decryption == "none"`，
+            // 零值空串即报错。这条属入站构建期，必须早于后续出站解析。
+            if proto == "vless" && !sf.iter().any(|f| f.key.eq_ignore_ascii_case("decryption")) {
+                return Some(format!(
+                    "{head}{handler}infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"
+                ));
+            }
         }
         "trojan" => {
             if let Some(cl) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("clients")) {
@@ -7833,6 +7840,19 @@ Config.routing.balancers.0.strategy.type of type string"
         assert!(
             m.ends_with(
                 "json: cannot unmarshal bool into Go struct field VLessInboundConfig.decryption of type string"
+            ),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn vless_inbound_missing_decryption_errors_before_outbound() {
+        // decryption 键缺席即 handler 层空串，属入站构建期，早于出站解析。
+        let cfg = r#"{"inbounds":[{"tag":"t","protocol":"vless","port":443,"settings":{"users":[]}}],"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"ip":[{"xUnknownKey":1}]}]}}]}"#;
+        let m = inbound_build_error(cfg).unwrap();
+        assert!(
+            m.ends_with(
+                "infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"
             ),
             "{m}"
         );
