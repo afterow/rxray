@@ -8,7 +8,7 @@
 故意不在此覆盖。
 
 用法：
-    python3 testenv/tools/config_fuzz.py [-n 200] [--dump] [--seed 1] [-k 关键词]
+    python3 testenv/tools/config_fuzz.py [-n 200] [--dump] [--seed 1] [-k 关键词] [-m 1]
 """
 
 from __future__ import annotations
@@ -133,6 +133,13 @@ def main() -> int:
     ap.add_argument("--dump", action="store_true", help="比较 -dump 而不是 -test")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("-k", "--keyword", default="", help="只取路径含该关键词的配置当种子")
+    ap.add_argument(
+        "-m",
+        "--mutations",
+        type=int,
+        default=1,
+        help="同一份配置上连续变异的次数（>1 制造组合错误）",
+    )
     ap.add_argument("--rxray", default=DEFAULT_RXRAY)
     ap.add_argument("--official", default=DEFAULT_OFFICIAL)
     args = ap.parse_args()
@@ -150,7 +157,14 @@ def main() -> int:
             root = json.loads(seed.read_text(encoding="utf-8"))
         except Exception:
             continue
-        mutated, label = mutate(root, rng)
+        # 连续变异：第一处决定「哪条错误先报」，后面的位置改变其余字段，
+        # 用来暴露「组合形态下的报错顺序」差异。
+        labels = []
+        mutated = root
+        for _ in range(max(1, args.mutations)):
+            mutated, label = mutate(mutated, rng)
+            labels.append(label)
+        label = " + ".join(labels)
         cfg = tmpdir / f"m{i}.json"
         cfg.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
         rc_a, out_a = run(args.rxray, cfg, args.dump)
