@@ -2106,9 +2106,14 @@ tags = [\"a\", \"b\"]
     }
 
     #[test]
-    fn decode_json_text_comment_only_is_empty_object() {
+    fn decode_json_text_comment_only_is_eof() {
+        // 官方 `json.Decoder` 读到流结束报 `EOF`：只有注释不等于空配置。
         for t in ["// hi\n", "# py\n", "/* block */\n", "//a\n/*b*/\n#c\n"] {
-            assert_eq!(decode_json_text(t).unwrap(), "{}");
+            let e = match decode_json_text(t) {
+                Ok(v) => panic!("{t:?} 不应通过：{v}"),
+                Err(e) => e,
+            };
+            assert_eq!(e, "infra/conf/serial: failed to read config file > EOF");
         }
     }
 

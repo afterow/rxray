@@ -844,11 +844,14 @@ mod mergeconf_load_tests {
     }
 
     #[test]
-    fn comment_only_file_is_empty_config() {
+    fn comment_only_file_is_eof() {
         let dir = tmpdir("comment");
         let p = put(&dir, "c.json", "// 只有注释\n/* 块注释 */\n");
-        let v = load_merged_by_ext(&[p]).unwrap();
-        assert_eq!(v, json!({}));
+        let err = load_merged_by_ext(&[p]).unwrap_err();
+        assert!(
+            err.ends_with("failed to read config file > EOF"),
+            "unexpected: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
