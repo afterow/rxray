@@ -134,7 +134,9 @@ pub(crate) async fn async_main() {
                     }
                     flush_create_phase_warnings();
                     flush_pending_warnings();
-                    log_line(LogLevel::Debug, "app/log: Logger started");
+                    // `-test` 走完校验就 `os.Exit`：官方这条 Debug 由异步 writer 输出，
+                    // 进程退出前基本来不及落盘（实测 20 次只有 1 次出现），这里同样不打。
+                    // `run` 分支照常打印（SIGTERM 后才退出，官方稳定输出）。
                     if let Err(e) = check_masque_servers(&cfg) {
                         flush_pending_warnings();
                         println!("Failed to start: {e}");

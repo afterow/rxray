@@ -582,6 +582,40 @@ def builtin_cases() -> list[dict]:
         known="重复键+PortList 追加语义，Value 解析后已丢失重复键",
     )
 
+    # ---- 多配置合并（多个 `-c`）：官方 `mergeconf` 按给定顺序合并，后者覆盖前者 ----
+    _socks_m = {"inbounds": [{"tag": "in", "port": 10800, "protocol": "socks", "settings": {}}]}
+    _free_m = {"outbounds": [{"tag": "direct", "protocol": "freedom"}]}
+    _black_m = {"outbounds": [{"tag": "direct", "protocol": "blackhole"}]}
+    _log_warn = {"log": {"loglevel": "warning"}}
+    _log_dbg = {"log": {"loglevel": "debug", "access": "/tmp/rxray-cfgdiff-access.log"}}
+    _dns_m = {"dns": {"servers": ["1.1.1.1"]}}
+    for _n, _files, _order in [
+        ("合并：互补两份", {"a.json": _socks_m, "b.json": _free_m}, ["a.json", "b.json"]),
+        ("合并：互补两份反序", {"a.json": _socks_m, "b.json": _free_m}, ["b.json", "a.json"]),
+        ("合并：同 tag 出站冲突", {"a.json": _free_m, "b.json": _black_m}, ["a.json", "b.json"]),
+        ("合并：同 tag 出站冲突反序", {"a.json": _free_m, "b.json": _black_m}, ["b.json", "a.json"]),
+        ("合并：log 后者覆盖", {"a.json": _log_warn, "b.json": _log_dbg}, ["a.json", "b.json"]),
+        ("合并：log 前者覆盖", {"a.json": _log_warn, "b.json": _log_dbg}, ["b.json", "a.json"]),
+        ("合并：dns 与出站", {"a.json": _dns_m, "b.json": _free_m}, ["a.json", "b.json"]),
+        (
+            "合并：三份",
+            {"a.json": _socks_m, "b.json": _log_warn, "c.json": _free_m},
+            ["a.json", "b.json", "c.json"],
+        ),
+        (
+            "合并：三份乱序",
+            {"a.json": _socks_m, "b.json": _log_warn, "c.json": _free_m},
+            ["c.json", "a.json", "b.json"],
+        ),
+        ("合并：同文件两次", {"a.json": _socks_m}, ["a.json", "a.json"]),
+        ("合并：坏文件在后", {"a.json": _socks_m, "b.json": {"inbounds": 5}}, ["a.json", "b.json"]),
+        ("合并：坏文件在前", {"a.json": _socks_m, "b.json": {"inbounds": 5}}, ["b.json", "a.json"]),
+    ]:
+        _args = []
+        for _f in _order:
+            _args += ["-c", _f]
+        add_raw(_n, _files, _args)
+
     # ---- 语法错的位置串：官方 `findOffset` 只在 `Offset >= len` 时返回 nil ----
     # 闭符恰是文件最后一个字节（`{"a":1,}`、`[1,]`、`{"inbounds": [}`）时报错不带
     # `at line L char C`；闭符后面还有内容时照常带，位置与该字符的 1 起字节偏移一致。
