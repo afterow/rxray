@@ -1286,10 +1286,17 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
                 .chars()
                 .take_while(|c| !c.is_whitespace() && *c != '#')
                 .collect();
-            if let Some(rel) = token.find(|c: char| c.is_ascii_alphabetic()) {
-                let ch = token.chars().nth(rel).unwrap_or('a');
+            // 官方按值里首个「不能开启值」的字符报；非法字节已被替换成 U+FFFD，同样命中。
+            if let Some((rel, ch)) = token
+                .chars()
+                .enumerate()
+                .find(|(_, c)| c.is_ascii_alphabetic() || !c.is_ascii())
+            {
                 let col1 = eq + 1 + vstart + rel + 1;
-                return format!("({line}, {col1}): parsing error: no value can start with {ch}");
+                // 值开头就非法（`a = abc`）不带前缀；数字等合法前缀之后再冒出非法字符
+                // （`port = 12abc`）官方带 `parsing error: `。
+                let prefix = if rel == 0 { "" } else { "parsing error: " };
+                return format!("({line}, {col1}): {prefix}no value can start with {ch}");
             }
         }
     }
@@ -1506,6 +1513,49 @@ pub fn read_config_json_by_ext(path: &str) -> Result<(String, &'static str), Con
     read_config_json_with(path, fmt)
 }
 
+/// go-yaml（`yaml_parser_update_buffer`）的 UTF-8 校验：按首字节定序列宽度，
+/// 逐字节检查续字节、最小长度（拒绝 overlong）、代理区与上限。报错不带行列位置。
+fn yaml_utf8_error(raw: &[u8]) -> Option<&'static str> {
+    let mut i = 0usize;
+    while i < raw.len() {
+        let o = raw[i];
+        let w: usize = if o & 0x80 == 0 {
+            1
+        } else if o & 0xE0 == 0xC0 {
+            2
+        } else if o & 0xF0 == 0xE0 {
+            3
+        } else if o & 0xF8 == 0xF0 {
+            4
+        } else {
+            return Some("invalid leading UTF-8 octet");
+        };
+        if i + w > raw.len() {
+            return Some("incomplete UTF-8 octet sequence");
+        }
+        let mut value = (o & (0xFFu8 >> w as u32)) as u32;
+        for k in 1..w {
+            let b = raw[i + k];
+            if b & 0xC0 != 0x80 {
+                return Some("invalid trailing UTF-8 octet");
+            }
+            value = (value << 6) + (b & 0x3F) as u32;
+        }
+        let ok = (w == 1 && value < 0x80)
+            || (w == 2 && value >= 0x80)
+            || (w == 3 && value >= 0x800)
+            || (w == 4 && value >= 0x10000);
+        if !ok {
+            return Some("invalid length of a UTF-8 sequence");
+        }
+        if (0xD800..=0xDFFF).contains(&value) || value > 0x10FFFF {
+            return Some("invalid Unicode character");
+        }
+        i += w;
+    }
+    None
+}
+
 /// 非法 UTF-8 字节在「值位置」时，Go 的 `encoding/json` 报
 /// `invalid character '\xNN' looking for beginning of value`，位置按**原始字节**偏移算。
 /// 本仓此前用 `String::from_utf8_lossy` 后交给 serde，字节被替换成 U+FFFD，
@@ -1698,6 +1748,13 @@ fn read_config_json_with(
     })?;
     if let Some(msg) = json_non_utf8_error(&raw, fmt) {
         return Err(ConfigReadError::Decode(msg));
+    }
+    if fmt == "yaml" {
+        if let Some(why) = yaml_utf8_error(&raw) {
+            return Err(ConfigReadError::Decode(format!(
+                "infra/conf/serial: failed to convert yaml to json > yaml: {why}"
+            )));
+        }
     }
     let text = String::from_utf8_lossy(&raw).to_string();
     let json_text = convert_text_to_json(&text, fmt)?;
@@ -2706,5 +2763,47 @@ mod configfmt_non_utf8_gap_tests {
         assert!(json_non_utf8_error(b"{\"a\":\"\xff\"}", "json").is_none());
         assert!(json_non_utf8_error(b"{\"a\":1}\xff", "json").is_none());
         assert!(json_non_utf8_error(b"{\"a\":1}", "json").is_none());
+    }
+}
+
+#[cfg(test)]
+mod configfmt_yaml_utf8_gap_tests {
+    use super::*;
+
+    /// go-yaml 的 UTF-8 校验：按首字节定宽，逐段检查续字节 / 最小长度 / 代理区。
+    #[test]
+    fn yaml_utf8_error_follows_go_yaml_rules() {
+        assert_eq!(
+            yaml_utf8_error(b"key: \xff\n"),
+            Some("invalid leading UTF-8 octet")
+        );
+        assert_eq!(
+            yaml_utf8_error(b"key: \x80\n"),
+            Some("invalid leading UTF-8 octet")
+        );
+        assert_eq!(
+            yaml_utf8_error(b"key: \xc3\n"),
+            Some("invalid trailing UTF-8 octet")
+        );
+        assert_eq!(
+            yaml_utf8_error(b"key: \xe4\xb8\n"),
+            Some("invalid trailing UTF-8 octet")
+        );
+        assert_eq!(
+            yaml_utf8_error(b"key: \xc0\x80\n"),
+            Some("invalid length of a UTF-8 sequence")
+        );
+        assert_eq!(
+            yaml_utf8_error(b"key: \xed\xa0\x80\n"),
+            Some("invalid Unicode character")
+        );
+        assert_eq!(
+            yaml_utf8_error(b"key: v\xf5\n"),
+            Some("incomplete UTF-8 octet sequence")
+        );
+        // 合法多字节（中文、U+FFFD）与纯 ASCII 不报错。
+        assert_eq!(yaml_utf8_error("key: 中文\n".as_bytes()), None);
+        assert_eq!(yaml_utf8_error(b"key: \xef\xbf\xbd\n"), None);
+        assert_eq!(yaml_utf8_error(b"key: 1\n"), None);
     }
 }

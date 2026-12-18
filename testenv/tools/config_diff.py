@@ -1918,6 +1918,20 @@ protocol = "socks"
 [[outbounds]]
 protocol = "freedom"
 """}, ["-dump", "-c", "a.toml"])
+    # ---- 非法 UTF-8 字节（YAML）：go-yaml 按首字节定宽，报错不带行列 ----
+    add_raw("yaml 非法字节 首字节", {"a.yaml": b"key: \xff\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 非法字节 孤立起始", {"a.yaml": b"key: \x80\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 非法字节 续字节缺失", {"a.yaml": b"key: \xc3\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 非法字节 三字节截断", {"a.yaml": b"key: \xe4\xb8\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 非法字节 overlong", {"a.yaml": b"key: \xc0\x80\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 非法字节 代理区", {"a.yaml": b"key: \xed\xa0\x80\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 非法字节 四字节截断", {"a.yaml": b"key: v\xf5\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 合法中文不受影响", {"a.yaml": "key: \u4e2d\u6587\n".encode()}, ["-c", "a.yaml"])
+    # ---- 非法 UTF-8 字节（TOML）：pelletier 先把字节换成 U+FFFD 再报 ----
+    add_raw("toml 非法字节 值位置", {"a.toml": b"key = \xff\n"}, ["-c", "a.toml"])
+    add_raw("toml 非法字节 字符串内接受", {"a.toml": b'key = "a\xffb"\n'}, ["-c", "a.toml"])
+    add_raw("toml 数字后跟字母", {"a.toml": '[outbounds]\nprotocol = "freedom"\nport = 12abc\n'},
+        ["-c", "a.toml"])
     # ---- 非法 UTF-8 字节：Go `encoding/json` 按原始字节报 `invalid character '\xNN' <限定语>` ----
     add_raw("非法字节 开头", {"a.json": b"\xff"}, ["-c", "a.json"])
     add_raw("非法字节 值位置", {"a.json": b'{"a":\xff}'}, ["-c", "a.json"])
