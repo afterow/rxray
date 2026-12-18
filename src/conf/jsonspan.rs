@@ -6745,6 +6745,24 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                 kind_name(&item.kind)
             )));
         }
+        // detour 阶段逐成员解析 `users`（`[]jsontext.Value`）：非数组是解码期类型错，
+        // 同样早于 handler 的成员数校验。
+        if matches!(proto, "vmess" | "vless") {
+            if let Kind::Object(ef) = &item.kind {
+                if let Some(f) = ef
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("users"))
+                    .filter(|f| !is_null(&f.value))
+                {
+                    if !matches!(f.value.kind, Kind::Array(_)) {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.users of type []jsontext.Value",
+                            kind_name(&f.value.kind)
+                        )));
+                    }
+                }
+            }
+        }
         // detour 阶段逐成员解析 `address`（`*Address`）：非字符串立即报
         // `invalid address: <原文>`，比 handler 的成员数校验更早。
         if let Kind::Object(ef) = &item.kind {
@@ -12692,7 +12710,7 @@ mod inbound_fields_tests {
 
         // 合法 id 字符串放行（不校验 UUID 格式）。
         assert!(ok(
-            r#"{"protocol":"vless","settings":{"clients":[{"id":"u"}]}}"#,
+            r#"{"protocol":"vless","settings":{"clients":[{"id":"u"}],"decryption":"none"}}"#,
             "vless"
         ));
         assert!(ok(
@@ -13278,9 +13296,13 @@ mod inbound_build_tests {
             "{}",
             e
         );
-        assert!(ok(
-            r#"{"protocol":"vless","port":443,"streamSettings":{"network":"xdrive"}}"#
-        ));
+        // VLESS 侧还要求 mlkem 形式的 decryption，这里只验证协议限制不误伤 VLESS。
+        let e = err(r#"{"protocol":"vless","port":443,"streamSettings":{"network":"xdrive"}}"#);
+        assert!(
+            !e.contains("the xdrive transport can only be used by VLESS"),
+            "{}",
+            e
+        );
 
         // masque 的协议限制不在这一层抢跑：官方要先把 streamSettings 里的 warp 解完，
         // 由 `confpb::build_inbound` 按 build 顺序报错，所以这里两种协议都放行。
