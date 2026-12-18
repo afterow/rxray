@@ -6823,6 +6823,49 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
 Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routing balancer instead"
         )));
     }
+    // 官方逐成员 Build：`len(Users) == 1` 的断言在解码期字段检查之后、users 内容解析
+    // 之前（vmess 在地址之前，vless 在地址之后）。这条必须早于 users 内的 uuid 解析。
+    if matches!(proto, "vmess" | "vless") {
+        let simplified = sf
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("address"))
+            .map(|f| !is_null(&f.value))
+            .unwrap_or(false);
+        if !simplified {
+            for ef in items.iter().filter_map(|it| match &it.kind {
+                Kind::Object(ef) => Some(ef),
+                _ => None,
+            }) {
+                if proto == "vless" {
+                    let addr_missing = ef
+                        .iter()
+                        .find(|f| f.key.eq_ignore_ascii_case("address"))
+                        .map(|f| is_null(&f.value))
+                        .unwrap_or(true);
+                    if addr_missing {
+                        return Some(handler("infra/conf: VLESS vnext: \"address\" is not set"));
+                    }
+                }
+                let count = match ef
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("users"))
+                    .map(|f| &f.value.kind)
+                {
+                    None => Some(0usize),
+                    Some(Kind::Array(u)) => Some(u.len()),
+                    _ => None,
+                };
+                if let Some(n) = count {
+                    if n != 1 {
+                        let label = if proto == "vmess" { "VMess" } else { "VLESS" };
+                        return Some(handler(&format!(
+                            "infra/conf: {label} vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple {label} outbounds and routing balancer instead"
+                        )));
+                    }
+                }
+            }
+        }
+    }
     for (i, item) in items.iter().enumerate() {
         if is_null(item) {
             continue; // 官方 nil 解引用崩溃，不复刻
@@ -7037,6 +7080,31 @@ Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routin
                 _ => "infra/conf: Trojan server address is not set.",
             };
             return Some(handler(msg));
+        }
+        // VLESS 的 `users` 成员数在地址之后判：官方 `VLessOutboundConfig.Build` 先断言
+        // `Address`，再逐个成员检查 `len(Users) == 1`；这条要早于 users 内的 uuid 解析。
+        if proto == "vless" {
+            let simplified = sf
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("address"))
+                .map(|f| !is_null(&f.value))
+                .unwrap_or(false);
+            if !simplified {
+                let count = match ef
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("users"))
+                    .map(|f| &f.value.kind)
+                {
+                    None => Some(0usize),
+                    Some(Kind::Array(u)) => Some(u.len()),
+                    _ => None,
+                };
+                if let Some(n) = count {
+                    if n != 1 {
+                        return Some(handler("infra/conf: VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead"));
+                    }
+                }
+            }
         }
         if matches!(proto, "shadowsocks" | "trojan") {
             let bad_port = ef
