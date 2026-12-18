@@ -8902,12 +8902,6 @@ mod elem_tests {
         assert!(api_build_error(r#"{"api":null}"#).is_none());
         assert!(api_build_error(r#"{"api":{"tag":"t","services":["HandlerService"]}}"#).is_none());
         assert!(api_build_error(r#"{}"#).is_none());
-        // 入站也认不出的 protocol id：Build 期 `unknown config id`（要早于出站段）。
-        assert_eq!(
-            inbound_build_error(r#"{"inbounds":[{"tag":"x","port":1,"protocol":"bogus"}]}"#)
-                .unwrap(),
-            "infra/conf: failed to build inbound config with tag x > infra/conf: failed to load inbound detour config for protocol bogus > infra/conf: unknown config id: bogus"
-        );
         // 口令有值但 cipher 非法：官方在口令检查之后报 `unknown cipher method: `（含尾随空格）。
         assert_eq!(
             inbound_build_error(

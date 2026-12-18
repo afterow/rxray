@@ -2889,7 +2889,9 @@ fn build_protocol_settings(
 }
 
 /// `StringList`：接受数组或逗号分隔字符串（`infra/conf.StringList.UnmarshalJSON`）。
-fn string_list(v: Option<&Value>) -> Vec<String> {
+/// reality 的 `[]string` 字段（`serverNames` / `shortIds`）：Go 解 `[]string` 时数组里的
+/// `null` 元素得空串、长度不减，所以 `[null]` 不算空列表；非字符串元素仍忽略。
+fn string_list_keep_null(v: Option<&Value>) -> Vec<String> {
     match v {
         Some(Value::String(text)) => text
             .split(',')
@@ -2903,6 +2905,21 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
                 Value::String(s) => Some(s.clone()),
                 _ => None,
             })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn string_list(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::String(text)) => text
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
             .collect(),
         _ => Vec::new(),
     }
@@ -4092,7 +4109,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
             if xver > 2 {
                 return Err("invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2".into());
             }
-            let server_names = string_list(obj.get("serverNames"));
+            let server_names = string_list_keep_null(obj.get("serverNames"));
             if server_names.is_empty() {
                 return Err("empty \"serverNames\"".into());
             }
@@ -4120,7 +4137,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                     );
                 }
             }
-            let short_ids = string_list(obj.get("shortIds"));
+            let short_ids = string_list_keep_null(obj.get("shortIds"));
             if short_ids.is_empty() {
                 return Err("empty \"shortIds\"".into());
             }
