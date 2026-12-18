@@ -1363,8 +1363,25 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
         );
     }
 
-    // 空键 `= 1`：官方 `unexpected token =`（列固定 1）。
+    // 内联表被表头再次扩展：官方 `could not re-define exist inline table or its sub-table : a.b`。
+    if msg.contains("cannot extend value of type inline table") {
+        if let Some(name) = line_text.trim_start().strip_prefix('[') {
+            let name = name.trim_end_matches(']').trim();
+            return format!(
+                "({line}, 2): could not re-define exist inline table or its sub-table : {name}"
+            );
+        }
+    }
+
+    // 空键 `= 1`：官方 `unexpected token =`（列固定 1）；
+    // 表头里的空键则按表键语义报（`[]` → 拿到 `]`，`[a.]` → 键意外结束）。
     if msg.contains("unquoted keys cannot be empty") {
+        if let Some(rest) = line_text.trim_start().strip_prefix('[') {
+            if rest.trim_start().starts_with(']') {
+                return format!("({line}, 2): unexpected token \"]\", was expecting a table key");
+            }
+            return format!("({line}, 2): invalid table array key: unexpected end of key");
+        }
         return format!("({line}, 1): unexpected token =");
     }
 
@@ -1420,6 +1437,26 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     if msg.contains("invalid literal string") && line_text.matches('\'').count() % 2 == 1 {
         if let Some(i) = line_text.find('\'') {
             return format!("({line}, {}): unclosed string", i + 2);
+        }
+    }
+
+    // 表头专项：go-toml 对 `[a] x` 报 `keys cannot contain new lines`（列在行尾），
+    // 对空表名 `[]` 报 `"]", was expecting a table key`，对 `[a.]` 报
+    // `invalid table array key: unexpected end of key`。
+    if line_text.trim_start().starts_with('[') {
+        if msg.contains("unclosed table") {
+            // 交给下面的通用分支（官方同形态，文案已对齐）。
+        } else if msg.contains("unquoted keys cannot be empty") {
+            let rest = line_text.trim_start().trim_start_matches('[');
+            if rest.trim_start().starts_with(']') {
+                return format!("({line}, 2): unexpected token \"]\", was expecting a table key");
+            }
+            return format!("({line}, 2): invalid table array key: unexpected end of key");
+        } else if msg.contains("expected newline") || msg.contains("unexpected key or value") {
+            return format!(
+                "({line}, {}): parsing error: keys cannot contain new lines",
+                line_text.len()
+            );
         }
     }
 
@@ -1623,10 +1660,48 @@ fn sort_keys_deep(v: &Value) -> Value {
     }
 }
 
+/// go-toml 允许「dotted key 先隐式建表，后续再显式写同名表头」（`a.b = 1` 后 `[a]`
+/// 是合法的空表声明）；toml_edit 判重复。仅当该表头之后没有任何内容时，
+/// 去掉这个尾部表头再解析一次。
+fn toml_drop_trailing_dotted_header(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let idx = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let hdr = lines[idx].trim();
+    if !(hdr.starts_with('[') && hdr.ends_with(']') && !hdr.starts_with("[[")) {
+        return None;
+    }
+    let name = hdr.trim_start_matches('[').trim_end_matches(']').trim();
+    if name.is_empty() {
+        return None;
+    }
+    let prefix = format!("{name}.");
+    let dotted = lines[..idx]
+        .iter()
+        .any(|l| l.trim_start().starts_with(&prefix) && l.contains('='));
+    if !dotted {
+        return None;
+    }
+    let mut out: Vec<&str> = lines[..idx].to_vec();
+    out.extend(lines[idx + 1..].iter());
+    Some(format!("{}\n", out.join("\n")))
+}
+
 pub fn toml_to_json(text: &str) -> Result<Value, String> {
-    let doc: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|e: toml_edit::TomlError| toml_error_text(&e, text))?;
+    let parsed = text.parse::<toml_edit::DocumentMut>();
+    let doc: toml_edit::DocumentMut = match parsed {
+        Ok(d) => d,
+        Err(e) => {
+            if e.message().contains("duplicate key") {
+                if let Some(fixed) = toml_drop_trailing_dotted_header(text) {
+                    return fixed
+                        .parse::<toml_edit::DocumentMut>()
+                        .map(|d| sort_keys_deep(&toml_table_to_json(d.as_table())))
+                        .map_err(|e: toml_edit::TomlError| toml_error_text(&e, &fixed));
+                }
+            }
+            return Err(toml_error_text(&e, text));
+        }
+    };
     Ok(sort_keys_deep(&toml_table_to_json(doc.as_table())))
 }
 
@@ -3391,6 +3466,30 @@ mod configfmt_toml_misplaced_gap_tests {
             ),
             Ok(v) => panic!("unexpected ok: {v}"),
         }
+    }
+
+    /// 表头专项诊断与 dotted key 后同名空表头。
+    #[test]
+    fn table_header_diagnostics() {
+        assert_eq!(
+            toml_to_json("[log] x\n").unwrap_err(),
+            "(1, 7): parsing error: keys cannot contain new lines"
+        );
+        assert_eq!(
+            toml_to_json("[]\n").unwrap_err(),
+            "(1, 2): unexpected token \"]\", was expecting a table key"
+        );
+        assert_eq!(
+            toml_to_json("[log.]\n").unwrap_err(),
+            "(1, 2): invalid table array key: unexpected end of key"
+        );
+        assert_eq!(
+            toml_to_json("log = {a = 1}\n[log.b]\n").unwrap_err(),
+            "(2, 2): could not re-define exist inline table or its sub-table : log.b"
+        );
+        // dotted key 隐式建表后，再显式声明同名空表头是合法的。
+        let v = toml_to_json("log.level = 1\n[log]\n").unwrap();
+        assert_eq!(v["log"]["level"], json!(1));
     }
 
     /// 值后多余 token 的完整诊断（列号 1-based，String/`[` 再 +1）。

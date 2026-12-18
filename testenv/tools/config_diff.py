@@ -2130,6 +2130,22 @@ protocol = "freedom"
         add_raw(_name, {"a.toml": _body}, ["-test", "-c", "a.toml"])
         add_raw(_name + "（dump）", {"a.toml": _body}, ["-dump", "-c", "a.toml"])
 
+    # ---- TOML：表头诊断、dotted key 后同名空表头（go-toml 允许）、内联表再定义 ----
+    for _name, _body in [
+        ("toml 表头后有多余内容", b"[log] x\n"),
+        ("toml 空表名", b"[]\n"),
+        ("toml 表名以点号结尾", b"[log.]\n"),
+        ("toml 表头扩展内联表", b"log = {a = 1}\n[log.b]\n"),
+    ]:
+        add_raw(_name, {"a.toml": _body}, ["-test", "-c", "a.toml"])
+        add_raw(_name + "（dump）", {"a.toml": _body}, ["-dump", "-c", "a.toml"])
+    add_raw("toml dotted key 后同名空表头", {"a.toml": b"log.level = 1\n[log]\n"},
+            ["-test", "-c", "a.toml"])
+    add_raw("toml dotted key 后同名空表头（dump）", {"a.toml": b"log.level = 1\n[log]\n"},
+            ["-dump", "-c", "a.toml"])
+    add_raw("toml 内联表重复键（官方接受）", {"a.toml": b"log = {a = 1, a = 2}\n"},
+            ["-test", "-c", "a.toml"], known="内联表重复键：go-toml 后者覆盖前者，toml_edit 直接拒绝，暂不追")
+
     # ---- 多文件合并 / confdir：逐文件错链与「语法错优先于类型错」 ----
     _ok = b'{"inbounds":[{"protocol":"socks","port":10800,"settings":{}}],"outbounds":[{"protocol":"freedom","settings":{}}]}'
     for _name, _bad in [

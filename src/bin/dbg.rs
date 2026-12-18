@@ -1,13 +1,13 @@
 fn main() {
     for t in [
-        "log = 1 2\n",
-        "log = 1 \"x\"\n",
-        "log = true false\n",
-        "log = 1 [1]\n",
-        "log = 1 {a = 1}\n",
-        "log = 1 bob = 2\n",
-        "log = 1 1.5\n",
-        "log = 1 1979-05-27\n",
+        "[log\n",
+        "[log] x\n",
+        "[]\n",
+        "[log.]\n",
+        "[log]\nb = 1\n[log.b]\n",
+        "[[a]]\nx = 1\n[a]\n",
+        "log = {a = 1, a = 2}\n",
+        "log.level = 1\n[log]\n",
     ] {
         match t.parse::<toml_edit::DocumentMut>() {
             Ok(_) => println!("{t:?} => OK"),
