@@ -5210,6 +5210,59 @@ fn inbound_handler_required_error(
     None
 }
 
+/// `outbounds[]` 的 handler 级必填校验（官方 `outboundBuild` 里 detour → handler，
+/// 且按出站顺序逐项做，所以出站 0 的 handler 错要先于出站 1 的 `protocol` 缺失）。
+fn outbound_handler_required_error(
+    raw: &str,
+    fields: &[Field],
+    tag: &str,
+    proto: &str,
+) -> Option<String> {
+    if proto != "shadowsocks" {
+        return None;
+    }
+    let st = fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("settings"))?;
+    let Kind::Object(sf) = &st.value.kind else {
+        return None;
+    };
+    // 两种形态：`servers: [{address,port,method,password}]` 与扁平写法。
+    let target: Vec<&Field> = match sf.iter().find(|f| f.key.eq_ignore_ascii_case("servers")) {
+        Some(s) => match &s.value.kind {
+            Kind::Array(items) => match items.first().map(|i| &i.kind) {
+                Some(Kind::Object(f)) => f.iter().collect(),
+                _ => return None,
+            },
+            _ => return None,
+        },
+        None => sf.iter().collect(),
+    };
+    let get = |k: &str| {
+        target
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case(k))
+            .and_then(|f| node_str(raw, &f.value))
+            .unwrap_or_default()
+    };
+    let method = get("method");
+    let password = get("password");
+    // 口令缺失有独立文案，这里只接「口令在、cipher 认不出」这条。
+    if password.is_empty() {
+        return None;
+    }
+    if crate::ss2022::Method::parse(&method).is_none()
+        && crate::shadowsocks::Method::parse(&method).is_none()
+    {
+        return Some(format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol shadowsocks > \
+infra/conf: unknown cipher method: {method}"
+        ));
+    }
+    None
+}
+
 /// `outbounds[]` 的 Build 期 settings 类型错误（官方在 inbounds 之后处理 outbounds）。
 /// 批次 357：wireguard / hysteria / masque 出站 `settings` 的二次反序列化类型错。
 /// 官方结构体：`WireGuardConfig` / `HysteriaClientConfig` / `MasqueClientConfig`。
@@ -5756,6 +5809,11 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
                     }
                 }
             }
+        }
+        // 顺序上的最后一道：官方按出站顺序做 handler 级检查，出站 0 的这项必须早于
+        // 出站 1 的 `protocol` 缺失（否则空元素会抢跑真正的 cipher 错）。
+        if let Some(msg) = outbound_handler_required_error(raw, fields, &tag, &proto) {
+            return Some(msg);
         }
         if let Some(go) = outbound_settings_type(&proto) {
             if let Some(f) = fields
