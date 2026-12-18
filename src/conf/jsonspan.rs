@@ -6775,6 +6775,14 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                     if is_null(&f.value) {
                         continue;
                     }
+                    // `users` 非数组是官方二次 unmarshal 的类型错（解码期），比 Build 期的
+                    // address 检查更早；address 前置只用来压过 `users[].id` 这类 Build 期错误。
+                    let Kind::Array(users) = &f.value.kind else {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.users of type []jsontext.Value",
+                            kind_name(&f.value.kind)
+                        )));
+                    };
                     // 官方 `VLessOutboundConfig.Build` 对每个 vnext 先判 `v.Address == nil`
                     // 再解用户，所以地址缺失时要压过 `users[].id` 的错误。
                     if matches!(proto, "vmess" | "vless") {
@@ -6792,12 +6800,6 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                             return Some(handler(msg));
                         }
                     }
-                    let Kind::Array(users) = &f.value.kind else {
-                        return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.users of type []jsontext.Value",
-                            kind_name(&f.value.kind)
-                        )));
-                    };
                     for u in users {
                         if is_null(u) {
                             return Some(handler("common/uuid: invalid UUID: "));
@@ -10042,6 +10044,12 @@ mod batch322_tests {
         assert!(outbound_settings_error(r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":5}]}}]}"#)
         .unwrap()
         .ends_with("VMessOutboundConfig.vnext.0.users of type []jsontext.Value"));
+        // `users` 非数组属解码期错，必须压过 Build 期的 address 缺失
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"users":1.5}]}}]}"#
+        )
+        .unwrap()
+        .ends_with("VLessOutboundConfig.vnext.0.users of type []jsontext.Value"));
         assert!(outbound_settings_error(
             r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[null]}]}}]}"#
         )

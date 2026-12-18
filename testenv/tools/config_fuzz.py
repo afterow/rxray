@@ -46,16 +46,23 @@ def configs(keyword: str) -> list[Path]:
     return out
 
 
-def walk(node, path=()):
+# 多重变异会叠加出很深的嵌套（`-m 3` 起偶见上百层），递归遍历必须设上限，
+# 否则 `walk` 直接 RecursionError。真实配置远达不到这个深度。
+MAX_WALK_DEPTH = 64
+
+
+def walk(node, path=(), depth=0):
     """产出 (path, value)，path 是键/下标序列。"""
+    if depth >= MAX_WALK_DEPTH:
+        return
     if isinstance(node, dict):
         for k, v in node.items():
             yield path + (k,), v
-            yield from walk(v, path + (k,))
+            yield from walk(v, path + (k,), depth + 1)
     elif isinstance(node, list):
         for i, v in enumerate(node):
             yield path + (i,), v
-            yield from walk(v, path + (i,))
+            yield from walk(v, path + (i,), depth + 1)
 
 
 def get_parent(root, path):
