@@ -270,6 +270,10 @@ def main():
                    23, "yaml: found incompatible YAML document")
         _yaml_case("cf-yaml-yaml11-ok", b"%YAML 1.1\n---\nlog:\n  loglevel: warning\n",
                    0, "Configuration OK.")
+        _yaml_case("cf-yaml-tab-after-inline", b"a: 1\n\tb: 2\n",
+                   23, "yaml: line 2: found a tab character that violates indentation")
+        _yaml_case("cf-yaml-tab-first-token", b"\tlog: 1\n",
+                   23, "failed to convert yaml to json > yaml: found character that cannot start any token")
 
         # ===== 批次 471：YAML/TOML 语法错末句与位置（矩阵 A1–A10，纯配置期）=====
         def write_b471(name, text):

@@ -164,6 +164,10 @@ fn strip_yaml_comment(line: &str) -> String {
 
 fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
     let mut out = Vec::new();
+    // 上一个有效行是否是「内联标量的键值行」（`a: 1`）。go-yaml 对缩进位置上的 tab 分两档：
+    // 前面已有内联标量 → `found a tab character that violates indentation`；
+    // 否则 → `found character that cannot start any token`（且 tab 落在源文件第 1 行时不带行号）。
+    let mut prev_inline = false;
     // 批次 471：保留 1-based 源行号，供 `yaml: line N:` 诊断回显（官方 go-yaml 只有行号、无列号）。
     // 跨行的引号标量（`- 'a\n\n  b'`，pyyaml 对多行字符串的默认写法）先按 flow scalar
     // 折叠规则拼成一条逻辑行，否则会被当未闭合引号报 `unexpected end of stream`。
@@ -174,6 +178,20 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             strip_yaml_comment(&raw)
         };
         let t = stripped.trim_end();
+        // tab 出现在行首（缩进位置）：不论该行是否还有其他内容，官方都直接报错。
+        if raw.starts_with('\t') {
+            if prev_inline {
+                return Err(format!(
+                    "yaml: line {line_no}: found a tab character that violates indentation"
+                ));
+            }
+            if line_no == 1 {
+                return Err("yaml: found character that cannot start any token".to_string());
+            }
+            return Err(format!(
+                "yaml: line {line_no}: found character that cannot start any token"
+            ));
+        }
         if t.trim().is_empty() {
             continue;
         }
@@ -189,17 +207,11 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
         if trimmed == "---" || trimmed == "..." || trimmed.starts_with('%') {
             continue;
         }
-        if t.starts_with('\t') {
-            return Err(format!(
-                "yaml: line {line_no}: found character that cannot start any token"
-            ));
-        }
         let indent = t.chars().count() - trimmed.chars().count();
-        if trimmed.starts_with('\t') {
-            return Err(format!(
-                "yaml: line {line_no}: found character that cannot start any token"
-            ));
-        }
+        prev_inline = match split_key_colon(trimmed) {
+            Some((_, rest)) => !rest.is_empty(),
+            None => false,
+        };
         out.push(YLine {
             indent,
             text: trimmed.to_string(),

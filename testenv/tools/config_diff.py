@@ -2100,6 +2100,13 @@ protocol = "freedom"
         ("yaml %YAML 1.2 不兼容", b"%YAML 1.2\n---\nlog:\n  loglevel: warning\n"),
         ("yaml %YAML 1.3 不兼容", b"%YAML 1.3\n---\na: 1\n"),
         ("yaml %YAML 1.1 可用", b"%YAML 1.1\n---\nlog:\n  loglevel: warning\n"),
+        # tab 缩进：前面有内联标量 → violates indentation；否则 cannot start any token
+        ("yaml 行首 tab（内联标量之后）", b"a: 1\n\tb: 2\n"),
+        ("yaml 行首 tab（子 map 内联标量之后）", b"a:\n  b: 1\n\tc: 2\n"),
+        ("yaml 行首 tab（首个 token 位置，无行号）", b"\tlog: 1\n"),
+        ("yaml 行首 tab（第二行，带行号）", b"\n\tb: 1\n"),
+        ("yaml tab 空行（内联标量之后）", b"a: 1\n\t\n"),
+        ("yaml 只有 tab 的文档（无行号）", b"\t\t\n"),
     ]:
         add_raw(_name, {"a.yaml": _body}, ["-test", "-c", "a.yaml"])
 
