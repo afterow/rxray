@@ -8918,7 +8918,8 @@ json: cannot unmarshal number into Go struct field RouterRule.outboundTag of typ
         // 非字符串 type 与数字 port 都放行；null tag 交给 Build 期「neither」逻辑
         assert!(err(r#"{"type": 5, "domain": ["x"], "outboundTag": "proxy"}"#).is_empty());
         assert!(err(r#"{"port": 5, "outboundTag": "proxy"}"#).is_empty());
-        assert!(err(r#"{"outboundTag": null}"#).is_empty());
+        // null tag 现在由前移过来的 tag 校验当场报（官方 Build 期同文案）
+        assert!(err(r#"{"outboundTag": null}"#).contains("neither outboundTag nor balancerTag"));
         assert!(err(r#"{"network": ["tcp", "udp"], "outboundTag": "proxy"}"#).is_empty());
     }
 }
