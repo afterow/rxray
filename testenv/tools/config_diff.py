@@ -685,6 +685,15 @@ def builtin_cases() -> list[dict]:
         {"c.yaml": "log:\n  loglevel: |\n  \twarning\n"},
         ["-c", "c.yaml"],
     )
+    # ---- YAML 显式键 `? key`：值在紧随的 `: value` 行 ----
+    add_raw("yaml 显式键带值", {"c.yaml": "? a\n: 1\n"}, ["-c", "c.yaml"])
+    add_raw("yaml flow 显式键", {"c.yaml": "{? a: 1}\n"}, ["-c", "c.yaml"])
+    add_raw("yaml 显式键无值", {"c.yaml": "? a\n"}, ["-c", "c.yaml"])
+    add_raw(
+        "yaml 显式键与普通键混用",
+        {"c.yaml": "? a\n: 1\nb: 2\noutbounds:\n  - protocol: freedom\n"},
+        ["-c", "c.yaml"],
+    )
     add_raw(
         "yaml 块标量 keep 保留尾空行",
         {"c.yaml": "log:\n  loglevel: |+\n    a\n\n"},

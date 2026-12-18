@@ -954,7 +954,9 @@ fn parse_node(
         return Ok(Value::Array(arr));
     }
 
-    if split_key_colon(&cur.text).is_none() {
+    let explicit_key =
+        matches!(cur.text.strip_prefix('?'), Some(r) if r.is_empty() || r.starts_with(' '));
+    if !explicit_key && split_key_colon(&cur.text).is_none() {
         *pos += 1;
         // go-yaml 的 flow 诊断（`did not find expected ',' or ']'`）也带行号。
         return parse_scalar_token(&cur.text).map_err(|e| with_yaml_line(cur.line, e));
@@ -1001,6 +1003,43 @@ fn parse_node(
                 return Err(format!("yaml: line {n}: did not find expected key"));
             }
             break;
+        }
+        // 显式键 `? key`：值在紧随的 `: value` 行（可缺省，缺省即 null）。
+        if let Some(rest_key) = line.text.strip_prefix('?') {
+            if rest_key.is_empty() || rest_key.starts_with(' ') {
+                let key = yaml_key(rest_key.trim()).map_err(|e| with_yaml_line(line.line, e))?;
+                *pos += 1;
+                let value = if *pos < lines.len()
+                    && lines[*pos].indent == ind
+                    && lines[*pos].text.starts_with(':')
+                {
+                    let vline = lines[*pos].clone();
+                    let after = vline.text[1..].trim_start();
+                    *pos += 1;
+                    if after.is_empty() {
+                        if *pos < lines.len() && lines[*pos].indent > ind {
+                            parse_node(lines, pos, ind + 1, anchors)?
+                        } else {
+                            Value::Null
+                        }
+                    } else {
+                        let after_owned = after.to_string();
+                        parse_value_token(&after_owned, anchors)
+                            .map_err(|e| with_yaml_line(vline.line, e))?
+                    }
+                } else if *pos < lines.len() && lines[*pos].indent > ind {
+                    parse_node(lines, pos, ind + 1, anchors)?
+                } else {
+                    Value::Null
+                };
+                if key == "<<" {
+                    merge_into_map(&mut map, value.clone());
+                } else {
+                    map.insert(key.clone(), value);
+                }
+                last = Some((key, false));
+                continue;
+            }
         }
         let Some((k, rest)) = split_key_colon(&line.text) else {
             // go-yaml 在扫描到该行之后的换行才报错，行号是错误行 + 1。
@@ -3666,6 +3705,23 @@ mod configfmt_yaml_tag_gap_tests {
 
     fn j(t: &str) -> Value {
         yaml_to_json(t).expect("应能解码")
+    }
+
+    /// 显式键 `? key`：值取紧随的 `: value` 行，缺省为 null。
+    #[test]
+    fn explicit_key_form_decodes_like_go_yaml() {
+        assert_eq!(
+            yaml_to_json("? a\n: 1\n").unwrap(),
+            serde_json::json!({"a": 1})
+        );
+        assert_eq!(
+            yaml_to_json("? a\n").unwrap(),
+            serde_json::json!({"a": null})
+        );
+        assert_eq!(
+            yaml_to_json("? a\n: 1\nb: 2\n").unwrap(),
+            serde_json::json!({"a": 1, "b": 2})
+        );
     }
 
     /// 块标量：`#` 在内容里是字面量、空行属内容，尾部按 clip/strip/keep 收口。
