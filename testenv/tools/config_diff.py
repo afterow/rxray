@@ -659,6 +659,37 @@ def builtin_cases() -> list[dict]:
         {"c.yaml": "log:\n  loglevel: warning\n---\nlog: 1\n"},
         ["-c", "c.yaml"],
     )
+    # ---- YAML 块标量：显式缩进指示符、块内 tab 文案 ----
+    add_raw(
+        "yaml 块标量缩进指示符",
+        {"c.yaml": "log:\n  loglevel: |2\n      warning\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 块标量指示符多行相对缩进",
+        {"c.yaml": "log:\n  loglevel: |2\n      a\n    b\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 块标量指示符缩进不足",
+        {"c.yaml": "log:\n  loglevel: |2\n   warning\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 块标量内行首 tab",
+        {"c.yaml": "log:\n  loglevel: |\n\twarning\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 块标量内空格后 tab",
+        {"c.yaml": "log:\n  loglevel: |\n  \twarning\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 块标量 tab-only 行",
+        {"c.yaml": "log:\n  loglevel: |\n    a\n\t\n"},
+        ["-c", "c.yaml"],
+    )
     add_raw(
         "yaml tag 后接锚点定义",
         {"c.yaml": "a: !!str &x 5\nb: *x\noutbounds:\n  - protocol: freedom\n"},

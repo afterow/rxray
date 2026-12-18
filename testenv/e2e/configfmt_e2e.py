@@ -292,6 +292,12 @@ def main():
                    0, "Configuration OK.")
         _yaml_case("cf-yaml-binary-tag", b"log:\n  loglevel: !!binary d2FybmluZw==\n",
                    0, "Configuration OK.")
+        _yaml_case("cf-yaml-block-indent-indicator", b"log:\n  loglevel: |2\n      a\n    b\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-block-tab-in-content", b"log:\n  loglevel: |\n\twarning\n",
+                   23, "yaml: line 3: found a tab character where an indentation space is expected")
+        _yaml_case("cf-yaml-block-indent-short", b"log:\n  loglevel: |2\n   warning\n",
+                   23, "yaml: line 2: did not find expected key")
 
         # ===== TOML：值后多余 token、Inf/NaN 拒绝 =====
         def _toml_case(label, body, needle):

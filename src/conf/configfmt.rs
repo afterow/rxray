@@ -173,6 +173,8 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
     let mut seen_doc_start = false;
     let mut seen_content = false;
     let mut first_nonblank: Option<usize> = None;
+    // 当前是否处于块标量（`|`/`>`）内容区间，值为块头所在行的缩进。
+    let mut block_bi: Option<usize> = None;
     // 批次 471：保留 1-based 源行号，供 `yaml: line N:` 诊断回显（官方 go-yaml 只有行号、无列号）。
     // 跨行的引号标量（`- 'a\n\n  b'`，pyyaml 对多行字符串的默认写法）先按 flow scalar
     // 折叠规则拼成一条逻辑行，否则会被当未闭合引号报 `unexpected end of stream`。
@@ -187,6 +189,12 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
         if first_nonblank.is_none() && !raw.trim().is_empty() {
             first_nonblank = Some(line_no);
         }
+        // 块标量内容行里的 tab：官方给的是另一句文案（缩进里期望空格）。
+        if block_bi.is_some() && raw.trim_start_matches(' ').starts_with('\t') {
+            return Err(format!(
+                "yaml: line {line_no}: found a tab character where an indentation space is expected"
+            ));
+        }
         // tab 出现在行首（缩进位置）：不论该行是否还有其他内容，官方都直接报错。
         if raw.starts_with('\t') {
             if prev_inline {
@@ -200,6 +208,13 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             return Err(format!(
                 "yaml: line {line_no}: found character that cannot start any token"
             ));
+        }
+        // 块标量区间结束：遇到缩进不深于块头的非空行。
+        if block_bi.is_some() && !raw.trim().is_empty() {
+            let lead = raw.chars().take_while(|c| *c == ' ').count();
+            if lead <= block_bi.unwrap_or(0) {
+                block_bi = None;
+            }
         }
         if t.trim().is_empty() {
             continue;
@@ -242,6 +257,10 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             Some((_, rest)) => !rest.is_empty(),
             None => false,
         };
+        // 记录块标量头，供后续行判断是否落在块内容里。
+        if block_head_rest(trimmed) {
+            block_bi = Some(indent);
+        }
         out.push(YLine {
             indent,
             text: trimmed.to_string(),
@@ -679,6 +698,40 @@ fn yaml_key(k: &str) -> Result<String, String> {
 /// YAML 锚点表：`&name` 定义、`*name` 引用、`<<: *name` 合并。
 type YAnchors = std::collections::HashMap<String, Value>;
 
+/// 该行是否以块标量头（`|`/`>` 及其指示符）作为值。
+fn block_head_rest(trimmed: &str) -> bool {
+    let v = match trimmed.strip_prefix("- ") {
+        Some(r) => r.trim_start(),
+        None => match split_key_colon(trimmed) {
+            Some((_, r)) => r.trim(),
+            None => return false,
+        },
+    };
+    matches!(v.chars().next(), Some('|') | Some('>'))
+}
+
+/// 解析块标量头指示符：`|`/`>` 后跟可任意顺序的 `+`/`-` 与一位缩进数字。
+/// 返回 (是否折叠, 是否 chomp 掉尾换行, 是否保留尾空行, 缩进指示符)。
+fn parse_block_indicator(v: &str) -> Option<(bool, bool, bool, Option<usize>)> {
+    let mut it = v.chars();
+    let first = it.next()?;
+    let fold = match first {
+        '|' => false,
+        '>' => true,
+        _ => return None,
+    };
+    let (mut strip, mut keep, mut hint) = (false, false, None::<usize>);
+    for c in it {
+        match c {
+            '-' if !keep => strip = true,
+            '+' if !strip => keep = true,
+            '1'..='9' if hint.is_none() => hint = c.to_digit(10).map(|d| d as usize),
+            _ => return None,
+        }
+    }
+    Some((fold, strip, keep, hint))
+}
+
 /// 拆出显式 tag 前缀（`!!str`/`!foo`，不含 `!<verbatim>`），返回 (tag 名, 余下内容)。
 fn split_tag_prefix(s: &str) -> (Option<String>, String) {
     let t = s.trim_start();
@@ -959,24 +1012,28 @@ fn parse_node(
             None => rest_owned,
         };
         *pos += 1;
-        let value = if rest == "|"
-            || rest == "|-"
-            || rest == "|+"
-            || rest == ">"
-            || rest == ">-"
-            || rest == ">+"
-        {
-            let fold = rest.starts_with('>');
-            let strip_tail = rest.ends_with('-');
-            let keep = rest.ends_with('+');
-            let block_indent = if *pos < lines.len() && lines[*pos].indent > ind {
-                lines[*pos].indent
-            } else {
-                0
+        let value = if let Some((fold, strip_tail, keep, hint)) = parse_block_indicator(&rest) {
+            let block_indent = match hint {
+                // 显式缩进指示符：块缩进 = 块头行缩进 + N。
+                Some(n) => ind + n,
+                None => {
+                    if *pos < lines.len() && lines[*pos].indent > ind {
+                        lines[*pos].indent
+                    } else {
+                        0
+                    }
+                }
             };
             let mut parts: Vec<String> = Vec::new();
             while *pos < lines.len() && lines[*pos].indent > ind {
                 let raw_line = &lines[*pos];
+                if hint.is_some() && raw_line.indent < block_indent {
+                    // 内容行没达到显式缩进指示符要求的列，go-yaml 在块头行报错。
+                    return Err(format!(
+                        "yaml: line {}: did not find expected key",
+                        line.line
+                    ));
+                }
                 let pad = raw_line.indent.saturating_sub(block_indent);
                 let mut s = " ".repeat(pad);
                 s.push_str(&raw_line.text);
@@ -3560,6 +3617,26 @@ mod configfmt_yaml_tag_gap_tests {
         assert_eq!(pv("!!null").unwrap(), Value::Null);
         assert_eq!(pv("!!null x").unwrap(), Value::Null);
         assert_eq!(pv("!foo bar").unwrap(), Value::String("bar".into()));
+        // 块标量头指示符：`+`/`-` 与缩进数字可任意顺序。
+        assert_eq!(
+            parse_block_indicator("|"),
+            Some((false, false, false, None))
+        );
+        assert_eq!(
+            parse_block_indicator("|2"),
+            Some((false, false, false, Some(2)))
+        );
+        assert_eq!(parse_block_indicator(">-"), Some((true, true, false, None)));
+        assert_eq!(
+            parse_block_indicator("|+2"),
+            Some((false, false, true, Some(2)))
+        );
+        assert_eq!(
+            parse_block_indicator("|2-"),
+            Some((false, true, false, Some(2)))
+        );
+        assert_eq!(parse_block_indicator("+2|"), None);
+        assert_eq!(parse_block_indicator("|x"), None);
         // `!!binary`：解出字节后按字符串落地。
         assert_eq!(
             pv("!!binary d2FybmluZw==").unwrap(),
