@@ -3693,6 +3693,13 @@ infra/conf: Failed to unmarshal \"extra\". > "
                         .find(|f| f.key.eq_ignore_ascii_case("settings"))
                         .filter(|f| !is_null(&f.value))
                     else {
+                        // 官方 `Mask.Build` 对缺失/null 的 settings 当 `{}`：udphop 的 `mode`
+                        // 空串经 `strings.Split(mode, ",")` 得到空段，落 default 报
+                        // `invalid mode `（带尾随空格）。这条属于该元素自身的 Build，
+                        // 必须在遍历到下一个元素之前报出。
+                        if ty.eq_ignore_ascii_case("udphop") {
+                            return Some(format!("{mask_head}infra/conf: invalid mode "));
+                        }
                         continue;
                     };
                     if let Kind::Object(sf) = &st.value.kind {
@@ -9510,6 +9517,13 @@ mod mask_tests {
         );
         // settings 是对象：不在这里抢跑内部校验
         assert!(b(r#"{"finalmask":{"tcp":[{"type":"filter","settings":{}}]}}"#).is_empty());
+        // udphop 缺 settings：官方 `Mask.Build` 当 `{}`，`mode` 空串经 split 落 default，
+        // 报 `invalid mode `（带尾随空格）。这条属于该元素自身，必须按数组顺序先报，
+        // 不能等后面元素的 type 空抢跑。
+        assert!(
+            b(r#"{"finalmask":{"udp":[{"type":"udphop"},{"xUnknownKey":1}]}}"#)
+                .ends_with("failed to build mask with type udphop > infra/conf: invalid mode ")
+        );
     }
 
     #[test]
