@@ -1084,6 +1084,194 @@ fn toml_value_to_json(v: &toml_edit::Value) -> Value {
     Value::Null
 }
 
+/// 从 `s` 的第 0 字节起量出「一个 toml 值」的结束位置（引号串、配平括号、裸 token）。
+fn toml_value_span(s: &str) -> usize {
+    let b = s.as_bytes();
+    match b.first() {
+        Some(b'"') | Some(b'\'') => {
+            let q = b[0];
+            let triple = b.len() >= 3 && b[1] == q && b[2] == q;
+            let mut i = if triple { 3 } else { 1 };
+            while i < b.len() {
+                if b[i] == b'\\' && q == b'"' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    if !triple {
+                        return i + 1;
+                    }
+                    if i + 2 < b.len() && b[i + 1] == q && b[i + 2] == q {
+                        return i + 3;
+                    }
+                }
+                i += 1;
+            }
+            b.len()
+        }
+        Some(b'[') | Some(b'{') => {
+            let (open, close) = if b[0] == b'[' {
+                (b'[', b']')
+            } else {
+                (b'{', b'}')
+            };
+            let mut depth = 0i32;
+            let mut i = 0usize;
+            while i < b.len() {
+                if b[i] == b'"' || b[i] == b'\'' {
+                    let q = b[i];
+                    i += 1;
+                    while i < b.len() && b[i] != q {
+                        i += 1;
+                    }
+                } else if b[i] == open {
+                    depth += 1;
+                } else if b[i] == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                i += 1;
+            }
+            b.len()
+        }
+        _ => {
+            let mut i = 0usize;
+            while i < b.len() && b[i] != b' ' && b[i] != b'\t' && b[i] != b',' {
+                i += 1;
+            }
+            i
+        }
+    }
+}
+
+/// 值后面多出来的 token 在官方 go-toml 里的回显形态；第二项表示官方 mark 落在
+/// token 内容起点（引号串、`[` 之后），列号要比 token 起点再 +1。
+fn toml_misplaced_desc(tok: &str) -> (String, bool) {
+    let low = tok.to_ascii_lowercase();
+    let bare = low.trim_start_matches(['+', '-']);
+    if tok.starts_with('[') {
+        let inner = tok[1..].trim_end_matches(']').trim();
+        if inner.is_empty() {
+            return ("\"]\", was expecting a table key".to_string(), true);
+        }
+        let first = &inner[..toml_value_span(inner)];
+        let c = first.chars().next().unwrap_or(']');
+        if c.is_ascii_digit() {
+            return (format!("\"{first}\", was expecting a table key"), true);
+        }
+        if c == ']' {
+            return ("\"]\", was expecting a table key".to_string(), true);
+        }
+        return (
+            format!("no value can start with {c}, was expecting a table key"),
+            true,
+        );
+    }
+    if tok.starts_with('{') {
+        return ("{".to_string(), false);
+    }
+    if tok.starts_with('"') || tok.starts_with('\'') {
+        return ("String".to_string(), true);
+    }
+    if bare == "true" {
+        return ("True".to_string(), false);
+    }
+    if bare == "false" {
+        return ("False".to_string(), false);
+    }
+    if bare == "inf" {
+        return ("Inf".to_string(), false);
+    }
+    if bare == "nan" {
+        return ("NaN".to_string(), false);
+    }
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let parts: Vec<&str> = tok.split(['T', 't', ' ']).collect();
+    let date_like = parts[0].split('-').count() == 3 && parts[0].split('-').all(digits);
+    if date_like {
+        return ("LocalDate".to_string(), false);
+    }
+    if tok.contains(':') && tok.split(':').count() == 3 && tok.split(':').all(digits) {
+        return ("LocalTime".to_string(), false);
+    }
+    let body = tok.trim_start_matches(['+', '-']);
+    if digits(body) || body.starts_with("0x") || body.starts_with("0o") || body.starts_with("0b") {
+        return ("Integer".to_string(), false);
+    }
+    if body.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && (body.contains('.') || body.contains('e') || body.contains('E'))
+    {
+        return ("Float".to_string(), false);
+    }
+    let c = tok.chars().next().unwrap_or(' ');
+    if c.is_ascii_alphabetic() || !c.is_ascii() {
+        return (format!("parsing error: no value can start with {c}"), false);
+    }
+    (c.to_string(), false)
+}
+
+/// toml 里出现 `inf`/`nan` 时官方 `json.Marshal` 报 `json: unsupported value: ±Inf|NaN`。
+fn toml_non_finite_tag(text: &str) -> Option<&'static str> {
+    fn scan_value(v: &toml_edit::Value) -> Option<&'static str> {
+        if let Some(f) = v.as_float() {
+            if f.is_infinite() {
+                return Some(if f > 0.0 { "+Inf" } else { "-Inf" });
+            }
+            if f.is_nan() {
+                return Some("NaN");
+            }
+        }
+        if let Some(a) = v.as_array() {
+            for item in a.iter() {
+                if let Some(t) = scan_value(item) {
+                    return Some(t);
+                }
+            }
+        }
+        if let Some(t) = v.as_inline_table() {
+            for (_, item) in t.iter() {
+                if let Some(x) = scan_value(item) {
+                    return Some(x);
+                }
+            }
+        }
+        None
+    }
+    fn scan_item(i: &toml_edit::Item) -> Option<&'static str> {
+        match i {
+            toml_edit::Item::Value(v) => scan_value(v),
+            toml_edit::Item::Table(t) => {
+                for (_, item) in t.iter() {
+                    if let Some(x) = scan_item(item) {
+                        return Some(x);
+                    }
+                }
+                None
+            }
+            toml_edit::Item::ArrayOfTables(ts) => {
+                for t in ts.iter() {
+                    for (_, item) in t.iter() {
+                        if let Some(x) = scan_item(item) {
+                            return Some(x);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    let doc: toml_edit::DocumentMut = text.parse().ok()?;
+    for (_, item) in doc.as_table().iter() {
+        if let Some(t) = scan_item(item) {
+            return Some(t);
+        }
+    }
+    None
+}
+
 /// 把 `toml_edit` 的多行诊断压成官方 `go-toml` 的单行形态 `(line, col): <消息>`（批次 314）。
 ///
 /// 措辞仍不同（不同解析库），只把形态对齐，便于错误链单行阅读。
@@ -1232,6 +1420,37 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     if msg.contains("invalid literal string") && line_text.matches('\'').count() % 2 == 1 {
         if let Some(i) = line_text.find('\'') {
             return format!("({line}, {}): unclosed string", i + 2);
+        }
+    }
+
+    // 值后面还有 token：官方把多余内容当「下一个键/值」继续解析，报
+    // `(line, col): unexpected token <Kind>`；字母开头则是 `parsing error: no value can start with x`。
+    // toml_edit 对这类输入给两种消息（`expected newline`、「值必须加引号」），都归到这里。
+    if msg.contains("expected newline")
+        || msg.contains("unexpected key or value")
+        || msg.contains("string values must be quoted")
+        || msg.contains("expected literal string")
+    {
+        if let Some(eq) = line_text.find('=') {
+            let after = &line_text[eq + 1..];
+            let vstart = after.len() - after.trim_start().len();
+            let value = &after[vstart..];
+            let vend = toml_value_span(value);
+            if vend > 0 && vend <= value.len() {
+                let rest = &value[vend..];
+                let pad = rest.len() - rest.trim_start().len();
+                let tail = rest.trim_start();
+                if !tail.is_empty() && !tail.starts_with('#') {
+                    let at = eq + 1 + vstart + vend + pad;
+                    let col = at + 1;
+                    let (desc, bump) = toml_misplaced_desc(tail);
+                    let col = if bump { col + 1 } else { col };
+                    if desc.starts_with("parsing error: ") {
+                        return format!("({line}, {col}): {desc}");
+                    }
+                    return format!("({line}, {col}): unexpected token {desc}");
+                }
+            }
         }
     }
 
@@ -1580,6 +1799,12 @@ pub fn convert_text_to_json(text: &str, fmt: &str) -> Result<String, ConfigReadE
             })
         }
         "toml" => {
+            // 官方先 `toml.Unmarshal` 成 map，再 `json.Marshal`；Inf/NaN 在这一步被拒。
+            if let Some(tag) = toml_non_finite_tag(text) {
+                return Err(ConfigReadError::Decode(format!(
+                    "infra/conf/serial: failed to convert map to json > json: unsupported value: {tag}"
+                )));
+            }
             let v = toml_to_json(text).map_err(|e| {
                 ConfigReadError::Decode(format!(
                     "infra/conf/serial: failed to convert toml to map > {e}"
@@ -3078,6 +3303,118 @@ mod configfmt_yaml_scalar_gap_tests {
         assert_eq!(
             yaml_to_json("%YAML 1.3\n---\na: 1\n").unwrap_err(),
             "yaml: found incompatible YAML document"
+        );
+    }
+}
+
+#[cfg(test)]
+mod configfmt_toml_misplaced_gap_tests {
+    use super::*;
+
+    /// 值后多余 token 的 kind 映射（官方 pelletier/go-toml/v2 的 token 名）。
+    #[test]
+    fn misplaced_token_kinds_match_go_toml() {
+        assert_eq!(toml_misplaced_desc("2"), ("Integer".to_string(), false));
+        assert_eq!(toml_misplaced_desc("+5"), ("Integer".to_string(), false));
+        assert_eq!(toml_misplaced_desc("0x10"), ("Integer".to_string(), false));
+        assert_eq!(toml_misplaced_desc("1.5"), ("Float".to_string(), false));
+        assert_eq!(toml_misplaced_desc("1e5"), ("Float".to_string(), false));
+        assert_eq!(toml_misplaced_desc("\"x\""), ("String".to_string(), true));
+        assert_eq!(
+            toml_misplaced_desc("'\u{27}'\u{27}x'\u{27}'\u{27}"),
+            ("String".to_string(), true)
+        );
+        assert_eq!(toml_misplaced_desc("true"), ("True".to_string(), false));
+        assert_eq!(toml_misplaced_desc("false"), ("False".to_string(), false));
+        assert_eq!(toml_misplaced_desc("inf"), ("Inf".to_string(), false));
+        assert_eq!(toml_misplaced_desc("-inf"), ("Inf".to_string(), false));
+        assert_eq!(toml_misplaced_desc("nan"), ("NaN".to_string(), false));
+        // 日期/时间一律在日期前缀处停下（把 `T07:32:00` 当后续内容）。
+        assert_eq!(
+            toml_misplaced_desc("1979-05-27T07:32:00Z"),
+            ("LocalDate".to_string(), false)
+        );
+        assert_eq!(
+            toml_misplaced_desc("07:32:00"),
+            ("LocalTime".to_string(), false)
+        );
+        assert_eq!(toml_misplaced_desc("{a = 1}"), ("{".to_string(), false));
+        assert_eq!(toml_misplaced_desc(","), (",".to_string(), false));
+        assert_eq!(
+            toml_misplaced_desc("bob"),
+            (
+                "parsing error: no value can start with b".to_string(),
+                false
+            )
+        );
+        // `[` 之后官方按「表键」继续解析，列号落在 `[` 之后一格。
+        assert_eq!(
+            toml_misplaced_desc("[1]"),
+            ("\"1\", was expecting a table key".to_string(), true)
+        );
+        assert_eq!(
+            toml_misplaced_desc("[]"),
+            ("\"]\", was expecting a table key".to_string(), true)
+        );
+        assert_eq!(
+            toml_misplaced_desc("[a]"),
+            (
+                "no value can start with a, was expecting a table key".to_string(),
+                true
+            )
+        );
+    }
+
+    /// `toml_value_span` 只量第一个值。
+    #[test]
+    fn value_span_covers_one_value() {
+        assert_eq!(toml_value_span("1 2"), 1);
+        assert_eq!(toml_value_span("\"x\" 2"), 3);
+        assert_eq!(toml_value_span("[1, 2] 3"), 6);
+        assert_eq!(toml_value_span("{a = 1} 3"), 7);
+        assert_eq!(toml_value_span("1979-05-27 07:32:00"), 10);
+    }
+
+    /// `inf`/`nan` 在 `json.Marshal` 阶段被拒（官方 `failed to convert map to json`）。
+    #[test]
+    fn non_finite_floats_fail_json_conversion() {
+        assert_eq!(toml_non_finite_tag("log = inf\n"), Some("+Inf"));
+        assert_eq!(toml_non_finite_tag("log = -inf\n"), Some("-Inf"));
+        assert_eq!(toml_non_finite_tag("log = nan\n"), Some("NaN"));
+        assert_eq!(toml_non_finite_tag("log = [1, inf]\n"), Some("+Inf"));
+        assert_eq!(toml_non_finite_tag("log = 1.5\n"), None);
+        match convert_text_to_json("log = inf\n", "toml") {
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("failed to convert map to json > json: unsupported value: +Inf"),
+                "{e}"
+            ),
+            Ok(v) => panic!("unexpected ok: {v}"),
+        }
+    }
+
+    /// 值后多余 token 的完整诊断（列号 1-based，String/`[` 再 +1）。
+    #[test]
+    fn misplaced_token_diagnostics() {
+        assert_eq!(
+            toml_to_json("log = 1 2\n").unwrap_err(),
+            "(1, 9): unexpected token Integer"
+        );
+        assert_eq!(
+            toml_to_json("log = 1 \"x\"\n").unwrap_err(),
+            "(1, 10): unexpected token String"
+        );
+        assert_eq!(
+            toml_to_json("log = true false\n").unwrap_err(),
+            "(1, 12): unexpected token False"
+        );
+        assert_eq!(
+            toml_to_json("log = 1 bob = 2\n").unwrap_err(),
+            "(1, 9): parsing error: no value can start with b"
+        );
+        assert_eq!(
+            toml_to_json("log = 1 [1]\n").unwrap_err(),
+            "(1, 10): unexpected token \"1\", was expecting a table key"
         );
     }
 }

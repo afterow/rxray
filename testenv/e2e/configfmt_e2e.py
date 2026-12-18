@@ -275,6 +275,23 @@ def main():
         _yaml_case("cf-yaml-tab-first-token", b"\tlog: 1\n",
                    23, "failed to convert yaml to json > yaml: found character that cannot start any token")
 
+        # ===== TOML：值后多余 token、Inf/NaN 拒绝 =====
+        def _toml_case(label, body, needle):
+            q = os.path.join(tmp, label + ".toml")
+            with open(q, "wb") as f:
+                f.write(body)
+            rc, out, _ = rxray(["run", "-c", q, "-test"], cwd=tmp)
+            check(f"[{label}]", rc == 23 and needle in out, f"rc={rc} {out}")
+
+        _toml_case("cf-toml-trailing-int", b"log = 1 2\n",
+                   "(1, 9): unexpected token Integer")
+        _toml_case("cf-toml-trailing-string", b'log = 1 "x"\n',
+                   "(1, 10): unexpected token String")
+        _toml_case("cf-toml-inf", b"log = inf\n",
+                   "failed to convert map to json > json: unsupported value: +Inf")
+        _toml_case("cf-toml-nan", b"log = nan\n",
+                   "failed to convert map to json > json: unsupported value: NaN")
+
         # ===== 批次 471：YAML/TOML 语法错末句与位置（矩阵 A1–A10，纯配置期）=====
         def write_b471(name, text):
             p = os.path.join(tmp, name)

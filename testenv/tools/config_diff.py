@@ -2110,6 +2110,26 @@ protocol = "freedom"
     ]:
         add_raw(_name, {"a.yaml": _body}, ["-test", "-c", "a.yaml"])
 
+    # ---- TOML：值后多余 token 的 `unexpected token <Kind>` 与 Inf/NaN 拒绝 ----
+    for _name, _body in [
+        ("toml 值后多余整数", b"log = 1 2\n"),
+        ("toml 值后多余浮点", b"log = 1 1.5\n"),
+        ("toml 值后多余字符串", b'log = 1 "x"\n'),
+        ("toml 值后多余布尔", b"log = true false\n"),
+        ("toml 值后多余数组", b"log = 1 [1]\n"),
+        ("toml 值后多余内联表", b"log = 1 {a = 1}\n"),
+        ("toml 值后多余日期", b"log = 1 1979-05-27\n"),
+        ("toml 值后多余时间", b"log = 1 07:32:00\n"),
+        ("toml 值后多余 inf", b"log = 1 inf\n"),
+        ("toml 值后非法裸字母", b"log = 1 bob = 2\n"),
+        ("toml inf 无法序列化", b"log = inf\n"),
+        ("toml -inf 无法序列化", b"log = -inf\n"),
+        ("toml nan 无法序列化", b"log = nan\n"),
+        ("toml 数组里 inf 无法序列化", b"log = [1, inf]\n"),
+    ]:
+        add_raw(_name, {"a.toml": _body}, ["-test", "-c", "a.toml"])
+        add_raw(_name + "（dump）", {"a.toml": _body}, ["-dump", "-c", "a.toml"])
+
     # ---- 多文件合并 / confdir：逐文件错链与「语法错优先于类型错」 ----
     _ok = b'{"inbounds":[{"protocol":"socks","port":10800,"settings":{}}],"outbounds":[{"protocol":"freedom","settings":{}}]}'
     for _name, _bad in [
