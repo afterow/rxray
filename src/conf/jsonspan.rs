@@ -6823,49 +6823,6 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
 Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routing balancer instead"
         )));
     }
-    // 官方逐成员 Build：`len(Users) == 1` 的断言在解码期字段检查之后、users 内容解析
-    // 之前（vmess 在地址之前，vless 在地址之后）。这条必须早于 users 内的 uuid 解析。
-    if matches!(proto, "vmess" | "vless") {
-        let simplified = sf
-            .iter()
-            .find(|f| f.key.eq_ignore_ascii_case("address"))
-            .map(|f| !is_null(&f.value))
-            .unwrap_or(false);
-        if !simplified {
-            for ef in items.iter().filter_map(|it| match &it.kind {
-                Kind::Object(ef) => Some(ef),
-                _ => None,
-            }) {
-                if proto == "vless" {
-                    let addr_missing = ef
-                        .iter()
-                        .find(|f| f.key.eq_ignore_ascii_case("address"))
-                        .map(|f| is_null(&f.value))
-                        .unwrap_or(true);
-                    if addr_missing {
-                        return Some(handler("infra/conf: VLESS vnext: \"address\" is not set"));
-                    }
-                }
-                let count = match ef
-                    .iter()
-                    .find(|f| f.key.eq_ignore_ascii_case("users"))
-                    .map(|f| &f.value.kind)
-                {
-                    None => Some(0usize),
-                    Some(Kind::Array(u)) => Some(u.len()),
-                    _ => None,
-                };
-                if let Some(n) = count {
-                    if n != 1 {
-                        let label = if proto == "vmess" { "VMess" } else { "VLESS" };
-                        return Some(handler(&format!(
-                            "infra/conf: {label} vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple {label} outbounds and routing balancer instead"
-                        )));
-                    }
-                }
-            }
-        }
-    }
     for (i, item) in items.iter().enumerate() {
         if is_null(item) {
             continue; // 官方 nil 解引用崩溃，不复刻
@@ -7014,11 +6971,6 @@ Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routin
                                 "{user_prefix}json: cannot unmarshal {} into Go struct field {path} of type {ftype}",
                                 go_kind_text(raw, &k.value, ftype)
                             )));
-                        }
-                        // 缺 `id` 键：官方解出零值 Account，handler 层先做 uuid 解析，
-                        // 报空 UUID；这条比 encryption 之类的用户级检查更早。
-                        if !uf.iter().any(|f| f.key.eq_ignore_ascii_case("id")) {
-                            return Some(handler("common/uuid: invalid UUID: "));
                         }
                     }
                 }
@@ -11995,13 +11947,20 @@ mod proto_settings_tests {
             "t"
         )
         .is_none());
-        assert!(proto_settings_error(
+        // vless `vnext` 成员没有 `users`：Build 期 members 数为 0，报「只有一个成员」。
+        let e = proto_settings_error(
             r#"{"vnext":[{"address":"a"}]}"#,
             &settings(r#"{"vnext":[{"address":"a"}]}"#),
             "vless",
-            "t"
+            "t",
         )
-        .is_none());
+        .expect("缺 users 要报错");
+        assert!(
+            e.ends_with(
+                "infra/conf: VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead"
+            ),
+            "{e}"
+        );
 
         // ss 合法端口放行。
         assert!(proto_settings_error(
@@ -13896,9 +13855,15 @@ mod rules_build_gap_tests {
         assert!(rules_build_error(r#"{"routing":{"rules":"x"}}"#).is_none());
         // 空规则数组放行。
         assert!(rules_build_error(r#"{"routing":{"rules":[]}}"#).is_none());
-        // 元素非对象时官方 `json.Unmarshal` 落 `invalid router rule`（`null` 除外，
-        // 它解成空规则继续走字段校验）。
-        assert!(rules_build_error(r#"{"routing":{"rules":[null]}}"#).is_none());
+        // 元素非对象时官方 `json.Unmarshal` 落 `invalid router rule`；`null` 解成空规则，
+        // 继续走字段校验并因两个 tag 都空报 neither。
+        let e = rules_build_error(r#"{"routing":{"rules":[null]}}"#).expect("null 规则要报错");
+        assert!(
+            e.ends_with(
+                "infra/conf: neither outboundTag nor balancerTag is specified in routing rule"
+            ),
+            "{e}"
+        );
         for item in ["\"x\"", "1", "true", "[1]"] {
             let raw = format!(r#"{{"routing":{{"rules":[{item}]}}}}"#);
             let e = rules_build_error(&raw).expect("非对象元素要报错");
