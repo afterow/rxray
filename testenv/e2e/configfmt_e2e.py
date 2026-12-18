@@ -274,6 +274,10 @@ def main():
                    23, "yaml: line 2: found a tab character that violates indentation")
         _yaml_case("cf-yaml-tab-first-token", b"\tlog: 1\n",
                    23, "failed to convert yaml to json > yaml: found character that cannot start any token")
+        _yaml_case("cf-yaml-end-marker-truncates", b"a: 1\n...\n[bad\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-end-marker-only", b"# c\n...\n",
+                   23, "yaml: line 1: did not find expected node content")
 
         # ===== TOML：值后多余 token、Inf/NaN 拒绝 =====
         def _toml_case(label, body, needle):

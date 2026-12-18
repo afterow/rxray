@@ -168,6 +168,11 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
     // 前面已有内联标量 → `found a tab character that violates indentation`；
     // 否则 → `found character that cannot start any token`（且 tab 落在源文件第 1 行时不带行号）。
     let mut prev_inline = false;
+    // `...` 是文档结束符：go-yaml 的 Unmarshal 只读第一个文档，之后的字节全部忽略。
+    // 但「隐式文档（没有 `---`）为空就遇到 `...`」会报 `did not find expected node content`。
+    let mut seen_doc_start = false;
+    let mut seen_content = false;
+    let mut first_nonblank: Option<usize> = None;
     // 批次 471：保留 1-based 源行号，供 `yaml: line N:` 诊断回显（官方 go-yaml 只有行号、无列号）。
     // 跨行的引号标量（`- 'a\n\n  b'`，pyyaml 对多行字符串的默认写法）先按 flow scalar
     // 折叠规则拼成一条逻辑行，否则会被当未闭合引号报 `unexpected end of stream`。
@@ -178,6 +183,10 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             strip_yaml_comment(&raw)
         };
         let t = stripped.trim_end();
+        // 首个「非空白行」（含注释与指令）的源行号，供空隐式文档的 node content 诊断。
+        if first_nonblank.is_none() && !raw.trim().is_empty() {
+            first_nonblank = Some(line_no);
+        }
         // tab 出现在行首（缩进位置）：不论该行是否还有其他内容，官方都直接报错。
         if raw.starts_with('\t') {
             if prev_inline {
@@ -204,10 +213,27 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             }
             continue;
         }
-        if trimmed == "---" || trimmed == "..." || trimmed.starts_with('%') {
+        if trimmed == "---" {
+            seen_doc_start = true;
+            continue;
+        }
+        if trimmed == "..." {
+            if !seen_doc_start && !seen_content {
+                // 显式 `---` 之前才有隐式文档；隐式空文档遇到结束符就是 node content 错。
+                return Err(match first_nonblank {
+                    Some(l) if l != line_no => {
+                        format!("yaml: line {l}: did not find expected node content")
+                    }
+                    _ => "yaml: did not find expected node content".to_string(),
+                });
+            }
+            break;
+        }
+        if trimmed.starts_with('%') {
             continue;
         }
         let indent = t.chars().count() - trimmed.chars().count();
+        seen_content = true;
         prev_inline = match split_key_colon(trimmed) {
             Some((_, rest)) => !rest.is_empty(),
             None => false,
@@ -3374,6 +3400,30 @@ mod configfmt_yaml_scalar_gap_tests {
         assert_eq!(
             yaml_to_json("a: 1\n\nb: 2\n- c\n").unwrap_err(),
             "yaml: line 3: did not find expected key"
+        );
+    }
+
+    /// `...` 结束第一个文档，之后字节全部忽略；隐式空文档遇到它报 node content。
+    #[test]
+    fn end_marker_truncates_and_implicit_empty_doc_errors() {
+        assert_eq!(
+            yaml_to_json("a: 1\n...\n[bad\n").unwrap().get("a"),
+            Some(&Value::from(1))
+        );
+        assert_eq!(
+            yaml_to_json("# c\n...\n").unwrap_err(),
+            "yaml: line 1: did not find expected node content"
+        );
+        assert_eq!(
+            yaml_to_json("...\n").unwrap_err(),
+            "yaml: did not find expected node content"
+        );
+        // 显式 `---` 开头的空文档合法。
+        assert!(yaml_to_json("---\n...\n").is_ok());
+        // 指令 + 空正文 + 结束符：官方 dump 是 `{}`。
+        assert_eq!(
+            yaml_to_json("%YAML 1.1\n---\n...\n  a: 1\n    b: 2\n").unwrap(),
+            Value::Null
         );
     }
 

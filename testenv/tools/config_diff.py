@@ -2130,6 +2130,18 @@ protocol = "freedom"
         add_raw(_name, {"a.toml": _body}, ["-test", "-c", "a.toml"])
         add_raw(_name + "（dump）", {"a.toml": _body}, ["-dump", "-c", "a.toml"])
 
+    # ---- YAML：`...` 文档结束符截断后续内容、隐式空文档报 node content ----
+    for _name, _body in [
+        ("yaml 结束符后非法内容被忽略", b"a: 1\n...\n[bad\n"),
+        ("yaml 结束符后未闭合 flow 被忽略", b"log:\n  loglevel: warning\n...\nb: [\n"),
+        ("yaml 只有结束符", b"...\n"),
+        ("yaml 注释后结束符（报注释行号）", b"# c\n...\n"),
+        ("yaml 显式文档起止（空文档）", b"---\n...\n"),
+        ("yaml 指令文档空正文后结束符", b"%YAML 1.1\n---\n...\n  a: 1\n    b: 2\n"),
+    ]:
+        add_raw(_name, {"a.yaml": _body}, ["-test", "-c", "a.yaml"])
+        add_raw(_name + "（dump）", {"a.yaml": _body}, ["-dump", "-c", "a.yaml"])
+
     # ---- TOML：表头诊断、dotted key 后同名空表头（go-toml 允许）、内联表再定义 ----
     for _name, _body in [
         ("toml 表头后有多余内容", b"[log] x\n"),
