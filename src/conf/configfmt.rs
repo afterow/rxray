@@ -1080,19 +1080,124 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
         }
     }
 
-    // 未闭合的表头 `[a`：官方把 EOF 当「不是一个完整的表键」。
-    if msg.contains("unclosed table") {
+    // 未闭合的数组表 `[[a]`：官方报「期望 `[[`，拿到未闭合的数组表键」。
+    if msg.contains("unclosed array table") {
         return format!(
-            "({line}, {col0}): unexpected token unclosed table key, was expecting a table key"
+            "({line}, {col0}): was expecting token [[, but got unclosed table array key instead"
         );
     }
 
-    // 未闭合的双引号：官方把行尾换行当控制字符报。
-    if msg.contains("invalid basic string")
-        && line_text.matches('"').count() % 2 == 1
-        && line_text.trim_end().len() == line_text.len()
-    {
-        return format!("({line}, {col0}): unescaped control character U+000A");
+    // 未闭合的表头 `[a`：官方把 EOF 当「不是一个完整的表键」，列指向 `[` 之后。
+    if msg.contains("unclosed table") {
+        let col = line_text.find('[').map(|i| i + 2).unwrap_or(col0);
+        return format!(
+            "({line}, {col}): unexpected token unclosed table key, was expecting a table key"
+        );
+    }
+
+    // 空键 `= 1`：官方 `unexpected token =`（列固定 1）。
+    if msg.contains("unquoted keys cannot be empty") {
+        return format!("({line}, 1): unexpected token =");
+    }
+
+    // 日期字段越界：官方把值当 `time.Parse` 回显。
+    if msg.contains("invalid date") {
+        if let Some(eq) = line_text.find('=') {
+            let after = &line_text[eq + 1..];
+            let spaces = after.len() - after.trim_start().len();
+            let v = after.trim();
+            let reason = if msg.contains("month") {
+                "month out of range"
+            } else if msg.contains("day") {
+                "day out of range"
+            } else {
+                "value out of range"
+            };
+            return format!(
+                "({line}, {}): parsing time \"{v}\": {reason}",
+                eq + 2 + spaces
+            );
+        }
+    }
+
+    // 未闭合的内联表 `a = {b = 1`：官方 `unterminated inline table`，列在行尾之后。
+    if msg.contains("unclosed inline table") {
+        return format!(
+            "({line}, {}): unterminated inline table",
+            line_text.len() + 1
+        );
+    }
+
+    // 时间字段越界：官方把值当 `time.Parse` 回显。
+    if msg.contains("invalid time") {
+        if let Some(eq) = line_text.find('=') {
+            let after = &line_text[eq + 1..];
+            let spaces = after.len() - after.trim_start().len();
+            let v = after.trim();
+            let reason = if msg.contains("hour") {
+                "hour out of range"
+            } else if msg.contains("minute") {
+                "minute out of range"
+            } else {
+                "second out of range"
+            };
+            return format!(
+                "({line}, {}): parsing time \"{v}\": {reason}",
+                eq + 2 + spaces
+            );
+        }
+    }
+
+    // 未闭合的单引号字符串 `a = 'abc`：官方 `unclosed string`，列指向引号后第一个字符。
+    if msg.contains("invalid literal string") && line_text.matches('\'').count() % 2 == 1 {
+        if let Some(i) = line_text.find('\'') {
+            return format!("({line}, {}): unclosed string", i + 2);
+        }
+    }
+
+    // 非法布尔 `a = tru`：官方按「值不能以该字母开头」报。
+    if msg.contains("invalid boolean") {
+        if let Some(eq) = line_text.find('=') {
+            let after = &line_text[eq + 1..];
+            let spaces = after.len() - after.trim_start().len();
+            if let Some(ch) = after.trim_start().chars().next() {
+                return format!(
+                    "({line}, {}): no value can start with {ch}",
+                    eq + 2 + spaces
+                );
+            }
+        }
+    }
+
+    // 未闭合的数组 `a = [1,2`：官方 `unterminated array`，列在行尾之后。
+    if msg.contains("unclosed array") {
+        return format!("({line}, {}): unterminated array", line_text.len() + 1);
+    }
+
+    // 未闭合的多行基本字符串 `"""abc`：官方同样报 `unclosed string`。
+    // 单行即 EOF 时列指向三引号后第一个字符；跨行吞到文件尾时按 span 位置（`(3, 0)`）。
+    if msg.contains("invalid multi-line basic string") {
+        if let Some(pos) = text.find("\"\"\"") {
+            let before = &text[..pos];
+            let l = before.matches('\n').count() + 1;
+            let c = before
+                .rfind('\n')
+                .map(|i| before.len() - i - 1)
+                .unwrap_or(before.len());
+            return format!("({l}, {}): unclosed string", c + 4);
+        }
+    }
+
+    // 未闭合的双引号：行后还有换行时官方报「未转义控制字符 U+000A」（列指向引号后第一个
+    // 字符）；直接 EOF 才报 `unclosed string`。
+    if msg.contains("invalid basic string") && line_text.matches('"').count() % 2 == 1 {
+        if let Some(i) = line_text.find('"') {
+            let has_newline = text.ends_with('\n') || line < text.lines().count();
+            if has_newline {
+                return format!("({line}, {}): unescaped control character U+000A", i + 2);
+            }
+            return format!("({line}, {}): unclosed string", i + 2);
+        }
     }
 
     // 缺等号：toml_edit「key with no value, expected `=`」→ 官方
@@ -1130,6 +1235,11 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     // t2 重复键：toml_edit「duplicate key」→ 官方
     // `(3, 1): The following key was defined twice: log.loglevel`（回显全限定键，列固定 1）。
     if msg.contains("duplicate key") {
+        // 重复的表头 `[a] ... [a]`：官方 `duplicated tables`，列指向 `[` 之后。
+        if line_text.trim_start().starts_with('[') {
+            let col = line_text.find('[').map(|i| i + 2).unwrap_or(1);
+            return format!("({line}, {col}): duplicated tables");
+        }
         let key = line_text
             .split_once('=')
             .map(|(k, _)| k.trim().trim_matches('"').trim())
@@ -1156,6 +1266,10 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     if msg.contains("string values must be quoted") {
         if let Some(eq) = line_text.find('=') {
             if line_text[eq + 1..].trim().is_empty() {
+                // 末尾没有换行的最后一行：官方在本行行尾之后报（`(1, 6): expecting a value`）。
+                if !text.ends_with('\n') && line == text.lines().count() {
+                    return format!("({line}, {}): expecting a value", line_text.len() + 1);
+                }
                 return format!("({}, 1): expecting a value", line + 1);
             }
         }
@@ -2275,5 +2389,58 @@ mod toml_to_json_tests {
         assert_eq!(tag_of(&json!({"tag": 7})), "", "非字符串给空串");
         assert_eq!(tag_of(&json!({})), "");
         assert_eq!(tag_of(&json!(1)), "");
+    }
+}
+
+#[cfg(test)]
+mod configfmt_toml_error_gap_tests {
+    use super::*;
+
+    fn err(src: &str) -> String {
+        match toml_to_json(src) {
+            Err(e) => e,
+            Ok(_) => panic!("期望解析失败：{src}"),
+        }
+    }
+
+    /// TOML 语法错的文案与坐标需与官方 pelletier/go-toml/v2 逐字符一致。
+    #[test]
+    fn toml_error_text_matches_go_toml_wording() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "[[outbounds]\nprotocol = \"freedom\"",
+                "(1, 12): was expecting token [[, but got unclosed table array key instead",
+            ),
+            (
+                "[log\nloglevel = \"warning\"",
+                "(1, 2): unexpected token unclosed table key, was expecting a table key",
+            ),
+            ("key =", "(1, 6): expecting a value"),
+            ("a = 1\nb = 2\nc = \n", "(3, 1): expecting a value"),
+            ("= 1", "(1, 1): unexpected token ="),
+            ("a = [1,2", "(1, 9): unterminated array"),
+            ("a = {b = 1", "(1, 11): unterminated inline table"),
+            ("key = \"unclosed", "(1, 8): unclosed string"),
+            (
+                "a = \"x\nb = 2\n",
+                "(1, 6): unescaped control character U+000A",
+            ),
+            ("a = 'abc", "(1, 6): unclosed string"),
+            ("a = \"\"\"abc", "(1, 8): unclosed string"),
+            ("a = \"\"\"abc\nb = 2\n", "(1, 8): unclosed string"),
+            (
+                "a = 2026-13-01",
+                "(1, 5): parsing time \"2026-13-01\": month out of range",
+            ),
+            (
+                "a = 25:00:00",
+                "(1, 5): parsing time \"25:00:00\": hour out of range",
+            ),
+            ("a = tru", "(1, 5): no value can start with t"),
+            ("[a]\nb = 1\n[a]\n", "(3, 2): duplicated tables"),
+        ];
+        for (src, want) in cases {
+            assert_eq!(&err(src), want, "源码={src:?}");
+        }
     }
 }

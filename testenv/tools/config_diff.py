@@ -1799,6 +1799,23 @@ def builtin_cases() -> list[dict]:
     add_raw("toml 语法错 重复键", {"a.toml": 'a = 1\na = 2\n'}, ["-c", "a.toml"])
     add_raw("toml 语法错 键后多余 token", {"a.toml": 'a b = 1\n'}, ["-c", "a.toml"])
     add_raw("toml 语法错 未闭合字符串", {"a.toml": 'a = "x\n'}, ["-c", "a.toml"])
+    add_raw("toml 语法错 未闭合数组表", {"a.toml": '[[outbounds]\nprotocol = "freedom"'}, ["-c", "a.toml"])
+    add_raw("toml 语法错 无尾换行缺值", {"a.toml": "key ="}, ["-c", "a.toml"])
+    add_raw("toml 语法错 有尾换行缺值", {"a.toml": "a = 1\nb = 2\nc = \n"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 缺键", {"a.toml": "= 1"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 未闭合数组", {"a.toml": "a = [1,2"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 跨行未闭合数组", {"a.toml": "a = [1,\n2"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 未闭合内联表", {"a.toml": "a = {b = 1"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 未闭合单引号", {"a.toml": "a = 'abc"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 未闭合多行字符串", {"a.toml": 'a = """abc'}, ["-c", "a.toml"])
+    add_raw("toml 语法错 日期月越界", {"a.toml": "a = 2026-13-01"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 日期日越界", {"a.toml": "a = 2026-01-32"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 时间越界", {"a.toml": "a = 25:00:00"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 重复表头", {"a.toml": "[a]\nb = 1\n[a]\n"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 非法布尔", {"a.toml": "a = tru"}, ["-c", "a.toml"])
+    add_raw("toml 语法错 第二行未闭字符串", {"a.toml": '[a]\nb = "x"\nc = "y'}, ["-c", "a.toml"])
+    add_raw("toml 标量被 dotted 表扩展", {"a.toml": "a = 1\n[a.b]\nc = 2"}, ["-c", "a.toml"],
+        known="官方回显 Go 内部类型 %#v（*toml.tomlValue 结构体），措辞与位置均不可移植，暂不追")
     # ---- masque warp：官方 `Config.Build` 的 privateKey/publicKey/address 逐项校验 ----
     # 真实的 P-256 密钥对（测试用，可公开），让 warp 校验真的走到后续字段。
     _w_pk = "MHcCAQEEIBg3VfDQ7/K7da943gjTcyocb2mIgXaSEsPX8c24wVtaoAoGCCqGSM49AwEHoUQDQgAE254ZpGBGPDxrqtUhn1mJnMSGT9AeTNUiIqChxA5LhnFKMYFYsdppZ1yb00AVEO0n3vaEhDqa4VS8NaLD4lj0OA=="
