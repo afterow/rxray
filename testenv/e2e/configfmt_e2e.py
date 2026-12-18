@@ -288,6 +288,10 @@ def main():
                    0, "Configuration OK.")
         _yaml_case("cf-yaml-multi-doc", b"log:\n  loglevel: warning\n---\nlog: 1\n",
                    0, "Configuration OK.")
+        _yaml_case("cf-yaml-tag-then-anchor", b"a: !!str &x 5\nb: *x\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-binary-tag", b"log:\n  loglevel: !!binary d2FybmluZw==\n",
+                   0, "Configuration OK.")
 
         # ===== TOML：值后多余 token、Inf/NaN 拒绝 =====
         def _toml_case(label, body, needle):

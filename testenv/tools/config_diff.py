@@ -660,6 +660,21 @@ def builtin_cases() -> list[dict]:
         ["-c", "c.yaml"],
     )
     add_raw(
+        "yaml tag 后接锚点定义",
+        {"c.yaml": "a: !!str &x 5\nb: *x\noutbounds:\n  - protocol: freedom\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 锚点后接 tag",
+        {"c.yaml": "log: &l\n  loglevel: !!str warning\noutbounds:\n  - protocol: freedom\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml !!binary tag 按字符串落地",
+        {"c.yaml": "log:\n  loglevel: !!binary d2FybmluZw==\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
         "yaml 多文档第二文档坏掉",
         {"c.yaml": "---\nlog:\n  loglevel: warning\n---\n[bad\n"},
         ["-c", "c.yaml"],

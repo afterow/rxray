@@ -679,6 +679,24 @@ fn yaml_key(k: &str) -> Result<String, String> {
 /// YAML 锚点表：`&name` 定义、`*name` 引用、`<<: *name` 合并。
 type YAnchors = std::collections::HashMap<String, Value>;
 
+/// 拆出显式 tag 前缀（`!!str`/`!foo`，不含 `!<verbatim>`），返回 (tag 名, 余下内容)。
+fn split_tag_prefix(s: &str) -> (Option<String>, String) {
+    let t = s.trim_start();
+    let Some(body) = t.strip_prefix('!') else {
+        return (None, s.to_string());
+    };
+    let body = body.strip_prefix('!').unwrap_or(body);
+    if body.is_empty() || body.starts_with('<') {
+        return (None, s.to_string());
+    }
+    let end = body
+        .find(|c: char| c.is_whitespace() || c == '&' || c == '*')
+        .unwrap_or(body.len());
+    let name = body[..end].to_string();
+    let rest = body[end..].trim_start().to_string();
+    (Some(name), rest)
+}
+
 /// 拆出 `&name` 定义前缀，返回 (锚点名, 余下内容)。
 fn split_anchor_def(s: &str) -> (Option<String>, String) {
     let t = s.trim_start();
@@ -759,6 +777,17 @@ fn parse_value_token(s: &str, anchors: &YAnchors) -> Result<Value, String> {
                 return Ok(Value::String(bare(body)));
             }
             "null" => return Ok(Value::Null),
+            // `!!binary`：go-yaml 解出 []byte，官方 yaml→json 转换层按字符串落 JSON。
+            "binary" => {
+                use base64::Engine as _;
+                let v = bare(body);
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(v.as_bytes()) {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        return Ok(Value::String(text));
+                    }
+                }
+                return Ok(Value::String(v));
+            }
             _ => {}
         }
         // 其余 tag（`!!seq`/`!!map`/自定义）忽略 tag 解析余下内容。
@@ -920,8 +949,15 @@ fn parse_node(
             ));
         };
         let key = yaml_key(k).map_err(|e| with_yaml_line(line.line, e))?;
-        let (anchor, rest_owned) = split_anchor_def(rest);
-        let rest = rest_owned;
+        // tag 与 anchor 可任意顺序出现（`!!str &x 5` 也合法），先把 tag 剥出来，
+        // 剥完 anchor 再把 tag 前缀拼回去交给 `parse_value_token`。
+        let (tag, rest_no_tag) = split_tag_prefix(rest);
+        let (anchor, rest_owned) = split_anchor_def(&rest_no_tag);
+        let rest = match tag {
+            Some(t) if rest_owned.is_empty() => format!("!!{t}"),
+            Some(t) => format!("!!{t} {rest_owned}"),
+            None => rest_owned,
+        };
         *pos += 1;
         let value = if rest == "|"
             || rest == "|-"
@@ -3524,6 +3560,16 @@ mod configfmt_yaml_tag_gap_tests {
         assert_eq!(pv("!!null").unwrap(), Value::Null);
         assert_eq!(pv("!!null x").unwrap(), Value::Null);
         assert_eq!(pv("!foo bar").unwrap(), Value::String("bar".into()));
+        // `!!binary`：解出字节后按字符串落地。
+        assert_eq!(
+            pv("!!binary d2FybmluZw==").unwrap(),
+            Value::String("warning".into())
+        );
+        // tag 与 anchor 可任意顺序。
+        assert_eq!(split_tag_prefix("!!str &x 5").0.as_deref(), Some("str"));
+        assert_eq!(split_tag_prefix("!foo bar").0.as_deref(), Some("foo"));
+        assert_eq!(split_tag_prefix("!<verbatim> x").0, None);
+        assert_eq!(split_tag_prefix("plain").0, None);
         // `!!float` 整数值按 Go `json.Marshal(float64)` 输出为整数形态。
         assert_eq!(pv("!!float 1").unwrap(), Value::from(1));
         assert_eq!(pv("!!float 1.5").unwrap().as_f64(), Some(1.5));
