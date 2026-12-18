@@ -240,11 +240,24 @@ fn load_merged_inner(
             // 与 `-test` 共用 Go `encoding/json` 的措辞（位置串按 findOffset 语义）。
             let detail =
                 crate::config::go_json_syntax_error(&cleaned, &e).unwrap_or_else(|| e.to_string());
-            decode_error(
-                p,
-                fmt,
-                &format!("{} > {detail}", crate::configfmt::json_error_prefix()),
-            )
+            // Go 的位置串直接拼在 `failed to read config file` 之后（`… file at line 1 char 2 > …`），
+            // 无位置信息时才用 `> ` 分隔。
+            let prefix = crate::configfmt::json_error_prefix();
+            // strict 走官方 `json.Unmarshal`：错误文案本身**不带**位置串，前缀也不同。
+            let strict = prefix.ends_with("failed to parse remote JSON config");
+            let body = if strict {
+                let tail = detail
+                    .split_once(" > ")
+                    .map(|(_, t)| t.to_string())
+                    .unwrap_or(detail);
+                format!("{prefix} > {tail}")
+            } else {
+                match detail.strip_prefix("at line ") {
+                    Some(_) => format!("infra/conf/serial: failed to read config file {detail}"),
+                    None => format!("{prefix} > {detail}"),
+                }
+            };
+            decode_error(p, fmt, &body)
         })?;
         // 顶层不是对象（`conf.Config` 是 struct）：官方 dump 与 `-test` 共用同一解码链，
         // 错误串是 `failed to read config file[ at line L char C] > json: cannot unmarshal …`。

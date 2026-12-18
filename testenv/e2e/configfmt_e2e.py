@@ -16,7 +16,7 @@
   11 `[cf-confdir-empty]`  空 confdir → 继续默认探测 → 读 stdin EOF rc23
   12 `[cf-stdin-ok]`       stdin 喂 `{}` 的 `-test` 通过
   13 `[cf-stdin-empty]`    空 stdin `-dump` → `failed to read config file > EOF`
-  14 `[cf-comment-only]`   只有注释的 json 等于空配置（`Configuration OK.`）
+  14 `[cf-comment-only]`   只有注释的 json 剥注释后为空 → 官方 `failed to read config file > EOF`
   15 `[cf-empty-file]`     零字节 json → `failed to read config file > EOF`
   16 `[cf-yaml-syntax]`    yaml 语法错 → `failed to convert yaml to json`
   17 `[cf-toml-syntax]`    toml 语法错 → `failed to convert toml to map`（单行位置前缀）
@@ -175,7 +175,8 @@ def main():
         with open(cmt, "w") as f:
             f.write("// only a comment\n")
         rc, out, _ = rxray(["run", "-c", cmt, "-test"], cwd=tmp)
-        check("[cf-comment-only]", rc == 0 and "Configuration OK." in out, f"rc={rc} {out}")
+        check("[cf-comment-only]",
+              rc == 23 and "failed to read config file > EOF" in out, f"rc={rc} {out}")
 
         emp = os.path.join(tmp, "empty.json")
         open(emp, "w").close()

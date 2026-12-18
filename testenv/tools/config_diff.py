@@ -2039,6 +2039,25 @@ protocol = "freedom"
     # ---- header-custom：`type` 为空时 packet 按 `[]byte` 解（字符串走 base64） ----
     add('hc 服务端缺 type 但 packet 是 base64', {'inbounds': [{'tag': 'i', 'port': 1080, 'protocol': 'socks', 'settings': {}, 'streamSettings': {'network': 'tcp', 'finalmask': {'udp': [{'type': 'header-custom', 'settings': {'server': [[{'packet': '0a0b'}]]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('hc 服务端缺 type 且 packet 非法 base64', {'inbounds': [{'tag': 'i', 'port': 1080, 'protocol': 'socks', 'settings': {}, 'streamSettings': {'network': 'tcp', 'finalmask': {'udp': [{'type': 'header-custom', 'settings': {'server': [[{'packet': '!!!a'}]]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- JSONC 注释：纯注释只报 EOF；注释内非法字节被剥掉；位置串按剥注释后字节 ----
+    for _name, _body in [
+        ("jsonc 只有行注释", b"// c\n"),
+        ("jsonc 只有行注释无换行", b"// c"),
+        ("jsonc 只有块注释", b"/* c */"),
+        ("jsonc 只有井号注释", b"# c\n"),
+        ("jsonc 注释加空白", b"// c\n\n  \n"),
+    ]:
+        add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"])
+        add_raw(_name + "（dump）", {"a.json": _body}, ["-dump", "-c", "a.json"])
+    add_raw("jsonc BOM 加注释：line 1 char 3", {"a.json": b"\xef\xbb\xbf// c\n"}, ["-test", "-c", "a.json"])
+    add_raw("jsonc 尾部注释后非法字节放行", {"a.json": b'{"a":1}\n// c\n\xff'}, ["-test", "-c", "a.json"])
+    add_raw("jsonc 同行块注释后非法字节定位", {"a.json": b'{"a" /* x */ :\xff}'}, ["-test", "-c", "a.json"])
+    add_raw("jsonc 注释内非法字节被剥掉", {"a.json": b"// \xff\n{\"a\":1}"}, ["-test", "-c", "a.json"])
+    add_raw("jsonc 跨行块注释后非法字节", {"a.json": b'/* a\nb */\n{"a":\xff}'}, ["-test", "-c", "a.json"])
+    add_raw("jsonc 语法错优先于尾部非法字节", {"a.json": b'{\n// c\n"a": 1,\n// d\n}\n\xff'},
+            ["-test", "-c", "a.json"])
+    add_raw("jsonc 语法错优先（dump）", {"a.json": b'{\n// c\n"a": 1,\n// d\n}\n\xff'},
+            ["-dump", "-c", "a.json"])
     return cases
 
 

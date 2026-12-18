@@ -1399,8 +1399,14 @@ pub fn decode_json_text(text: &str) -> Result<String, String> {
     }
     let stripped = strip_json_comments(text.as_bytes());
     let mut cleaned = String::from_utf8_lossy(&stripped).to_string();
+    // 只剩注释（或注释 + 空白）：官方 `json.Decoder` 读到流结束报 `EOF`。
     if cleaned.trim().is_empty() {
-        return Ok("{}".to_string());
+        return Err(if strict_json_enabled() {
+            "infra/conf/serial: failed to parse remote JSON config > unexpected end of JSON input"
+                .to_string()
+        } else {
+            "infra/conf/serial: failed to read config file > EOF".to_string()
+        });
     }
     // BOM：官方 `json_reader.Reader` 把**末尾**的 BOM 吞掉（`{…}\ufeff` 判 OK），但出现在
     // 第一个 token 位置的 BOM 会原样交给 `encoding/json` 报
@@ -1408,9 +1414,17 @@ pub fn decode_json_text(text: &str) -> Result<String, String> {
     // N 是 BOM 结束处的字节偏移，而「文件只有 BOM」时官方不带 `at line`（offset 为 0）。
     let only_bom = cleaned.trim().trim_matches('\u{feff}').trim().is_empty();
     if only_bom {
-        return Err("infra/conf/serial: failed to read config file > \
+        // BOM 后还有内容时 `findOffset(剥后字节, 3)` 能定位到 `line 1 char 3`；
+        // 文件只有 BOM（3 字节）时 offset 越界，官方不带位置串。
+        let loc = if stripped.len() > 3 {
+            " at line 1 char 3"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "infra/conf/serial: failed to read config file{loc} > \
 invalid character '\\ufeff' looking for beginning of value"
-            .to_string());
+        ));
     }
     loop {
         let t = cleaned.trim_end();
@@ -1423,7 +1437,7 @@ invalid character '\\ufeff' looking for beginning of value"
         }
     }
     if cleaned.trim().is_empty() {
-        return Ok("{}".to_string());
+        return Err("infra/conf/serial: failed to read config file > EOF".to_string());
     }
     let bom_msg = "invalid character '\\ufeff' looking for beginning of value";
     let head_len = cleaned.len() - cleaned.trim_start().len();
@@ -1564,25 +1578,35 @@ pub fn json_non_utf8_error(raw: &[u8], fmt: &str) -> Option<String> {
     if fmt != "json" && fmt != "jsonc" {
         return None;
     }
-    let err = std::str::from_utf8(raw).err()?;
+    std::str::from_utf8(raw).err()?;
+    // 位置串按**剥注释后**的字节算：官方 `DecodeJSONConfig` 用 `io.TeeReader`
+    // 记录的是 `json_reader.Reader` 的输出，`findOffset` 也在那份字节上走。
+    let stripped = strip_json_comments(raw);
+    let err = std::str::from_utf8(&stripped).err()?;
     let pos = err.valid_up_to();
+    let prefix = stripped[..pos].to_vec();
     // 非法字节落在字符串字面量里时 Go 直接接受（Unmarshal 到 string 会替换为 U+FFFD）。
-    if json_string_open(&raw[..pos]) {
+    if json_string_open(&prefix) {
         return None;
     }
     // 非法字节之前已经是完整的 JSON 值：官方 `json.Decoder` 只解第一个值，
     // 尾部垃圾（含非法字节）不校验（`{"a":1}\xff` 判 OK）。
-    if serde_json::from_slice::<Value>(&raw[..pos]).is_ok() {
-        return None;
+    // 前缀若已能解析出完整值 → 尾部垃圾不校验；前缀若是「合法但未结束」（`Eof`）→
+    // Decoder 会继续读到非法字节，交给下面的报文；前缀本身已有语法错 → 官方在到达
+    // 非法字节前就失败，语法错优先，这里不插手（返回 None 由正常解析路径报）。
+    match serde_json::from_slice::<Value>(&prefix) {
+        Ok(_) => return None,
+        Err(e) if e.classify() != serde_json::error::Category::Eof => return None,
+        Err(_) => {}
     }
-    let byte = raw[pos];
-    let phrase = json_state_phrase(&raw[..pos]);
+    let byte = stripped[pos];
+    let phrase = json_state_phrase(&stripped[..pos]);
     let base = format!("invalid character '\\x{byte:02x}' {phrase}");
     let off = pos + 1;
-    let Some(msg) = (off < raw.len()).then(|| {
+    let Some(msg) = (off < stripped.len()).then(|| {
         let mut line = 1usize;
         let mut ch = 0usize;
-        for &x in raw.iter().take(off) {
+        for &x in stripped.iter().take(off) {
             if x == b'\n' {
                 line += 1;
                 ch = 0;
@@ -2805,5 +2829,76 @@ mod configfmt_yaml_utf8_gap_tests {
         assert_eq!(yaml_utf8_error("key: 中文\n".as_bytes()), None);
         assert_eq!(yaml_utf8_error(b"key: \xef\xbf\xbd\n"), None);
         assert_eq!(yaml_utf8_error(b"key: 1\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod configfmt_jsonc_comment_gap_tests {
+    use super::*;
+
+    /// 只有注释（或注释 + 空白）时官方 `json.Decoder` 读到流结束报 `EOF`，
+    /// 不能当成空配置 `{}` 放行。
+    #[test]
+    fn only_comments_report_eof() {
+        for body in [
+            "// c\n",
+            "// c",
+            "/* c */",
+            "/* c */\n",
+            "# c\n",
+            "// c\n\n  \n",
+        ] {
+            let e = match decode_json_text(body) {
+                Ok(v) => panic!("{body:?} 不应通过：{v}"),
+                Err(e) => e,
+            };
+            assert!(
+                e.ends_with("failed to read config file > EOF"),
+                "{body:?} -> {e}"
+            );
+        }
+        // 空文件与纯空白同一口径。
+        assert!(decode_json_text("").unwrap_err().ends_with("> EOF"));
+        assert!(decode_json_text("  \n").unwrap_err().ends_with("> EOF"));
+    }
+
+    /// 非法 UTF-8 的位置串按**剥注释后**的字节算（官方 `DecodeJSONConfig` 的
+    /// TeeReader 记录的就是剥注释后的流）；注释把它们自己剥掉后位置前移。
+    #[test]
+    fn non_utf8_position_uses_stripped_bytes() {
+        let msg = json_non_utf8_error(b"{\"a\" /* x */ :\xff}", "json").unwrap();
+        assert!(
+            msg.ends_with(
+                "at line 1 char 8 > invalid character '\\xff' looking for beginning of value"
+            ),
+            "{msg}"
+        );
+        // 注释里的非法字节会被剥掉，官方整体判 OK。
+        assert_eq!(json_non_utf8_error(b"// \xff\n{\"a\":1}", "json"), None);
+        // 尾部注释之后的非法字节：前缀已是完整值，官方不校验尾部垃圾。
+        assert_eq!(json_non_utf8_error(b"{\"a\":1}\n// c\n\xff", "json"), None);
+        // 前缀本身已有语法错时语法错优先，这里不插手（交给正常解析路径）。
+        assert_eq!(
+            json_non_utf8_error(b"{\n// c\n\"a\": 1,\n// d\n}\n\xff", "json"),
+            None
+        );
+        // 已知前导字节的常规情形仍按行内偏移报。
+        let msg = json_non_utf8_error(b"// c\n{\"a\":\xff}", "json").unwrap();
+        assert!(msg.contains("at line 2 char 6"), "{msg}");
+    }
+
+    /// BOM 出现在首个 token 位置：剥注释后仍有内容才带 `line 1 char 3`。
+    #[test]
+    fn bom_only_or_with_comment() {
+        let e = decode_json_text("\u{feff}// c\n").unwrap_err();
+        assert!(
+            e.contains("failed to read config file at line 1 char 3"),
+            "{e}"
+        );
+        let e = decode_json_text("\u{feff}").unwrap_err();
+        assert!(
+            e.contains("failed to read config file > invalid character '\\ufeff'"),
+            "{e}"
+        );
     }
 }
