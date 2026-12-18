@@ -1182,19 +1182,22 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
                 {
                     match &f.value.kind {
                         Kind::Object(inner) => {
-                            let (k, go) = ("destination", "string");
-                            if let Some(g) = inner
-                                .iter()
-                                .find(|g| g.key.eq_ignore_ascii_case(k))
-                                .filter(|g| !is_null(&g.value))
-                            {
-                                if !matches!(g.value.kind, Kind::Leaf("string")) {
-                                    out.push(type_err_raw(
-                                        raw,
-                                        &g.value,
-                                        &format!("Config.burstObservatory.pingConfig.{k}"),
-                                        go,
-                                    ));
+                            // 官方 `HealthCheckSettings` 的 string 字段在解码期逐个报类型错，
+                            // 路径用 json tag 名（`httpMethod` 等）。
+                            for k in ["destination", "connectivity", "httpMethod", "outboundTag"] {
+                                if let Some(g) = inner
+                                    .iter()
+                                    .find(|g| g.key.eq_ignore_ascii_case(k))
+                                    .filter(|g| !is_null(&g.value))
+                                {
+                                    if !matches!(g.value.kind, Kind::Leaf("string")) {
+                                        out.push(type_err_raw(
+                                            raw,
+                                            &g.value,
+                                            &format!("Config.burstObservatory.pingConfig.{k}"),
+                                            "string",
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -9478,6 +9481,19 @@ mod observatory_tests {
         assert!(msgs
             .iter()
             .any(|m| m.contains("Config.burstObservatory.pingConfig.destination of type string")));
+    }
+
+    #[test]
+    fn burst_observatory_ping_config_string_fields() {
+        // 官方 `HealthCheckSettings` 的 string 字段在解码期逐个报，路径用 json tag 名。
+        let got = misc_decode_error(
+            r#"{"burstObservatory":{"pingConfig":{"httpMethod":123,"connectivity":true,"outboundTag":[1]}}}"#,
+        );
+        let msgs: Vec<String> = got.iter().map(|(_, m)| m.clone()).collect();
+        for k in ["httpMethod", "connectivity", "outboundTag"] {
+            let want = format!("Config.burstObservatory.pingConfig.{k} of type string");
+            assert!(msgs.iter().any(|m| m.contains(&want)), "缺 {want}: {msgs:?}");
+        }
     }
 
     #[test]
