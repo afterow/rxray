@@ -3210,7 +3210,7 @@ mod config_json_depth_tests {
         // 字符串里的括号不计；跨行时回填行号与行内字节列（中文按字节算）。
         assert_eq!(
             json_depth_overflow("{\n\"a\": \"中文\", \"b\": [[[", 2),
-            Some((2, 24))
+            Some((2, 22))
         );
         assert_eq!(json_depth_overflow("{\"a\": \"[[[\"}", 2), None);
     }
