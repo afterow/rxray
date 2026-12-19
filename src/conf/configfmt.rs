@@ -2208,12 +2208,13 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
             e
         }
     })?;
-    // 首节点是标量时，后续行按 plain scalar 折叠规则并进来（换行折成空格），
-    // 整份文档仍是一个字符串标量（`// c\n{...}` → `"// c {...}"`）。
-    // 解码期：go-yaml 把 mapping 的 key 解成 interface{}，序列/映射键直接报错。
+    // 解码期：go-yaml 把 mapping 的 key 解成 interface{}，序列/映射键在解码时报错，
+    // 早于后续的类型转换；解析期语法错已在 `parse_node` 里先行返回。
     if let Some(e) = yaml_complex_key_error(&lines) {
         return Err(e);
     }
+    // 首节点是标量时，后续行按 plain scalar 折叠规则并进来（换行折成空格），
+    // 整份文档仍是一个字符串标量（`// c\n{...}` → `"// c {...}"`）。
     let mut v = v;
     if pos < lines.len() && !v.is_object() && !v.is_array() && !is_single_line_flow(&lines[0].text)
     {
