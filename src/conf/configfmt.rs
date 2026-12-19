@@ -2730,6 +2730,264 @@ fn toml_drop_trailing_dotted_header(text: &str) -> Option<String> {
     Some(format!("{}\n", out.join("\n")))
 }
 
+/// 把字符串字面量抹成等长 `x`、注释抹成空白（保留换行），便于做纯结构扫描。
+fn toml_mask_literals(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    // 字符串内容用 'x' 填充：结构扫描里既不是空白也不算语法符号。
+    let fill = |out: &mut String, ch: char| out.push(if ch == '\n' { '\n' } else { 'x' });
+    while i < c.len() {
+        let x = c[i];
+        if x == '#' {
+            while i < c.len() && c[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if x == '"' || x == '\'' {
+            let triple = i + 2 < c.len() && c[i + 1] == x && c[i + 2] == x;
+            if triple {
+                out.push_str("xxx");
+                i += 3;
+                while i < c.len() {
+                    if c[i] == '\\' && x == '"' && i + 1 < c.len() {
+                        out.push_str("xx");
+                        i += 2;
+                        continue;
+                    }
+                    if c[i] == x && i + 2 < c.len() && c[i + 1] == x && c[i + 2] == x {
+                        out.push_str("xxx");
+                        i += 3;
+                        break;
+                    }
+                    fill(&mut out, c[i]);
+                    i += 1;
+                }
+            } else {
+                out.push('x');
+                i += 1;
+                while i < c.len() {
+                    if c[i] == '\\' && x == '"' && i + 1 < c.len() {
+                        out.push_str("xx");
+                        i += 2;
+                        continue;
+                    }
+                    if c[i] == x {
+                        out.push('x');
+                        i += 1;
+                        break;
+                    }
+                    fill(&mut out, c[i]);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        out.push(x);
+        i += 1;
+    }
+    out
+}
+
+/// go-toml v1 的表头键与逗号结构报错：空表头键、连续点、数组空元素、内联表尾逗号。
+fn toml_structure_error(text: &str) -> Option<String> {
+    let masked = toml_mask_literals(text);
+    let orig: Vec<char> = text.chars().collect();
+    let m: Vec<char> = masked.chars().collect();
+    let mut stack: Vec<(char, bool)> = Vec::new();
+    let mut plain: Vec<String> = Vec::new();
+    let mut line_no = 1usize;
+    let mut i = 0usize;
+    // 表头键规范化：去空白、去引号、按点分段拼接。
+    let key_name = |raw: &str| -> String {
+        raw.split('.')
+            .map(|seg| {
+                let t = seg.trim();
+                let t = t.trim_matches(['"', '\'']);
+                t.to_string()
+            })
+            .filter(|seg| !seg.is_empty())
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    while i < m.len() {
+        match m[i] {
+            '\n' => {
+                line_no += 1;
+                i += 1;
+            }
+            '[' => {
+                let mut k = i;
+                while k > 0 && m[k - 1] != '\n' {
+                    k -= 1;
+                }
+                let line_start = m[k..i].iter().all(|x| x.is_whitespace());
+                let col = i - k + 1;
+                if stack.is_empty() && line_start {
+                    let dbl = i + 1 < m.len() && m[i + 1] == '[';
+                    let start = if dbl { i + 2 } else { i + 1 };
+                    let mut j = start;
+                    let mut end: Option<usize> = None;
+                    while j < m.len() {
+                        if m[j] == '\n' {
+                            break;
+                        }
+                        if dbl {
+                            if m[j] == ']' && j + 1 < m.len() && m[j + 1] == ']' {
+                                end = Some(j);
+                                break;
+                            }
+                        } else if m[j] == ']' {
+                            end = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    let Some(e) = end else {
+                        stack.push((']', true));
+                        i += 1;
+                        continue;
+                    };
+                    let raw: String = orig[start..e].iter().collect();
+                    let t = raw.trim();
+                    if raw.is_empty() {
+                        // `[]` / `[[]]` 交 toml_edit（官方措辞为 unexpected token "]"）。
+                    } else if t.is_empty() {
+                        return Some(format!(
+                            "({line_no}, {}): invalid table array key: empty key",
+                            col + 1
+                        ));
+                    } else if !raw.contains(['"', '\'']) && raw.contains("..") {
+                        return Some(format!(
+                            "({line_no}, {}): invalid table array key: expecting key part after dot",
+                            col + 1
+                        ));
+                    } else {
+                        let name = key_name(&raw);
+                        if dbl {
+                            if plain.iter().any(|p| *p == name) {
+                                return Some(format!(
+                                    "({line_no}, {}): key \"{name}\" is already assigned and not of type table array",
+                                    start - k + 1
+                                ));
+                            }
+                        } else {
+                            plain.push(name);
+                        }
+                    }
+                    i = e + if dbl { 2 } else { 1 };
+                    continue;
+                }
+                stack.push((']', false));
+                i += 1;
+            }
+            ']' | '}' => {
+                if let Some((kind, _)) = stack.last() {
+                    if (*kind == ']' && m[i] == ']') || (*kind == '}' && m[i] == '}') {
+                        stack.pop();
+                    }
+                }
+                i += 1;
+            }
+            '{' => {
+                stack.push(('}', false));
+                i += 1;
+            }
+            ',' => {
+                let mut k = i;
+                let prev = loop {
+                    if k == 0 {
+                        break None;
+                    }
+                    k -= 1;
+                    if !m[k].is_whitespace() {
+                        break Some(m[k]);
+                    }
+                };
+                let mut j = i + 1;
+                let next = loop {
+                    if j >= m.len() {
+                        break None;
+                    }
+                    if !m[j].is_whitespace() {
+                        break Some(m[j]);
+                    }
+                    j += 1;
+                };
+                if let Some((kind, is_hdr)) = stack.last().copied() {
+                    if !is_hdr {
+                        if kind == '}' {
+                            if prev == Some('{') {
+                                return Some(format!(
+                                    "({line_no}, {}): unexpected token type in inline table: keys cannot contain , character",
+                                    i + 1
+                                ));
+                            }
+                            if next == Some('}') {
+                                return Some(format!(
+                                    "({line_no}, {}): trailing comma at the end of inline table",
+                                    i + 1
+                                ));
+                            }
+                        } else if prev == Some('[') || prev == Some(',') {
+                            return Some("unhandled token: \",\"".to_string());
+                        }
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// go-toml v1 跳过表头键开头的单个点（`[.a]` 等价 `[a]`）；把点换成空格保持列号。
+fn toml_leading_dot_header_fix(text: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let (line, tail) = match rest.find('\n') {
+            Some(p) => (&rest[..p], Some(&rest[p + 1..])),
+            None => (rest, None),
+        };
+        let c: Vec<char> = line.chars().collect();
+        let mut p = 0usize;
+        while p < c.len() && (c[p] == ' ' || c[p] == '\t') {
+            p += 1;
+        }
+        let mut fixed: Option<String> = None;
+        if p < c.len() && c[p] == '[' {
+            let d = p + 1 < c.len() && c[p + 1] == '[';
+            let k = if d { p + 2 } else { p + 1 };
+            if k < c.len()
+                && c[k] == '.'
+                && matches!(c.get(k + 1), Some(n) if *n != '.' && !n.is_whitespace() && *n != ']')
+            {
+                let mut v = c.clone();
+                v[k] = ' ';
+                changed = true;
+                fixed = Some(v.into_iter().collect());
+            }
+        }
+        out.push_str(&fixed.unwrap_or_else(|| line.to_string()));
+        match tail {
+            Some(t) => {
+                out.push('\n');
+                rest = t;
+            }
+            None => break,
+        }
+    }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
 /// go-toml v1 的浮点词法：点不能开头/结尾，指数至少要一位数字，
 /// 大写 `Inf`/`NaN` 不算值（按「无法开始新值」处理）。
 fn toml_float_lex_error(text: &str) -> Option<String> {
@@ -3142,6 +3400,13 @@ fn toml_leading_zero_scan(text: &str) -> (Option<String>, Option<String>) {
 }
 
 pub fn toml_to_json(text: &str) -> Result<Value, String> {
+    // 表头键与逗号结构：go-toml v1 的措辞与 toml_edit 不同。
+    if let Some(e) = toml_structure_error(text) {
+        return Err(e);
+    }
+    // go-toml v1 跳过表头键开头的单个点（`[.a]` 等价 `[a]`）。
+    let dot_fixed = toml_leading_dot_header_fix(text);
+    let text = dot_fixed.as_deref().unwrap_or(text);
     // go-toml v1 不认裸 local date（`d = 1979-05-27`），先按官方规则挡掉。
     if let Some(e) = toml_date_error(text) {
         return Err(e);
