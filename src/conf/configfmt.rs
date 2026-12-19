@@ -178,7 +178,7 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
     // 批次 471：保留 1-based 源行号，供 `yaml: line N:` 诊断回显（官方 go-yaml 只有行号、无列号）。
     // 跨行的引号标量（`- 'a\n\n  b'`，pyyaml 对多行字符串的默认写法）先按 flow scalar
     // 折叠规则拼成一条逻辑行，否则会被当未闭合引号报 `unexpected end of stream`。
-    for (line_no, raw, folded) in fold_quoted_scalars(text) {
+    for (line_no, raw, folded) in fold_flow_collections(fold_quoted_scalars(text)) {
         let in_block = block_bi.is_some();
         // 块标量内容里 `#` 是字面内容、空行是内容的一部分，都不能按 YAML 注释剥掉。
         let stripped = if folded || in_block {
@@ -318,6 +318,81 @@ fn unclosed_quote(line: &str) -> Option<char> {
 
 /// 把跨行引号标量折叠成一行：单个换行折成空格，k 个空行折成 k 个换行（YAML flow scalar）。
 /// 扫到文件末尾仍未闭合时原样返回该行，交给上层保持 `unexpected end of stream` 诊断。
+/// 值以 `[`/`{` 开头时，把跨行的 flow 集合拼成一条逻辑行（官方 go-yaml 支持
+/// `log: {\n  loglevel: warning\n}` 这种写法）。
+fn fold_flow_collections(lines: Vec<(usize, String, bool)>) -> Vec<(usize, String, bool)> {
+    let mut out: Vec<(usize, String, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (mut no, mut cur) = (lines[i].0, lines[i].1.clone());
+        i += 1;
+        if flow_value_head(&cur) && flow_depth(&cur) > 0 {
+            let mut depth = flow_depth(&cur);
+            let mut last = no;
+            while i < lines.len() && depth > 0 {
+                last = lines[i].0;
+                let add = lines[i].1.trim();
+                if !add.is_empty() {
+                    cur.push(' ');
+                    cur.push_str(add);
+                }
+                depth = flow_depth(&cur);
+                i += 1;
+            }
+            // 拼到文件尾仍未闭合：官方把行号报在最后消耗的那一行上。
+            if depth > 0 {
+                no = last;
+            }
+        }
+        out.push((no, cur, false));
+    }
+    out
+}
+
+/// 该行的值是否以 `[`/`{` 起头（flow 集合）。
+fn flow_value_head(line: &str) -> bool {
+    let t = line.trim_start();
+    let v = match t.strip_prefix("- ") {
+        Some(r) => r.trim_start(),
+        None => match split_key_colon(t) {
+            Some((_, r)) => r.trim_start(),
+            None => return false,
+        },
+    };
+    v.starts_with('[') || v.starts_with('{')
+}
+
+/// 引号外的 `[`/`{` 未闭合深度。
+fn flow_depth(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut depth: i64 = 0;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                if q == b'"' && c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth -= 1,
+                b'#' => break,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    depth.max(0) as usize
+}
+
 fn fold_quoted_scalars(text: &str) -> Vec<(usize, String, bool)> {
     let raws: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
@@ -3236,6 +3311,24 @@ mod configfmt_yaml_node_gap_tests {
     }
 
     #[test]
+    fn yaml_to_json_folds_multiline_flow_collections() {
+        // 值以 `[`/`{` 起头时跨行拼接，与官方 go-yaml 的 flow 集合语义一致。
+        let v = yaml_to_json("log: {\n  loglevel: warning\n}\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], "warning");
+        let v = yaml_to_json("a: [\n  1,\n  2\n]\n").unwrap();
+        assert_eq!(v["a"][1], 2);
+        let v = yaml_to_json("inbounds: [\n  {protocol: socks}\n]\n").unwrap();
+        assert_eq!(v["inbounds"][0]["protocol"], "socks");
+        // 尾逗号在 flow 集合里合法，不会产生空元素。
+        let v = yaml_to_json("log: {\n  loglevel: warning,\n}\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], "warning");
+        // 未闭合时报末行行号（官方 `line 3`）。
+        assert_eq!(
+            yaml_err("log: {\n  loglevel: warning\n"),
+            "yaml: line 2: did not find expected ',' or '}'"
+        );
+    }
+
     fn yaml_to_json_parses_folded_and_stripped_block_scalars() {
         // `>` 折叠：换行变空格，末尾补一个换行。
         let v = yaml_to_json("a: >\n  line1\n  line2\n").unwrap();

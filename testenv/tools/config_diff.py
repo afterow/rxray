@@ -2342,6 +2342,17 @@ protocol = "freedom"
     add_raw("confdir 内含语法错文件（dump）",
             {"d/01.json": _ok, "d/02.json": b'{\n// c\n"log": "a",\n// d\n}\n'},
             ["-dump", "-c", "d/"])
+    for _n, _body in [
+        ("flow 多行 map 值", b"log: {\n  loglevel: warning\n}\n"),
+        ("flow 多行 seq 元素",
+         b"inbounds: [\n  {protocol: socks, port: 10800, settings: {}}\n]\n"
+         b"outbounds: [{protocol: freedom}]\n"),
+        ("flow 多行纯量数组", b"a: [\n  1,\n  2\n]\n"),
+        ("flow 多行尾逗号", b"log: {\n  loglevel: warning,\n}\n"),
+        ("flow 多行未闭合", b"log: {\n  loglevel: warning\n"),
+    ]:
+        add_raw(_n, {"a.yaml": _body}, ["-dump", "-c", "a.yaml"])
+        add_raw(_n + "（test）", {"a.yaml": _body}, ["-test", "-c", "a.yaml"])
     return cases
 
 

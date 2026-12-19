@@ -298,6 +298,18 @@ def main():
                    23, "yaml: line 3: found a tab character where an indentation space is expected")
         _yaml_case("cf-yaml-block-indent-short", b"log:\n  loglevel: |2\n   warning\n",
                    23, "yaml: line 2: did not find expected key")
+        _yaml_case("cf-yaml-flow-multiline-map", b"log: {\n  loglevel: warning\n}\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-flow-multiline-seq",
+                   b"inbounds: [\n  {protocol: socks, port: 10800, settings: {}}\n]\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-flow-multiline-scalar-seq", b"a: [\n  1,\n  2\n]\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-flow-multiline-trailing-comma",
+                   b"log: {\n  loglevel: warning,\n}\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-flow-unterminated", b"log: {\n  loglevel: warning\n",
+                   23, "yaml: line 2: did not find expected ',' or '}'")
         _yaml_case("cf-yaml-block-keep-blank", b"log:\n  loglevel: |+\n    a\n\n",
                    0, "Configuration OK.")
         _yaml_case("cf-yaml-block-inner-hash", b"log:\n  loglevel: |\n    # c\n",
