@@ -5994,6 +5994,19 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
                 "infra/conf: failed to build outbound config with tag {tag} > infra/conf: failed to load outbound detour config for protocol  > infra/conf: unknown config id: "
             ));
         }
+        // settings 缺失 / null：官方按 `{}` 二次 unmarshal，协议 Build 期照样报
+        // （vless/vmess/trojan/shadowsocks 的成员数断言），这条早于后续 outbound。
+        let settings_absent = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("settings"))
+            .map(|f| is_null(&f.value))
+            .unwrap_or(true);
+        if settings_absent {
+            let empty = parse("{}")?;
+            if let Some(msg) = proto_settings_error(raw, &empty, &proto, &tag) {
+                return Some(msg);
+            }
+        }
         if let Some(f) = fields
             .iter()
             .find(|f| f.key.eq_ignore_ascii_case("settings"))
@@ -6813,13 +6826,35 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
             }
         }
     }
-    let node = sf
-        .iter()
-        .find(|f| f.key.eq_ignore_ascii_case(key))
-        .map(|f| &f.value)?;
-    if is_null(node) {
-        return None;
-    }
+    let found = sf.iter().find(|f| f.key.eq_ignore_ascii_case(key));
+    let Some(node) = found.filter(|f| !is_null(&f.value)).map(|f| &f.value) else {
+        // 简化写法（顶层 `address` 非 null）下官方把 receivers 覆盖成单个 target，
+        // `vnext` / `servers` 不参与校验。
+        let simplified = sf
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("address"))
+            .map(|f| !is_null(&f.value))
+            .unwrap_or(false);
+        if simplified {
+            return None;
+        }
+        // `vnext` / `servers` 缺失或 null：官方解成空切片，Build 期断言成员数。
+        let label = match proto {
+            "vmess" => "VMess",
+            "vless" => "VLESS",
+            "shadowsocks" => "Shadowsocks",
+            _ => "Trojan",
+        };
+        let what = if matches!(proto, "shadowsocks" | "trojan") {
+            "servers"
+        } else {
+            "vnext"
+        };
+        return Some(handler(&format!(
+            "infra/conf: {label} settings: \"{what}\" should have one and only one member. \
+Multiple endpoints in \"{what}\" should use multiple {label} outbounds and routing balancer instead"
+        )));
+    };
     let Kind::Array(items) = &node.kind else {
         return Some(load(&format!(
             "json: cannot unmarshal {} into Go struct field {struct_ty}.{key} of type []*{elem_ty}",
