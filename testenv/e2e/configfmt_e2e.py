@@ -310,6 +310,16 @@ def main():
                    0, "Configuration OK.")
         _yaml_case("cf-yaml-flow-unterminated", b"log: {\n  loglevel: warning\n",
                    23, "yaml: line 2: did not find expected ',' or '}'")
+        _yaml_case("cf-yaml-flow-inline-comment", b"a: [1, # c\n  2]\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-flow-map-comment", b"log: { # c\n  loglevel: warning\n}\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-fold-blank", b"log:\n  loglevel: >\n    x\n\n    y\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-fold-more-indented", b"log:\n  loglevel: >\n    x\n     y\n    z\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-fold-leading-blank", b"log:\n  loglevel: >\n\n    x\n",
+                   0, "Configuration OK.")
         _yaml_case("cf-yaml-block-keep-blank", b"log:\n  loglevel: |+\n    a\n\n",
                    0, "Configuration OK.")
         _yaml_case("cf-yaml-block-inner-hash", b"log:\n  loglevel: |\n    # c\n",

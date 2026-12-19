@@ -327,14 +327,16 @@ fn fold_flow_collections(lines: Vec<(usize, String, bool)>) -> Vec<(usize, Strin
         let (mut no, mut cur) = (lines[i].0, lines[i].1.clone());
         i += 1;
         if flow_value_head(&cur) && flow_depth(&cur) > 0 {
+            // flow context 里 `#` 起头到行尾都是注释（官方 `a: [1, # c` + 下一行 `2]`）。
+            cur = strip_flow_comment(&cur);
             let mut depth = flow_depth(&cur);
             let mut last = no;
             while i < lines.len() && depth > 0 {
                 last = lines[i].0;
-                let add = lines[i].1.trim();
+                let add = strip_flow_comment(lines[i].1.trim());
                 if !add.is_empty() {
                     cur.push(' ');
-                    cur.push_str(add);
+                    cur.push_str(&add);
                 }
                 depth = flow_depth(&cur);
                 i += 1;
@@ -347,6 +349,36 @@ fn fold_flow_collections(lines: Vec<(usize, String, bool)>) -> Vec<(usize, Strin
         out.push((no, cur, false));
     }
     out
+}
+
+/// 剥掉引号外的行尾注释：`#` 位于行首或前一个字符是空白时才算注释起始。
+fn strip_flow_comment(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                if q == b'"' && c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'#' if i == 0 || (b[i - 1] as char).is_whitespace() => {
+                    return s[..i].trim_end().to_string();
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    s.to_string()
 }
 
 /// 该行的值是否以 `[`/`{` 起头（flow 集合）。
@@ -994,11 +1026,13 @@ fn parse_block_scalar(
         // 显式缩进指示符：块缩进 = 块头行缩进 + N。
         Some(n) => ind + n,
         None => {
-            if *pos < lines.len() && lines[*pos].indent > ind {
-                lines[*pos].indent
-            } else {
-                0
-            }
+            // 块缩进由首个非空内容行决定（块首空行不参与，官方 `>` 前导空行用例）。
+            lines[*pos..]
+                .iter()
+                .find(|l| !l.text.trim().is_empty())
+                .map(|l| l.indent)
+                .filter(|&x| x > ind)
+                .unwrap_or(0)
         }
     };
     let mut parts: Vec<String> = Vec::new();
@@ -1021,7 +1055,7 @@ fn parse_block_scalar(
         tail_blank += 1;
     }
     let mut joined = if fold {
-        parts.join(" ")
+        fold_block_parts(&parts)
     } else {
         parts.join("\n")
     };
@@ -1036,6 +1070,36 @@ fn parse_block_scalar(
         joined.push('\n');
     }
     Ok(Value::String(joined))
+}
+
+/// `>` 折叠：相邻普通行之间折成一个空格；空行组与「更深缩进」行（more-indented）
+/// 两侧都保留换行（官方 go-yaml 与 YAML 规范一致）。
+fn fold_block_parts(parts: &[String]) -> String {
+    let mut out = String::new();
+    let mut blanks = 0usize;
+    let mut prev_more = false;
+    let mut first = true;
+    for p in parts {
+        if p.trim().is_empty() {
+            blanks += 1;
+            continue;
+        }
+        let more = p.starts_with(' ');
+        if first {
+            out.push_str(&"\n".repeat(blanks));
+            first = false;
+        } else if blanks > 0 {
+            out.push_str(&"\n".repeat(blanks));
+        } else if prev_more || more {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
+        out.push_str(p);
+        prev_more = more;
+        blanks = 0;
+    }
+    out
 }
 
 fn parse_node(
@@ -3077,6 +3141,24 @@ mod configfmt_yaml_lines_gap_tests {
 mod configfmt_fold_scalar_gap_tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn folded_block_scalar_keeps_blank_lines_and_more_indented() {
+        // `>` 折叠：普通相邻行变空格；空行组与更深缩进行两侧保留换行。
+        let v = yaml_to_json("log:\n  loglevel: >\n    x\n\n    y\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], "x\ny\n");
+        let v = yaml_to_json("log:\n  loglevel: >\n    x\n     y\n    z\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], "x\n y\nz\n");
+        let v = yaml_to_json("log:\n  loglevel: >\n    x\n\n\n    y\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], "x\n\ny\n");
+        let v = yaml_to_json("log:\n  loglevel: >-\n    x\n\n    y\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], "x\ny");
+        let v = yaml_to_json("log:\n  loglevel: >+\n    x\n\n\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], "x\n\n\n");
+        // 块首空行不参与块缩进推断（缩进由首个非空行决定）。
+        let v = yaml_to_json("log:\n  loglevel: >\n\n    x\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], "\nx\n");
+    }
 
     #[test]
     fn fold_quoted_scalars_handles_multiline_scalars() {

@@ -2350,6 +2350,15 @@ protocol = "freedom"
         ("flow 多行纯量数组", b"a: [\n  1,\n  2\n]\n"),
         ("flow 多行尾逗号", b"log: {\n  loglevel: warning,\n}\n"),
         ("flow 多行未闭合", b"log: {\n  loglevel: warning\n"),
+        ("flow 内嵌行尾注释", b"a: [1, # c\n  2]\n"),
+        ("flow map 内嵌行尾注释", b"log: { # c\n  loglevel: warning\n}\n"),
+        ("fold 空行", b"log:\n  loglevel: >\n    x\n\n    y\n"),
+        ("fold 更深缩进行", b"log:\n  loglevel: >\n    x\n     y\n    z\n"),
+        ("fold 双空行", b"log:\n  loglevel: >\n    x\n\n\n    y\n"),
+        ("fold keep 尾空行", b"log:\n  loglevel: >+\n    x\n\n\n"),
+        ("fold strip 空行", b"log:\n  loglevel: >-\n    x\n\n    y\n"),
+        ("fold 块首空行", b"log:\n  loglevel: >\n\n    x\n"),
+        ("literal 块首空行", b"log:\n  loglevel: |\n\n    x\n"),
     ]:
         add_raw(_n, {"a.yaml": _body}, ["-dump", "-c", "a.yaml"])
         add_raw(_n + "（test）", {"a.yaml": _body}, ["-test", "-c", "a.yaml"])
