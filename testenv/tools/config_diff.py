@@ -2098,6 +2098,12 @@ def builtin_cases() -> list[dict]:
     add_raw("yaml 引号尾随 序列项", {"a.yaml": '- "x", y\n'}, ["-c", "a.yaml"])
     add_raw("yaml 引号尾随 注释后无尾随", {"a.yaml": 'a: "x"  # c\n'}, ["-c", "a.yaml"])
     add_raw("yaml 引号尾随 flow 内合法", {"a.yaml": '{a: "x", b: 1}\n'}, ["-c", "a.yaml"])
+    add_raw("yaml 标签解码 int 非数值", {"a.yaml": "a: !!int abc\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 标签解码 int 十六进制", {"a.yaml": "a: !!int 0x1f\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 标签解码 int 引号数值", {"a.yaml": 'a: !!int "12"\n'}, ["-c", "a.yaml"])
+    add_raw("yaml 标签解码 float 非数值", {"a.yaml": "a: !!float xyz\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 标签解码 bool 非布尔", {"a.yaml": "a: !!bool maybe\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 标签解码 str 转 int 失败", {"a.yaml": 'a: !!int "x"\n'}, ["-c", "a.yaml"])
 
     add_raw("toml 语法错 重复表头", {"a.toml": "[a]\nb = 1\n[a]\n"}, ["-c", "a.toml"])
     add_raw("toml 语法错 非法布尔", {"a.toml": "a = tru"}, ["-c", "a.toml"])

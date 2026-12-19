@@ -1599,9 +1599,94 @@ fn yaml_quoted_tail_error(text: &str) -> Option<String> {
     None
 }
 
+/// go-yaml 的显式标签解码报错：`!!int abc` 这类按 `cannot decode !!str \`x\` as a !!int` 报。
+fn yaml_tag_decode_error(text: &str) -> Option<String> {
+    let mut depth: i64 = 0;
+    for raw in text.lines() {
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if depth <= 0 {
+            let value = if let Some(r) = trimmed.strip_prefix("- ") {
+                Some(r)
+            } else if !trimmed.starts_with(['{', '[']) {
+                trimmed
+                    .find(':')
+                    .filter(|ci| !trimmed[..*ci].contains(['"', '\'']))
+                    .map(|ci| &trimmed[ci + 1..])
+            } else {
+                None
+            };
+            if let Some(v) = value {
+                let v = v.trim();
+                for (tag, kind) in [("!!int", "int"), ("!!float", "float"), ("!!bool", "bool")] {
+                    let Some(rest) = v.strip_prefix(tag) else {
+                        continue;
+                    };
+                    if !rest.starts_with([' ', '\t']) {
+                        continue;
+                    }
+                    let mut inner = rest.trim();
+                    // 去掉引号与尾随注释。
+                    if let Some(stripped) =
+                        inner.strip_prefix('"').and_then(|x| x.strip_suffix('"'))
+                    {
+                        inner = stripped;
+                    } else if let Some(stripped) =
+                        inner.strip_prefix('\'').and_then(|x| x.strip_suffix('\''))
+                    {
+                        inner = stripped;
+                    }
+                    if inner.is_empty() {
+                        continue;
+                    }
+                    let lower = inner.to_ascii_lowercase();
+                    let ok = match kind {
+                        "int" => {
+                            let body = lower.trim_start_matches(['+', '-']);
+                            body.chars().all(|ch| ch.is_ascii_digit() || ch == '_')
+                                || body.starts_with("0x")
+                                || body.starts_with("0o")
+                                || body.starts_with("0b")
+                        }
+                        "float" => {
+                            let body = lower.trim_start_matches(['+', '-']);
+                            !body.is_empty()
+                                && (body
+                                    .chars()
+                                    .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | 'e' | '_'))
+                                    || body == ".inf"
+                                    || body == ".nan"
+                                    || body == "inf"
+                                    || body == "nan")
+                        }
+                        _ => matches!(
+                            lower.as_str(),
+                            "true" | "false" | "yes" | "no" | "on" | "off"
+                        ),
+                    };
+                    if !ok {
+                        return Some(format!("yaml: cannot decode !!str `{inner}` as a {tag}"));
+                    }
+                }
+            }
+        }
+        depth += yaml_flow_delta(raw);
+        if depth < 0 {
+            depth = 0;
+        }
+    }
+    None
+}
+
 pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     // 块值位置上的「引号串后还有内容」按 go-yaml 报错。
     if let Some(e) = yaml_quoted_tail_error(text) {
+        return Err(e);
+    }
+    // 显式标签解码失败（`!!int abc`）按 go-yaml 报错。
+    if let Some(e) = yaml_tag_decode_error(text) {
         return Err(e);
     }
     // JSON 是 YAML 1.2 的子集，官方 `yaml.v3` 直接吃 JSON 文本（`-format yaml` + JSON 配置
