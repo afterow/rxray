@@ -3611,6 +3611,48 @@ infra/conf: Failed to unmarshal \"extra\". > "
                         }
                     }
                 }
+                // 顶层 `mode` / `xPaddingBytes` 属 `SplitHTTPConfig.Build`，在协议
+                // settings 之前构建，所以 settings 自身的类型错会被它们压过。
+                if let Some(m) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("mode")) {
+                    if let Kind::Leaf("string") = m.value.kind {
+                        let v = node_str(raw, &m.value).unwrap_or_default();
+                        let ok = v.is_empty()
+                            || matches!(
+                                v.as_str(),
+                                "auto" | "packet-up" | "stream-up" | "stream-one"
+                            );
+                        if !ok {
+                            return Some(format!(
+                                "{head}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported mode: {v}"
+                            ));
+                        }
+                    }
+                }
+                if let Some(b) = tf
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("xPaddingBytes"))
+                {
+                    let nums = match (&b.value.kind, node_num(raw, &b.value)) {
+                        (Kind::Leaf("number"), Some(n)) => Some((n, 0i64)),
+                        (Kind::Leaf("string"), _) => node_str(raw, &b.value).and_then(|t| {
+                            if t.is_empty() {
+                                return Some((0, 0));
+                            }
+                            match t.split_once('-') {
+                                Some((a, c)) => Some((a.parse().ok()?, c.parse().ok()?)),
+                                None => Some((t.parse().ok()?, 0)),
+                            }
+                        }),
+                        _ => None,
+                    };
+                    if let Some((from, to)) = nums {
+                        if (from, to) != (0, 0) && (from <= 0 || to <= 0) {
+                            return Some(format!(
+                                "{head}infra/conf: Failed to build XHTTP config. > infra/conf: xPaddingBytes cannot be disabled"
+                            ));
+                        }
+                    }
+                }
             }
         }
     }

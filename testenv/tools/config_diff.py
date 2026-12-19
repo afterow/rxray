@@ -2111,6 +2111,10 @@ def builtin_cases() -> list[dict]:
     add_raw("vmess 出站 users 单成员布尔缺地址", {"a.json": '{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"port":24456,"users":[false]}]}}]}'}, ["-c", "a.json"])
     add_raw("vmess 出站 users 多成员缺地址", {"a.json": '{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"port":24456,"users":[false,{"id":"x"}]}]}}]}'}, ["-c", "a.json"])
     add_raw("vmess 出站 users 多成员纯 id 缺地址", {"a.json": '{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"port":24456,"users":[{"id":"x"},{"id":"y"}]}]}}]}'}, ["-c", "a.json"])
+    add_raw("xhttp 出站 paddingBytes 先于 settings 错误", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{"vnext":true},"streamSettings":{"network":"xhttp","xhttpSettings":{"xPaddingBytes":-2147483648}}}]}'}, ["-c", "a.json"])
+    add_raw("xhttp 出站 mode 非法先于 settings 错误", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{"vnext":true},"streamSettings":{"network":"xhttp","xhttpSettings":{"mode":"bogus"}}}]}'}, ["-c", "a.json"])
+    add_raw("xhttp 入站 mode 非法先于出站错误", {"a.json": '{"inbounds":[{"port":1080,"protocol":"socks","streamSettings":{"network":"xhttp","xhttpSettings":{"mode":"999999999999999999999"}}}],"outbounds":[{"settings":[null]}]}'}, ["-c", "a.json"])
+    add_raw("xhttp 出站 paddingBytes 正数合法", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{"vnext":true},"streamSettings":{"network":"xhttp","xhttpSettings":{"xPaddingBytes":"1-2"}}}]}'}, ["-c", "a.json"])
 
     add_raw("toml 语法错 重复表头", {"a.toml": "[a]\nb = 1\n[a]\n"}, ["-c", "a.toml"])
     add_raw("toml 语法错 非法布尔", {"a.toml": "a = tru"}, ["-c", "a.toml"])
