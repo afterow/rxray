@@ -1893,6 +1893,365 @@ fn toml_second_token(line: &str) -> Option<(&str, usize, usize)> {
     Some((&line[i..end], i, end))
 }
 
+/// 扫描裸 local date（`YYYY-MM-DD`）并复刻 go-toml v1 的诊断：值后面既没有 `T` 也没有
+/// 空格+时间时，官方直接报 `incorrect date/time separation character`（数组内层报
+/// `missing comma`），toml_edit 按 TOML 1.0 会接受。
+/// 值 token 的结束位置（空白、`,`、`]`、`#` 或行尾）。
+fn toml_char_token_end(c: &[char], start: usize) -> usize {
+    let mut k = start;
+    while k < c.len() {
+        match c[k] {
+            ' ' | '\t' | ',' | ']' | '#' => break,
+            _ => k += 1,
+        }
+    }
+    k
+}
+
+fn toml_time_tail_error(
+    c: &[char],
+    ti: usize,
+    s: usize,
+    line_no: usize,
+    full: &str,
+) -> Option<String> {
+    let tail_col = s + 11;
+    let off_col = s + 19;
+    let ch = |k: usize| c.get(k).copied();
+    let nots = |k: usize| match ch(k) {
+        Some(x) => x.to_string(),
+        None => String::new(),
+    };
+    let mut p = ti + 1;
+    let digits = |p: &mut usize, n: usize| -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            match ch(*p) {
+                Some(d) if d.is_ascii_digit() => {
+                    v = v * 10 + (d as u32 - '0' as u32);
+                    *p += 1;
+                }
+                _ => return None,
+            }
+        }
+        Some(v)
+    };
+    let hour = match digits(&mut p, 2) {
+        Some(v) => v,
+        None => {
+            return Some(format!(
+                "({line_no}, {tail_col}): parsing error: invalid hour digit in time: {}",
+                nots(p)
+            ))
+        }
+    };
+    if ch(p) != Some(':') {
+        return Some(format!(
+            "({line_no}, {tail_col}): parsing error: time hour/minute separator should be :, not {}",
+            nots(p)
+        ));
+    }
+    p += 1;
+    let minute = match digits(&mut p, 2) {
+        Some(v) => v,
+        None => {
+            return Some(format!(
+                "({line_no}, {tail_col}): parsing error: invalid minute digit in time: {}",
+                nots(p)
+            ))
+        }
+    };
+    if ch(p) != Some(':') {
+        return Some(format!(
+            "({line_no}, {tail_col}): parsing error: time minute/second separator should be :, not {}",
+            nots(p)
+        ));
+    }
+    p += 1;
+    let second = match digits(&mut p, 2) {
+        Some(v) => v,
+        None => {
+            return Some(format!(
+                "({line_no}, {tail_col}): parsing error: invalid second digit in time: {}",
+                nots(p)
+            ))
+        }
+    };
+    // 官方把越界值交给 Go time.Parse，错误形如 `cannot parse "<T 起后缀>" as "t"`。
+    if hour > 23 || minute > 59 || second > 59 {
+        let suffix: String = c[ti..toml_char_token_end(c, ti)].iter().collect();
+        return Some(format!(
+            "({line_no}, {s}): parsing time \"{full}\" as \"2006-01-02t15:04:05.999999999\": cannot parse \"{suffix}\" as \"t\""
+        ));
+    }
+    if ch(p) == Some('.') {
+        p += 1;
+        if !matches!(ch(p), Some(d) if d.is_ascii_digit()) {
+            return Some(format!(
+                "({line_no}, {tail_col}): parsing error: expected at least one digit in time's fraction, not {}",
+                nots(p)
+            ));
+        }
+        while matches!(ch(p), Some(d) if d.is_ascii_digit()) {
+            p += 1;
+        }
+    }
+    match ch(p) {
+        None => None,
+        Some('Z') | Some('z') => match ch(p + 1) {
+            None => None,
+            Some(d) if d.is_ascii_digit() => Some(format!(
+                "({line_no}, {}): parsing error: time minute/second separator should be :, not ",
+                off_col + 1
+            )),
+            Some(_) => Some(format!(
+                "({line_no}, {}): parsing error: no value can start with {}",
+                off_col + 1,
+                nots(p + 1)
+            )),
+        },
+        Some('+') | Some('-') => {
+            let mut q = p + 1;
+            if digits(&mut q, 2).is_none() {
+                return Some(format!(
+                    "({line_no}, {off_col}): parsing error: invalid hour digit in time offset: {}",
+                    nots(q)
+                ));
+            }
+            if ch(q) != Some(':') {
+                return Some(format!(
+                    "({line_no}, {off_col}): parsing error: time offset hour/minute separator should be :, not {}",
+                    nots(q)
+                ));
+            }
+            q += 1;
+            if digits(&mut q, 2).is_none() {
+                return Some(format!(
+                    "({line_no}, {off_col}): parsing error: invalid minute digit in time offset: {}",
+                    nots(q)
+                ));
+            }
+            ch(q).map(|x| {
+                format!(
+                    "({line_no}, {}): parsing error: no value can start with {x}",
+                    q + 1
+                )
+            })
+        }
+        Some(x) => Some(format!(
+            "({line_no}, {off_col}): parsing error: no value can start with {x}"
+        )),
+    }
+}
+
+/// 扫描 local date/time 值，复刻 go-toml v1 的词法与 Go `time.Parse` 的报错文案。
+fn toml_date_error(text: &str) -> Option<String> {
+    let mut ml: Option<char> = None;
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let mut rest = raw;
+        if let Some(q) = ml {
+            let delim = if q == '"' { "\"\"\"" } else { "'''" };
+            match rest.find(delim) {
+                Some(i) => {
+                    rest = &rest[i + 3..];
+                    ml = None;
+                }
+                None => continue,
+            }
+        }
+        if rest.matches("\"\"\"").count() % 2 == 1 {
+            ml = Some('"');
+        } else if rest.matches("'''").count() % 2 == 1 {
+            ml = Some('\'');
+        }
+        let c: Vec<char> = rest.chars().collect();
+        let mut i = 0usize;
+        let mut quote: Option<char> = None;
+        let mut depth = 0usize;
+        while i < c.len() {
+            let x = c[i];
+            if let Some(q) = quote {
+                if q == '"' && x == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if x == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match x {
+                '"' | '\'' => quote = Some(x),
+                '#' => break,
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                d if d.is_ascii_digit() => {
+                    // 只有落在「值位置」上的 date 才归本次校验；值后多余 token 仍交 toml_edit。
+                    let mut k = i;
+                    while k > 0 && matches!(c[k - 1], ' ' | '\t') {
+                        k -= 1;
+                    }
+                    if !(k == 0 || matches!(c[k - 1], '=' | '[' | ',')) {
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(e) = toml_short_date_error(&c, i, line_no) {
+                        return Some(e);
+                    }
+                    if i + 10 > c.len() {
+                        i += 1;
+                        continue;
+                    }
+                    let tok: String = c[i..i + 10].iter().collect();
+                    if is_bare_date(&tok) {
+                        let s = i + 1;
+                        let month: u32 = tok[5..7].parse().unwrap_or(0);
+                        let day: u32 = tok[8..10].parse().unwrap_or(0);
+                        let end = toml_char_token_end(&c, i);
+                        let full: String = c[i..end].iter().collect();
+                        if month == 0 || month > 12 {
+                            return Some(format!(
+                                "({line_no}, {s}): parsing time \"{full}\": month out of range"
+                            ));
+                        }
+                        if day == 0 || day > 31 {
+                            return Some(format!(
+                                "({line_no}, {s}): parsing time \"{full}\": day out of range"
+                            ));
+                        }
+                        match c.get(i + 10) {
+                            None => {
+                                if depth > 0 {
+                                    return Some(format!("({line_no}, {}): missing comma", i + 12));
+                                }
+                                return Some(format!(
+                                    "({line_no}, {}): parsing error: incorrect date/time separation character: ",
+                                    i + 11
+                                ));
+                            }
+                            Some(' ') => {
+                                if matches!(c.get(i + 11), Some(n) if n.is_ascii_digit()) {
+                                    if let Some(e) =
+                                        toml_time_tail_error(&c, i + 10, s, line_no, &full)
+                                    {
+                                        if depth > 0 {
+                                            return Some(toml_missing_comma(&e));
+                                        }
+                                        return Some(e);
+                                    }
+                                }
+                                i += 10;
+                                continue;
+                            }
+                            Some(&n) if n == 'T' || n == 't' => {
+                                if let Some(e) = toml_time_tail_error(&c, i + 10, s, line_no, &full)
+                                {
+                                    if depth > 0 {
+                                        return Some(toml_missing_comma(&e));
+                                    }
+                                    return Some(e);
+                                }
+                                i = end;
+                                continue;
+                            }
+                            Some(&n) if n == ']' || n == ',' => {
+                                if depth > 0 {
+                                    return Some(format!("({line_no}, {}): missing comma", i + 11));
+                                }
+                                return Some(format!(
+                                    "({line_no}, {}): parsing error: incorrect date/time separation character: {n}",
+                                    i + 11
+                                ));
+                            }
+                            Some(&n) => {
+                                if depth > 0 {
+                                    return Some(format!("({line_no}, {}): missing comma", i + 11));
+                                }
+                                return Some(format!(
+                                    "({line_no}, {}): parsing error: incorrect date/time separation character: {n}",
+                                    i + 11
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn toml_char_at(c: &[char], k: usize) -> String {
+    c.get(k).map(|x| x.to_string()).unwrap_or_default()
+}
+
+/// 从 `<pos>` 形态的位置串里取列号，改写成官方的 `missing comma`。
+fn toml_missing_comma(e: &str) -> String {
+    let (line, rest) = e
+        .trim_start_matches('(')
+        .split_once(", ")
+        .unwrap_or(("1", "1"));
+    let col = rest.split(')').next().unwrap_or(rest);
+    format!("({line}, {col}): missing comma")
+}
+
+/// `1979-0`、`1979-05-2` 这类位数不足的 date 前缀，官方报位数错误。
+fn toml_short_date_error(c: &[char], i: usize, line_no: usize) -> Option<String> {
+    let dig = |k: usize| matches!(c.get(k), Some(x) if x.is_ascii_digit());
+    let term = |k: usize| {
+        matches!(
+            c.get(k),
+            None | Some(' ') | Some('\t') | Some(',') | Some(']') | Some('#')
+        )
+    };
+    if !(dig(i) && dig(i + 1) && dig(i + 2) && dig(i + 3) && c.get(i + 4) == Some(&'-')) {
+        return None;
+    }
+    let m = i + 5;
+    if !dig(m) {
+        return None;
+    }
+    if dig(m + 1) {
+        if c.get(m + 2) != Some(&'-') {
+            return None;
+        }
+        let d0 = m + 3;
+        if !dig(d0) {
+            return None;
+        }
+        if dig(d0 + 1) || !term(d0 + 1) {
+            return None;
+        }
+        return Some(format!(
+            "({line_no}, {}): invalid day digit in date: {}",
+            i + 1,
+            toml_char_at(c, d0 + 1)
+        ));
+    }
+    if term(m + 1) {
+        return Some(format!(
+            "({line_no}, {}): invalid month digit in date: {}",
+            i + 1,
+            toml_char_at(c, m + 1)
+        ));
+    }
+    None
+}
+
+fn is_bare_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..].iter().all(u8::is_ascii_digit)
+}
+
 fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     let msg = e.message().to_string();
     let Some(sp) = e.span() else {
@@ -2260,6 +2619,10 @@ fn toml_drop_trailing_dotted_header(text: &str) -> Option<String> {
 }
 
 pub fn toml_to_json(text: &str) -> Result<Value, String> {
+    // go-toml v1 不认裸 local date（`d = 1979-05-27`），先按官方规则挡掉。
+    if let Some(e) = toml_date_error(text) {
+        return Err(e);
+    }
     let parsed = text.parse::<toml_edit::DocumentMut>();
     let doc: toml_edit::DocumentMut = match parsed {
         Ok(d) => d,
@@ -4045,7 +4408,6 @@ mod configfmt_yaml_scalar_gap_tests {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod configfmt_yaml_tag_gap_tests {
     use super::*;
 
@@ -4321,5 +4683,111 @@ mod configfmt_toml_misplaced_gap_tests {
             toml_to_json("log = 1 [1]\n").unwrap_err(),
             "(1, 10): unexpected token \"1\", was expecting a table key"
         );
+    }
+}
+
+#[cfg(test)]
+mod configfmt_toml_date_gap_tests {
+    use super::*;
+
+    fn err(t: &str) -> String {
+        match convert_text_to_json(t, "toml") {
+            Ok(_) => "<ok>".to_string(),
+            Err(ConfigReadError::Decode(e)) => e,
+            Err(_) => "<other>".to_string(),
+        }
+    }
+
+    /// go-toml v1 不认裸 local date，错误串与列号按官方实测对齐。
+    #[test]
+    fn bare_local_date_matches_go_toml_v1() {
+        let head = "infra/conf/serial: failed to convert toml to map > ";
+        assert_eq!(
+            err("d = 1979-05-27\n"),
+            format!("{head}(1, 15): parsing error: incorrect date/time separation character: ")
+        );
+        assert_eq!(
+            err("   d = 1979-05-27\n"),
+            format!("{head}(1, 18): parsing error: incorrect date/time separation character: ")
+        );
+        assert_eq!(
+            err("d = 1979-05-27X\n"),
+            format!("{head}(1, 15): parsing error: incorrect date/time separation character: X")
+        );
+        assert_eq!(
+            err("arr = [1979-05-27]\n"),
+            format!("{head}(1, 18): missing comma")
+        );
+        // 尾随空格 / 行尾注释 / 空格接时间，官方都接受。
+        assert_eq!(err("d = 1979-05-27 \n"), "<ok>");
+        assert_eq!(err("d = 1979-05-27 # c\n"), "<ok>");
+        assert_eq!(err("d = 1979-05-27 07:32:00Z\n"), "<ok>");
+    }
+
+    /// date 后紧跟时间时的结构校验。
+    #[test]
+    fn local_datetime_structure_matches_go_toml_v1() {
+        let head = "infra/conf/serial: failed to convert toml to map > ";
+        assert_eq!(
+            err("d = 1979-05-27T\n"),
+            format!("{head}(1, 16): parsing error: invalid hour digit in time: ")
+        );
+        assert_eq!(
+            err("d = 1979-05-27T07:32\n"),
+            format!("{head}(1, 16): parsing error: time minute/second separator should be :, not ")
+        );
+        assert_eq!(
+            err("d = 1979-05-27T07:32:00.\n"),
+            format!("{head}(1, 16): parsing error: expected at least one digit in time's fraction, not ")
+        );
+        assert_eq!(
+            err("d = 1979-05-27T07:32:00+0800\n"),
+            format!("{head}(1, 24): parsing error: time offset hour/minute separator should be :, not 0")
+        );
+        assert_eq!(
+            err("d = 1979-05-27T07:32:00x\n"),
+            format!("{head}(1, 24): parsing error: no value can start with x")
+        );
+        assert_eq!(
+            err("a = [1979-05-27T]\n"),
+            format!("{head}(1, 17): missing comma")
+        );
+        assert_eq!(err("d = 1979-05-27T07:32:00.5Z\n"), "<ok>");
+        assert_eq!(err("d = 1979-05-27T07:32:00+08:00\n"), "<ok>");
+    }
+
+    /// 月/日/时越界与位数不足的文案。
+    #[test]
+    fn local_date_range_errors_match_go_toml_v1() {
+        let head = "infra/conf/serial: failed to convert toml to map > ";
+        assert_eq!(
+            err("d = 1979-13-01\n"),
+            format!("{head}(1, 5): parsing time \"1979-13-01\": month out of range")
+        );
+        assert_eq!(
+            err("d = 1979-05-32\n"),
+            format!("{head}(1, 5): parsing time \"1979-05-32\": day out of range")
+        );
+        assert_eq!(
+            err("d = 1979-05-27T25:00:00\n"),
+            format!("{head}(1, 5): parsing time \"1979-05-27T25:00:00\" as \"2006-01-02t15:04:05.999999999\": cannot parse \"T25:00:00\" as \"t\"")
+        );
+        // 位数不足的 date 前缀没有 `parsing error:` 前缀。
+        assert_eq!(
+            err("d = 1979-05-2\n"),
+            format!("{head}(1, 5): invalid day digit in date: ")
+        );
+        assert_eq!(
+            err("d = 1979-0\n"),
+            format!("{head}(1, 5): invalid month digit in date: ")
+        );
+    }
+
+    /// 字符串与注释里的 date 形状不能被误判。
+    #[test]
+    fn date_shape_in_string_and_comment_is_ignored() {
+        assert_eq!(err("s = \"1979-05-27\"\n"), "<ok>");
+        assert_eq!(err("# 1979-05-27\n"), "<ok>");
+        assert_eq!(err("s = '''1979-05-27'''\n"), "<ok>");
     }
 }
