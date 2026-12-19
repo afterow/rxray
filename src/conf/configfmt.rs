@@ -2455,6 +2455,13 @@ fn toml_misplaced_desc(tok: &str) -> (String, bool) {
             true,
         );
     }
+    if tok.starts_with('\\') {
+        // go-toml 把裸反斜杠当「值不能以该字符开头」。
+        return (
+            "parsing error: no value can start with \\".to_string(),
+            false,
+        );
+    }
     if tok.starts_with('{') {
         return ("{".to_string(), false);
     }
@@ -3147,6 +3154,55 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
         }
     }
 
+    // 裸反斜杠出现在键或表头里：go-toml 的键扫描直接报错，两种文案。
+    // 只处理键类错误，避免误伤多行字符串里含 `\` 的行。
+    // 用排除法：值类错误（转义/字符串/数字/日期）不在此列，避免误伤多行字符串里的 `\`。
+    let value_like = [
+        "escape",
+        "string",
+        "invalid number",
+        "float",
+        "integer",
+        "date",
+        "duration",
+    ]
+    .iter()
+    .any(|k| msg.contains(k));
+    let key_like = !value_like;
+    if let Some(pos) = line_text.find('\\').filter(|_| key_like) {
+        let lead = line_text.len() - line_text.trim_start().len();
+        let trimmed = line_text.trim_start();
+        let eq = line_text.find('=');
+        let in_value = matches!(eq, Some(e) if pos > e);
+        if !in_value && !trimmed.starts_with('#') {
+            if trimmed.starts_with('[') {
+                let open = trimmed.chars().take_while(|c| *c == '[').count();
+                let close = trimmed.rfind(']');
+                let rel = pos.saturating_sub(lead);
+                // `\` 落在表头键里（闭合 `]` 之前，或表头本身未闭合）。
+                if rel >= open && close.is_none_or(|c| rel < c) {
+                    return format!(
+                        "({line}, {}): invalid table array key: invalid bare key character: \\",
+                        lead + open + 1
+                    );
+                }
+            }
+            // 键起始列：行首第一个非空白，或同行表头 `]` 之后的第一个非空白。
+            let mut start = lead;
+            if trimmed.starts_with('[') {
+                if let Some(close) = trimmed.rfind(']') {
+                    let after = lead + close + 1;
+                    let ws = line_text[after..].len() - line_text[after..].trim_start().len();
+                    start = after + ws;
+                }
+            }
+            return format!(
+                "({line}, {}): parsing error: keys cannot contain \\ character",
+                start + 1
+            );
+        }
+    }
+
     // 未闭合的数组表 `[[a]`：官方报「期望 `[[`，拿到未闭合的数组表键」。
     if msg.contains("unclosed array table") {
         return format!(
@@ -3546,6 +3602,7 @@ fn toml_string_escape_error(text: &str) -> Option<String> {
             }
             let content_col = content - ls + 1;
             let start_line = line_no;
+            let mut cur = line_no;
             let mut j = content;
             loop {
                 if j >= c.len() {
@@ -3553,6 +3610,11 @@ fn toml_string_escape_error(text: &str) -> Option<String> {
                         return Some(format!("({start_line}, {content_col}): unclosed string"));
                     }
                     return None;
+                }
+                if c[j] == '\n' && triple {
+                    cur += 1;
+                    j += 1;
+                    continue;
                 }
                 if c[j] == '\n' && !triple {
                     let bare = j > content && c[j - 1] == '\\' && !(j >= 2 && c[j - 2] == '\\');
@@ -3570,6 +3632,7 @@ fn toml_string_escape_error(text: &str) -> Option<String> {
                         Some('\n') => {
                             if triple {
                                 line_no += 1;
+                                cur += 1;
                                 j += 2;
                                 continue;
                             }
@@ -3622,8 +3685,15 @@ fn toml_string_escape_error(text: &str) -> Option<String> {
                             return Some(format!("({start_line}, {content_col}): unclosed string"));
                         }
                         Some(ch) => {
+                            // 多行字符串里非首行的非法转义：go-toml 固定报首行下一行的行首。
+                            if triple && cur > start_line {
+                                return Some(format!(
+                                    "({}, 1): invalid escape sequence: \\{ch}",
+                                    start_line + 1
+                                ));
+                            }
                             return Some(format!(
-                                "({line_no}, {content_col}): invalid escape sequence: \\{ch}"
+                                "({cur}, {content_col}): invalid escape sequence: \\{ch}"
                             ));
                         }
                     }
@@ -6387,6 +6457,71 @@ mod configfmt_toml_misplaced_gap_tests {
                 );
             }
             Ok(v) => panic!("unexpected ok: {v}"),
+        }
+    }
+
+    /// 裸反斜杠：go-toml 在键扫描期就报错，表头内是 `invalid bare key character`。
+    #[test]
+    fn bare_backslash_errors_match_go_toml_v1() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "[routing]\\ndomainStrategy = \"AsIs\"\\n",
+                "(1, 10): parsing error: keys cannot contain \\ character",
+            ),
+            (
+                "[a\\]\n",
+                "(1, 2): invalid table array key: invalid bare key character: \\",
+            ),
+            (
+                "[ab\\]\n",
+                "(1, 2): invalid table array key: invalid bare key character: \\",
+            ),
+            (
+                " [a\\]\n",
+                "(1, 3): invalid table array key: invalid bare key character: \\",
+            ),
+            (
+                "[[a\\]]\n",
+                "(1, 3): invalid table array key: invalid bare key character: \\",
+            ),
+            (
+                "[a.b\\]\n",
+                "(1, 2): invalid table array key: invalid bare key character: \\",
+            ),
+            (
+                "a\\ = 1\n",
+                "(1, 1): parsing error: keys cannot contain \\ character",
+            ),
+            (
+                "\\\n",
+                "(1, 1): parsing error: keys cannot contain \\ character",
+            ),
+            (
+                "a = 1\nb\\ = 2\n",
+                "(2, 1): parsing error: keys cannot contain \\ character",
+            ),
+            (
+                "[a]\n  x\\ = 1\n",
+                "(2, 3): parsing error: keys cannot contain \\ character",
+            ),
+            (
+                "[a] x\\ = 1\n",
+                "(1, 5): parsing error: keys cannot contain \\ character",
+            ),
+            (
+                "a = 1\n[log]\nloglevel = \"warning\"\n\\\n",
+                "(4, 1): parsing error: keys cannot contain \\ character",
+            ),
+            (
+                "a = \"v\" \\\n",
+                "(1, 9): parsing error: no value can start with \\",
+            ),
+        ];
+        for (text, want) in cases {
+            match toml_to_json(text) {
+                Err(msg) => assert_eq!(msg, *want, "input {text:?}"),
+                Ok(v) => panic!("unexpected ok for {text:?}: {v}"),
+            }
         }
     }
 

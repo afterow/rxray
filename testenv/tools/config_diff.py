@@ -696,6 +696,87 @@ def builtin_cases() -> list[dict]:
     )
 
     add_raw(
+        "TOML 裸反斜杠：表头内反斜杠 [a\\]",
+        {"c.toml": "[a\\]\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：表头内反斜杠 [ab\\]",
+        {"c.toml": "[ab\\]\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：表头内反斜杠带前导空格",
+        {"c.toml": " [a\\]\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：数组表头内反斜杠",
+        {"c.toml": "[[a\\]]\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：dotted 表头内反斜杠",
+        {"c.toml": "[a.b\\]\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：键位置反斜杠",
+        {"c.toml": "a\\ = 1\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：整行只有反斜杠",
+        {"c.toml": "\\\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：第二行键位置反斜杠",
+        {"c.toml": "a = 1\nb\\ = 2\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：表头后缩进键位置反斜杠",
+        {"c.toml": "[a]\n  x\\ = 1\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：表头同行键位置反斜杠",
+        {"c.toml": "[a] x\\ = 1\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：点分键名里的反斜杠",
+        {"c.toml": "[routing]\ndomainStrategy = \"AsIs\"\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：末行只有反斜杠",
+        {"c.toml": "a = 1\n[log]\nloglevel = \"warning\"\n\\\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：表头后紧跟反斜杠",
+        {"c.toml": "[a]\\\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：值后多余反斜杠",
+        {"c.toml": "a = \"v\" \\\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：多行字符串内非法转义（次行）",
+        {"c.toml": "a = \"\"\"\nx\\y\n\"\"\"\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 裸反斜杠：多行字符串内非法转义（第三行）",
+        {"c.toml": "a = 1\nb = \"\"\"\nq\nx\\y\n\"\"\"\n"},
+        ["-c", "c.toml"],
+    )
+
+    add_raw(
         "顶层 section 名大小写不敏感（dump）",
         {"c.json": "{\"Inbounds\":[{\"Port\":10000,\"Protocol\":\"socks\",\"Settings\":{}}],\"Outbounds\":[{\"Protocol\":\"freedom\"}]}"},
         ["-dump", "-c", "c.json"],
