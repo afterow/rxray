@@ -5826,3 +5826,79 @@ mod configfmt_toml_float_gap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod configfmt_toml_structure_gap_tests {
+    use super::*;
+
+    fn out(t: &str) -> String {
+        match convert_text_to_json(t, "toml") {
+            Ok(s) => s,
+            Err(_) => "<err>".to_string(),
+        }
+    }
+
+    fn err(t: &str) -> String {
+        match convert_text_to_json(t, "toml") {
+            Ok(_) => "<ok>".to_string(),
+            Err(ConfigReadError::Decode(e)) => e,
+            Err(_) => "<other>".to_string(),
+        }
+    }
+
+    /// 表头键：空键、连续点、前导点、普通表后重复声明为表数组。
+    #[test]
+    fn table_header_keys_match_go_toml_v1() {
+        let head = "infra/conf/serial: failed to convert toml to map > ";
+        assert_eq!(
+            err("[ ]\n"),
+            format!("{head}(1, 2): invalid table array key: empty key")
+        );
+        assert_eq!(
+            err("[a..b]\n"),
+            format!("{head}(1, 2): invalid table array key: expecting key part after dot")
+        );
+        assert_eq!(
+            err("[..a]\n"),
+            format!("{head}(1, 2): invalid table array key: expecting key part after dot")
+        );
+        assert_eq!(
+            err("[a]\n[[a]]\n"),
+            format!("{head}(2, 3): key \"a\" is already assigned and not of type table array")
+        );
+        // 前导单个点被官方跳过，等价 `[a]`。
+        assert_eq!(out("[.a]\nb = 1\n"), r#"{"a":{"b":1}}"#);
+        assert_eq!(out("[.a.b]\nc = 1\n"), r#"{"a":{"b":{"c":1}}}"#);
+        // 子表不受影响。
+        assert_eq!(out("[a]\n[[a.b]]\nc = 1\n"), r#"{"a":{"b":[{"c":1}]}}"#);
+    }
+
+    /// 数组空元素与内联表逗号结构。
+    #[test]
+    fn comma_structures_match_go_toml_v1() {
+        let head = "infra/conf/serial: failed to convert toml to map > ";
+        assert_eq!(err("a = [,]\n"), format!("{head}unhandled token: \",\""));
+        assert_eq!(err("a = [ , 1]\n"), format!("{head}unhandled token: \",\""));
+        assert_eq!(
+            err("a = [1, ,2]\n"),
+            format!("{head}unhandled token: \",\"")
+        );
+        assert_eq!(
+            err("a = {b=1,}\n"),
+            format!("{head}(1, 9): trailing comma at the end of inline table")
+        );
+        assert_eq!(
+            err("a = {b=1 ,}\n"),
+            format!("{head}(1, 10): trailing comma at the end of inline table")
+        );
+        assert_eq!(
+            err("a = { , }\n"),
+            format!(
+                "{head}(1, 7): unexpected token type in inline table: keys cannot contain , character"
+            )
+        );
+        // 合法的尾随逗号数组照旧接受。
+        assert_eq!(out("a = [1,]\n"), r#"{"a":[1]}"#);
+        assert_eq!(out("a = {b=1, c=2}\n"), r#"{"a":{"b":1,"c":2}}"#);
+    }
+}
