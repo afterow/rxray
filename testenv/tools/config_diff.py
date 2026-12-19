@@ -2091,6 +2091,13 @@ def builtin_cases() -> list[dict]:
     add_raw("toml 表语义 标量数组后数组表", {"a.toml": "a = [1]\n[[a]]\n"}, ["-c", "a.toml"])
     add_raw("toml 表语义 兄弟子表", {"a.toml": "[a]\n[a.b]\nx = 1\n[a.c]\ny = 2\n"}, ["-c", "a.toml"])
     add_raw("toml 表语义 标量后同名表", {"a.toml": "a = 1\n[a]\nb = 2\n"}, ["-c", "a.toml"], known="官方回显 Go 内部类型 %#v（*toml.tomlValue 结构体），不可移植")
+    add_raw("yaml 引号尾随 逗号", {"a.yaml": 'a: "x", y\n'}, ["-c", "a.yaml"])
+    add_raw("yaml 引号尾随 裸逗号", {"a.yaml": 'a: "x",\n'}, ["-c", "a.yaml"])
+    add_raw("yaml 引号尾随 单引号", {"a.yaml": "a: 'x', y\n"}, ["-c", "a.yaml"])
+    add_raw("yaml 引号尾随 空格分隔", {"a.yaml": 'a: "x" b\n'}, ["-c", "a.yaml"])
+    add_raw("yaml 引号尾随 序列项", {"a.yaml": '- "x", y\n'}, ["-c", "a.yaml"])
+    add_raw("yaml 引号尾随 注释后无尾随", {"a.yaml": 'a: "x"  # c\n'}, ["-c", "a.yaml"])
+    add_raw("yaml 引号尾随 flow 内合法", {"a.yaml": '{a: "x", b: 1}\n'}, ["-c", "a.yaml"])
 
     add_raw("toml 语法错 重复表头", {"a.toml": "[a]\nb = 1\n[a]\n"}, ["-c", "a.toml"])
     add_raw("toml 语法错 非法布尔", {"a.toml": "a = tru"}, ["-c", "a.toml"])

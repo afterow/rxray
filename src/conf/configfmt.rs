@@ -1495,7 +1495,115 @@ fn parse_node(
     Ok(Value::Object(map))
 }
 
+/// go-yaml 在块映射/序列的值位置上遇到「引号串后面还有内容」时报固定文案。
+fn yaml_flow_delta(s: &str) -> i64 {
+    let b = s.as_bytes();
+    let mut d: i64 = 0;
+    let mut q: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        match q {
+            Some(x) => {
+                if x == b'"' && c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == x {
+                    q = None;
+                }
+                i += 1;
+            }
+            None => {
+                match c {
+                    b'"' | b'\'' => q = Some(c),
+                    b'#' => break,
+                    b'{' | b'[' => d += 1,
+                    b'}' | b']' => d -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+    }
+    d
+}
+
+fn yaml_quoted_tail_error(text: &str) -> Option<String> {
+    let mut depth: i64 = 0;
+    for raw in text.lines() {
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if depth <= 0 {
+            let (rest, is_seq) = if let Some(r) = trimmed.strip_prefix("- ") {
+                (Some(r), true)
+            } else if trimmed == "-" {
+                (None, true)
+            } else if !trimmed.starts_with(['{', '[']) {
+                // 裸键后第一个冒号视为映射分隔符。
+                match trimmed.find(':') {
+                    Some(ci) if !trimmed[..ci].contains(['"', '\'']) => {
+                        (Some(&trimmed[ci + 1..]), false)
+                    }
+                    Some(_) => (None, false),
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+            if let Some(rest) = rest {
+                let v = rest.trim_start();
+                let head = v.chars().next();
+                if matches!(head, Some('"') | Some('\'')) {
+                    let q = head.unwrap();
+                    let b: Vec<char> = v.chars().collect();
+                    let mut k = 1usize;
+                    let mut closed = false;
+                    while k < b.len() {
+                        if q == '"' && b[k] == '\\' {
+                            k += 2;
+                            continue;
+                        }
+                        if q == '\'' && b[k] == '\'' && k + 1 < b.len() && b[k + 1] == '\'' {
+                            k += 2;
+                            continue;
+                        }
+                        if b[k] == q {
+                            closed = true;
+                            k += 1;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if closed {
+                        let tail: String = b[k..].iter().collect();
+                        let tail = tail.trim();
+                        if !tail.is_empty() && !tail.starts_with('#') {
+                            return Some(if is_seq {
+                                "yaml: did not find expected '-' indicator".to_string()
+                            } else {
+                                "yaml: did not find expected key".to_string()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        depth += yaml_flow_delta(raw);
+        if depth < 0 {
+            depth = 0;
+        }
+    }
+    None
+}
+
 pub fn yaml_to_json(text: &str) -> Result<Value, String> {
+    // 块值位置上的「引号串后还有内容」按 go-yaml 报错。
+    if let Some(e) = yaml_quoted_tail_error(text) {
+        return Err(e);
+    }
     // JSON 是 YAML 1.2 的子集，官方 `yaml.v3` 直接吃 JSON 文本（`-format yaml` + JSON 配置
     // 是常见组合）。以 `{`/`[` 开头的输入先按 JSON 试一次，失败再回落到本仓的 YAML 解析。
     let head = text.trim_start();
