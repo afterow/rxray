@@ -12202,14 +12202,13 @@ mod proto_settings_tests {
             "{}",
             e
         );
-        // reverse 为 null 放行。
-        assert!(proto_settings_error(
-            r#"{"reverse":null}"#,
-            &settings(r#"{"reverse":null}"#),
-            "vless",
-            "t"
-        )
-        .is_none());
+        // reverse 为 null 本身不报错（vnext 缺失仍按成员数断言，见官方 Build）。
+        let e = err(r#"{"reverse":null}"#, "vless", "t");
+        assert!(
+            e.contains("VLESS settings: \"vnext\" should have one and only one member"),
+            "{}",
+            e
+        );
 
         // 四协议完整合法配置。
         let vmess =
