@@ -2730,6 +2730,165 @@ fn toml_drop_trailing_dotted_header(text: &str) -> Option<String> {
     Some(format!("{}\n", out.join("\n")))
 }
 
+/// go-toml v1 的字符串转义报错：非法转义、\x/\u 位数不足、行尾反斜杠未闭合。
+/// 列号统一落在字符串内容起始（开引号后一位）。
+fn toml_string_escape_error(text: &str) -> Option<String> {
+    let c: Vec<char> = text.chars().collect();
+    let mut line_no = 1usize;
+    let mut i = 0usize;
+    while i < c.len() {
+        let x = c[i];
+        if x == '\n' {
+            line_no += 1;
+            i += 1;
+            continue;
+        }
+        if x == '#' {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if x == '\'' {
+            let triple = i + 2 < c.len() && c[i + 1] == '\'' && c[i + 2] == '\'';
+            if triple {
+                let mut j = i + 3;
+                while j < c.len() {
+                    if c[j] == '\'' && j + 2 < c.len() && c[j + 1] == '\'' && c[j + 2] == '\'' {
+                        j += 3;
+                        break;
+                    }
+                    if c[j] == '\n' {
+                        line_no += 1;
+                    }
+                    j += 1;
+                }
+                i = j;
+            } else {
+                let mut j = i + 1;
+                while j < c.len() && c[j] != '\'' && c[j] != '\n' {
+                    j += 1;
+                }
+                i = if j < c.len() && c[j] == '\'' {
+                    j + 1
+                } else {
+                    j
+                };
+            }
+            continue;
+        }
+        if x == '"' {
+            let triple = i + 2 < c.len() && c[i + 1] == '"' && c[i + 2] == '"';
+            let content = if triple { i + 3 } else { i + 1 };
+            let mut ls = i;
+            while ls > 0 && c[ls - 1] != '\n' {
+                ls -= 1;
+            }
+            let content_col = content - ls + 1;
+            let mut j = content;
+            loop {
+                if j >= c.len() {
+                    return None;
+                }
+                if c[j] == '\n' && !triple {
+                    let bare = j > content && c[j - 1] == '\\' && !(j >= 2 && c[j - 2] == '\\');
+                    if bare {
+                        return Some(format!("({line_no}, {content_col}): unclosed string"));
+                    }
+                    // 单行字符串跨行：官方按裸换行字符报控制字符。
+                    return Some(format!(
+                        "({line_no}, {content_col}): unescaped control character U+000A"
+                    ));
+                }
+                if c[j] == '\\' {
+                    let n1 = c.get(j + 1).copied();
+                    match n1 {
+                        Some('\n') => {
+                            if triple {
+                                line_no += 1;
+                                j += 2;
+                                continue;
+                            }
+                            return Some(format!("({line_no}, {content_col}): unclosed string"));
+                        }
+                        Some(y) if matches!(y, 'b' | 't' | 'n' | 'f' | 'r' | '"' | '\\') => {
+                            j += 2;
+                            continue;
+                        }
+                        Some('x') => {
+                            let ok = matches!(c.get(j + 2), Some(d) if d.is_ascii_hexdigit())
+                                && matches!(c.get(j + 3), Some(d) if d.is_ascii_hexdigit());
+                            if !ok {
+                                return Some(format!(
+                                    "({line_no}, {content_col}): invalid escape sequence: \\x"
+                                ));
+                            }
+                            j += 4;
+                            continue;
+                        }
+                        Some(u) if u == 'u' || u == 'U' => {
+                            let need = if u == 'u' { 4 } else { 8 };
+                            let mut k = j + 2;
+                            let mut n = 0usize;
+                            while n < need && k < c.len() && c[k].is_ascii_hexdigit() {
+                                k += 1;
+                                n += 1;
+                            }
+                            if n < need {
+                                if k >= c.len() || c[k] == '\n' {
+                                    return Some(format!(
+                                        "({line_no}, {content_col}): unfinished unicode escape"
+                                    ));
+                                }
+                                let hex: String = c[j + 2..k].iter().collect();
+                                let val = u32::from_str_radix(&hex, 16).unwrap_or(0);
+                                if val < 0x20 || val == 0x7f {
+                                    return Some(format!(
+                                        "({line_no}, {content_col}): unescaped control character U+{val:04X}"
+                                    ));
+                                }
+                                return Some(format!(
+                                    "({line_no}, {content_col}): unfinished unicode escape"
+                                ));
+                            }
+                            j = k;
+                            continue;
+                        }
+                        other => {
+                            let ch = other.unwrap_or('\n');
+                            return Some(format!(
+                                "({line_no}, {content_col}): invalid escape sequence: \\{ch}"
+                            ));
+                        }
+                    }
+                }
+                if triple {
+                    if c[j] == '"' && j + 2 < c.len() && c[j + 1] == '"' && c[j + 2] == '"' {
+                        j += 3;
+                        break;
+                    }
+                } else if c[j] == '"' {
+                    j += 1;
+                    break;
+                }
+                let cu = c[j] as u32;
+                if cu == 0x7f || (cu < 0x20 && c[j] != '\t') {
+                    return Some(format!(
+                        "({line_no}, {content_col}): unescaped control character U+{cu:04X}"
+                    ));
+                }
+                if c[j] == '\n' {
+                    line_no += 1;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
 /// 把字符串字面量抹成等长 `x`、注释抹成空白（保留换行），便于做纯结构扫描。
 fn toml_mask_literals(text: &str) -> String {
     let c: Vec<char> = text.chars().collect();
@@ -3400,6 +3559,10 @@ fn toml_leading_zero_scan(text: &str) -> (Option<String>, Option<String>) {
 }
 
 pub fn toml_to_json(text: &str) -> Result<Value, String> {
+    // 字符串转义：go-toml v1 的措辞与列号与 toml_edit 不同。
+    if let Some(e) = toml_string_escape_error(text) {
+        return Err(e);
+    }
     // 表头键与逗号结构：go-toml v1 的措辞与 toml_edit 不同。
     if let Some(e) = toml_structure_error(text) {
         return Err(e);
@@ -5900,5 +6063,50 @@ mod configfmt_toml_structure_gap_tests {
         // 合法的尾随逗号数组照旧接受。
         assert_eq!(out("a = [1,]\n"), r#"{"a":[1]}"#);
         assert_eq!(out("a = {b=1, c=2}\n"), r#"{"a":{"b":1,"c":2}}"#);
+    }
+}
+
+#[cfg(test)]
+mod configfmt_toml_escape_gap_tests {
+    use super::*;
+
+    fn err(t: &str) -> String {
+        match convert_text_to_json(t, "toml") {
+            Ok(_) => "<ok>".to_string(),
+            Err(ConfigReadError::Decode(e)) => e,
+            Err(_) => "<other>".to_string(),
+        }
+    }
+
+    /// 官方把转义错误一律定位到字符串内容起始（开引号后一位）。
+    #[test]
+    fn escape_errors_anchor_at_string_content() {
+        let head = "infra/conf/serial: failed to convert toml to map > ";
+        assert_eq!(
+            err("a = \"x\\q\"\n"),
+            format!("{head}(1, 6): invalid escape sequence: \\q")
+        );
+        assert_eq!(
+            err("   a = \"\\q\"\n"),
+            format!("{head}(1, 9): invalid escape sequence: \\q")
+        );
+        assert_eq!(
+            err("a = [ \"\\q\" ]\n"),
+            format!("{head}(1, 8): invalid escape sequence: \\q")
+        );
+        assert_eq!(
+            err("a = \"\\x4\"\n"),
+            format!("{head}(1, 6): invalid escape sequence: \\x")
+        );
+        assert_eq!(
+            err("a = \"\\u123\"\n"),
+            format!("{head}(1, 6): unfinished unicode escape")
+        );
+        // 行尾裸反斜杠是 unclosed，普通未闭合按裸换行字符报。
+        assert_eq!(err("a = \"x\\"), format!("{head}(1, 6): unclosed string"));
+        assert_eq!(
+            err("a = \"x\n"),
+            format!("{head}(1, 6): unescaped control character U+000A")
+        );
     }
 }
