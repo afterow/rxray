@@ -331,6 +331,13 @@ def main():
         _yaml_case("cf-yaml-flow-tag",
                    b"inbounds: [{protocol: socks, port: 10800, settings: {}, tag: !!str 9}]\n",
                    0, "Configuration OK.")
+
+        # dump 字符串转义：U+2028 落成 `\u2028`（Go encoding/json 行为）。
+        _esc = os.path.join(tmp, "cf-dump-u2028.json")
+        with open(_esc, "w", encoding="utf-8") as f:
+            json.dump({"outbounds": [{"protocol": "freedom", "tag": "a\u2028b"}]}, f)
+        _rc, _out = dump_of(_esc, tmp)
+        check("[cf-dump-u2028-escape]", _rc == 0 and "a\\u2028b" in _out, _out[-80:])
         _yaml_case("cf-yaml-block-keep-blank", b"log:\n  loglevel: |+\n    a\n\n",
                    0, "Configuration OK.")
         _yaml_case("cf-yaml-block-inner-hash", b"log:\n  loglevel: |\n    # c\n",

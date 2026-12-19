@@ -2368,6 +2368,15 @@ protocol = "freedom"
     ]:
         add_raw(_n, {"a.yaml": _body}, ["-dump", "-c", "a.yaml"])
         add_raw(_n + "（test）", {"a.yaml": _body}, ["-test", "-c", "a.yaml"])
+    # dump 的字符串转义：Go `encoding/json` 转义 U+2028/U+2029，其它（HTML 字符、DEL）原样。
+    for _n, _tag in [
+        ("dump 转义 U+2028", "a\u2028b"),
+        ("dump 转义 U+2029", "a\u2029b"),
+        ("dump 不转义控制字符与 DEL", "c\x01d\x7fe"),
+        ("dump 不转义 HTML 字符", "a<b>&c"),
+    ]:
+        _body = json.dumps({"outbounds": [{"protocol": "freedom", "tag": _tag}]}).encode()
+        add_raw(_n, {"a.json": _body}, ["-dump", "-c", "a.json"])
     return cases
 
 

@@ -394,7 +394,12 @@ pub fn dump_text(v: &Value) -> String {
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
     let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
     let _ = serde::Serialize::serialize(&sorted, &mut ser);
-    let mut s = String::from_utf8(buf).unwrap_or_default();
+    let s = String::from_utf8(buf).unwrap_or_default();
+    // Go `encoding/json` 会把 U+2028/U+2029 转义成 `\u2028`/`\u2029`（JS 里属于换行符），
+    // serde_json 不转义，这里补齐。
+    let mut s = s
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     if !s.ends_with('\n') {
         s.push('\n');
     }
@@ -616,6 +621,22 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod mergeconf_dump_escape_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dump_escapes_u2028_and_u2029_like_go_json() {
+        // Go `encoding/json` 把 U+2028/U+2029 转义（JS 里的换行符），serde_json 不转义。
+        let out = dump_text(&json!({"tag": "a\u{2028}b\u{2029}c"}));
+        assert!(out.contains("a\\u2028b\\u2029c"), "{out}");
+        // 其它字符原样（HTML 字符不转义、DEL 不转义、控制字符照旧）。
+        let out = dump_text(&json!({"tag": "a<b>&c\u{7f}d"}));
+        assert!(out.contains("a<b>&c\u{7f}d"), "{out}");
+    }
+}
+
 mod mergeconf_gap_tests {
     use super::*;
     use serde_json::json;
