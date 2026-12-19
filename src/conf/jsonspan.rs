@@ -6940,13 +6940,11 @@ Multiple endpoints in \"{what}\" should use multiple {label} outbounds and routi
                                 )));
                             }
                         }
-                        "users" => {
-                            if !matches!(f.value.kind, Kind::Array(_)) {
-                                return Some(load(&format!(
-                                    "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.users of type []jsontext.Value",
-                                    kind_name(&f.value.kind)
-                                )));
-                            }
+                        "users" if !matches!(f.value.kind, Kind::Array(_)) => {
+                            return Some(load(&format!(
+                                "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.users of type []jsontext.Value",
+                                kind_name(&f.value.kind)
+                            )));
                         }
                         _ => {}
                     }
