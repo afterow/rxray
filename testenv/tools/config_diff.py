@@ -591,6 +591,57 @@ def builtin_cases() -> list[dict]:
         known="重复键+PortList 追加语义，Value 解析后已丢失重复键",
     )
 
+    add_raw(
+        "JSON 数字超出 float64 范围（未知字段）",
+        {"c.json": "{\"log\":{\"loglevel\":\"warning\"},\"unknownX\":1e999,\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "JSON 数字超出 float64 范围（出站未知字段）",
+        {"c.json": "{\"outbounds\":[{\"protocol\":\"freedom\",\"target\":1e999}]}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "JSON 数字超出 float64 范围（uint32 字段）",
+        {"c.json": "{\"inbounds\":[{\"port\":1e999,\"protocol\":\"socks\",\"settings\":{}}],\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "JSON 数字超出 float64 范围（uint32 字段 1e400）",
+        {"c.json": "{\"inbounds\":[{\"port\":1e400,\"protocol\":\"socks\",\"settings\":{}}],\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "JSON 数字超出 float64 范围（duration 字段）",
+        {"c.json": "{\"observatory\":{\"probeInterval\":1e999}}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "JSON 数字超出 float64 范围（duration 最大边界外）",
+        {"c.json": "{\"observatory\":{\"probeInterval\":1.7976931348623157e309}}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "JSON 数字超出 float64 范围（pingConfig interval）",
+        {"c.json": "{\"burstObservatory\":{\"pingConfig\":{\"interval\":1e999}}}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "observatory 段的 interval 是未知字段",
+        {"c.json": "{\"observatory\":{\"probeInterval\":\"1s\",\"interval\":1e400}}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "observatory 段的 timeout 是未知字段",
+        {"c.json": "{\"observatory\":{\"probeInterval\":\"1s\",\"timeout\":1e999}}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "pingConfig 里的 timeout 是 duration",
+        {"c.json": "{\"burstObservatory\":{\"pingConfig\":{\"timeout\":1e999}}}"},
+        ["-test", "-c", "c.json"],
+    )
+
     # ---- YAML 输入：锚点/别名/merge 键（官方 go-yaml v3 全支持）----
     add_raw(
         "yaml 锚点+merge",

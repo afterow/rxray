@@ -2776,17 +2776,27 @@ fn observatory_decode_chain(err: String, path: &str) -> String {
             f
         }
     };
+    // duration 类型错由 Go 内层 `json.Unmarshal` 产生，带 `at line 1 char <len>` 位置串，
+    // 官方把它直接拼在 `failed to read config file` 后面（空格相连）。
+    let sep = if err.starts_with("at line ") {
+        " "
+    } else {
+        " > "
+    };
     format!(
         "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
-infra/conf/serial: failed to read config file > {err}"
+infra/conf/serial: failed to read config file{sep}{err}"
     )
 }
 
 /// 官方 `duration.Duration.UnmarshalJSON`：字符串走 `time.ParseDuration`，其余类型报
 /// `invalid duration: <%v>`。只覆盖 observatory / burstObservatory 里的 interval 类字段。
-fn duration_field(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+fn duration_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
     for (k, v) in obj {
-        if !matches!(k.as_str(), "probeInterval" | "interval" | "timeout") {
+        if !keys.contains(&k.as_str()) {
             continue;
         }
         match v.as_str() {
@@ -2796,10 +2806,19 @@ fn duration_field(obj: &serde_json::Map<String, serde_json::Value>) -> Option<St
                 }
             }
             None => {
+                // 官方 `duration.Duration.UnmarshalJSON` 先把非字符串值解到 float64，
+                // 超出 f64 范围的数字在解码期就报类型错，比 `invalid duration` 更早。
+                if v.is_number() && v.as_f64().is_none() {
+                    let text = v.to_string();
+                    return Some(format!(
+                        "at line 1 char {} > json: cannot unmarshal number {text} into Go value of type float64",
+                        text.len()
+                    ));
+                }
                 return Some(format!(
                     "invalid duration: {}",
                     crate::godur::format_value(v)
-                ))
+                ));
             }
         }
     }
@@ -2812,10 +2831,20 @@ fn duration_node_error(raw: &str, n: &crate::jsonspan::Node) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(piece).ok()?;
     match v.as_str() {
         Some(s) => crate::godur::parse_duration(s).err(),
-        None => Some(format!(
-            "invalid duration: {}",
-            crate::godur::format_value(&v)
-        )),
+        None => {
+            // 见 `duration_field`：超范围数字按官方 `float64` 类型错回显原始文本。
+            if v.is_number() && v.as_f64().is_none() {
+                // char 是 Go 内层 unmarshal 的 offset，等于数字原文的字节长度。
+                return Some(format!(
+                    "at line 1 char {} > json: cannot unmarshal number {piece} into Go value of type float64",
+                    piece.len()
+                ));
+            }
+            Some(format!(
+                "invalid duration: {}",
+                crate::godur::format_value(&v)
+            ))
+        }
     }
 }
 
@@ -2881,7 +2910,8 @@ fn observatory_scan(root: &serde_json::Value) -> Option<String> {
         match k.as_str() {
             "observatory" => {
                 if let Some(o) = v.as_object() {
-                    if let Some(e) = duration_field(o) {
+                    // 官方 observatory 段只有 probeInterval 是 duration，其余键未知被忽略。
+                    if let Some(e) = duration_field(o, &["probeInterval"]) {
                         return Some(e);
                     }
                 }
@@ -2889,7 +2919,7 @@ fn observatory_scan(root: &serde_json::Value) -> Option<String> {
             "burstObservatory" => {
                 if let Some(o) = v.as_object() {
                     if let Some(pc) = o.get("pingConfig").and_then(|x| x.as_object()) {
-                        if let Some(e) = duration_field(pc) {
+                        if let Some(e) = duration_field(pc, &["interval", "timeout"]) {
                             return Some(e);
                         }
                     }
@@ -3325,13 +3355,18 @@ impl Config {
         // 解码期的 Go 类型错误（批次 236/245/279/318）；`-dump` 走同一个函数。
         // 官方按 JSON 键序解码：观测器 duration 字段若出现在出错的字段之前，
         // `invalid duration` 先报。
+        let dur_span = observatory_duration_span(&text);
         if let Some((pos, msg)) = decode_span_error_pos(&text, path) {
-            if let Some((dpos, dmsg)) = observatory_duration_span(&text) {
-                if dpos < pos {
-                    return Err(observatory_decode_chain(dmsg, path));
+            if let Some((dpos, dmsg)) = &dur_span {
+                if *dpos < pos {
+                    return Err(observatory_decode_chain(dmsg.clone(), path));
                 }
             }
             return Err(msg);
+        }
+        // 无其它解码期错误时，observatory duration 仍可能先撞（span 版能回显原文）。
+        if let Some((_dpos, dmsg)) = dur_span {
+            return Err(observatory_decode_chain(dmsg, path));
         }
         // 官方在 `serial.LoadConfig` 反序列化阶段就会撞上 `duration.Duration` 的
         // `UnmarshalJSON`（observatory / burstObservatory 的 interval 类字段），
@@ -4019,42 +4054,77 @@ mod duration_field_gap_tests {
         m
     }
 
+    /// observatory 段的 duration 字段白名单。
+    const OBS_KEYS: &[&str] = &["probeInterval"];
+    /// burstObservatory.pingConfig 的 duration 字段白名单。
+    const PING_KEYS: &[&str] = &["interval", "timeout"];
+
     #[test]
     fn df_ignores_non_target_and_accepts_valid() {
-        // 空对象与非目标键都不校验。
-        assert_eq!(duration_field(&serde_json::Map::new()), None);
+        // 空对象与非目标键都不校验（observatory 段没有 interval/timeout 字段）。
+        assert_eq!(duration_field(&serde_json::Map::new(), OBS_KEYS), None);
         let other = map_of(&[("other", serde_json::json!("10s"))]);
-        assert_eq!(duration_field(&other), None);
-        // 三个目标键的合法 duration 字符串均放行。
-        for key in ["probeInterval", "interval", "timeout"] {
+        assert_eq!(duration_field(&other, OBS_KEYS), None);
+        let stray = map_of(&[
+            ("interval", serde_json::json!("nope")),
+            ("timeout", serde_json::json!(1)),
+        ]);
+        assert_eq!(duration_field(&stray, OBS_KEYS), None);
+        // 各段目标键的合法 duration 字符串均放行。
+        let m = map_of(&[("probeInterval", serde_json::json!("10s"))]);
+        assert_eq!(duration_field(&m, OBS_KEYS), None);
+        for &key in PING_KEYS {
             let m = map_of(&[(key, serde_json::json!("10s"))]);
-            assert_eq!(duration_field(&m), None, "{key} 合法 duration 应放行");
+            assert_eq!(
+                duration_field(&m, PING_KEYS),
+                None,
+                "{key} 合法 duration 应放行"
+            );
         }
         let multi = map_of(&[
-            ("probeInterval", serde_json::json!("1m")),
             ("interval", serde_json::json!("500ms")),
             ("timeout", serde_json::json!("2s")),
         ]);
-        assert_eq!(duration_field(&multi), None);
+        assert_eq!(duration_field(&multi, PING_KEYS), None);
     }
 
     #[test]
     fn df_invalid_string_and_non_string_reported() {
         // 非法 duration 字符串返回 parse_duration 的错误文案。
         let bad = map_of(&[("probeInterval", serde_json::json!("not-a-duration"))]);
-        let e = duration_field(&bad).expect("非法 duration 应报错");
+        let e = duration_field(&bad, OBS_KEYS).expect("非法 duration 应报错");
         assert!(e.contains("invalid duration"), "{e}");
         // 非字符串值走 `invalid duration: <value>` 前缀。
         let num = map_of(&[("interval", serde_json::json!(123))]);
-        let e = duration_field(&num).expect("数字应报错");
+        let e = duration_field(&num, PING_KEYS).expect("数字应报错");
         assert!(e.starts_with("invalid duration: "), "{e}");
         assert!(e.contains("123"), "{e}");
         let boolean = map_of(&[("timeout", serde_json::json!(true))]);
-        let e = duration_field(&boolean).expect("布尔应报错");
+        let e = duration_field(&boolean, PING_KEYS).expect("布尔应报错");
         assert!(e.contains("true"), "{e}");
         let null = map_of(&[("probeInterval", serde_json::Value::Null)]);
-        let e = duration_field(&null).expect("null 应报错");
+        let e = duration_field(&null, OBS_KEYS).expect("null 应报错");
         assert!(e.contains("<nil>"), "{e}");
+    }
+
+    #[test]
+    fn duration_out_of_range_number_matches_go_float64_error() {
+        // 官方 duration.Duration.UnmarshalJSON 内层 json.Unmarshal 到 float64，
+        // 超范围数字报 `at line 1 char <数字长度> > json: cannot unmarshal number …`。
+        let text = r#"{"observatory":{"probeInterval":1e999}}"#;
+        let (_, msg) = observatory_duration_span(text).expect("应报 float64 类型错");
+        assert_eq!(
+            msg,
+            "at line 1 char 5 > json: cannot unmarshal number 1e999 into Go value of type float64"
+        );
+        let text = r#"{"burstObservatory":{"pingConfig":{"timeout":1.7976931348623157e309}}}"#;
+        let (_, msg) = observatory_duration_span(text).expect("应报 float64 类型错");
+        assert!(
+            msg.starts_with(
+                "at line 1 char 22 > json: cannot unmarshal number 1.7976931348623157e309"
+            ),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -4064,7 +4134,7 @@ mod duration_field_gap_tests {
             ("interval", serde_json::json!("10s")),
             ("timeout", serde_json::json!(123)),
         ]);
-        let e = duration_field(&m).expect("后续非字符串应报错");
+        let e = duration_field(&m, PING_KEYS).expect("后续非字符串应报错");
         assert!(e.starts_with("invalid duration: "), "{e}");
         assert!(e.contains("123"), "{e}");
     }
