@@ -2811,7 +2811,7 @@ fn toml_string_escape_error(text: &str) -> Option<String> {
                             }
                             return Some(format!("({line_no}, {content_col}): unclosed string"));
                         }
-                        Some(y) if matches!(y, 'b' | 't' | 'n' | 'f' | 'r' | '"' | '\\') => {
+                        Some('b' | 't' | 'n' | 'f' | 'r' | '"' | '\\') => {
                             j += 2;
                             continue;
                         }
@@ -3026,7 +3026,7 @@ fn toml_structure_error(text: &str) -> Option<String> {
                     } else {
                         let name = key_name(&raw);
                         if dbl {
-                            if plain.iter().any(|p| *p == name) {
+                            if plain.contains(&name) {
                                 return Some(format!(
                                     "({line_no}, {}): key \"{name}\" is already assigned and not of type table array",
                                     start - k + 1
