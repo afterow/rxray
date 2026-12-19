@@ -1348,6 +1348,19 @@ fn parse_node(
 
     let explicit_key =
         matches!(cur.text.strip_prefix('?'), Some(r) if r.is_empty() || r.starts_with(' '));
+    // 顶层只有 tag（`!!map`）后跟块集合：同值位置一样忽略 tag，按块自身类型解码。
+    let only_tag = {
+        let (tag, rest) = split_tag_prefix(cur.text.trim());
+        let (_, body) = split_anchor_def(&rest);
+        tag.is_some() && body.trim().is_empty()
+    };
+    if only_tag {
+        *pos += 1;
+        if *pos < lines.len() && lines[*pos].indent > ind {
+            return parse_node(lines, pos, ind + 1, anchors);
+        }
+        return Ok(Value::Null);
+    }
     if !explicit_key && split_key_colon(&cur.text).is_none() {
         *pos += 1;
         // go-yaml 的 flow 诊断（`did not find expected ',' or ']'`）也带行号。
@@ -1445,10 +1458,23 @@ fn parse_node(
         // 剥完 anchor 再把 tag 前缀拼回去交给 `parse_value_token`。
         let (tag, rest_no_tag) = split_tag_prefix(rest);
         let (anchor, rest_owned) = split_anchor_def(&rest_no_tag);
-        let rest = match tag {
-            Some(t) if rest_owned.is_empty() => format!("!!{t}"),
-            Some(t) => format!("!!{t} {rest_owned}"),
-            None => rest_owned,
+        // anchor 可写在 tag 之前（`&b !!map`）：剥完 anchor 再补剥一次 tag。
+        let (tag, rest_owned) = if tag.is_none() {
+            let (t2, body2) = split_tag_prefix(&rest_owned);
+            (t2, body2)
+        } else {
+            (tag, rest_owned)
+        };
+        // 值位置只有 tag（`a: !!map`）且下面跟着块集合：go-yaml 对 collection 节点
+        // 忽略标量 tag，直接把块解出来（`a: !!str` + 块映射同样按映射解）。
+        let rest = if tag.is_some() && rest_owned.trim().is_empty() {
+            String::new()
+        } else {
+            match tag {
+                Some(t) if rest_owned.is_empty() => format!("!!{t}"),
+                Some(t) => format!("!!{t} {rest_owned}"),
+                None => rest_owned,
+            }
         };
         *pos += 1;
         let value = if let Some((fold, strip_tail, keep, hint)) = parse_block_indicator(&rest) {
@@ -7004,6 +7030,26 @@ mod yaml_complex_key_tests {
         );
         // 标量别名作键合法。
         assert_eq!(bad_key("x: &k a\n? *k\n: 1\n"), None);
+    }
+
+    #[test]
+    fn tag_only_value_takes_following_block() {
+        // 值位置只有 tag 时，go-yaml 对 collection 节点忽略标量 tag。
+        let v = yaml_to_json("base: !!map\n  a: 1\n").unwrap();
+        assert_eq!(v["base"]["a"], Value::from(1));
+        let v = yaml_to_json("base: !!seq\n  - a\n").unwrap();
+        assert_eq!(v["base"][0], Value::String("a".into()));
+        let v = yaml_to_json("base: &b !!map\n  a: 1\n").unwrap();
+        assert_eq!(v["base"]["a"], Value::from(1));
+        // tag 与块形态不匹配时也按块自身类型解。
+        let v = yaml_to_json("base: !!seq\n  a: 1\n").unwrap();
+        assert_eq!(v["base"]["a"], Value::from(1));
+        // 顶层只有 tag。
+        let v = yaml_to_json("!!map\n  a: 1\n").unwrap();
+        assert_eq!(v["a"], Value::from(1));
+        // tag 后既无内联值也无块：值为 null。
+        let v = yaml_to_json("base: !!map\n").unwrap();
+        assert_eq!(v["base"], Value::Null);
     }
 
     #[test]

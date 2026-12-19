@@ -614,6 +614,66 @@ def builtin_cases() -> list[dict]:
     )
     add_raw("yaml 未知别名", {"c.yaml": "a: *nope\n"}, ["-c", "c.yaml"])
     add_raw(
+        "yaml map tag 后块映射",
+        {"c.yaml": "base: !!map\n  a: 1\noutbounds:\n  - protocol: freedom\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml seq tag 后块序列",
+        {"c.yaml": "base: !!seq\n  - a\noutbounds:\n  - protocol: freedom\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml seq tag 后块映射",
+        {"c.yaml": "base: !!seq\n  a: 1\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml map tag 后块序列",
+        {"c.yaml": "base: !!map\n  - a\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml str tag 后块映射",
+        {"c.yaml": "base: !!str\n  a: 1\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml verbatim map tag 后块",
+        {"c.yaml": "base: !<tag:yaml.org,2002:map>\n  a: 1\noutbounds:\n  - protocol: freedom\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 顶层 map tag 后块",
+        {"c.yaml": "!!map\n  log:\n    loglevel: warning\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 顶层 seq tag 后块",
+        {"c.yaml": "!!seq\n  - a\n"},
+        ["-c", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 锚点在 tag 前",
+        {"c.yaml": "base: &b !!map\n  a: 1\noutbounds:\n  - protocol: freedom\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml map tag 后内联映射",
+        {"c.yaml": "base: !!map {a: 1}\noutbounds:\n  - protocol: freedom\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml str tag 后块序列",
+        {"c.yaml": "base: !!str\n  - a\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml map tag 无块",
+        {"c.yaml": "base: !!map\n"},
+        ["-dump", "-c", "c.yaml"],
+    )
+    add_raw(
         "yaml 别名作非标量 key 序列",
         {"c.yaml": "x: &k [a]\n? *k\n: 1\n"},
         ["-c", "c.yaml"],
