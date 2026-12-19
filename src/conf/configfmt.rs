@@ -1680,6 +1680,466 @@ fn yaml_tag_decode_error(text: &str) -> Option<String> {
     None
 }
 
+/// go-yaml 解码期的值树：只用于 `yaml: invalid map key:` 的键字面量回显。
+#[derive(Clone, Debug)]
+enum Yv {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Seq(Vec<Yv>),
+    Map(Vec<(Yv, Yv)>),
+}
+
+impl Yv {
+    fn is_scalar(&self) -> bool {
+        !matches!(self, Yv::Seq(_) | Yv::Map(_))
+    }
+
+    /// 递归找出该子树里第一个非法的 map 键（go-yaml 逐个 key-value 解，key 的子树先于本层判断）。
+    fn first_bad_key(&self) -> Option<&Yv> {
+        match self {
+            Yv::Seq(items) => items.iter().find_map(|e| e.first_bad_key()),
+            Yv::Map(entries) => {
+                for (k, v) in entries {
+                    if let Some(bad) = k.first_bad_key() {
+                        return Some(bad);
+                    }
+                    if !k.is_scalar() {
+                        return Some(k);
+                    }
+                    if let Some(bad) = v.first_bad_key() {
+                        return Some(bad);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 键在 Go fmt 里的排序档位：nil 最前，其余按动态类型名逆序（string > int > float64 > bool）。
+fn yv_rank(v: &Yv) -> u8 {
+    match v {
+        Yv::Null => 0,
+        Yv::Str(_) => 1,
+        Yv::Int(_) => 2,
+        Yv::Float(_) => 3,
+        Yv::Bool(_) => 4,
+        Yv::Seq(_) => 5,
+        Yv::Map(_) => 6,
+    }
+}
+
+fn yv_key_cmp(a: &Yv, b: &Yv) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (ra, rb) = (yv_rank(a), yv_rank(b));
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (Yv::Str(x), Yv::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (Yv::Int(x), Yv::Int(y)) => x.cmp(y),
+        (Yv::Float(x), Yv::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Yv::Bool(x), Yv::Bool(y)) => x.cmp(y),
+        _ => Ordering::Equal,
+    }
+}
+
+/// Go `strconv.Quote` 的近似：可打印字符原样，控制字符与引号/反斜杠转义。
+fn yv_go_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Go fmt 的 float 打印：最短往返形式，整数不带 `.0`。
+fn yv_go_float(f: f64) -> String {
+    if f.fract() == 0.0 && f.abs() < 1e15 {
+        return format!("{}", f as i64);
+    }
+    format!("{f}")
+}
+
+/// Go fmt 对 interface 值用 `%#v` 的形态：`[]interface {}{...}` / `map[interface {}]interface {}{...}`。
+fn yv_go_repr(v: &Yv) -> String {
+    match v {
+        Yv::Null => "interface {}(nil)".to_string(),
+        Yv::Bool(b) => b.to_string(),
+        Yv::Int(i) => i.to_string(),
+        Yv::Float(f) => yv_go_float(*f),
+        Yv::Str(s) => yv_go_quote(s),
+        Yv::Seq(items) => {
+            let body: Vec<String> = items.iter().map(yv_go_repr).collect();
+            format!("[]interface {{}}{{{}}}", body.join(", "))
+        }
+        Yv::Map(entries) => {
+            let mut sorted: Vec<&(Yv, Yv)> = entries.iter().collect();
+            sorted.sort_by(|a, b| yv_key_cmp(&a.0, &b.0));
+            let body: Vec<String> = sorted
+                .iter()
+                .map(|(k, v)| format!("{}:{}", yv_go_repr(k), yv_go_repr(v)))
+                .collect();
+            format!("map[interface {{}}]interface {{}}{{{}}}", body.join(", "))
+        }
+    }
+}
+
+/// 标量文本 → Yv（与 `parse_yaml_plain` 同一套 go-yaml 类型判定）。
+fn yv_scalar(t: &str) -> Yv {
+    let t = t.trim();
+    if let Some(rest) = t.strip_prefix('"') {
+        if let Some(body) = rest.strip_suffix('"') {
+            if let Ok(s) = unescape_double(body) {
+                return Yv::Str(s);
+            }
+        }
+    }
+    if let Some(rest) = t.strip_prefix('\'') {
+        if let Some(body) = rest.strip_suffix('\'') {
+            return Yv::Str(body.replace("''", "'"));
+        }
+    }
+    match parse_yaml_plain(t) {
+        Value::Null => Yv::Null,
+        Value::Bool(b) => Yv::Bool(b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Yv::Int(i),
+            None => Yv::Float(n.as_f64().unwrap_or(0.0)),
+        },
+        Value::String(s) => Yv::Str(s),
+        other => Yv::Str(other.to_string()),
+    }
+}
+
+/// flow 集合文本 → Yv；无法确定结构时按标量处理（交给 upper 判定，宁可不误报）。
+fn parse_flow_yv(s: &str) -> Yv {
+    let t = s.trim();
+    let end = t.trim_end();
+    if let Some(inner) = end.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        let items = match split_flow(inner) {
+            Ok(v) => v,
+            Err(_) => return yv_scalar(t),
+        };
+        let mut out = Vec::new();
+        for it in items {
+            if it.trim().is_empty() {
+                continue;
+            }
+            out.push(parse_flow_yv(&it));
+        }
+        return Yv::Seq(out);
+    }
+    if let Some(inner) = end.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        let items = match split_flow(inner) {
+            Ok(v) => v,
+            Err(_) => return yv_scalar(t),
+        };
+        let mut entries: Vec<(Yv, Yv)> = Vec::new();
+        for it in items {
+            let mut it = it.trim();
+            if it.is_empty() {
+                continue;
+            }
+            // flow 映射里的显式键 `{? [a] : 1}`：`?` 只是键指示符。
+            if let Some(rest) = it.strip_prefix('?') {
+                if rest.is_empty() || rest.starts_with(' ') {
+                    it = rest.trim();
+                }
+            }
+            let Some((k, v)) = split_key_colon(it) else {
+                return yv_scalar(t);
+            };
+            let key = parse_flow_yv(k);
+            let val = parse_flow_yv(v);
+            // 重复键保留后值（go-yaml 后写覆盖），位置沿用首次出现。
+            if let Some(slot) = entries.iter_mut().find(|(ek, _)| {
+                yv_rank(ek) == yv_rank(&key)
+                    && yv_go_repr(ek) == yv_go_repr(&key)
+                    && ek.is_scalar()
+                    && key.is_scalar()
+            }) {
+                slot.1 = val;
+            } else {
+                entries.push((key, val));
+            }
+        }
+        return Yv::Map(entries);
+    }
+    yv_scalar(t)
+}
+
+/// 块结构扫描器：只为定位「非标量 map key」并按 go-yaml 的文档顺序报第一个。
+struct KeyScan {
+    pos: usize,
+    bad: Option<Yv>,
+}
+
+impl KeyScan {
+    fn check_key(&mut self, k: &Yv) {
+        if self.bad.is_some() {
+            return;
+        }
+        if let Some(bad) = k.first_bad_key() {
+            self.bad = Some(bad.clone());
+        } else if !k.is_scalar() {
+            self.bad = Some(k.clone());
+        }
+    }
+
+    fn check_value(&mut self, v: &Yv) {
+        if self.bad.is_some() {
+            return;
+        }
+        if let Some(bad) = v.first_bad_key() {
+            self.bad = Some(bad.clone());
+        }
+    }
+
+    fn skip_block_scalar(&mut self, lines: &[YLine], ind: usize) {
+        while self.pos < lines.len() && lines[self.pos].indent > ind {
+            self.pos += 1;
+        }
+    }
+
+    fn node(&mut self, lines: &[YLine], min_indent: usize) -> Yv {
+        if self.bad.is_some() {
+            return Yv::Null;
+        }
+        while self.pos < lines.len() && lines[self.pos].text.trim().is_empty() {
+            self.pos += 1;
+        }
+        if self.pos >= lines.len() {
+            return Yv::Null;
+        }
+        let cur = &lines[self.pos];
+        if cur.indent < min_indent {
+            return Yv::Null;
+        }
+        let ind = cur.indent;
+        let text = cur.text.trim().to_string();
+        if is_dash_item(&text) {
+            return self.seq(lines, ind, &text);
+        }
+        // 整行 flow 集合（`{[a]: 1}`）：内部 key 同样受 map key 限制。
+        let whole_flow = (text.starts_with('[') && text.ends_with(']'))
+            || (text.starts_with('{') && text.ends_with('}'));
+        if whole_flow && yaml_flow_delta(&text) == 0 {
+            self.pos += 1;
+            let v = parse_flow_yv(&text);
+            self.check_value(&v);
+            return v;
+        }
+        let is_explicit =
+            matches!(text.strip_prefix('?'), Some(r) if r.is_empty() || r.starts_with(' '));
+        if !is_explicit && split_key_colon(&text).is_none() {
+            self.pos += 1;
+            if text.starts_with('[') || text.starts_with('{') {
+                let v = parse_flow_yv(&text);
+                self.check_value(&v);
+                return v;
+            }
+            return yv_scalar(&text);
+        }
+        self.map(lines, ind)
+    }
+
+    fn seq(&mut self, lines: &[YLine], ind: usize, _text: &str) -> Yv {
+        let mut items = Vec::new();
+        while self.pos < lines.len() {
+            let line = lines[self.pos].clone();
+            if line.indent != ind || !is_dash_item(line.text.trim()) {
+                break;
+            }
+            let after_raw = &line.text.trim()[1..];
+            let after = after_raw.trim_start().to_string();
+            let spaces = after_raw.chars().count() - after_raw.trim_start().chars().count();
+            let item_indent = ind + 1 + spaces;
+            self.pos += 1;
+            if after.is_empty() {
+                let v = if self.pos < lines.len() && lines[self.pos].indent > ind {
+                    self.node(lines, ind + 1)
+                } else {
+                    Yv::Null
+                };
+                items.push(v);
+            } else if parse_block_indicator(&after).is_some() {
+                self.skip_block_scalar(lines, ind);
+                items.push(Yv::Null);
+            } else {
+                let mut sub: Vec<YLine> = vec![YLine {
+                    indent: item_indent,
+                    text: after.clone(),
+                    line: line.line,
+                }];
+                while self.pos < lines.len() && lines[self.pos].indent > ind {
+                    sub.push(lines[self.pos].clone());
+                    self.pos += 1;
+                }
+                let mut s = KeyScan {
+                    pos: 0,
+                    bad: self.bad.take(),
+                };
+                let v = s.node(&sub, 0);
+                self.bad = s.bad;
+                items.push(v);
+            }
+        }
+        Yv::Seq(items)
+    }
+
+    fn map(&mut self, lines: &[YLine], ind: usize) -> Yv {
+        let mut entries: Vec<(Yv, Yv)> = Vec::new();
+        while self.pos < lines.len() {
+            let line = lines[self.pos].clone();
+            if line.indent < ind {
+                break;
+            }
+            if line.indent > ind {
+                // 上一行的缩进续行 / 块标量内容，与键判定无关。
+                self.pos += 1;
+                continue;
+            }
+            let text = line.text.trim().to_string();
+            if is_dash_item(&text) {
+                break;
+            }
+            let explicit = text
+                .strip_prefix('?')
+                .filter(|r| r.is_empty() || r.starts_with(' '));
+            if let Some(rest) = explicit {
+                let body = rest.trim().to_string();
+                let key = if body.is_empty() {
+                    self.pos += 1;
+                    if self.pos < lines.len() && lines[self.pos].indent > ind {
+                        self.node(lines, ind + 1)
+                    } else {
+                        Yv::Null
+                    }
+                } else if body.starts_with('[') || body.starts_with('{') {
+                    self.pos += 1;
+                    let mut buf = body.clone();
+                    while yaml_flow_delta(&buf) != 0
+                        && self.pos < lines.len()
+                        && lines[self.pos].indent > ind
+                    {
+                        buf.push(' ');
+                        buf.push_str(lines[self.pos].text.trim());
+                        self.pos += 1;
+                    }
+                    parse_flow_yv(&buf)
+                } else if is_dash_item(&body) || split_key_colon(&body).is_some() {
+                    let mut sub: Vec<YLine> = vec![YLine {
+                        indent: ind + 2,
+                        text: body.clone(),
+                        line: line.line,
+                    }];
+                    self.pos += 1;
+                    while self.pos < lines.len() && lines[self.pos].indent > ind {
+                        sub.push(lines[self.pos].clone());
+                        self.pos += 1;
+                    }
+                    let mut s = KeyScan {
+                        pos: 0,
+                        bad: self.bad.take(),
+                    };
+                    let v = s.node(&sub, 0);
+                    self.bad = s.bad;
+                    v
+                } else {
+                    self.pos += 1;
+                    yv_scalar(&body)
+                };
+                self.check_key(&key);
+                let value = self.explicit_value(lines, ind);
+                entries.push((key, value));
+                continue;
+            }
+            let Some((k, rest)) = split_key_colon(&text) else {
+                self.pos += 1;
+                continue;
+            };
+            let key = if k.trim().starts_with('[') || k.trim().starts_with('{') {
+                parse_flow_yv(k)
+            } else {
+                yv_scalar(k)
+            };
+            self.check_key(&key);
+            self.pos += 1;
+            let rest = rest.trim().to_string();
+            let value = if parse_block_indicator(&rest).is_some() {
+                self.skip_block_scalar(lines, ind);
+                Yv::Null
+            } else if rest.is_empty() {
+                if self.pos < lines.len() && lines[self.pos].indent > ind {
+                    let ni = lines[self.pos].indent;
+                    self.node(lines, ni)
+                } else if self.pos < lines.len()
+                    && lines[self.pos].indent == ind
+                    && is_dash_item(lines[self.pos].text.trim())
+                {
+                    self.node(lines, ind)
+                } else {
+                    Yv::Null
+                }
+            } else {
+                let v = parse_flow_yv(&rest);
+                self.check_value(&v);
+                v
+            };
+            entries.push((key, value));
+        }
+        Yv::Map(entries)
+    }
+
+    /// 显式键之后的 `: value` 行（或下一层块）。
+    fn explicit_value(&mut self, lines: &[YLine], ind: usize) -> Yv {
+        if self.pos < lines.len()
+            && lines[self.pos].indent == ind
+            && lines[self.pos].text.trim_start().starts_with(':')
+        {
+            let vl = lines[self.pos].clone();
+            let after = vl.text.trim_start()[1..].trim_start().to_string();
+            self.pos += 1;
+            if after.is_empty() {
+                if self.pos < lines.len() && lines[self.pos].indent > ind {
+                    return self.node(lines, ind + 1);
+                }
+                return Yv::Null;
+            }
+            let v = parse_flow_yv(&after);
+            self.check_value(&v);
+            return v;
+        }
+        if self.pos < lines.len() && lines[self.pos].indent > ind {
+            return self.node(lines, ind + 1);
+        }
+        Yv::Null
+    }
+}
+
+/// go-yaml 把 mapping 的 key 解成 `interface{}`：序列/映射键不能作 Go map 键，
+/// 官方在 `yaml.Unmarshal` 阶段报 `yaml: invalid map key: <Go %#v>`。
+fn yaml_complex_key_error(lines: &[YLine]) -> Option<String> {
+    let mut s = KeyScan { pos: 0, bad: None };
+    let _ = s.node(lines, 0);
+    s.bad
+        .map(|k| format!("yaml: invalid map key: {}", yv_go_repr(&k)))
+}
+
 pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     // 块值位置上的「引号串后还有内容」按 go-yaml 报错。
     if let Some(e) = yaml_quoted_tail_error(text) {
@@ -1716,6 +2176,10 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     })?;
     // 首节点是标量时，后续行按 plain scalar 折叠规则并进来（换行折成空格），
     // 整份文档仍是一个字符串标量（`// c\n{...}` → `"// c {...}"`）。
+    // 解码期：go-yaml 把 mapping 的 key 解成 interface{}，序列/映射键直接报错。
+    if let Some(e) = yaml_complex_key_error(&lines) {
+        return Err(e);
+    }
     let mut v = v;
     if pos < lines.len() && !v.is_object() && !v.is_array() && !is_single_line_flow(&lines[0].text)
     {
@@ -6330,5 +6794,92 @@ mod configfmt_toml_escape_gap_tests {
             err("a = \"x\n"),
             format!("{head}(1, 6): unescaped control character U+000A")
         );
+    }
+}
+
+#[cfg(test)]
+mod yaml_complex_key_tests {
+    use super::*;
+
+    fn bad_key(text: &str) -> Option<String> {
+        let lines = yaml_lines(text).expect("lines");
+        yaml_complex_key_error(&lines)
+    }
+
+    #[test]
+    fn flow_seq_key_literal() {
+        assert_eq!(
+            bad_key("? [a, b]\n: 1\n").as_deref(),
+            Some("yaml: invalid map key: []interface {}{\"a\", \"b\"}")
+        );
+    }
+
+    #[test]
+    fn flow_map_key_literal() {
+        assert_eq!(
+            bad_key("? {a: 1}\n: 1\n").as_deref(),
+            Some("yaml: invalid map key: map[interface {}]interface {}{\"a\":1}")
+        );
+    }
+
+    #[test]
+    fn empty_seq_and_nil_element() {
+        assert_eq!(
+            bad_key("? []\n: 1\n").as_deref(),
+            Some("yaml: invalid map key: []interface {}{}")
+        );
+        assert_eq!(
+            bad_key("? [~]\n: 1\n").as_deref(),
+            Some("yaml: invalid map key: []interface {}{interface {}(nil)}")
+        );
+    }
+
+    #[test]
+    fn nested_bad_key_reported_innermost() {
+        // 外层 key 本身是 map，但内层的 `[x]` 先被解出来。
+        assert_eq!(
+            bad_key("? {m: {[x]: 1}}\n: 1\n").as_deref(),
+            Some("yaml: invalid map key: []interface {}{\"x\"}")
+        );
+        assert_eq!(
+            bad_key("{{a: 1}: 2}").as_deref(),
+            Some("yaml: invalid map key: map[interface {}]interface {}{\"a\":1}")
+        );
+    }
+
+    #[test]
+    fn nested_block_and_seq_item() {
+        assert_eq!(
+            bad_key("a:\n  ? [x]\n  : 1\n").as_deref(),
+            Some("yaml: invalid map key: []interface {}{\"x\"}")
+        );
+        assert_eq!(
+            bad_key("- ? [a]\n  : 1\n").as_deref(),
+            Some("yaml: invalid map key: []interface {}{\"a\"}")
+        );
+        assert_eq!(
+            bad_key("x: {[a]: 1}\n").as_deref(),
+            Some("yaml: invalid map key: []interface {}{\"a\"}")
+        );
+    }
+
+    #[test]
+    fn map_key_order_matches_go_fmt() {
+        assert_eq!(
+            bad_key("? {\"z\": 1, \"A\": 2, \"a\": 3}\n: 1\n").as_deref(),
+            Some("yaml: invalid map key: map[interface {}]interface {}{\"A\":2, \"a\":3, \"z\":1}")
+        );
+        assert_eq!(
+            bad_key("? {1: a, \"b\": c}\n: 1\n").as_deref(),
+            Some("yaml: invalid map key: map[interface {}]interface {}{\"b\":\"c\", 1:\"a\"}")
+        );
+    }
+
+    #[test]
+    fn scalar_and_quoted_keys_are_legal() {
+        assert_eq!(bad_key("? \"a\"\n: 1\n"), None);
+        assert_eq!(bad_key("x: {\"[a]\": 1}\n"), None);
+        assert_eq!(bad_key("? 1.0\n: 1\n"), None);
+        assert_eq!(bad_key("log:\n  loglevel: warning\n"), None);
     }
 }
