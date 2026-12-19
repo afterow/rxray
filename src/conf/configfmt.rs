@@ -2963,6 +2963,7 @@ fn toml_structure_error(text: &str) -> Option<String> {
     let m: Vec<char> = masked.chars().collect();
     let mut stack: Vec<(char, bool)> = Vec::new();
     let mut plain: Vec<String> = Vec::new();
+    let mut taken: Vec<String> = Vec::new();
     let mut line_no = 1usize;
     let mut i = 0usize;
     // 表头键规范化：去空白、去引号、按点分段拼接。
@@ -3032,7 +3033,7 @@ fn toml_structure_error(text: &str) -> Option<String> {
                     } else {
                         let name = key_name(&raw);
                         if dbl {
-                            if plain.contains(&name) {
+                            if plain.contains(&name) || taken.contains(&name) {
                                 return Some(format!(
                                     "({line_no}, {}): key \"{name}\" is already assigned and not of type table array",
                                     start - k + 1
@@ -3059,6 +3060,28 @@ fn toml_structure_error(text: &str) -> Option<String> {
             '{' => {
                 stack.push(('}', false));
                 i += 1;
+            }
+            d if stack.is_empty() && (d.is_ascii_alphabetic() || d == '_') && {
+                let mut k = i;
+                while k > 0 && m[k - 1] != '\n' {
+                    k -= 1;
+                }
+                m[k..i].iter().all(|x| x.is_whitespace())
+            } =>
+            {
+                let mut j = i;
+                while j < m.len() && (m[j].is_ascii_alphanumeric() || m[j] == '_' || m[j] == '-') {
+                    j += 1;
+                }
+                let name: String = m[i..j].iter().collect();
+                let mut e = j;
+                while e < m.len() && (m[e] == ' ' || m[e] == '\t') {
+                    e += 1;
+                }
+                if e < m.len() && m[e] == '=' && m.get(e + 1) != Some(&'=') {
+                    taken.push(name);
+                }
+                i = j;
             }
             ',' => {
                 let mut k = i;
