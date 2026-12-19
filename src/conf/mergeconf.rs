@@ -62,12 +62,21 @@ fn filter_top(v: &Value) -> Map<String, Value> {
     let Some(obj) = v.as_object() else {
         return out;
     };
-    for key in TOP_SECTIONS {
-        if let Some(val) = obj.get(*key) {
-            if !val.is_null() {
-                out.insert((*key).to_string(), val.clone());
-            }
+    // 官方 `encoding/json` 对 struct 字段名大小写不敏感（`Outbounds` / `LOG` 都算），
+    // 同一个 section 出现多次时按输入顺序由后者覆盖（`null` 覆盖成 nil 后不输出）。
+    for (k, val) in obj {
+        let Some(section) = TOP_SECTIONS
+            .iter()
+            .find(|n| **n == k.as_str())
+            .or_else(|| TOP_SECTIONS.iter().find(|n| n.eq_ignore_ascii_case(k)))
+        else {
+            continue;
+        };
+        if val.is_null() {
+            out.remove(*section);
+            continue;
         }
+        out.insert((*section).to_string(), val.clone());
     }
     out
 }
@@ -141,7 +150,11 @@ fn override_into(
             }
         }
     }
-    if let Some(Value::Object(env)) = o.get("env") {
+    if let Some(Value::Object(env)) = o.get("env").or_else(|| {
+        o.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("env"))
+            .map(|(_, v)| v)
+    }) {
         let slot = acc
             .entry("env".to_string())
             .or_insert_with(|| Value::Object(Map::new()));
@@ -559,6 +572,25 @@ mod tests {
         assert_eq!(tags(&out, "inbounds"), ["i1"]);
         assert!(out.get("foo").is_none());
         assert!(out.get("bar").is_none());
+    }
+
+    #[test]
+    fn same_section_keys_fold_in_input_order() {
+        // 大小写不同的同名 section 都落到规范字段，按输入顺序后者覆盖；`null` 覆盖成 nil。
+        let m = filter_top(&json!({
+            "log": {"loglevel": "warning"},
+            "LOG": {"loglevel": "error"}
+        }));
+        assert_eq!(m["log"]["loglevel"], json!("error"));
+        let m = filter_top(&json!({
+            "LOG": {"loglevel": "error"},
+            "log": {"loglevel": "warning"}
+        }));
+        assert_eq!(m["log"]["loglevel"], json!("warning"));
+        let m = filter_top(&json!({"LOG": {"loglevel": "error"}, "log": null}));
+        assert!(m.get("log").is_none());
+        let m = filter_top(&json!({"Outbounds": [], "outbounds": null}));
+        assert!(m.get("outbounds").is_none());
     }
 
     #[test]

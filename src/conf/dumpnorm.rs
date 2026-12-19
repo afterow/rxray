@@ -1881,17 +1881,23 @@ pub fn normalize(v: &Value) -> Value {
     };
     let mut out = Map::new();
     for (k, val) in top {
-        if !TOP_SECTIONS.contains(&k.as_str()) {
-            // 官方 `conf.Config` 没有的顶层键在 decode 期就被丢掉
+        // 官方 `encoding/json` 对 struct 字段名大小写不敏感匹配（`LOG` / `Outbounds`
+        // 都落到规范字段），精确匹配优先；没有对应字段的顶层键在 decode 期被丢掉。
+        let Some(section) = TOP_SECTIONS
+            .iter()
+            .find(|n| **n == k.as_str())
+            .or_else(|| TOP_SECTIONS.iter().find(|n| n.eq_ignore_ascii_case(k)))
+        else {
             continue;
-        }
-        let new_val = match k.as_str() {
+        };
+        let section = *section;
+        let new_val = match section {
             "inbounds" | "outbounds" => {
                 if let Value::Array(items) = val {
                     Value::Array(
                         items
                             .iter()
-                            .map(|i| normalize_host(i, k == "outbounds"))
+                            .map(|i| normalize_host(i, section == "outbounds"))
                             .collect(),
                     )
                 } else {
@@ -1914,7 +1920,7 @@ pub fn normalize(v: &Value) -> Value {
             "stats" => Value::Object(Map::new()),
             _ => val.clone(),
         };
-        out.insert(k.clone(), new_val);
+        out.insert(section.to_string(), new_val);
     }
     Value::Object(out)
 }
@@ -1923,7 +1929,7 @@ fn normalize_dns(v: &Value) -> Value {
     let mut out = apply_schema(v, DNS);
     // `HostsWrapper` 没有 json tag，输出 `{"Hosts": {domain: <Address>}}`；
     // `*HostAddress` 的 MarshalJSON 再落到 `cnet.Address`（全未导出字段 → `{}`）。
-    if let Some(Value::Object(m)) = v.get("hosts") {
+    if let Some(Value::Object(m)) = v.as_object().and_then(|o| find(o, "hosts")) {
         {
             let mut inner = Map::new();
             for (k, hv) in m {
@@ -1954,7 +1960,7 @@ fn normalize_policy(v: &Value) -> Value {
         return Value::Object(Map::new());
     };
     let mut out = Map::new();
-    if let Some(Value::Object(m)) = obj.get("levels") {
+    if let Some(Value::Object(m)) = find(obj, "levels") {
         {
             let mut lv = Map::new();
             for (tag, l) in m {
@@ -1967,7 +1973,7 @@ fn normalize_policy(v: &Value) -> Value {
             out.insert("levels".to_string(), Value::Object(lv));
         }
     }
-    if let Some(sys) = obj.get("system") {
+    if let Some(sys) = find(obj, "system") {
         if !sys.is_null() {
             out.insert("system".to_string(), apply_schema(sys, SYSTEM_POLICY));
         }
@@ -2115,6 +2121,26 @@ mod tests {
         assert_eq!(p["system"]["statsInboundUplink"], true);
         assert_eq!(p["system"]["statsOutboundDownlink"], false);
         assert!(p["system"].get("bogus").is_none());
+    }
+
+    #[test]
+    fn top_level_and_nested_section_names_match_case_insensitively() {
+        // 官方 `encoding/json` 对 struct 字段名大小写不敏感，dump 要按规范名输出。
+        let out = normalize(&json!({
+            "Inbounds": [{"Port": 10000, "Protocol": "socks", "Settings": {}}],
+            "Outbounds": [{"Protocol": "freedom"}],
+            "Policy": {"Levels": {"0": {"Handshake": 4, "ConnIdle": 300}}},
+            "DNS": {"HOSTS": {"a.com": "1.2.3.4"}}
+        }));
+        assert_eq!(out["inbounds"][0]["port"], json!(10000));
+        assert_eq!(out["inbounds"][0]["protocol"], json!("socks"));
+        assert_eq!(out["outbounds"][0]["protocol"], json!("freedom"));
+        assert_eq!(out["policy"]["levels"]["0"]["handshake"], json!(4));
+        assert_eq!(out["policy"]["levels"]["0"]["connIdle"], json!(300));
+        assert_eq!(out["dns"]["hosts"]["Hosts"]["a.com"], json!({}));
+        // 规范名输出，不保留输入的大小写写法。
+        assert!(out.get("Inbounds").is_none());
+        assert!(out.get("DNS").is_none());
     }
 
     #[test]

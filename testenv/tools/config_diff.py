@@ -642,6 +642,110 @@ def builtin_cases() -> list[dict]:
         ["-test", "-c", "c.json"],
     )
 
+    add_raw(
+        "routing rule 未知字段数组与 null（dump）",
+        {"c.json": "{\"routing\":{\"rules\":[{\"type\":\"field\",\"zz\":[1,2,{\"a\":null}]}]},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "routing rule 未知字段布尔（dump）",
+        {"c.json": "{\"routing\":{\"rules\":[{\"type\":\"field\",\"zz\":true,\"yy\":false}]},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "routing rule 未知字段 U+2028（dump）",
+        {"c.json": "{\"routing\":{\"rules\":[{\"type\":\"field\",\"zz\":\"中文\\u2028x\"}]},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "routing rule 端口区间字符串（dump）",
+        {"c.json": "{\"routing\":{\"rules\":[{\"type\":\"field\",\"port\":\"10000-20000\"}]},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "routing rule 未知字段浮点 1.0（dump）",
+        {"c.json": "{\"routing\":{\"rules\":[{\"type\":\"field\",\"zz\":1.0}]},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "routing rule 未知字段 -0.0 与 2.5e-3（dump）",
+        {"c.json": "{\"routing\":{\"rules\":[{\"type\":\"field\",\"zz\":-0.0,\"ww\":2.5e-3}]},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "routing rule 未知字段大整数（dump）",
+        {"c.json": "{\"routing\":{\"rules\":[{\"type\":\"field\",\"zz\":123456789012345678901}]},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "routing rule 未知字段 null（dump）",
+        {"c.json": "{\"routing\":{\"rules\":[{\"type\":\"field\",\"zz\":null}]},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "routing rule 数字指数不带加号（dump）",
+        {"c.json": "{\"routing\":{\"rules\":[{\"type\":\"field\",\"port\":1e4}]},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+        known="官方 dump 对 routing rules 原样回显原始字节，本仓经 serde 序列化把指数补了 `+`（需 RawValue 保真）",
+    )
+    add_raw(
+        "routing rule 数字大写 E 指数（dump）",
+        {"c.json": "{\"routing\":{\"rules\":[{\"type\":\"field\",\"port\":1E4}]},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+        known="官方 dump 对 routing rules 原样回显原始字节，本仓经 serde 序列化把 E 归一为 e 并补 `+`（需 RawValue 保真）",
+    )
+
+    add_raw(
+        "顶层 section 名大小写不敏感（dump）",
+        {"c.json": "{\"Inbounds\":[{\"Port\":10000,\"Protocol\":\"socks\",\"Settings\":{}}],\"Outbounds\":[{\"Protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "顶层与字段全大写（dump）",
+        {"c.json": "{\"LOG\":{\"LOGLEVEL\":\"warning\"},\"OUTBOUNDS\":[{\"PROTOCOL\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "routing 段名与字段大写（dump）",
+        {"c.json": "{\"Routing\":{\"Rules\":[{\"Type\":\"field\",\"OutboundTag\":\"direct\"}]},\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"direct\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "policy 段名与 levels 大写（dump）",
+        {"c.json": "{\"Policy\":{\"Levels\":{\"0\":{\"Handshake\":4,\"ConnIdle\":300}}},\"Outbounds\":[{\"Protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "dns 段 HOSTS 大写（dump）",
+        {"c.json": "{\"DNS\":{\"HOSTS\":{\"a.com\":\"1.2.3.4\"}},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "dns hosts 小写对照（dump）",
+        {"c.json": "{\"dns\":{\"hosts\":{\"a.com\":\"1.2.3.4\",\"b.com\":\"b.net\"}},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "同段大小写重复键小写在后（dump）",
+        {"c.json": "{\"LOG\":{\"loglevel\":\"error\"},\"log\":{\"loglevel\":\"warning\"},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "同段大小写重复键大写在后（dump）",
+        {"c.json": "{\"log\":{\"loglevel\":\"warning\"},\"LOG\":{\"loglevel\":\"error\"},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "transport 段名与子段大写（dump）",
+        {"c.json": "{\"Transport\":{\"TcpSettings\":{}},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "API 段大写（dump）",
+        {"c.json": "{\"API\":{\"tag\":\"api\"},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-dump", "-c", "c.json"],
+    )
+
     # ---- YAML 输入：锚点/别名/merge 键（官方 go-yaml v3 全支持）----
     add_raw(
         "yaml 锚点+merge",
