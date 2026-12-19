@@ -3633,14 +3633,18 @@ infra/conf: Failed to unmarshal \"extra\". > "
                     .find(|f| f.key.eq_ignore_ascii_case("xPaddingBytes"))
                 {
                     let nums = match (&b.value.kind, node_num(raw, &b.value)) {
-                        (Kind::Leaf("number"), Some(n)) => Some((n, 0i64)),
+                        // 单个数字等价于 `from == to == n`（官方 Int32Range 的标量形式）。
+                        (Kind::Leaf("number"), Some(n)) => Some((n, n)),
                         (Kind::Leaf("string"), _) => node_str(raw, &b.value).and_then(|t| {
                             if t.is_empty() {
                                 return Some((0, 0));
                             }
                             match t.split_once('-') {
                                 Some((a, c)) => Some((a.parse().ok()?, c.parse().ok()?)),
-                                None => Some((t.parse().ok()?, 0)),
+                                None => {
+                                    let n = t.parse().ok()?;
+                                    Some((n, n))
+                                }
                             }
                         }),
                         _ => None,

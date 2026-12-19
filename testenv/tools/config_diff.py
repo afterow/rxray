@@ -2115,6 +2115,9 @@ def builtin_cases() -> list[dict]:
     add_raw("xhttp 出站 mode 非法先于 settings 错误", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{"vnext":true},"streamSettings":{"network":"xhttp","xhttpSettings":{"mode":"bogus"}}}]}'}, ["-c", "a.json"])
     add_raw("xhttp 入站 mode 非法先于出站错误", {"a.json": '{"inbounds":[{"port":1080,"protocol":"socks","streamSettings":{"network":"xhttp","xhttpSettings":{"mode":"999999999999999999999"}}}],"outbounds":[{"settings":[null]}]}'}, ["-c", "a.json"])
     add_raw("xhttp 出站 paddingBytes 正数合法", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{"vnext":true},"streamSettings":{"network":"xhttp","xhttpSettings":{"xPaddingBytes":"1-2"}}}]}'}, ["-c", "a.json"])
+    add_raw("xhttp 入站 paddingBytes 标量上限", {"a.json": '{"inbounds":[{"port":1080,"protocol":"socks","streamSettings":{"network":"xhttp","xhttpSettings":{"xPaddingBytes":2147483647}}}],"outbounds":[{"protocol":"freedom"}]}'}, ["-c", "a.json"])
+    add_raw("xhttp 入站 paddingBytes 标量负数", {"a.json": '{"inbounds":[{"port":1080,"protocol":"socks","streamSettings":{"network":"xhttp","xhttpSettings":{"xPaddingBytes":-2147483648}}}],"outbounds":[{"protocol":"freedom"}]}'}, ["-c", "a.json"])
+    add_raw("xhttp 入站 paddingBytes 标量零", {"a.json": '{"inbounds":[{"port":1080,"protocol":"socks","streamSettings":{"network":"xhttp","xhttpSettings":{"xPaddingBytes":0}}}],"outbounds":[{"protocol":"freedom"}]}'}, ["-c", "a.json"])
 
     add_raw("toml 语法错 重复表头", {"a.toml": "[a]\nb = 1\n[a]\n"}, ["-c", "a.toml"])
     add_raw("toml 语法错 非法布尔", {"a.toml": "a = tru"}, ["-c", "a.toml"])
