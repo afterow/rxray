@@ -614,6 +614,136 @@ def builtin_cases() -> list[dict]:
     )
     add_raw("yaml 未知别名", {"c.yaml": "a: *nope\n"}, ["-c", "c.yaml"])
     add_raw(
+        "yaml 非标量 key 序列",
+        {"c.yaml": "? [a, b]\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 映射",
+        {"c.yaml": "? {a: 1}\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 空序列",
+        {"c.yaml": "? []\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key null 元素",
+        {"c.yaml": "? [~]\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 混合标量",
+        {"c.yaml": "? [1, true, x]\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 嵌套序列",
+        {"c.yaml": "? [[a]]\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 序列内映射",
+        {"c.yaml": "? [{a: b}]\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 嵌套映射",
+        {"c.yaml": "? {a: {b: c}}\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 前有合法键",
+        {"c.yaml": "log:\n  loglevel: warning\n? [a, b]\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 顶层序列项",
+        {"c.yaml": "- ? [a]\n  : 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 映射多键排序",
+        {"c.yaml": "? {a: 1, b: [2, 3]}\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 混合类型排序",
+        {"c.yaml": "? {\"z\": 1, \"A\": 2, \"a\": 3}\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 隐式 flow 键",
+        {"c.yaml": "[a, b]: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 整行 flow 映射",
+        {"c.yaml": "{[a]: 1}\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 嵌套块",
+        {"c.yaml": "a:\n  ? [x]\n  : 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 无值行",
+        {"c.yaml": "? [a]\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 映射内层最先报",
+        {"c.yaml": "? {m: {[x]: 1}}\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key flow 显式键",
+        {"c.yaml": "{? [a] : 1}\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 重复键取后值",
+        {"c.yaml": "? {a: 1, a: 2}\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 多行 flow",
+        {"c.yaml": "? [a,\n  b]\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 块序列形式",
+        {"c.yaml": "?\n  - a\n  - b\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 块映射形式",
+        {"c.yaml": "?\n  k: v\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 值为 flow 映射",
+        {"c.yaml": "x: {[a]: 1}\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 非标量 key 序列项内嵌",
+        {"c.yaml": "a:\n  - ? [x]\n    : 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 引号 flow 键合法",
+        {"c.yaml": "x: {\"[a]\": 1}\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 标量显式键合法",
+        {"c.yaml": "? \"a\"\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
         "yaml 块状基本形态",
         {"c.yaml": "log:\n  loglevel: warning\noutbounds:\n  - protocol: freedom\n    tag: direct\n"},
         ["-c", "c.yaml"],
