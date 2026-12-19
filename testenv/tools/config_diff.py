@@ -1505,6 +1505,10 @@ def builtin_cases() -> list[dict]:
     add("burstObservatory interval 先于 destination 类型错", {"inbounds": [socks_in], "outbounds": [freedom],
         "burstObservatory": {"subjectSelector": ["proxy"],
                              "pingConfig": {"interval": 123, "destination": 65536}}})
+    # duration 是解码期错，早于出站 settings 的 Build 期错（与出站顺序无关）。
+    add("observatory duration 早于出站 settings Build 错", {"inbounds": [socks_in], "outbounds": [
+        {"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": [True]}]}}],
+        "observatory": {"probeInterval": "nope"}})
     add("burstObservatory 缺 probeURL", {"inbounds": [socks_in], "outbounds": [freedom], "observatory": {
         "subjectSelector": ["proxy"], "probeUrl": "https://a",
         "burstObservatory": {"subjectSelector": ["proxy"]}}})

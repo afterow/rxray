@@ -3333,6 +3333,12 @@ impl Config {
             }
             return Err(msg);
         }
+        // 官方在 `serial.LoadConfig` 反序列化阶段就会撞上 `duration.Duration` 的
+        // `UnmarshalJSON`（observatory / burstObservatory 的 interval 类字段），
+        // 报错链是 `failed to decode config: &{Name:x Format:json} > failed to read config file > …`。
+        if let Some(err) = observatory_decode_error(&value) {
+            return Err(observatory_decode_chain(err, path));
+        }
         // 官方 `Config.Build` 的第一个配置段就是 `api`，`APIConfig.Build` 只校验
         // `tag` 非空；它要压过后面入站/出站的错误。
         if let Some(msg) = crate::jsonspan::api_build_error(&text) {
@@ -3376,12 +3382,6 @@ impl Config {
         crate::jsonspan::normalize_struct_keys(&mut value);
         // `xhttpSettings` 与 `splithttpSettings` 是同一个字段的两个入口，同时写不该报重复键。
         crate::jsonspan::dedupe_xhttp_alias(&mut value);
-        // 官方在 `serial.LoadConfig` 反序列化阶段就会撞上 `duration.Duration` 的
-        // `UnmarshalJSON`（observatory / burstObservatory 的 interval 类字段），
-        // 报错链是 `failed to decode config: &{Name:x Format:json} > failed to read config file > …`。
-        if let Some(err) = observatory_decode_error(&value) {
-            return Err(observatory_decode_chain(err, path));
-        }
         let counts: Vec<Option<usize>> = value
             .get("inbounds")
             .and_then(|v| v.as_array())
