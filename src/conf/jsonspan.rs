@@ -6916,22 +6916,32 @@ Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routin
                             kind_name(&f.value.kind)
                         )));
                     };
-                    // 官方 `VLessOutboundConfig.Build` 对每个 vnext 先判 `v.Address == nil`
-                    // 再解用户，所以地址缺失时要压过 `users[].id` 的错误。
-                    if matches!(proto, "vmess" | "vless") {
-                        let bad = ef
-                            .iter()
-                            .find(|f| f.key.eq_ignore_ascii_case("address"))
-                            .map(|f| is_null(&f.value))
-                            .unwrap_or(true);
-                        if bad {
-                            let msg = if proto == "vmess" {
-                                "infra/conf: VMess vnext: \"address\" is not set"
-                            } else {
-                                "infra/conf: VLESS vnext: \"address\" is not set"
-                            };
-                            return Some(handler(msg));
-                        }
+                    // 两个协议的 Build 顺序不同：vmess 先断言 `len(Users) == 1` 再判
+                    // `Address == nil`；vless 先判地址再断言成员数。两者都排在逐个
+                    // unmarshal 成员之前，所以成员形状错（`users[0] = false`）会被压过。
+                    let simplified = sf
+                        .iter()
+                        .find(|f| f.key.eq_ignore_ascii_case("address"))
+                        .map(|f| !is_null(&f.value))
+                        .unwrap_or(false);
+                    if proto == "vmess" && !simplified && users.len() != 1 {
+                        return Some(handler("infra/conf: VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead"));
+                    }
+                    let bad = ef
+                        .iter()
+                        .find(|f| f.key.eq_ignore_ascii_case("address"))
+                        .map(|f| is_null(&f.value))
+                        .unwrap_or(true);
+                    if bad {
+                        let msg = if proto == "vmess" {
+                            "infra/conf: VMess vnext: \"address\" is not set"
+                        } else {
+                            "infra/conf: VLESS vnext: \"address\" is not set"
+                        };
+                        return Some(handler(msg));
+                    }
+                    if proto == "vless" && !simplified && users.len() != 1 {
+                        return Some(handler("infra/conf: VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead"));
                     }
                     for u in users {
                         if is_null(u) {

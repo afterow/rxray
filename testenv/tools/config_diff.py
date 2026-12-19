@@ -2104,6 +2104,13 @@ def builtin_cases() -> list[dict]:
     add_raw("yaml 标签解码 float 非数值", {"a.yaml": "a: !!float xyz\n"}, ["-c", "a.yaml"])
     add_raw("yaml 标签解码 bool 非布尔", {"a.yaml": "a: !!bool maybe\n"}, ["-c", "a.yaml"])
     add_raw("yaml 标签解码 str 转 int 失败", {"a.yaml": 'a: !!int "x"\n'}, ["-c", "a.yaml"])
+    add_raw("vless 出站 users 多成员含布尔", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"port":24456,"users":[false,{"id":"x"}],"address":"127.0.0.1"}]}}]}'}, ["-c", "a.json"])
+    add_raw("vless 出站 users 单成员布尔", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"port":24456,"users":[false],"address":"127.0.0.1"}]}}]}'}, ["-c", "a.json"])
+    add_raw("vless 出站 users 多成员", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"port":24456,"users":[{"id":"x"},{"id":"y"}],"address":"127.0.0.1"}]}}]}'}, ["-c", "a.json"])
+    add_raw("vmess 出站 users 多成员含布尔", {"a.json": '{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"port":24456,"users":[false,{"id":"x"}],"address":"127.0.0.1"}]}}]}'}, ["-c", "a.json"])
+    add_raw("vmess 出站 users 单成员布尔缺地址", {"a.json": '{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"port":24456,"users":[false]}]}}]}'}, ["-c", "a.json"])
+    add_raw("vmess 出站 users 多成员缺地址", {"a.json": '{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"port":24456,"users":[false,{"id":"x"}]}]}}]}'}, ["-c", "a.json"])
+    add_raw("vmess 出站 users 多成员纯 id 缺地址", {"a.json": '{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"port":24456,"users":[{"id":"x"},{"id":"y"}]}]}}]}'}, ["-c", "a.json"])
 
     add_raw("toml 语法错 重复表头", {"a.toml": "[a]\nb = 1\n[a]\n"}, ["-c", "a.toml"])
     add_raw("toml 语法错 非法布尔", {"a.toml": "a = tru"}, ["-c", "a.toml"])
