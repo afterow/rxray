@@ -2359,6 +2359,12 @@ protocol = "freedom"
         ("fold strip 空行", b"log:\n  loglevel: >-\n    x\n\n    y\n"),
         ("fold 块首空行", b"log:\n  loglevel: >\n\n    x\n"),
         ("literal 块首空行", b"log:\n  loglevel: |\n\n    x\n"),
+        ("TAG 指令展开自定义前缀", b"%TAG !e! tag:example.com,2000:app/\n---\nlog: {loglevel: !e!foo bar}\n"),
+        ("TAG 指令覆盖默认 !!", b"%TAG !! tag:yaml.org,2002:\n---\nlog: {loglevel: !!str 5}\n"),
+        ("TAG 指令本地前缀", b"%TAG !m! !my-\n---\nlog: {loglevel: !m!tag x}\n"),
+        ("TAG 未声明 handle 单行", b"a: !e!x\n"),
+        ("TAG 未声明 handle 次行", b"a: 1\nb: !e!x\n"),
+        ("flow 内显式 tag", b"inbounds: [{protocol: socks, port: 10800, settings: {}, tag: !!str 9}]\n"),
     ]:
         add_raw(_n, {"a.yaml": _body}, ["-dump", "-c", "a.yaml"])
         add_raw(_n + "（test）", {"a.yaml": _body}, ["-test", "-c", "a.yaml"])

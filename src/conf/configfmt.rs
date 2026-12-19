@@ -173,6 +173,8 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
     let mut seen_doc_start = false;
     let mut seen_content = false;
     let mut first_nonblank: Option<usize> = None;
+    // `%TAG` 指令声明的 tag handle（`!e!` → `tag:example.com,2000:app/`），按出现顺序查找。
+    let mut tag_handles: Vec<(String, String)> = Vec::new();
     // 当前是否处于块标量（`|`/`>`）内容区间，值为块头所在行的缩进。
     let mut block_bi: Option<usize> = None;
     // 批次 471：保留 1-based 源行号，供 `yaml: line N:` 诊断回显（官方 go-yaml 只有行号、无列号）。
@@ -229,15 +231,44 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             }
             continue;
         }
-        let trimmed = t.trim_start();
-        if trimmed.starts_with("%YAML") {
+        let pre = t.trim_start();
+        if let Some(rest) = pre.strip_prefix("%YAML") {
             // go-yaml（v3）只接受 1.1 版本的指令，`%YAML 1.2` 直接报 incompatible。
-            let ver = trimmed.trim_start_matches("%YAML").trim();
-            if ver != "1.1" {
+            if rest.trim() != "1.1" {
                 return Err("yaml: found incompatible YAML document".to_string());
             }
             continue;
         }
+        if let Some(rest) = pre.strip_prefix("%TAG") {
+            // `%TAG !e! tag:example.com,2000:app/` 定义 tag handle，后续 `!e!foo` 展开成
+            // `tag:example.com,2000:app/foo`（官方 go-yaml 同语义）。
+            let mut it = rest.split_whitespace();
+            if let (Some(h), Some(prefix)) = (it.next(), it.next()) {
+                tag_handles.push((h.to_string(), prefix.to_string()));
+            }
+            continue;
+        }
+        if pre.starts_with('%') {
+            continue;
+        }
+        // 把 `!handle!suffix` 重写成 verbatim 或短名形式，交给 split_tag_prefix 统一处理。
+        let rewritten = if in_block || folded {
+            t.to_string()
+        } else {
+            match rewrite_tag_handles(t, &tag_handles) {
+                Ok(v) => v,
+                // 官方把行号报在 tag 所在行的上一行；首行时省略行号。
+                Err(()) => {
+                    return Err(if line_no > 1 {
+                        format!("yaml: line {}: found undefined tag handle", line_no - 1)
+                    } else {
+                        "yaml: found undefined tag handle".to_string()
+                    })
+                }
+            }
+        };
+        let t = rewritten.trim_end();
+        let trimmed = t.trim_start();
         if trimmed == "---" {
             // 多文档：go-yaml 的 Unmarshal 只取第一个文档，第二个 `---` 起全部忽略。
             if seen_content {
@@ -258,9 +289,6 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             }
             break;
         }
-        if trimmed.starts_with('%') {
-            continue;
-        }
         let indent = t.chars().count() - trimmed.chars().count();
         seen_content = true;
         prev_inline = match split_key_colon(trimmed) {
@@ -278,6 +306,131 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
         });
     }
     Ok(out)
+}
+
+/// 把行内 `!handle!suffix` 形式的 tag 按 `%TAG` 声明展开：yaml.org 前缀落成 `!!suffix`
+/// （交给既有短名表），其它前缀落成 `!<uri>`（verbatim），本地 `!` 前缀保持原样。
+fn rewrite_tag_handles(line: &str, handles: &[(String, String)]) -> Result<String, ()> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            out.push(c);
+            if q == '"' && c == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let starts_tag = c == '!'
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], '[' | '{' | ',' | '?'));
+        if starts_tag {
+            if let Some((end, handle, suffix)) = parse_tag_token(&chars, i) {
+                let prefix = handles
+                    .iter()
+                    .rev()
+                    .find(|(h, _)| *h == handle)
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or_else(|| {
+                        if handle == "!!" {
+                            "tag:yaml.org,2002:".to_string()
+                        } else {
+                            "!".to_string()
+                        }
+                    });
+                if handle != "!" && handle != "!!" && !handles.iter().any(|(h, _)| *h == handle) {
+                    // 未声明的 `!h!` handle：go-yaml 直接报 undefined tag handle。
+                    return Err(());
+                }
+                // 自定义前缀一律落成本地 tag（后续按未知 tag 字符串化），
+                // 避免 `!<uri>` 里的 `,`/`}` 破坏 flow 集合切分。
+                if prefix == "tag:yaml.org,2002:" {
+                    out.push_str("!!");
+                    out.push_str(&suffix);
+                } else {
+                    out.push('!');
+                    out.push_str(&suffix);
+                }
+                i = end;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// 从 `!` 位置解析 tag token，返回 (结束下标, handle, suffix)；verbatim `!<...>` 返回 None。
+fn parse_tag_token(chars: &[char], i: usize) -> Option<(usize, String, String)> {
+    if chars.get(i + 1) == Some(&'<') {
+        return None;
+    }
+    let mut j = i + 1;
+    let handle;
+    if chars.get(j) == Some(&'!') {
+        handle = "!!".to_string();
+        j += 1;
+    } else {
+        let mut k = j;
+        while k < chars.len() && is_tag_name_char(chars[k]) {
+            k += 1;
+        }
+        if chars.get(k) == Some(&'!') {
+            handle = chars[i..=k].iter().collect();
+            j = k + 1;
+        } else {
+            handle = "!".to_string();
+        }
+    }
+    let mut end = j;
+    while end < chars.len() && is_tag_name_char(chars[end]) {
+        end += 1;
+    }
+    if end == j {
+        return None;
+    }
+    Some((end, handle, chars[j..end].iter().collect()))
+}
+
+fn is_tag_name_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(
+            c,
+            '-' | '_'
+                | '.'
+                | '~'
+                | '/'
+                | '='
+                | '+'
+                | '%'
+                | '@'
+                | '&'
+                | '$'
+                | '*'
+                | '\''
+                | '('
+                | ')'
+                | ';'
+                | '?'
+                | ':'
+        )
 }
 
 /// 行内是否停在未闭合的引号里（返回引号字符）。引号外的 `#` 起注释，扫描到此为止。
@@ -640,6 +793,10 @@ fn unescape_double(s: &str) -> Result<String, String> {
 /// 解析流式集合 `[...]` / `{...}` 或标量。
 fn parse_scalar_token(s: &str) -> Result<Value, String> {
     let t = s.trim();
+    // flow 集合内的显式 tag（`{k: !!str 5}`、`[!foo bar]`）：与块上下文同一套语义。
+    if let (Some(tag), body) = split_tag_prefix(t) {
+        return apply_tag(&tag, &body, &YAnchors::default());
+    }
     if t.starts_with('[') {
         if !t.starts_with('[') || !t.trim_end().ends_with(']') {
             return Err("yaml: did not find expected ',' or ']'".to_string());
@@ -915,77 +1072,80 @@ fn merge_into_map(map: &mut Map<String, Value>, v: Value) {
     }
 }
 
+/// 应用显式 tag：类型 tag 直接转类型，集合 tag 继续解析余下内容，未知 tag 字符串化。
+fn apply_tag(tag: &str, body: &str, anchors: &YAnchors) -> Result<Value, String> {
+    let bare = |b: &str| -> String {
+        let b = b.trim();
+        if (b.starts_with('"') && b.ends_with('"') && b.len() >= 2)
+            || (b.starts_with('\'') && b.ends_with('\'') && b.len() >= 2)
+        {
+            b[1..b.len() - 1].to_string()
+        } else {
+            b.to_string()
+        }
+    };
+    match tag {
+        "str" => return Ok(Value::String(bare(body))),
+        "int" => {
+            let v = bare(body);
+            if let Ok(i) = v.parse::<i64>() {
+                return Ok(Value::from(i));
+            }
+            return Ok(Value::String(v));
+        }
+        "float" => {
+            let v = bare(body);
+            if let Ok(f) = v.parse::<f64>() {
+                // Go `json.Marshal` 对 float64 整数值输出不带 `.0`（`!!float 1` → `1`）。
+                return Ok(toml_number(f));
+            }
+            return Ok(Value::String(v));
+        }
+        "bool" => {
+            let v = bare(body).to_ascii_lowercase();
+            if v == "true" {
+                return Ok(Value::Bool(true));
+            }
+            if v == "false" {
+                return Ok(Value::Bool(false));
+            }
+            return Ok(Value::String(bare(body)));
+        }
+        "null" => return Ok(Value::Null),
+        // `!!binary`：go-yaml 解出 []byte，官方 yaml→json 转换层按字符串落 JSON。
+        "binary" => {
+            use base64::Engine as _;
+            let v = bare(body);
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(v.as_bytes()) {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    return Ok(Value::String(text));
+                }
+            }
+            return Ok(Value::String(v));
+        }
+        _ => {}
+    }
+    // 标准集合 tag：继续解析余下内容。
+    if matches!(tag, "seq" | "map" | "set" | "omap" | "pairs") {
+        if body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        return parse_value_token(body, anchors);
+    }
+    // 其余未知 tag：go-yaml 不做类型解析，值按字符串落地（`!foo 5` → `"5"`）。
+    if body.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(Value::String(bare(body)))
+}
+
 /// 解析值 token，额外支持 flow 序列里的别名（`<<: [*a, *b]`）。
 fn parse_value_token(s: &str, anchors: &YAnchors) -> Result<Value, String> {
     let t = s.trim();
     // 显式 tag（`!!str`/`!!int`/`!!float`/`!!bool`/`!!null`）：go-yaml 会按 tag 转类型，
     // 例如 `loglevel: !!int "5"` 解出来是数字，随后 json 解码报类型错。
-    if let (Some(tag_owned), body_owned) = split_tag_prefix(t) {
-        let tag = tag_owned.as_str();
-        let body = body_owned.as_str();
-        let bare = |b: &str| -> String {
-            let b = b.trim();
-            if (b.starts_with('"') && b.ends_with('"') && b.len() >= 2)
-                || (b.starts_with('\'') && b.ends_with('\'') && b.len() >= 2)
-            {
-                b[1..b.len() - 1].to_string()
-            } else {
-                b.to_string()
-            }
-        };
-        match tag {
-            "str" => return Ok(Value::String(bare(body))),
-            "int" => {
-                let v = bare(body);
-                if let Ok(i) = v.parse::<i64>() {
-                    return Ok(Value::from(i));
-                }
-                return Ok(Value::String(v));
-            }
-            "float" => {
-                let v = bare(body);
-                if let Ok(f) = v.parse::<f64>() {
-                    // Go `json.Marshal` 对 float64 整数值输出不带 `.0`（`!!float 1` → `1`）。
-                    return Ok(toml_number(f));
-                }
-                return Ok(Value::String(v));
-            }
-            "bool" => {
-                let v = bare(body).to_ascii_lowercase();
-                if v == "true" {
-                    return Ok(Value::Bool(true));
-                }
-                if v == "false" {
-                    return Ok(Value::Bool(false));
-                }
-                return Ok(Value::String(bare(body)));
-            }
-            "null" => return Ok(Value::Null),
-            // `!!binary`：go-yaml 解出 []byte，官方 yaml→json 转换层按字符串落 JSON。
-            "binary" => {
-                use base64::Engine as _;
-                let v = bare(body);
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(v.as_bytes()) {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        return Ok(Value::String(text));
-                    }
-                }
-                return Ok(Value::String(v));
-            }
-            _ => {}
-        }
-        // 标准集合 tag：继续解析余下内容。
-        if matches!(tag, "seq" | "map" | "set" | "omap" | "pairs") {
-            if body.is_empty() {
-                return Ok(Value::Null);
-            }
-            return parse_value_token(body, anchors);
-        }
-        // 其余未知 tag：go-yaml 不做类型解析，值按字符串落地（`!foo 5` → `"5"`）。
-        if body.is_empty() {
-            return Ok(Value::Null);
-        }
-        return Ok(Value::String(bare(body)));
+    if let (Some(tag), body) = split_tag_prefix(t) {
+        return apply_tag(&tag, &body, anchors);
     }
     if t.starts_with('[') && t.trim_end().ends_with(']') {
         let inner = &t.trim_end()[1..t.trim_end().len() - 1];
@@ -3393,6 +3553,27 @@ mod configfmt_yaml_node_gap_tests {
     }
 
     #[test]
+    fn tag_directive_expands_handles() {
+        // `%TAG !e! <prefix>` 声明后，`!e!foo` 按未知 tag 字符串化（官方 `"bar"`）。
+        let v =
+            yaml_to_json("%TAG !e! tag:example.com,2000:app/\n---\nlog: {loglevel: !e!foo bar}\n")
+                .unwrap();
+        assert_eq!(v["log"]["loglevel"], "bar");
+        // `%TAG !! tag:yaml.org,2002:` 下 `!!str` 仍是标准类型 tag。
+        let v =
+            yaml_to_json("%TAG !! tag:yaml.org,2002:\n---\nlog: {loglevel: !!str 5}\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], "5");
+        // 本地前缀 `!m!` → `!my-` 的展开也按字符串化处理。
+        let v = yaml_to_json("%TAG !m! !my-\n---\nlog: {loglevel: !m!tag x}\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], "x");
+        // 未声明的 handle：官方 `found undefined tag handle`，行号报在上一行。
+        assert_eq!(yaml_err("a: !e!x\n"), "yaml: found undefined tag handle");
+        assert_eq!(
+            yaml_err("a: 1\nb: !e!x\n"),
+            "yaml: line 1: found undefined tag handle"
+        );
+    }
+
     fn yaml_to_json_folds_multiline_flow_collections() {
         // 值以 `[`/`{` 起头时跨行拼接，与官方 go-yaml 的 flow 集合语义一致。
         let v = yaml_to_json("log: {\n  loglevel: warning\n}\n").unwrap();

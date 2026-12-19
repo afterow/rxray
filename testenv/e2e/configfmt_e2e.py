@@ -320,6 +320,17 @@ def main():
                    0, "Configuration OK.")
         _yaml_case("cf-yaml-fold-leading-blank", b"log:\n  loglevel: >\n\n    x\n",
                    0, "Configuration OK.")
+        _yaml_case("cf-yaml-tag-directive",
+                   b"%TAG !e! tag:example.com,2000:app/\n---\nlog: {loglevel: !e!foo bar}\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-tag-directive-default",
+                   b"%TAG !! tag:yaml.org,2002:\n---\nlog: {loglevel: !!str 5}\n",
+                   0, "Configuration OK.")
+        _yaml_case("cf-yaml-tag-undefined-handle", b"a: 1\nb: !e!x\n",
+                   23, "yaml: line 1: found undefined tag handle")
+        _yaml_case("cf-yaml-flow-tag",
+                   b"inbounds: [{protocol: socks, port: 10800, settings: {}, tag: !!str 9}]\n",
+                   0, "Configuration OK.")
         _yaml_case("cf-yaml-block-keep-blank", b"log:\n  loglevel: |+\n    a\n\n",
                    0, "Configuration OK.")
         _yaml_case("cf-yaml-block-inner-hash", b"log:\n  loglevel: |\n    # c\n",
