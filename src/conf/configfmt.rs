@@ -2730,24 +2730,342 @@ fn toml_drop_trailing_dotted_header(text: &str) -> Option<String> {
     Some(format!("{}\n", out.join("\n")))
 }
 
+/// go-toml v1 的数字词法：下划线必须夹在两个该进制数字之间，
+/// 进制前缀后必须至少有一位该进制的数字，大写进制字母直接拒绝。
+fn toml_number_lex_error(text: &str) -> Option<String> {
+    let mut ml: Option<char> = None;
+    for (idx, raw) in text.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let mut rest = raw;
+        if let Some(q) = ml {
+            let delim = if q == '"' { "\"\"\"" } else { "'''" };
+            match rest.find(delim) {
+                Some(b) => {
+                    rest = &rest[b + 3..];
+                    ml = None;
+                }
+                None => continue,
+            }
+        }
+        if rest.matches("\"\"\"").count() % 2 == 1 {
+            ml = Some('"');
+        } else if rest.matches("'''").count() % 2 == 1 {
+            ml = Some('\'');
+        }
+        let c: Vec<char> = rest.chars().collect();
+        let at_value = |k: usize| -> bool {
+            let mut k = k;
+            while k > 0 && matches!(c[k - 1], ' ' | '\t') {
+                k -= 1;
+            }
+            k == 0 || matches!(c[k - 1], '=' | '[' | ',')
+        };
+        let mut i = 0usize;
+        let mut quote: Option<char> = None;
+        while i < c.len() {
+            let x = c[i];
+            if let Some(q) = quote {
+                if q == '"' && x == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if x == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match x {
+                '"' | '\'' => {
+                    quote = Some(x);
+                    i += 1;
+                }
+                '#' => break,
+                '_' if at_value(i) && matches!(c.get(i + 1), Some(n) if n.is_ascii_digit()) => {
+                    return Some(format!("({line_no}, {}): no value can start with _", i + 1))
+                }
+                _ => {
+                    let signed = (x == '+' || x == '-')
+                        && matches!(c.get(i + 1), Some('_'))
+                        && matches!(c.get(i + 2), Some(n) if n.is_ascii_digit())
+                        && at_value(i);
+                    if signed {
+                        return Some(format!(
+                            "({line_no}, {}): invalid use of _ in number",
+                            i + 1
+                        ));
+                    }
+                    let starts_num = (x.is_ascii_digit()
+                        || ((x == '+' || x == '-')
+                            && matches!(c.get(i + 1), Some(n) if n.is_ascii_digit())))
+                        && at_value(i);
+                    if !starts_num {
+                        i += 1;
+                        continue;
+                    }
+                    let s = i + 1;
+                    let mut j = i;
+                    if matches!(c[j], '+' | '-') {
+                        j += 1;
+                    }
+                    // 收集成串的字母/数字/下划线
+                    while j < c.len() && (c[j].is_ascii_alphanumeric() || c[j] == '_') {
+                        j += 1;
+                    }
+                    let tok: String = c[i..j].iter().collect();
+                    let body = tok.trim_start_matches(['+', '-']);
+                    let (radix, rest_body) = if body.len() >= 2
+                        && body.starts_with('0')
+                        && matches!(
+                            body.as_bytes()[1] as char,
+                            'x' | 'X' | 'o' | 'O' | 'b' | 'B'
+                        ) {
+                        let letter = body.as_bytes()[1] as char;
+                        if letter.is_ascii_uppercase() {
+                            return Some(format!(
+                                "({line_no}, {s}): unknown number base: {letter}. possible options are x (hex) o (octal) b (binary)"
+                            ));
+                        }
+                        (Some(letter), &body[2..])
+                    } else {
+                        (None, body)
+                    };
+                    let is_digit = |ch: char| -> bool {
+                        match radix {
+                            Some('x') => ch.is_ascii_hexdigit(),
+                            Some('o') => ('0'..='7').contains(&ch),
+                            Some('b') => ch == '0' || ch == '1',
+                            _ => ch.is_ascii_digit(),
+                        }
+                    };
+                    if let Some(r) = radix {
+                        let unit = if r == 'x' { "hex" } else { "" };
+                        let label = if unit.is_empty() {
+                            "number".to_string()
+                        } else {
+                            format!("{unit} number")
+                        };
+                        let chars: Vec<char> = rest_body.chars().collect();
+                        // 前缀后紧跟下划线：官方先报下划线用法，而不是缺数字。
+                        if matches!(chars.first(), Some('_')) {
+                            return Some(format!("({line_no}, {s}): invalid use of _ in {label}"));
+                        }
+                        if !matches!(chars.first(), Some(h) if is_digit(*h)) {
+                            return Some(format!(
+                                "({line_no}, {s}): number needs at least one digit"
+                            ));
+                        }
+                        for (m, ch) in chars.iter().enumerate() {
+                            if *ch == '_' {
+                                let ok = matches!(chars.get(m + 1), Some(n) if is_digit(*n));
+                                if !ok {
+                                    return Some(format!(
+                                        "({line_no}, {s}): invalid use of _ in {label}"
+                                    ));
+                                }
+                            } else if !is_digit(*ch) {
+                                // 进制数字之后的残段按「值后多余 token」处理
+                                let col = i + 2 + m + 1;
+                                let msg = if ch.is_ascii_digit() {
+                                    format!("({line_no}, {col}): unexpected token Integer")
+                                } else {
+                                    format!(
+                                        "({line_no}, {col}): parsing error: no value can start with {ch}"
+                                    )
+                                };
+                                return Some(msg);
+                            }
+                        }
+                        i = j;
+                        continue;
+                    }
+                    // 十进制：下划线必须夹在两个十进制数字之间
+                    let chars: Vec<char> = body.chars().collect();
+                    let mut bad = false;
+                    for (m, ch) in chars.iter().enumerate() {
+                        if *ch == '_' {
+                            let ok = m > 0
+                                && chars[m - 1].is_ascii_digit()
+                                && matches!(chars.get(m + 1), Some(n) if n.is_ascii_digit());
+                            if !ok {
+                                bad = true;
+                                break;
+                            }
+                        }
+                    }
+                    if bad {
+                        return Some(format!("({line_no}, {s}): invalid use of _ in number"));
+                    }
+                    i = j;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 官方 go-toml v1 允许前导零的十进制整数与浮点（`08`、`07.5`、`000e1`），
+/// 但长度 ≥3 的零前缀十进制整数直接报 `invalid base`（不带位置信息）。
+/// 返回 (错误, 规范化文本)；规范化用空格补位，保持后续列号不变。
+fn toml_leading_zero_scan(text: &str) -> (Option<String>, Option<String>) {
+    let mut out: Vec<String> = Vec::new();
+    let mut changed = false;
+    let mut ml: Option<char> = None;
+    for raw in text.split('\n') {
+        if let Some(q) = ml {
+            let delim = if q == '"' { "\"\"\"" } else { "'''" };
+            if raw.contains(delim) {
+                ml = None;
+            }
+            out.push(raw.to_string());
+            continue;
+        }
+        if raw.matches("\"\"\"").count() % 2 == 1 {
+            ml = Some('"');
+        } else if raw.matches("'''").count() % 2 == 1 {
+            ml = Some('\'');
+        }
+        let c: Vec<char> = raw.chars().collect();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut i = 0usize;
+        let mut quote: Option<char> = None;
+        while i < c.len() {
+            let x = c[i];
+            if let Some(q) = quote {
+                if q == '"' && x == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if x == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match x {
+                '"' | '\'' => {
+                    quote = Some(x);
+                    i += 1;
+                }
+                '#' => break,
+                d if d.is_ascii_digit()
+                    || ((d == '+' || d == '-')
+                        && matches!(c.get(i + 1), Some(n) if n.is_ascii_digit())) =>
+                {
+                    let mut k = i;
+                    while k > 0 && matches!(c[k - 1], ' ' | '\t') {
+                        k -= 1;
+                    }
+                    if !(k == 0 || matches!(c[k - 1], '=' | '[' | ',')) {
+                        i += 1;
+                        continue;
+                    }
+                    let mut j = i;
+                    if matches!(c[j], '+' | '-') {
+                        j += 1;
+                    }
+                    let mut has_dot = false;
+                    let mut has_exp = false;
+                    while j < c.len() {
+                        let y = c[j];
+                        if y.is_ascii_digit() || y == '_' {
+                            j += 1;
+                        } else if y == '.' && !has_dot && !has_exp {
+                            has_dot = true;
+                            j += 1;
+                        } else if (y == 'e' || y == 'E') && !has_exp {
+                            has_exp = true;
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    // 日期/时间/进制前缀的组成字符不算独立数字 token。
+                    if matches!(
+                        c.get(j),
+                        Some(':')
+                            | Some('-')
+                            | Some('x')
+                            | Some('X')
+                            | Some('o')
+                            | Some('O')
+                            | Some('b')
+                            | Some('B')
+                    ) {
+                        i = j;
+                        continue;
+                    }
+                    let tok: String = c[i..j].iter().collect();
+                    let sign = if tok.starts_with('+') || tok.starts_with('-') {
+                        &tok[..1]
+                    } else {
+                        ""
+                    };
+                    let body = &tok[sign.len()..];
+                    let int_len = body
+                        .find(|ch| ch == '.' || ch == 'e' || ch == 'E')
+                        .unwrap_or(body.len());
+                    let digits: String = body[..int_len].chars().filter(|ch| *ch != '_').collect();
+                    if digits.len() >= 2 && digits.starts_with('0') {
+                        if digits.len() >= 3 && !has_dot && !has_exp {
+                            return (Some("invalid base".to_string()), None);
+                        }
+                        let trimmed = digits.trim_start_matches('0');
+                        let lead = if trimmed.is_empty() { "0" } else { trimmed };
+                        let new_tok = format!("{sign}{lead}{}", &body[int_len..]);
+                        edits.push((i, j, new_tok));
+                    }
+                    i = j;
+                }
+                _ => i += 1,
+            }
+        }
+        if edits.is_empty() {
+            out.push(raw.to_string());
+            continue;
+        }
+        changed = true;
+        let mut line = c;
+        for (s, e, rep) in edits.into_iter().rev() {
+            let pad = (e - s).saturating_sub(rep.chars().count());
+            let mut fill: Vec<char> = vec![' '; pad];
+            fill.extend(rep.chars());
+            line.splice(s..e, fill);
+        }
+        out.push(line.into_iter().collect());
+    }
+    let fixed = if changed { Some(out.join("\n")) } else { None };
+    (None, fixed)
+}
+
 pub fn toml_to_json(text: &str) -> Result<Value, String> {
     // go-toml v1 不认裸 local date（`d = 1979-05-27`），先按官方规则挡掉。
     if let Some(e) = toml_date_error(text) {
         return Err(e);
     }
-    let parsed = text.parse::<toml_edit::DocumentMut>();
+    // 数字词法：下划线位置、进制前缀的数字位数、大写进制字母。
+    if let Some(e) = toml_number_lex_error(text) {
+        return Err(e);
+    }
+    // 官方宽松接受前导零十进制整数/浮点，长度 ≥3 的零前缀整数报 invalid base。
+    let (base_err, fixed_src) = toml_leading_zero_scan(text);
+    if let Some(e) = base_err {
+        return Err(e);
+    }
+    let src = fixed_src.as_deref().unwrap_or(text);
+    let parsed = src.parse::<toml_edit::DocumentMut>();
     let doc: toml_edit::DocumentMut = match parsed {
         Ok(d) => d,
         Err(e) => {
             if e.message().contains("duplicate key") {
-                if let Some(fixed) = toml_drop_trailing_dotted_header(text) {
+                if let Some(fixed) = toml_drop_trailing_dotted_header(src) {
                     return fixed
                         .parse::<toml_edit::DocumentMut>()
                         .map(|d| sort_keys_deep(&toml_table_to_json(d.as_table())))
                         .map_err(|e: toml_edit::TomlError| toml_error_text(&e, &fixed));
                 }
             }
-            return Err(toml_error_text(&e, text));
+            return Err(toml_error_text(&e, src));
         }
     };
     Ok(sort_keys_deep(&toml_table_to_json(doc.as_table())))
@@ -4998,5 +5316,94 @@ mod configfmt_toml_local_time_gap_tests {
         );
         assert_eq!(err("t = 07:32:00\n"), "<ok>");
         assert_eq!(err("t = 07:32:00.5\n"), "<ok>");
+    }
+}
+
+#[cfg(test)]
+mod configfmt_toml_number_gap_tests {
+    use super::*;
+
+    fn out(t: &str) -> String {
+        match convert_text_to_json(t, "toml") {
+            Ok(s) => s,
+            Err(_) => "<err>".to_string(),
+        }
+    }
+
+    fn err(t: &str) -> String {
+        match convert_text_to_json(t, "toml") {
+            Ok(_) => "<ok>".to_string(),
+            Err(ConfigReadError::Decode(e)) => e,
+            Err(_) => "<other>".to_string(),
+        }
+    }
+
+    /// go-toml v1 宽松接受两位前导零，且长度 ≥3 的零前缀整数报 invalid base。
+    #[test]
+    fn leading_zero_numbers_match_go_toml_v1() {
+        assert_eq!(out("a = 08\n"), r#"{"a":8}"#);
+        assert_eq!(out("a = 00\n"), r#"{"a":0}"#);
+        assert_eq!(out("a = 0_1\n"), r#"{"a":1}"#);
+        assert_eq!(out("a = +07\n"), r#"{"a":7}"#);
+        assert_eq!(out("a = -07\n"), r#"{"a":-7}"#);
+        assert_eq!(out("a = 07.5\n"), r#"{"a":7.5}"#);
+        let head = "infra/conf/serial: failed to convert toml to map > ";
+        assert_eq!(err("a = 077\n"), format!("{head}invalid base"));
+        assert_eq!(err("a = 000\n"), format!("{head}invalid base"));
+        assert_eq!(err("a = 07_7\n"), format!("{head}invalid base"));
+    }
+
+    /// 进制前缀与下划线的词法文案。
+    #[test]
+    fn number_lex_errors_match_go_toml_v1() {
+        let head = "infra/conf/serial: failed to convert toml to map > ";
+        assert_eq!(
+            err("a = 0x\n"),
+            format!("{head}(1, 5): number needs at least one digit")
+        );
+        assert_eq!(
+            err("a = 0xZZ\n"),
+            format!("{head}(1, 5): number needs at least one digit")
+        );
+        assert_eq!(
+            err("a = 0X1f\n"),
+            format!("{head}(1, 5): unknown number base: X. possible options are x (hex) o (octal) b (binary)")
+        );
+        assert_eq!(
+            err("a = 1__0\n"),
+            format!("{head}(1, 5): invalid use of _ in number")
+        );
+        assert_eq!(
+            err("a = 1_\n"),
+            format!("{head}(1, 5): invalid use of _ in number")
+        );
+        assert_eq!(
+            err("a = +_1\n"),
+            format!("{head}(1, 5): invalid use of _ in number")
+        );
+        assert_eq!(
+            err("a = _1\n"),
+            format!("{head}(1, 5): no value can start with _")
+        );
+        // 十六进制前缀后的下划线单独用 hex 措辞，八进制/二进制仍用 number。
+        assert_eq!(
+            err("a = 0x_1\n"),
+            format!("{head}(1, 5): invalid use of _ in hex number")
+        );
+        assert_eq!(
+            err("a = 0o_1\n"),
+            format!("{head}(1, 5): invalid use of _ in number")
+        );
+        // 进制数字结束后的残段按「值后多余 token」处理。
+        assert_eq!(
+            err("a = 0x1Z\n"),
+            format!("{head}(1, 8): parsing error: no value can start with Z")
+        );
+        assert_eq!(
+            err("a = 0o78\n"),
+            format!("{head}(1, 8): unexpected token Integer")
+        );
+        assert_eq!(out("a = 1_0_0\n"), r#"{"a":100}"#);
+        assert_eq!(out("a = 0x1_f\n"), r#"{"a":31}"#);
     }
 }
