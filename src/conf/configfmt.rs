@@ -1886,6 +1886,8 @@ fn parse_flow_yv(s: &str) -> Yv {
 struct KeyScan {
     pos: usize,
     bad: Option<Yv>,
+    /// `&name` 定义的锚点值：键/值位置上的 `*name` 会取用它（`? *k` 解出非标量键）。
+    anchors: std::collections::HashMap<String, Yv>,
 }
 
 impl KeyScan {
@@ -1992,9 +1994,11 @@ impl KeyScan {
                 let mut s = KeyScan {
                     pos: 0,
                     bad: self.bad.take(),
+                    anchors: std::mem::take(&mut self.anchors),
                 };
                 let v = s.node(&sub, 0);
                 self.bad = s.bad;
+                self.anchors = s.anchors;
                 items.push(v);
             }
         }
@@ -2041,6 +2045,9 @@ impl KeyScan {
                         self.pos += 1;
                     }
                     parse_flow_yv(&buf)
+                } else if let Some(name) = body.strip_prefix('*') {
+                    self.pos += 1;
+                    self.anchors.get(name.trim()).cloned().unwrap_or(Yv::Null)
                 } else if is_dash_item(&body) || split_key_colon(&body).is_some() {
                     let mut sub: Vec<YLine> = vec![YLine {
                         indent: ind + 2,
@@ -2055,9 +2062,11 @@ impl KeyScan {
                     let mut s = KeyScan {
                         pos: 0,
                         bad: self.bad.take(),
+                        anchors: std::mem::take(&mut self.anchors),
                     };
                     let v = s.node(&sub, 0);
                     self.bad = s.bad;
+                    self.anchors = s.anchors;
                     v
                 } else {
                     self.pos += 1;
@@ -2095,6 +2104,27 @@ impl KeyScan {
                 } else {
                     Yv::Null
                 }
+            } else if rest.starts_with('&') {
+                let (name, body) = split_anchor_def(&rest);
+                let body = body.trim().to_string();
+                let v = if body.is_empty() {
+                    if self.pos < lines.len() && lines[self.pos].indent > ind {
+                        let ni = lines[self.pos].indent;
+                        self.node(lines, ni)
+                    } else {
+                        Yv::Null
+                    }
+                } else {
+                    let v = parse_flow_yv(&body);
+                    self.check_value(&v);
+                    v
+                };
+                if let Some(n) = name {
+                    self.anchors.insert(n, v.clone());
+                }
+                v
+            } else if let Some(name) = rest.strip_prefix('*') {
+                self.anchors.get(name.trim()).cloned().unwrap_or(Yv::Null)
             } else {
                 let v = parse_flow_yv(&rest);
                 self.check_value(&v);
@@ -2134,7 +2164,11 @@ impl KeyScan {
 /// go-yaml 把 mapping 的 key 解成 `interface{}`：序列/映射键不能作 Go map 键，
 /// 官方在 `yaml.Unmarshal` 阶段报 `yaml: invalid map key: <Go %#v>`。
 fn yaml_complex_key_error(lines: &[YLine]) -> Option<String> {
-    let mut s = KeyScan { pos: 0, bad: None };
+    let mut s = KeyScan {
+        pos: 0,
+        bad: None,
+        anchors: std::collections::HashMap::new(),
+    };
     let _ = s.node(lines, 0);
     s.bad
         .map(|k| format!("yaml: invalid map key: {}", yv_go_repr(&k)))
@@ -6873,6 +6907,20 @@ mod yaml_complex_key_tests {
             bad_key("? {1: a, \"b\": c}\n: 1\n").as_deref(),
             Some("yaml: invalid map key: map[interface {}]interface {}{\"b\":\"c\", 1:\"a\"}")
         );
+    }
+
+    #[test]
+    fn alias_key_resolves_through_anchor() {
+        assert_eq!(
+            bad_key("x: &k [a]\n? *k\n: 1\n").as_deref(),
+            Some("yaml: invalid map key: []interface {}{\"a\"}")
+        );
+        assert_eq!(
+            bad_key("x: &k\n  - a\n? *k\n: 1\n").as_deref(),
+            Some("yaml: invalid map key: []interface {}{\"a\"}")
+        );
+        // 标量别名作键合法。
+        assert_eq!(bad_key("x: &k a\n? *k\n: 1\n"), None);
     }
 
     #[test]

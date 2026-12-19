@@ -614,6 +614,26 @@ def builtin_cases() -> list[dict]:
     )
     add_raw("yaml 未知别名", {"c.yaml": "a: *nope\n"}, ["-c", "c.yaml"])
     add_raw(
+        "yaml 别名作非标量 key 序列",
+        {"c.yaml": "x: &k [a]\n? *k\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 别名作非标量 key 映射",
+        {"c.yaml": "x: &k {a: 1}\n? *k\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 别名作非标量 key 块序列",
+        {"c.yaml": "x: &k\n  - a\n? *k\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 别名作标量 key 合法",
+        {"c.yaml": "x: &k a\n? *k\n: 1\n"},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
         "yaml 非标量 key 序列",
         {"c.yaml": "? [a, b]\n: 1\n"},
         ["-c", "c.yaml"],
