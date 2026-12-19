@@ -2730,6 +2730,111 @@ fn toml_drop_trailing_dotted_header(text: &str) -> Option<String> {
     Some(format!("{}\n", out.join("\n")))
 }
 
+/// go-toml v1 的浮点词法：点不能开头/结尾，指数至少要一位数字，
+/// 大写 `Inf`/`NaN` 不算值（按「无法开始新值」处理）。
+fn toml_float_lex_error(text: &str) -> Option<String> {
+    let mut ml: Option<char> = None;
+    for (idx, raw) in text.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let mut rest = raw;
+        if let Some(q) = ml {
+            let delim = if q == '"' { "\"\"\"" } else { "'''" };
+            match rest.find(delim) {
+                Some(b) => {
+                    rest = &rest[b + 3..];
+                    ml = None;
+                }
+                None => continue,
+            }
+        }
+        if rest.matches("\"\"\"").count() % 2 == 1 {
+            ml = Some('"');
+        } else if rest.matches("'''").count() % 2 == 1 {
+            ml = Some('\'');
+        }
+        let c: Vec<char> = rest.chars().collect();
+        let at_value = |k: usize| -> bool {
+            let mut k = k;
+            while k > 0 && matches!(c[k - 1], ' ' | '\t') {
+                k -= 1;
+            }
+            k == 0 || matches!(c[k - 1], '=' | '[' | ',')
+        };
+        let mut i = 0usize;
+        let mut quote: Option<char> = None;
+        while i < c.len() {
+            let x = c[i];
+            if let Some(q) = quote {
+                if q == '"' && x == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if x == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match x {
+                '"' | '\'' => {
+                    quote = Some(x);
+                    i += 1;
+                }
+                '#' => break,
+                '.' if at_value(i) && matches!(c.get(i + 1), Some(d) if d.is_ascii_digit()) => {
+                    return Some(format!(
+                        "({line_no}, {}): cannot start float with a dot",
+                        i + 1
+                    ))
+                }
+                'I' | 'N'
+                    if at_value(i)
+                        && matches!(c.get(i + 1), Some(d) if d.is_ascii_alphanumeric()) =>
+                {
+                    return Some(format!(
+                        "({line_no}, {}): no value can start with {x}",
+                        i + 1
+                    ))
+                }
+                d if (d.is_ascii_digit()
+                    || ((d == '+' || d == '-')
+                        && matches!(c.get(i + 1), Some(n) if n.is_ascii_digit())))
+                    && at_value(i) =>
+                {
+                    let mut j = i;
+                    if matches!(c[j], '+' | '-') {
+                        j += 1;
+                    }
+                    while j < c.len()
+                        && (c[j].is_ascii_alphanumeric() || matches!(c[j], '.' | '_' | '+' | '-'))
+                    {
+                        j += 1;
+                    }
+                    let tok: String = c[i..j].iter().collect();
+                    if tok.ends_with('.') {
+                        return Some(format!(
+                            "({line_no}, {}): float cannot end with a dot",
+                            i + 1
+                        ));
+                    }
+                    if let Some(pos) = tok.find(['e', 'E']) {
+                        let exp = tok[pos + 1..].trim_start_matches(['+', '-']);
+                        if exp.is_empty() || !exp.chars().all(|x| x.is_ascii_digit() || x == '_') {
+                            return Some(format!(
+                                "({line_no}, {}): strconv.ParseFloat: parsing \"{tok}\": invalid syntax",
+                                i + 1
+                            ));
+                        }
+                    }
+                    i = j;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    None
+}
+
 /// go-toml v1 的数字词法：下划线必须夹在两个该进制数字之间，
 /// 进制前缀后必须至少有一位该进制的数字，大写进制字母直接拒绝。
 fn toml_number_lex_error(text: &str) -> Option<String> {
@@ -3002,9 +3107,7 @@ fn toml_leading_zero_scan(text: &str) -> (Option<String>, Option<String>) {
                         ""
                     };
                     let body = &tok[sign.len()..];
-                    let int_len = body
-                        .find(|ch| ch == '.' || ch == 'e' || ch == 'E')
-                        .unwrap_or(body.len());
+                    let int_len = body.find(['.', 'e', 'E']).unwrap_or(body.len());
                     let digits: String = body[..int_len].chars().filter(|ch| *ch != '_').collect();
                     if digits.len() >= 2 && digits.starts_with('0') {
                         if digits.len() >= 3 && !has_dot && !has_exp {
@@ -3045,6 +3148,10 @@ pub fn toml_to_json(text: &str) -> Result<Value, String> {
     }
     // 数字词法：下划线位置、进制前缀的数字位数、大写进制字母。
     if let Some(e) = toml_number_lex_error(text) {
+        return Err(e);
+    }
+    // 浮点词法：点开头/结尾、空指数、大写 Inf/NaN。
+    if let Some(e) = toml_float_lex_error(text) {
         return Err(e);
     }
     // 官方宽松接受前导零十进制整数/浮点，长度 ≥3 的零前缀整数报 invalid base。
@@ -5405,5 +5512,52 @@ mod configfmt_toml_number_gap_tests {
         );
         assert_eq!(out("a = 1_0_0\n"), r#"{"a":100}"#);
         assert_eq!(out("a = 0x1_f\n"), r#"{"a":31}"#);
+    }
+}
+
+#[cfg(test)]
+mod configfmt_toml_float_gap_tests {
+    use super::*;
+
+    fn err(t: &str) -> String {
+        match convert_text_to_json(t, "toml") {
+            Ok(_) => "<ok>".to_string(),
+            Err(ConfigReadError::Decode(e)) => e,
+            Err(_) => "<other>".to_string(),
+        }
+    }
+
+    /// go-toml v1 的浮点词法：点不能开头/结尾，空指数交 strconv，大写 Inf/NaN 不算值。
+    #[test]
+    fn float_lex_errors_match_go_toml_v1() {
+        let head = "infra/conf/serial: failed to convert toml to map > ";
+        assert_eq!(
+            err("a = 1.\n"),
+            format!("{head}(1, 5): float cannot end with a dot")
+        );
+        assert_eq!(
+            err("a = .5\n"),
+            format!("{head}(1, 5): cannot start float with a dot")
+        );
+        assert_eq!(
+            err("a = 1e\n"),
+            format!("{head}(1, 5): strconv.ParseFloat: parsing \"1e\": invalid syntax")
+        );
+        assert_eq!(
+            err("a = 1e+\n"),
+            format!("{head}(1, 5): strconv.ParseFloat: parsing \"1e+\": invalid syntax")
+        );
+        assert_eq!(
+            err("a = 1.5e\n"),
+            format!("{head}(1, 5): strconv.ParseFloat: parsing \"1.5e\": invalid syntax")
+        );
+        assert_eq!(
+            err("a = Inf\n"),
+            format!("{head}(1, 5): no value can start with I")
+        );
+        assert_eq!(
+            err("a = NaN\n"),
+            format!("{head}(1, 5): no value can start with N")
+        );
     }
 }
