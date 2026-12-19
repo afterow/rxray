@@ -777,6 +777,47 @@ def builtin_cases() -> list[dict]:
     )
 
     add_raw(
+        "TOML 表头同行内容：表头同行跟键值",
+        {"c.toml": "[log] loglevel = \"warning\"\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 表头同行内容：表头紧贴键值",
+        {"c.toml": "[log]loglevel = \"warning\"\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 表头同行内容：两个表头同行",
+        {"c.toml": "[a][b]\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 表头同行内容：表头同行跟键值再看下一行",
+        {"c.toml": "[a] b = 1\nc = 2\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 表头同行内容：dotted 表头同行跟键值",
+        {"c.toml": "[a.b] x = 1\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 表头同行内容：数组表头同行跟键值",
+        {"c.toml": "[[inbounds]] port = 1080\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 表头同行内容：表头同行跟缺等号的键",
+        {"c.toml": "[log] loglevel\n"},
+        ["-c", "c.toml"],
+    )
+    add_raw(
+        "TOML 表头同行内容：多行字符串内含表头样式内容",
+        {"c.toml": "a = \"\"\"\n[x] y\n\"\"\"\n"},
+        ["-c", "c.toml"],
+    )
+
+    add_raw(
         "顶层 section 名大小写不敏感（dump）",
         {"c.json": "{\"Inbounds\":[{\"Port\":10000,\"Protocol\":\"socks\",\"Settings\":{}}],\"Outbounds\":[{\"Protocol\":\"freedom\"}]}"},
         ["-dump", "-c", "c.json"],

@@ -3308,6 +3308,19 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
             }
             return format!("({line}, 2): invalid table array key: unexpected end of key");
         } else if msg.contains("expected newline") || msg.contains("unexpected key or value") {
+            // 表头同行跟键值（`[log] loglevel`）：go-toml 报表头后第一个非空白的列。
+            let t = line_text.trim_start();
+            let lead = line_text.len() - t.len();
+            if let Some(close) = t.find(']') {
+                let rest = &t[close + 1..];
+                let rest_t = rest.trim_start();
+                if !rest_t.is_empty() && !rest_t.starts_with('#') {
+                    return format!(
+                        "({line}, {}): parsing error: keys cannot contain new lines",
+                        lead + close + 1 + (rest.len() - rest_t.len()) + 1
+                    );
+                }
+            }
             return format!(
                 "({line}, {}): parsing error: keys cannot contain new lines",
                 line_text.len()
@@ -3396,6 +3409,22 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     // 官方列号是 1-based，且指向键后第一个 token（toml_edit span 起点即该 token，col0+1）。
     // 键后还有别的 token（`a b = 1`）时官方回显该 token；纯行尾（只有键名）才报 new lines。
     if msg.contains("key with no value") || msg.contains("was expecting token =") {
+        // 表头同行跟键值但缺 `=`：go-toml 报表头后第一个非空白的列。
+        let t = line_text.trim_start();
+        if t.starts_with('[') {
+            if let Some(close) = t.find(']') {
+                let rest = &t[close + 1..];
+                let rest_t = rest.trim_start();
+                if !rest_t.is_empty() && !rest_t.starts_with('#') {
+                    let lead = line_text.len() - t.len();
+                    let ws = rest.len() - rest_t.len();
+                    return format!(
+                        "({line}, {}): parsing error: keys cannot contain new lines",
+                        lead + close + 1 + ws + 1
+                    );
+                }
+            }
+        }
         // 官方把「键后缺 `=`」的后续内容继续当键解析，回显分四种：
         // `{` → `keys cannot contain { character`；`[` → `"["`；
         // 键后 token 之后仍有内容（空白/注释/别的 token）→ `%q(token)`；
@@ -4417,6 +4446,167 @@ fn toml_leading_zero_scan(text: &str) -> (Option<String>, Option<String>) {
     (None, fixed)
 }
 
+/// go-toml v1 允许表头同一行后直接跟键值（`[log] loglevel = "warning"`），
+/// toml_edit 拒绝。这里在表头闭合 `]` 之后插入换行，供解析失败时重试。
+fn toml_split_header_line(src: &str) -> Option<String> {
+    #[derive(PartialEq)]
+    enum St {
+        None,
+        Basic,
+        Literal,
+        MultiBasic,
+        MultiLiteral,
+    }
+    // 表头起始处的闭合 `]` 位置（考虑带引号的表名）。
+    fn header_close(t: &str) -> Option<usize> {
+        let cs: Vec<char> = t.chars().collect();
+        // `[[a]]` 需要连续两个 `]`。
+        let open = cs.iter().take_while(|c| **c == '[').count().clamp(1, 2);
+        let mut i = open;
+        let mut quote: Option<char> = None;
+        while i < cs.len() {
+            let ch = cs[i];
+            match quote {
+                Some(q) => {
+                    if ch == '\\' && q == '"' {
+                        i += 2;
+                        continue;
+                    }
+                    if ch == q {
+                        quote = None;
+                    }
+                }
+                None => match ch {
+                    '"' | '\'' => quote = Some(ch),
+                    ']' if (0..open).all(|k| cs.get(i + k) == Some(&']')) => {
+                        return Some(i + open - 1)
+                    }
+                    _ => {}
+                },
+            }
+            i += 1;
+        }
+        None
+    }
+    // 单行扫描后的跨行状态，用来判断某行是否落在多行字符串里。
+    fn next_state(body: &str, mut st: St) -> St {
+        let cs: Vec<char> = body.chars().collect();
+        let mut i = 0;
+        while i < cs.len() {
+            match st {
+                St::None => match cs[i] {
+                    '#' => return St::None,
+                    '"' => {
+                        if cs.get(i + 1) == Some(&'"') && cs.get(i + 2) == Some(&'"') {
+                            st = St::MultiBasic;
+                            i += 3;
+                            continue;
+                        }
+                        st = St::Basic;
+                        i += 1;
+                    }
+                    '\'' => {
+                        if cs.get(i + 1) == Some(&'\'') && cs.get(i + 2) == Some(&'\'') {
+                            st = St::MultiLiteral;
+                            i += 3;
+                            continue;
+                        }
+                        st = St::Literal;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                },
+                St::Basic => match cs[i] {
+                    '\\' => i += 2,
+                    '"' => {
+                        st = St::None;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                },
+                St::Literal => {
+                    if cs[i] == '\'' {
+                        st = St::None;
+                    }
+                    i += 1;
+                }
+                St::MultiBasic => {
+                    if cs[i] == '\\' {
+                        i += 2;
+                    } else if cs[i] == '"'
+                        && cs.get(i + 1) == Some(&'"')
+                        && cs.get(i + 2) == Some(&'"')
+                    {
+                        st = St::None;
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                St::MultiLiteral => {
+                    if cs[i] == '\'' && cs.get(i + 1) == Some(&'\'') && cs.get(i + 2) == Some(&'\'')
+                    {
+                        st = St::None;
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        // 单行字符串不跨行。
+        match st {
+            St::Basic | St::Literal => St::None,
+            other => other,
+        }
+    }
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut st = St::None;
+    let mut changed = false;
+    for line in src.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        let mut cut: Option<usize> = None;
+        if st == St::None {
+            let trimmed = body.trim_start();
+            if trimmed.starts_with('[') {
+                if let Some(close) = header_close(trimmed) {
+                    let rest = &trimmed[close + 1..];
+                    let rest_t = rest.trim_start();
+                    if !rest_t.is_empty() && !rest_t.starts_with('#') {
+                        let lead = body.len() - trimmed.len();
+                        cut = Some(lead + close + 1);
+                    }
+                }
+            }
+        }
+        match cut {
+            Some(pos) => {
+                changed = true;
+                let (head, tail) = body.split_at(pos);
+                out.push_str(head);
+                out.push('\n');
+                out.push_str(tail);
+                out.push_str(nl);
+                st = next_state(head, st);
+                st = next_state(tail, st);
+            }
+            None => {
+                out.push_str(body);
+                out.push_str(nl);
+                st = next_state(body, st);
+            }
+        }
+    }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 pub fn toml_to_json(text: &str) -> Result<Value, String> {
     // 字符串转义：go-toml v1 的措辞与列号与 toml_edit 不同。
     if let Some(e) = toml_string_escape_error(text) {
@@ -4457,6 +4647,12 @@ pub fn toml_to_json(text: &str) -> Result<Value, String> {
                         .parse::<toml_edit::DocumentMut>()
                         .map(|d| sort_keys_deep(&toml_table_to_json(d.as_table())))
                         .map_err(|e: toml_edit::TomlError| toml_error_text(&e, &fixed));
+                }
+            }
+            // 表头同行跟键值：go-toml v1 接受，toml_edit 拒绝，拆行后重试。
+            if let Some(split) = toml_split_header_line(src) {
+                if let Ok(d) = split.parse::<toml_edit::DocumentMut>() {
+                    return Ok(sort_keys_deep(&toml_table_to_json(d.as_table())));
                 }
             }
             return Err(toml_error_text(&e, src));
@@ -6523,6 +6719,36 @@ mod configfmt_toml_misplaced_gap_tests {
                 Ok(v) => panic!("unexpected ok for {text:?}: {v}"),
             }
         }
+    }
+
+    /// go-toml v1 接受表头同行跟键值，本仓拆行后重试。
+    #[test]
+    fn header_line_with_inline_key_matches_go_toml_v1() {
+        for text in [
+            "[log] loglevel = \"warning\"\n",
+            "[log]loglevel = \"warning\"\n",
+            "[a][b]\n",
+            "[a] b = 1\nc = 2\n",
+            "[a.b] x = 1\n",
+            "[[inbounds]] port = 1080\n",
+        ] {
+            assert!(toml_to_json(text).is_ok(), "应解析成功: {text:?}");
+        }
+        assert_eq!(
+            toml_to_json("[a] b = 1\n").unwrap()["a"]["b"],
+            Value::from(1)
+        );
+        // 多行字符串里的表头样式内容不能被拆开。
+        assert!(toml_to_json("a = \"\"\"\n[x] y\n\"\"\"\n").is_ok());
+        assert_eq!(
+            toml_to_json("a = \"\"\"\n[x] y\n\"\"\"\n").unwrap()["a"],
+            Value::String("[x] y\n".into())
+        );
+        // 单行字符串同理。
+        assert_eq!(
+            toml_to_json("a = \"[x] y\"\n").unwrap()["a"],
+            Value::String("[x] y".into())
+        );
     }
 
     /// 表头专项诊断与 dotted key 后同名空表头。
