@@ -628,10 +628,16 @@ mod mergeconf_dump_escape_tests {
     #[test]
     fn dump_escapes_u2028_and_u2029_like_go_json() {
         // Go `encoding/json` 把 U+2028/U+2029 转义（JS 里的换行符），serde_json 不转义。
-        let out = dump_text(&json!({"tag": "a\u{2028}b\u{2029}c"}));
+        // 走真实配置字段（dump_text 会按官方结构体丢未知键）。
+        let mk = |tag: &str| {
+            dump_text(&json!({"inbounds": [{
+                "protocol": "socks", "port": 10800, "settings": {}, "tag": tag
+            }]}))
+        };
+        let out = mk("a\u{2028}b\u{2029}c");
         assert!(out.contains("a\\u2028b\\u2029c"), "{out}");
         // 其它字符原样（HTML 字符不转义、DEL 不转义、控制字符照旧）。
-        let out = dump_text(&json!({"tag": "a<b>&c\u{7f}d"}));
+        let out = mk("a<b>&c\u{7f}d");
         assert!(out.contains("a<b>&c\u{7f}d"), "{out}");
     }
 }

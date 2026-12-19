@@ -3203,10 +3203,10 @@ mod config_json_depth_tests {
     fn json_depth_overflow_matches_go_max_nesting_depth() {
         let mk = |n: usize| format!("{{\"x\":{}", "[".repeat(n));
         // 9999 层不报（官方 maxNestingDepth=10000，含顶层 `{` 正好 10000）。
-        assert_eq!(json_depth_overflow(&mk(9998), 10_000), None);
-        // 第 10000 个 `[`（含顶层 `{` 共 10001 层）在第 7 列。
-        assert_eq!(json_depth_overflow(&mk(9999), 10_000), Some((1, 7)));
-        assert_eq!(json_depth_overflow(&mk(10_001), 10_000), Some((1, 7)));
+        assert_eq!(json_depth_overflow(&mk(9999), 10_000), None);
+        // 第 10000 个 `[`（含顶层 `{` 共 10001 层）越界，`{"x":` 占 5 列 → 10005。
+        assert_eq!(json_depth_overflow(&mk(10_000), 10_000), Some((1, 10_005)));
+        assert_eq!(json_depth_overflow(&mk(10_001), 10_000), Some((1, 10_005)));
         // 字符串里的括号不计；跨行时回填行号与行内字节列（中文按字节算）。
         assert_eq!(
             json_depth_overflow("{\n\"a\": \"中文\", \"b\": [[[", 2),
