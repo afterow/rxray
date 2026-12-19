@@ -3951,8 +3951,15 @@ mod util_tests {
         assert!(
             observatory_decode_error(&json!({"observatory": {"probeInterval": "nope"}})).is_some()
         );
+        // observatory 只校验 probeInterval；interval 是未知字段，官方忽略。
+        assert_eq!(
+            observatory_decode_error(&json!({"observatory": {"interval": 123}})),
+            None
+        );
         // duration 字段非字符串（数字）。
-        assert!(observatory_decode_error(&json!({"observatory": {"interval": 123}})).is_some());
+        assert!(
+            observatory_decode_error(&json!({"observatory": {"probeInterval": 123}})).is_some()
+        );
         // burstObservatory.pingConfig.interval 非法。
         assert!(observatory_decode_error(&json!({
             "burstObservatory": {"pingConfig": {"interval": "bad"}}
