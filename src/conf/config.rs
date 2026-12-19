@@ -2872,21 +2872,12 @@ pub(crate) fn observatory_duration_span(text: &str) -> Option<(usize, String)> {
 /// Go 的字段解码顺序（文档顺序）检查 duration 字段。返回第一条错误文案。
 /// 观察器的 `duration.Duration` 解码期错误（`-dump` 也触发，批次 318）。
 pub(crate) fn observatory_decode_error(root: &serde_json::Value) -> Option<String> {
-    observatory_scan(root, false)
+    observatory_scan(root)
 }
 
-/// 官方按 JSON 键出现顺序解码：`inbounds` / `outbounds` 位置靠前时，它们的类型错
-/// 先于观测器的 duration 错报出。这里在扫描到这两个键时提前收手。
-fn observatory_doc_order_error(root: &serde_json::Value) -> Option<String> {
-    observatory_scan(root, true)
-}
-
-fn observatory_scan(root: &serde_json::Value, stop_at_main_lists: bool) -> Option<String> {
+fn observatory_scan(root: &serde_json::Value) -> Option<String> {
     let obj = root.as_object()?;
     for (k, v) in obj {
-        if stop_at_main_lists && matches!(k.as_str(), "inbounds" | "outbounds") {
-            return None;
-        }
         match k.as_str() {
             "observatory" => {
                 if let Some(o) = v.as_object() {
@@ -3330,13 +3321,6 @@ impl Config {
                 let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
                 format!("parse {path}: {}", strip_position(&detail))
             })?;
-        }
-        // 官方按 JSON 键出现顺序解码：观测器的 duration 字段若排在 `inbounds` /
-        // `outbounds` 之前，它的 `invalid duration` 先于主数组的类型错报出。
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(err) = observatory_doc_order_error(&v) {
-                return Err(observatory_decode_chain(err, path));
-            }
         }
         // 解码期的 Go 类型错误（批次 236/245/279/318）；`-dump` 走同一个函数。
         // 官方按 JSON 键序解码：观测器 duration 字段若出现在出错的字段之前，
@@ -3910,19 +3894,6 @@ mod util_tests {
             &r#"{"observatory":{"probeInterval":123}}"#[p3..p3 + 3],
             "123"
         );
-    }
-
-    #[test]
-    fn observatory_duration_precedes_main_lists_in_doc_order() {
-        // 官方按 JSON 键顺序解码：观测器排在主数组之前时先报 duration 错。
-        let v = json!({"burstObservatory": {"pingConfig": {"timeout": [null]}}, "outbounds": [-1]});
-        assert_eq!(
-            observatory_doc_order_error(&v).as_deref(),
-            Some("invalid duration: [<nil>]")
-        );
-        // 主数组在前时不抢跑，交给主数组自身的类型错。
-        let v = json!({"outbounds": [-1], "burstObservatory": {"pingConfig": {"timeout": [null]}}});
-        assert_eq!(observatory_doc_order_error(&v), None);
     }
 
     #[test]
