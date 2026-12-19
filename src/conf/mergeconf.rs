@@ -621,7 +621,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod mergeconf_dump_escape_tests {
     use super::*;
     use serde_json::json;
@@ -637,6 +636,7 @@ mod mergeconf_dump_escape_tests {
     }
 }
 
+#[cfg(test)]
 mod mergeconf_gap_tests {
     use super::*;
     use serde_json::json;

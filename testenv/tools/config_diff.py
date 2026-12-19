@@ -2368,6 +2368,12 @@ protocol = "freedom"
     ]:
         add_raw(_n, {"a.yaml": _body}, ["-dump", "-c", "a.yaml"])
         add_raw(_n + "（test）", {"a.yaml": _body}, ["-test", "-c", "a.yaml"])
+    # 嵌套深度：官方 `encoding/json` 上限 10000 层（超过报 `exceeded max depth`）。
+    for _n, _depth in [("深嵌套 200 层", 200), ("深嵌套 9999 层", 9999), ("超深嵌套 10000 层", 10000)]:
+        _pre = b'{"log":{"loglevel":"warning"},"x":'
+        _body = _pre + b"[" * _depth + b"]" * _depth + b"}"
+        add_raw(_n, {"a.json": _body}, ["-test", "-c", "a.json"])
+
     # dump 的字符串转义：Go `encoding/json` 转义 U+2028/U+2029，其它（HTML 字符、DEL）原样。
     for _n, _tag in [
         ("dump 转义 U+2028", "a\u2028b"),

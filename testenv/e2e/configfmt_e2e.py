@@ -332,6 +332,19 @@ def main():
                    b"inbounds: [{protocol: socks, port: 10800, settings: {}, tag: !!str 9}]\n",
                    0, "Configuration OK.")
 
+        # 嵌套深度：官方上限 10000 层，超出报 `exceeded max depth` 带位置串。
+        _deep_ok = os.path.join(tmp, "cf-deep-200.json")
+        with open(_deep_ok, "wb") as f:
+            f.write(b'{"log":{"loglevel":"warning"},"x":' + b"[" * 200 + b"]" * 200 + b"}")
+        _rc, _out, _ = rxray(["run", "-c", _deep_ok, "-test"], cwd=tmp)
+        check("[cf-json-deep-200]", _rc == 0 and "Configuration OK." in _out, _out[-120:])
+        _deep_bad = os.path.join(tmp, "cf-deep-10000.json")
+        with open(_deep_bad, "wb") as f:
+            f.write(b'{"log":{"loglevel":"warning"},"x":' + b"[" * 10000 + b"]" * 10000 + b"}")
+        _rc, _out, _ = rxray(["run", "-c", _deep_bad, "-test"], cwd=tmp)
+        check("[cf-json-deep-10000]",
+              _rc == 23 and "at line 1 char 10034 > exceeded max depth" in _out, _out[-160:])
+
         # dump 字符串转义：U+2028 落成 `\u2028`（Go encoding/json 行为）。
         _esc = os.path.join(tmp, "cf-dump-u2028.json")
         with open(_esc, "w", encoding="utf-8") as f:

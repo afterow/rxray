@@ -3148,6 +3148,74 @@ fn inbound_port_build_only(text: &str) -> Option<String> {
         .filter(|m| m.starts_with("infra/conf: failed to build inbound config"))
 }
 
+/// 按官方 `encoding/json` 的 `maxNestingDepth` 扫嵌套深度：`{`/`[` 计数、`}`/`]` 减少，
+/// 超过 `limit` 立即返回 (行, 1-based 字节列)；字符串内的括号与转义不计。
+fn json_depth_overflow(text: &str, limit: usize) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    let mut depth = 0usize;
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            match c {
+                b'\\' => i += 2,
+                b'"' => {
+                    in_str = false;
+                    i += 1;
+                }
+                b'\n' => {
+                    line += 1;
+                    line_start = i + 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > limit {
+                    return Some((line, i - line_start + 1));
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'\n' => {
+                line += 1;
+                line_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod config_json_depth_tests {
+    use super::*;
+
+    #[test]
+    fn json_depth_overflow_matches_go_max_nesting_depth() {
+        let mk = |n: usize| format!("{{\"x\":{}", "[".repeat(n));
+        // 9999 层不报（官方 maxNestingDepth=10000，含顶层 `{` 正好 10000）。
+        assert_eq!(json_depth_overflow(&mk(9998), 10_000), None);
+        // 第 10000 个 `[`（含顶层 `{` 共 10001 层）在第 7 列。
+        assert_eq!(json_depth_overflow(&mk(9999), 10_000), Some((1, 7)));
+        assert_eq!(json_depth_overflow(&mk(10_001), 10_000), Some((1, 7)));
+        // 字符串里的括号不计；跨行时回填行号与行内字节列（中文按字节算）。
+        assert_eq!(
+            json_depth_overflow("{\n\"a\": \"中文\", \"b\": [[[", 2),
+            Some((2, 24))
+        );
+        assert_eq!(json_depth_overflow("{\"a\": \"[[[\"}", 2), None);
+    }
+}
+
 impl Config {
     pub fn load(path: &str) -> Result<Self, String> {
         let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
@@ -3163,17 +3231,27 @@ impl Config {
         // beginning of object key string`，而不是 log 的类型错）。
         // 流式 `Deserializer` 只解第一个 JSON 值，尾部垃圾不校验（`{"a":1} x` 判 OK）。
         let strict_json = crate::configfmt::strict_json_enabled();
+        // 官方 `encoding/json` 的嵌套上限是 10000（第 10000 个开括号就报）；serde 默认
+        // 128 层且措辞不同，先按官方规则扫一遍深度，再放开 serde 的限制。
+        if let Some((line, ch)) = json_depth_overflow(&text, 10_000) {
+            return Err(format!(
+                "parse {path}: at line {line} char {ch} > exceeded max depth"
+            ));
+        }
         let mut de = serde_json::Deserializer::from_str(&text);
-        let mut value =
-            <serde_json::Value as serde::Deserialize>::deserialize(&mut de).map_err(|e| {
-                let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
-                let detail = if strict_json {
-                    strip_position(&detail)
-                } else {
-                    detail
-                };
-                format!("parse {path}: {detail}")
-            })?;
+        de.disable_recursion_limit();
+        let mut value = <serde_json::Value as serde::Deserialize>::deserialize(
+            serde_stacker::Deserializer::new(&mut de),
+        )
+        .map_err(|e| {
+            let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
+            let detail = if strict_json {
+                strip_position(&detail)
+            } else {
+                detail
+            };
+            format!("parse {path}: {detail}")
+        })?;
         // strict 走官方 `json.Unmarshal`：整个输入必须恰好是一个值，尾部多出的 token
         // （含注释的 `/`）报 `invalid character '/' after top-level value`，且不带位置串。
         if strict_json {

@@ -47,6 +47,17 @@ pub(crate) use tokio::net::{TcpListener, TcpStream};
 pub(crate) use x25519_dalek::StaticSecret;
 
 fn main() {
+    // 配置深度上限是官方的 10000 层：`serde_json::Value` 的解析/遍历/Drop 都是递归的，
+    // 主线程默认 8MB 栈在几千层就会溢出。整体挪到 256MB 栈的线程上跑。
+    let child = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(real_main)
+        .expect("failed to spawn main thread");
+    let code = child.join().unwrap_or(1);
+    std::process::exit(code);
+}
+
+fn real_main() -> i32 {
     // 官方 `common/xudp.init.0` 在包初始化阶段就解 `XRAY_XUDP_BASEKEY`，
     // 值不合法直接 panic（连 `xray version` 都起不来）。这里放在同样早的位置：
     // 打出官方原文并按其退出码 2 结束。
@@ -66,4 +77,5 @@ fn main() {
         .build()
         .expect("failed to build tokio runtime");
     rt.block_on(async_main());
+    0
 }
