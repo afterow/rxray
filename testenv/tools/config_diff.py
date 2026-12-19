@@ -2122,6 +2122,9 @@ def builtin_cases() -> list[dict]:
     add_raw("trojan 出站 settings 缺失时报 servers 成员数", {"a.json": '{"outbounds":[{"protocol":"trojan","settings":null},{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":[1.5]}]}}]}'}, ["-c", "a.json"])
     add_raw("vless 出站空 settings 报 vnext 成员数", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{}},{"xUnknownKey":1}]}'}, ["-c", "a.json"])
     add_raw("vless 出站 vnext 缺失报成员数", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{"encryption":"none"}},{"xUnknownKey":1}]}'}, ["-c", "a.json"])
+    add_raw("vless 入站 clients 错误先于 decryption 缺失", {"a.json": '{"inbounds":[{"port":443,"protocol":"vless","settings":{"clients":[{"id":1.5,"flow":"xtls-rprx-vision"}],"decryption":null}}],"outbounds":[{"protocol":"freedom"}]}'}, ["-c", "a.json"])
+    add_raw("vless 入站 clients 错误先于 decryption 类型错", {"a.json": '{"inbounds":[{"port":443,"protocol":"vless","settings":{"clients":[{"id":"x"}],"decryption":123}}],"outbounds":[{"protocol":"freedom"}]}'}, ["-c", "a.json"])
+    add_raw("vless 入站空 clients 报 decryption 缺失", {"a.json": '{"inbounds":[{"port":443,"protocol":"vless","settings":{"clients":[],"decryption":null}}],"outbounds":[{"protocol":"freedom"}]}'}, ["-c", "a.json"])
 
     add_raw("toml 语法错 重复表头", {"a.toml": "[a]\nb = 1\n[a]\n"}, ["-c", "a.toml"])
     add_raw("toml 语法错 非法布尔", {"a.toml": "a = tru"}, ["-c", "a.toml"])

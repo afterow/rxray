@@ -4491,19 +4491,6 @@ fn inbound_settings_fields_error(
                     }
                 }
             }
-            if let Some(d) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("decryption")) {
-                if is_null(&d.value) {
-                    return Some(format!(
-                        "{head}{handler}infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"
-                    ));
-                }
-                if !matches!(d.value.kind, Kind::Leaf("string")) {
-                    return Some(format!(
-                        "{head}{detour}json: cannot unmarshal {} into Go struct field VLessInboundConfig.decryption of type string",
-                        kind_name(&d.value.kind)
-                    ));
-                }
-            }
             // account 层（`flow` / `encryption`）的错误要等整个 `clients` 数组解完再报。
             let mut deferred: Option<String> = None;
             if let Some(cl) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("clients")) {
@@ -4636,6 +4623,21 @@ fn inbound_settings_fields_error(
             }
             if let Some(msg) = deferred {
                 return Some(msg);
+            }
+            // 官方 `VLessInboundConfig.Build` 先跑完 clients 的用户解码，再检查
+            // `decryption`，所以 users 层的错误优先于 decryption 缺失/类型错。
+            if let Some(d) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("decryption")) {
+                if is_null(&d.value) {
+                    return Some(format!(
+                        "{head}{handler}infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"
+                    ));
+                }
+                if !matches!(d.value.kind, Kind::Leaf("string")) {
+                    return Some(format!(
+                        "{head}{detour}json: cannot unmarshal {} into Go struct field VLessInboundConfig.decryption of type string",
+                        kind_name(&d.value.kind)
+                    ));
+                }
             }
             // `fallbacks[i]` 的字段类型：官方 `VLessInboundFallback` 里 `Path`/`Alpn`/`Name`
             // 是 string、`Xver` 是 uint64、`Dest` 是 `jsontext.Value`（任何类型都收）。
