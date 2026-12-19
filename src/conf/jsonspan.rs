@@ -4468,24 +4468,76 @@ fn inbound_settings_fields_error(
             } else {
                 ("invalid VMess user", "VMessAccount")
             };
-            // 官方按 JSON 键出现顺序解码：`fallbacks` 排在 `decryption` 之前时，
-            // fallbacks 元素的形状错误先于 decryption 的类型错误报出。
+            // 解码期（detour 反序列化）按 settings 键序报字段类型错：`clients` / `users`
+            // 元素是 `jsontext.Value`（任何类型都收），因此只有 `decryption` 与
+            // `fallbacks` 会在这里出错；这些错都早于 Build 期的用户解码。
             if proto == "vless" {
-                if let (Some(fi), Some(di)) = (
-                    sf.iter()
-                        .position(|f| f.key.eq_ignore_ascii_case("fallbacks")),
-                    sf.iter()
-                        .position(|f| f.key.eq_ignore_ascii_case("decryption")),
-                ) {
-                    if fi < di {
-                        if let Kind::Array(items) = &sf[fi].value.kind {
-                            for (i, it) in items.iter().enumerate() {
-                                if !is_null(it) && !matches!(it.kind, Kind::Object(_)) {
-                                    return Some(format!(
-                                        "{head}{detour}json: cannot unmarshal {} into VLessInboundConfig.fallbacks.{i} of type conf.VLessInboundFallback",
-                                        kind_name(&it.kind)
-                                    ));
+                for f in sf {
+                    if f.key.eq_ignore_ascii_case("decryption") {
+                        if is_null(&f.value) {
+                            continue;
+                        }
+                        if !matches!(f.value.kind, Kind::Leaf("string")) {
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {} into Go struct field VLessInboundConfig.decryption of type string",
+                                kind_name(&f.value.kind)
+                            ));
+                        }
+                    } else if f.key.eq_ignore_ascii_case("fallbacks") {
+                        if is_null(&f.value) {
+                            continue;
+                        }
+                        let Kind::Array(items) = &f.value.kind else {
+                            continue;
+                        };
+                        for (i, it) in items.iter().enumerate() {
+                            if !is_null(it) && !matches!(it.kind, Kind::Object(_)) {
+                                return Some(format!(
+                                    "{head}{detour}json: cannot unmarshal {} into VLessInboundConfig.fallbacks.{i} of type conf.VLessInboundFallback",
+                                    kind_name(&it.kind)
+                                ));
+                            }
+                            let Kind::Object(cf) = &it.kind else { continue };
+                            for c in cf {
+                                let tag = if c.key.eq_ignore_ascii_case("xver") {
+                                    "xver"
+                                } else if c.key.eq_ignore_ascii_case("path") {
+                                    "path"
+                                } else if c.key.eq_ignore_ascii_case("alpn") {
+                                    "alpn"
+                                } else if c.key.eq_ignore_ascii_case("name") {
+                                    "name"
+                                } else if c.key.eq_ignore_ascii_case("type") {
+                                    "type"
+                                } else {
+                                    continue;
+                                };
+                                let want = if tag == "xver" { "uint64" } else { "string" };
+                                if is_null(&c.value) {
+                                    continue;
                                 }
+                                let ok = if want == "string" {
+                                    matches!(c.value.kind, Kind::Leaf("string"))
+                                } else {
+                                    matches!(c.value.kind, Kind::Leaf("number"))
+                                        && raw[c.value.start..c.value.end].parse::<u64>().is_ok()
+                                };
+                                if ok {
+                                    continue;
+                                }
+                                let kind = if want == "string" {
+                                    kind_name(&c.value.kind).to_string()
+                                } else {
+                                    match c.value.kind {
+                                        Kind::Leaf("number") => {
+                                            format!("number {}", &raw[c.value.start..c.value.end])
+                                        }
+                                        ref other => kind_name(other).to_string(),
+                                    }
+                                };
+                                return Some(format!(
+                                    "{head}{detour}json: cannot unmarshal {kind} into Go struct field VLessInboundConfig.fallbacks.{i}.{tag} of type {want}"
+                                ));
                             }
                         }
                     }
@@ -4637,67 +4689,6 @@ fn inbound_settings_fields_error(
                         "{head}{detour}json: cannot unmarshal {} into Go struct field VLessInboundConfig.decryption of type string",
                         kind_name(&d.value.kind)
                     ));
-                }
-            }
-            // `fallbacks[i]` 的字段类型：官方 `VLessInboundFallback` 里 `Path`/`Alpn`/`Name`
-            // 是 string、`Xver` 是 uint64、`Dest` 是 `jsontext.Value`（任何类型都收）。
-            // 类型错在 detour 反序列化阶段报，Go 按 JSON 键出现顺序解，先撞上哪个报哪个；
-            // `xver` 值 >2 才在 handler 层报 `invalid PROXY protocol version`（见 validate）。
-            if let Some(fb) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("fallbacks")) {
-                if let Kind::Array(items) = &fb.value.kind {
-                    for (i, it) in items.iter().enumerate() {
-                        // 元素非对象：官方在 detour 反序列化阶段报结构路径（不带
-                        // `Go struct field`）；`null` 元素官方会 nil 解引用崩溃，不追。
-                        if !is_null(it) && !matches!(it.kind, Kind::Object(_)) {
-                            return Some(format!(
-                                "{head}{detour}json: cannot unmarshal {} into VLessInboundConfig.fallbacks.{i} of type conf.VLessInboundFallback",
-                                kind_name(&it.kind)
-                            ));
-                        }
-                        let Kind::Object(cf) = &it.kind else { continue };
-                        for c in cf {
-                            // 规范 tag 名（官方回显 JSON tag，不回显输入键大小写）。
-                            let tag = if c.key.eq_ignore_ascii_case("xver") {
-                                "xver"
-                            } else if c.key.eq_ignore_ascii_case("path") {
-                                "path"
-                            } else if c.key.eq_ignore_ascii_case("alpn") {
-                                "alpn"
-                            } else if c.key.eq_ignore_ascii_case("name") {
-                                "name"
-                            } else if c.key.eq_ignore_ascii_case("type") {
-                                "type"
-                            } else {
-                                continue;
-                            };
-                            let want = if tag == "xver" { "uint64" } else { "string" };
-                            if is_null(&c.value) {
-                                continue;
-                            }
-                            let ok = if want == "string" {
-                                matches!(c.value.kind, Kind::Leaf("string"))
-                            } else {
-                                matches!(c.value.kind, Kind::Leaf("number"))
-                                    && raw[c.value.start..c.value.end].parse::<u64>().is_ok()
-                            };
-                            if ok {
-                                continue;
-                            }
-                            let kind = if want == "string" {
-                                kind_name(&c.value.kind).to_string()
-                            } else {
-                                match c.value.kind {
-                                    Kind::Leaf("number") => {
-                                        format!("number {}", &raw[c.value.start..c.value.end])
-                                    }
-                                    ref other => kind_name(other).to_string(),
-                                }
-                            };
-                            return Some(format!(
-                                "{head}{detour}json: cannot unmarshal {kind} into Go struct field VLessInboundConfig.fallbacks.{i}.{tag} of type {want}"
-                            ));
-                        }
-                    }
                 }
             }
             // `decryption` 值域：官方 inbound handler 层用 `parse_mlkem` 判定，
@@ -8018,6 +8009,29 @@ Config.routing.balancers.0.strategy.type of type string"
         assert!(
             m.ends_with(
                 "json: cannot unmarshal bool into Go struct field VLessInboundConfig.decryption of type string"
+            ),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn vless_fallback_field_type_precedes_user_decode() {
+        // `clients` 元素是 `jsontext.Value`，解码期不报错；`fallbacks[i].path` 的类型错
+        // 属 detour 反序列化阶段，早于 Build 期的用户解码。
+        let cfg = r#"{"inbounds":[{"tag":"t","protocol":"vless","port":443,"settings":{"clients":[1.5],"fallbacks":[{"xver":0,"path":false}],"decryption":"none"}}]}"#;
+        let m = inbound_build_error(cfg).unwrap();
+        assert!(
+            m.ends_with(
+                "json: cannot unmarshal bool into Go struct field VLessInboundConfig.fallbacks.0.path of type string"
+            ),
+            "{m}"
+        );
+        // `clients` 里 id 非字符串属 Build 期；fallbacks 类型错仍优先。
+        let cfg = r#"{"inbounds":[{"tag":"t","protocol":"vless","port":443,"settings":{"clients":[{"id":1.5}],"fallbacks":[{"dest":80,"alpn":1}],"decryption":"none"}}]}"#;
+        let m = inbound_build_error(cfg).unwrap();
+        assert!(
+            m.ends_with(
+                "json: cannot unmarshal number into Go struct field VLessInboundConfig.fallbacks.0.alpn of type string"
             ),
             "{m}"
         );

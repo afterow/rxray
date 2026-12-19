@@ -1929,6 +1929,10 @@ def builtin_cases() -> list[dict]:
     add('finalmask udp noise type 为对象', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'array', 'packet': 'aa'}, {'type': {'a': None}, 'packet': 'aa'}]}}]}}}]})
     add('finalmask udp noise 元素为数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}, 'streamSettings': {'network': 'udp', 'finalMask': {'udp': [{'type': 'noise', 'settings': {'noise': [[]]}}]}}}]})
     add('vless fallbacks type unix 缺 dest', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'decryption': 'none', 'clients': [{'id': '11111111-1111-1111-1111-111111111111'}], 'fallbacks': [{'name': 'u', 'alpn': '', 'path': '/u', 'type': 'unix'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- vless 入站：解码期（detour）字段类型错早于 Build 期用户解码 ----
+    add('vless clients 元素非对象与 fallbacks.path 类型错', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'clients': [1.5], 'fallbacks': [{'xver': 0, 'path': False}], 'decryption': 'none'}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('vless clients id 类型错与 fallbacks.alpn 类型错', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'clients': [{'id': 1.5}], 'fallbacks': [{'dest': 80, 'alpn': 1}], 'decryption': 'none'}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    add('vless fallbacks 在前 clients 在后仍报 fallbacks.path', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'fallbacks': [{'xver': 0, 'path': False}, {'dest': 80}], 'clients': [{'id': 'x'}], 'decryption': 'none'}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     # ---- JSON 语法错：官方流式 Decoder 的 Go 措辞（`char` 是行内字节偏移 +1） ----
     add("JSON 语法错 对象被截断", '{"a":')
     add("JSON 语法错 对象多余逗号", '{"a":1,}')
