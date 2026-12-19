@@ -2806,6 +2806,68 @@ fn duration_field(obj: &serde_json::Map<String, serde_json::Value>) -> Option<St
     None
 }
 
+/// `duration.Duration` 值错误（`invalid duration: …` 或 `time.ParseDuration` 文案）。
+fn duration_node_error(raw: &str, n: &crate::jsonspan::Node) -> Option<String> {
+    let piece = raw.get(n.start..n.end)?;
+    let v: serde_json::Value = serde_json::from_str(piece).ok()?;
+    match v.as_str() {
+        Some(s) => crate::godur::parse_duration(s).err(),
+        None => Some(format!(
+            "invalid duration: {}",
+            crate::godur::format_value(&v)
+        )),
+    }
+}
+
+/// observatory / burstObservatory 里 duration 字段错误的**偏移**与文案。
+/// 官方按 JSON 键序解码，duration 错与同层其它字段的类型错谁先出现就报谁，
+/// 因此调用方需要用偏移与 `decode_span_error_pos` 比较。
+pub(crate) fn observatory_duration_span(text: &str) -> Option<(usize, String)> {
+    use crate::jsonspan::{Kind, Node};
+    let root: Node = crate::jsonspan::parse(text)?;
+    let Kind::Object(top) = &root.kind else {
+        return None;
+    };
+    for f in top {
+        if f.key.eq_ignore_ascii_case("observatory") {
+            let Kind::Object(obj) = &f.value.kind else {
+                continue;
+            };
+            for g in obj {
+                if !g.key.eq_ignore_ascii_case("probeInterval") {
+                    continue;
+                }
+                if let Some(e) = duration_node_error(text, &g.value) {
+                    return Some((g.value.start, e));
+                }
+            }
+        } else if f.key.eq_ignore_ascii_case("burstObservatory") {
+            let Kind::Object(obj) = &f.value.kind else {
+                continue;
+            };
+            for g in obj {
+                if !g.key.eq_ignore_ascii_case("pingConfig") {
+                    continue;
+                }
+                let Kind::Object(pc) = &g.value.kind else {
+                    continue;
+                };
+                for h in pc {
+                    if !(h.key.eq_ignore_ascii_case("interval")
+                        || h.key.eq_ignore_ascii_case("timeout"))
+                    {
+                        continue;
+                    }
+                    if let Some(e) = duration_node_error(text, &h.value) {
+                        return Some((h.value.start, e));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 解码期检查：按文档顺序遍历顶层键，碰到 observatory / burstObservatory 就按
 /// Go 的字段解码顺序（文档顺序）检查 duration 字段。返回第一条错误文案。
 /// 观察器的 `duration.Duration` 解码期错误（`-dump` 也触发，批次 318）。
@@ -2851,6 +2913,12 @@ fn observatory_scan(root: &serde_json::Value, stop_at_main_lists: bool) -> Optio
 /// 解码期（官方 `serial.DecodeJSONConfig`）的 Go 类型错误：返回完整错误链。
 /// 官方 `-dump` 也走同一条解码路径（`core.GetMergedConfig`），因此 dump 复用本函数（批次 318）。
 pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
+    decode_span_error_pos(text, path).map(|(_, msg)| msg)
+}
+
+/// 同 [`decode_span_error`]，但额外返回错误值在全文中的偏移，供调用方与
+/// observatory duration 错按「官方按 JSON 键序解码」的先后规则比较。
+pub(crate) fn decode_span_error_pos(text: &str, path: &str) -> Option<(usize, String)> {
     // `routing.balancers[].strategy` / `.strategy.type` 的 Go 类型错误发生在
     // `serial.DecodeJSONConfig` 的解码期，必须带 `at line L char C`（批次 236）。
     // `inbounds[].port` 的 `PortList` 解码期错误；`null` 那条属于 Build 期，单独走。
@@ -2933,9 +3001,12 @@ pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
         } else {
             "failed to read config file"
         };
-        return Some(format!(
-            "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
+        return Some((
+            pos,
+            format!(
+                "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
 infra/conf/serial: {prefix} {at}> {msg}"
+            ),
         ));
     }
     None
@@ -3268,7 +3339,14 @@ impl Config {
             }
         }
         // 解码期的 Go 类型错误（批次 236/245/279/318）；`-dump` 走同一个函数。
-        if let Some(msg) = decode_span_error(&text, path) {
+        // 官方按 JSON 键序解码：观测器 duration 字段若出现在出错的字段之前，
+        // `invalid duration` 先报。
+        if let Some((pos, msg)) = decode_span_error_pos(&text, path) {
+            if let Some((dpos, dmsg)) = observatory_duration_span(&text) {
+                if dpos < pos {
+                    return Err(observatory_decode_chain(dmsg, path));
+                }
+            }
             return Err(msg);
         }
         // 官方 `Config.Build` 的第一个配置段就是 `api`，`APIConfig.Build` 只校验
@@ -3807,6 +3885,31 @@ mod util_tests {
         assert!(parse_reality_pubkey("AAAA").is_err());
         // 空串同样长度不足。
         assert!(parse_reality_pubkey("").is_err());
+    }
+
+    #[test]
+    fn observatory_duration_span_follows_key_order() {
+        // pingConfig 内 duration 排在其它字段之前：返回 duration 错及其值偏移。
+        let t = r#"{"burstObservatory":{"pingConfig":{"timeout":{},"destination":65536}}}"#;
+        let (pos, msg) = observatory_duration_span(t).unwrap();
+        assert_eq!(msg, "invalid duration: map[]");
+        assert_eq!(&t[pos..pos + 2], "{}");
+        // duration 排在后面：span 扫描仍返回它，由调用方按偏移比较后让类型错优先。
+        let t2 = r#"{"burstObservatory":{"pingConfig":{"destination":65536,"timeout":{}}}}"#;
+        let (p2, _) = observatory_duration_span(t2).unwrap();
+        assert!(p2 > t2.find("65536").unwrap());
+        // 合法 duration 无错误。
+        assert!(observatory_duration_span(
+            r#"{"burstObservatory":{"pingConfig":{"destination":"u","timeout":"5s"}}}"#
+        )
+        .is_none());
+        let (p3, m3) =
+            observatory_duration_span(r#"{"observatory":{"probeInterval":123}}"#).unwrap();
+        assert_eq!(m3, "invalid duration: 123");
+        assert_eq!(
+            &r#"{"observatory":{"probeInterval":123}}"#[p3..p3 + 3],
+            "123"
+        );
     }
 
     #[test]

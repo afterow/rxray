@@ -1495,6 +1495,16 @@ def builtin_cases() -> list[dict]:
             "inbounds": [socks_in], "outbounds": [freedom],
             "observatory": {"subjectSelector": ["proxy"], "probeUrl": "https://a",
                             "probeInterval": _dv}})
+    # duration 与其它字段的类型错按 JSON 键序取先（官方逐字段解码，首个错误胜出）。
+    add("burstObservatory timeout 先于 destination 类型错", {"inbounds": [socks_in], "outbounds": [freedom],
+        "burstObservatory": {"subjectSelector": ["proxy"],
+                             "pingConfig": {"timeout": {}, "destination": 65536}}})
+    add("burstObservatory destination 先于 timeout 类型错", {"inbounds": [socks_in], "outbounds": [freedom],
+        "burstObservatory": {"subjectSelector": ["proxy"],
+                             "pingConfig": {"destination": 65536, "timeout": {}}}})
+    add("burstObservatory interval 先于 destination 类型错", {"inbounds": [socks_in], "outbounds": [freedom],
+        "burstObservatory": {"subjectSelector": ["proxy"],
+                             "pingConfig": {"interval": 123, "destination": 65536}}})
     add("burstObservatory 缺 probeURL", {"inbounds": [socks_in], "outbounds": [freedom], "observatory": {
         "subjectSelector": ["proxy"], "probeUrl": "https://a",
         "burstObservatory": {"subjectSelector": ["proxy"]}}})
