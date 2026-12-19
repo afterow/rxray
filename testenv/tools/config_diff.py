@@ -1947,6 +1947,12 @@ def builtin_cases() -> list[dict]:
     add('vless clients 元素非对象与 fallbacks.path 类型错', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'clients': [1.5], 'fallbacks': [{'xver': 0, 'path': False}], 'decryption': 'none'}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('vless clients id 类型错与 fallbacks.alpn 类型错', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'clients': [{'id': 1.5}], 'fallbacks': [{'dest': 80, 'alpn': 1}], 'decryption': 'none'}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('vless fallbacks 在前 clients 在后仍报 fallbacks.path', {'inbounds': [{'protocol': 'vless', 'port': 10800, 'settings': {'fallbacks': [{'xver': 0, 'path': False}, {'dest': 80}], 'clients': [{'id': 'x'}], 'decryption': 'none'}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- 解码期按 JSON 键序：vnext 元素内 port 溢出先于 users 类型错 ----
+    add('vless 出站 vnext port 溢出先于 users', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [{'address': '127.0.0.1', 'port': 2147483647, 'users': 1.5}]}}]})
+    # ---- finalmask udp：xdns domains 字段类型错（解码期，按数组序先于后续元素） ----
+    add('finalmask udp xdns domains labelLimit 类型错', {'outbounds': [{'tag': 'hy', 'protocol': 'freedom', 'streamSettings': {'network': 'tcp', 'finalMask': {'udp': [{'type': 'xdns', 'settings': {'domains': [{'labelLimit': {}}]}}, {'type': 'noise', 'settings': [None]}]}}}]})
+    add('finalmask udp xdns domains names 元素类型错', {'outbounds': [{'tag': 'hy', 'protocol': 'freedom', 'streamSettings': {'network': 'tcp', 'finalMask': {'udp': [{'type': 'xdns', 'settings': {'domains': [{'names': ['a', 1.5]}]}}]}}}]})
+    add('finalmask udp xdns domains types 元素类型错', {'outbounds': [{'tag': 'hy', 'protocol': 'freedom', 'streamSettings': {'network': 'tcp', 'finalMask': {'udp': [{'type': 'xdns', 'settings': {'domains': [{'types': [1, 2.5]}]}}]}}}]})
     # ---- JSON 语法错：官方流式 Decoder 的 Go 措辞（`char` 是行内字节偏移 +1） ----
     add("JSON 语法错 对象被截断", '{"a":')
     add("JSON 语法错 对象多余逗号", '{"a":1,}')

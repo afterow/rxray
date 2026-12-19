@@ -3929,13 +3929,63 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                     match &f.value.kind {
                                         Kind::Array(items) => {
                                             for (i, it) in items.iter().enumerate() {
-                                                if is_null(it) || matches!(it.kind, Kind::Object(_)) {
+                                                if is_null(it) {
                                                     continue;
                                                 }
-                                                return Some(format!(
-                                                    "{mask_head}json: cannot unmarshal {} into XDNS.domains.{i} of type conf.XDNSDomain",
-                                                    kind_name(&it.kind)
-                                                ));
+                                                let Kind::Object(cf) = &it.kind else {
+                                                    return Some(format!(
+                                                        "{mask_head}json: cannot unmarshal {} into XDNS.domains.{i} of type conf.XDNSDomain",
+                                                        kind_name(&it.kind)
+                                                    ));
+                                                };
+                                                // 官方按 JSON 键序解 `XDNSDomain` 各字段：
+                                                // `names []string`、`types []int32`、
+                                                // `lenLimit`/`labelLimit`/`edns0` int32。
+                                                for c in cf {
+                                                    if is_null(&c.value) {
+                                                        continue;
+                                                    }
+                                                    let low = c.key.to_ascii_lowercase();
+                                                    let (tag, scalar_ty, elem_ty) = match low.as_str()
+                                                    {
+                                                        "names" => ("names", "[]string", Some("string")),
+                                                        "types" => ("types", "[]int32", Some("int32")),
+                                                        "lenlimit" => ("lenLimit", "int32", None),
+                                                        "labellimit" => ("labelLimit", "int32", None),
+                                                        "edns0" => ("edns0", "int32", None),
+                                                        _ => continue,
+                                                    };
+                                                    let Some(et) = elem_ty else {
+                                                        if kind_matches(raw, &c.value, "int32") {
+                                                            continue;
+                                                        }
+                                                        return Some(format!(
+                                                            "{mask_head}json: cannot unmarshal {} into Go struct field XDNS.domains.{i}.{tag} of type int32",
+                                                            go_kind_text(raw, &c.value, "int32")
+                                                        ));
+                                                    };
+                                                    let Kind::Array(xs) = &c.value.kind else {
+                                                        return Some(format!(
+                                                            "{mask_head}json: cannot unmarshal {} into Go struct field XDNS.domains.{i}.{tag} of type {scalar_ty}",
+                                                            kind_name(&c.value.kind)
+                                                        ));
+                                                    };
+                                                    for (j, x) in xs.iter().enumerate() {
+                                                        if is_null(x) || kind_matches(raw, x, et) {
+                                                            continue;
+                                                        }
+                                                        // `[]string` 元素错不带字面量（`number`），
+                                                        // `[]int32` 元素错带（`number 2.5`）。
+                                                        let shown = if et == "string" {
+                                                            kind_name(&x.kind).to_string()
+                                                        } else {
+                                                            go_kind_text(raw, x, et)
+                                                        };
+                                                        return Some(format!(
+                                                            "{mask_head}json: cannot unmarshal {shown} into XDNS.domains.{i}.{tag}.{j} of type {et}"
+                                                        ));
+                                                    }
+                                                }
                                             }
                                         }
                                         _ => {
@@ -6863,27 +6913,47 @@ Multiple endpoints in \"{what}\" should use multiple {label} outbounds and routi
                 kind_name(&item.kind)
             )));
         }
-        // detour 阶段逐成员解析 `users`（`[]jsontext.Value`）：非数组是解码期类型错，
-        // 同样早于 handler 的成员数校验。
+        // 官方 detour 阶段按 JSON 键序逐字段解 vnext 元素：`address`（`*Address`）、
+        // `port`（uint16）、`users`（`[]jsontext.Value`）谁先出错报谁，且都早于
+        // handler 的成员数校验。
         if matches!(proto, "vmess" | "vless") {
             if let Kind::Object(ef) = &item.kind {
-                if let Some(f) = ef
-                    .iter()
-                    .find(|f| f.key.eq_ignore_ascii_case("users"))
-                    .filter(|f| !is_null(&f.value))
-                {
-                    if !matches!(f.value.kind, Kind::Array(_)) {
-                        return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.users of type []jsontext.Value",
-                            kind_name(&f.value.kind)
-                        )));
+                for f in ef {
+                    if is_null(&f.value) {
+                        continue;
+                    }
+                    match f.key.to_ascii_lowercase().as_str() {
+                        "address" => {
+                            if !matches!(f.value.kind, Kind::Leaf("string")) {
+                                return Some(load(&format!(
+                                    "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
+                                    &raw[f.value.start..f.value.end],
+                                    kind_name(&f.value.kind)
+                                )));
+                            }
+                        }
+                        "port" => {
+                            if !kind_matches(raw, &f.value, "uint16") {
+                                return Some(load(&format!(
+                                    "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.port of type uint16",
+                                    go_kind_text(raw, &f.value, "uint16")
+                                )));
+                            }
+                        }
+                        "users" => {
+                            if !matches!(f.value.kind, Kind::Array(_)) {
+                                return Some(load(&format!(
+                                    "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.users of type []jsontext.Value",
+                                    kind_name(&f.value.kind)
+                                )));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-        }
-        // detour 阶段逐成员解析 `address`（`*Address`）：非字符串立即报
-        // `invalid address: <原文>`，比 handler 的成员数校验更早。
-        if let Kind::Object(ef) = &item.kind {
+        } else if let Kind::Object(ef) = &item.kind {
+            // `servers`（shadowsocks / trojan）：`address` 非字符串即报 `invalid address`。
             if let Some(f) = ef
                 .iter()
                 .find(|f| f.key.eq_ignore_ascii_case("address"))
