@@ -2785,9 +2785,13 @@ fn toml_string_escape_error(text: &str) -> Option<String> {
                 ls -= 1;
             }
             let content_col = content - ls + 1;
+            let start_line = line_no;
             let mut j = content;
             loop {
                 if j >= c.len() {
+                    if triple {
+                        return Some(format!("({start_line}, {content_col}): unclosed string"));
+                    }
                     return None;
                 }
                 if c[j] == '\n' && !triple {
@@ -2854,8 +2858,10 @@ fn toml_string_escape_error(text: &str) -> Option<String> {
                             j = k;
                             continue;
                         }
-                        other => {
-                            let ch = other.unwrap_or('\n');
+                        None => {
+                            return Some(format!("({start_line}, {content_col}): unclosed string"));
+                        }
+                        Some(ch) => {
                             return Some(format!(
                                 "({line_no}, {content_col}): invalid escape sequence: \\{ch}"
                             ));
@@ -2872,7 +2878,7 @@ fn toml_string_escape_error(text: &str) -> Option<String> {
                     break;
                 }
                 let cu = c[j] as u32;
-                if cu == 0x7f || (cu < 0x20 && c[j] != '\t') {
+                if cu == 0x7f || (cu < 0x20 && c[j] != '\t' && !(triple && c[j] == '\n')) {
                     return Some(format!(
                         "({line_no}, {content_col}): unescaped control character U+{cu:04X}"
                     ));
@@ -6103,7 +6109,7 @@ mod configfmt_toml_escape_gap_tests {
             format!("{head}(1, 6): unfinished unicode escape")
         );
         // 行尾裸反斜杠是 unclosed，普通未闭合按裸换行字符报。
-        assert_eq!(err("a = \"x\\"), format!("{head}(1, 6): unclosed string"));
+        assert_eq!(err("a = \"x\\\n"), format!("{head}(1, 6): unclosed string"));
         assert_eq!(
             err("a = \"x\n"),
             format!("{head}(1, 6): unescaped control character U+000A")
