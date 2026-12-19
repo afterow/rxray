@@ -2169,6 +2169,61 @@ def builtin_cases() -> list[dict]:
     add_raw("toml 裸日期 月零", {"a.toml": "a = 1979-00-00\n"}, ["-c", "a.toml"])
     add_raw("toml 裸日期 日零", {"a.toml": "a = 1979-05-00\n"}, ["-c", "a.toml"])
     add_raw("toml 裸日期 日位数不足", {"a.toml": "a = 1979-05-2\n"}, ["-c", "a.toml"])
+    add_raw(
+        "toml 年份三位 日期",
+        {"a.toml": "a = 197-05-27\n"},
+        ["-c", "a.toml"],
+    )
+    add_raw(
+        "toml 年份五位 日期",
+        {"a.toml": "a = 19790-05-27\n"},
+        ["-c", "a.toml"],
+    )
+    add_raw(
+        "toml 年份三位 日期带时区",
+        {"a.toml": "a = 197-05-27T00:00:00Z\n"},
+        ["-c", "a.toml"],
+    )
+    add_raw(
+        "toml 月份单数字 日期",
+        {"a.toml": "a = 1979-5-27\n"},
+        ["-c", "a.toml"],
+    )
+    add_raw(
+        "toml 时区 小时越界",
+        {"a.toml": "a = 1979-05-27T25:00:00Z\n"},
+        ["-c", "a.toml"],
+    )
+    add_raw(
+        "toml 时区 分钟越界",
+        {"a.toml": "a = 1979-05-27T10:61:00Z\n"},
+        ["-c", "a.toml"],
+    )
+    add_raw(
+        "toml 时区 秒越界",
+        {"a.toml": "a = 1979-05-27T10:00:61Z\n"},
+        ["-c", "a.toml"],
+    )
+    add_raw(
+        "toml 空格分隔 小时越界",
+        {"a.toml": "a = 1979-05-27 25:00:00Z\n"},
+        ["-c", "a.toml"],
+    )
+    add_raw(
+        "toml 时区 二十四点",
+        {"a.toml": "a = 1979-05-27T24:00:00Z\n"},
+        ["-c", "a.toml"],
+    )
+    add_raw(
+        "toml 空格分隔 合法",
+        {"a.toml": "a = 1979-05-27 10:00:00\n"},
+        ["-c", "a.toml"],
+    )
+    add_raw(
+        "toml 无时区 小时越界",
+        {"a.toml": "a = 1979-05-27T25:00:00\n"},
+        ["-c", "a.toml"],
+    )
     add_raw("toml 裸日期 月位数不足", {"a.toml": "a = 1979-0\n"}, ["-c", "a.toml"])
     add_raw("toml 本地时间 空", {"a.toml": "a = 1979-05-27T\n"}, ["-c", "a.toml"])
     add_raw("toml 本地时间 缺秒分隔", {"a.toml": "a = 1979-05-27T07:32\n"}, ["-c", "a.toml"])

@@ -2668,9 +2668,39 @@ fn toml_time_tail_error(
             ))
         }
     };
-    // 官方把越界值交给 Go time.Parse，错误形如 `cannot parse "<T 起后缀>" as "t"`。
+    // 官方把越界值交给 Go time.Parse：带时区（`Z` / `±hh:mm`）时能走到范围检查，
+    // 报 `<full>: <unit> out of range`；缺时区时布局先不匹配，回显 `cannot parse ... as "t"`。
     if hour > 23 || minute > 59 || second > 59 {
+        let unit = if hour > 23 {
+            "hour"
+        } else if minute > 59 {
+            "minute"
+        } else {
+            "second"
+        };
+        let mut q = p;
+        if ch(q) == Some('.') {
+            q += 1;
+            while matches!(ch(q), Some(d) if d.is_ascii_digit()) {
+                q += 1;
+            }
+        }
+        let has_zone = matches!(ch(q), Some('Z') | Some('z') | Some('+') | Some('-'));
+        if has_zone {
+            let end = toml_char_token_end(c, ti + 1);
+            let body: String = c[s - 1..end].iter().collect();
+            // 官方回显统一用 `T` 连接日期与时间（`1979-05-27 25:00:00Z` → `...T25:00:00Z`）。
+            let body = if body.chars().nth(10) == Some(' ') {
+                format!("{}T{}", &body[..10], &body[11..])
+            } else {
+                body
+            };
+            return Some(format!(
+                "({line_no}, {s}): parsing time \"{body}\": {unit} out of range"
+            ));
+        }
         let suffix: String = c[ti..toml_char_token_end(c, ti)].iter().collect();
+        let _ = full;
         return Some(format!(
             "({line_no}, {s}): parsing time \"{full}\" as \"2006-01-02t15:04:05.999999999\": cannot parse \"{suffix}\" as \"t\""
         ));
@@ -2802,6 +2832,18 @@ fn toml_date_error(text: &str) -> Option<String> {
                     }
                     if let Some(e) = toml_short_date_error(&c, i, line_no) {
                         return Some(e);
+                    }
+                    // 年份不是 4 位却紧跟 `-数字`：官方先把前导整数当整数值，随后 `-xx`
+                    // 作为新 token 报 `unexpected token Integer`（列指向 `-`）。
+                    let mut nd = i;
+                    while matches!(c.get(nd), Some(x) if x.is_ascii_digit()) {
+                        nd += 1;
+                    }
+                    if nd - i != 4
+                        && c.get(nd) == Some(&'-')
+                        && matches!(c.get(nd + 1), Some(x) if x.is_ascii_digit())
+                    {
+                        return Some(format!("({line_no}, {}): unexpected token Integer", nd + 1));
                     }
                     if i + 10 > c.len() {
                         i += 1;
@@ -3035,7 +3077,7 @@ fn toml_short_date_error(c: &[char], i: usize, line_no: usize) -> Option<String>
             toml_char_at(c, d0 + 1)
         ));
     }
-    if term(m + 1) {
+    if term(m + 1) || (c.get(m + 1) == Some(&'-') && dig(m + 2)) {
         return Some(format!(
             "({line_no}, {}): invalid month digit in date: {}",
             i + 1,
@@ -6439,6 +6481,46 @@ mod configfmt_toml_date_gap_tests {
         );
         assert_eq!(err("d = 1979-05-27T07:32:00.5Z\n"), "<ok>");
         assert_eq!(err("d = 1979-05-27T07:32:00+08:00\n"), "<ok>");
+    }
+
+    /// 非 4 位年份、单数字月份、带时区的越界值：文案与列号按官方实测。
+    #[test]
+    fn date_shape_and_zone_range_errors_match_go_toml_v1() {
+        let head = "infra/conf/serial: failed to convert toml to map > ";
+        assert_eq!(
+            err("d = 197-05-27\n"),
+            format!("{head}(1, 8): unexpected token Integer")
+        );
+        assert_eq!(
+            err("d = 19790-05-27\n"),
+            format!("{head}(1, 10): unexpected token Integer")
+        );
+        assert_eq!(
+            err("d = 1979-5-27\n"),
+            format!("{head}(1, 5): invalid month digit in date: -")
+        );
+        assert_eq!(
+            err("d = 1979-05-27T25:00:00Z\n"),
+            format!("{head}(1, 5): parsing time \"1979-05-27T25:00:00Z\": hour out of range")
+        );
+        assert_eq!(
+            err("d = 1979-05-27T10:61:00Z\n"),
+            format!("{head}(1, 5): parsing time \"1979-05-27T10:61:00Z\": minute out of range")
+        );
+        assert_eq!(
+            err("d = 1979-05-27T10:00:61Z\n"),
+            format!("{head}(1, 5): parsing time \"1979-05-27T10:00:61Z\": second out of range")
+        );
+        // 空格分隔的越界值：官方回显统一用 `T`。
+        assert_eq!(
+            err("d = 1979-05-27 25:00:00Z\n"),
+            format!("{head}(1, 5): parsing time \"1979-05-27T25:00:00Z\": hour out of range")
+        );
+        // 缺时区时仍走布局不匹配的 cannot parse。
+        assert_eq!(
+            err("d = 1979-05-27T25:00:00\n"),
+            format!("{head}(1, 5): parsing time \"1979-05-27T25:00:00\" as \"2006-01-02t15:04:05.999999999\": cannot parse \"T25:00:00\" as \"t\"")
+        );
     }
 
     /// 月/日/时越界与位数不足的文案。
