@@ -3436,6 +3436,29 @@ protocol = "freedom"
         _cfg = dict(_ob_base)
         _cfg["outbounds"] = [{"protocol": _proto, "tag": "o", "settings": _st}]
         add(_n, _cfg)
+
+    # 输入字节层面的边角形态：官方按 `-format` 判定编码与结构，错误文案逐字对齐。
+    _min = b'{"outbounds":[{"protocol":"freedom","settings":{}}]}'
+    for _n, _body in [
+        ("输入为空文件", b""),
+        ("输入只有空白", b"   \n\t\n"),
+        ("输入顶层为 null", b"null"),
+        ("输入顶层为数组", b"[]"),
+        ("输入顶层为字符串", b'"x"'),
+        ("输入顶层为数字", b"42"),
+        ("输入带 UTF-8 BOM", b"\xef\xbb\xbf" + _min),
+        ("输入为 UTF-16LE", _min.decode().encode("utf-16")),
+        ("输入带 NUL 字节", b"\x00\x00"),
+        ("输入尾部多余逗号", b'{"outbounds":[],"inbounds":[],}'),
+        ("输入顶层重复键后者生效", b'{"outbounds":[{"protocol":"freedom"}],"outbounds":[]}'),
+        ("yaml 空文件", b""),
+        ("yaml 只有文档分隔符", b"---\n"),
+        ("yaml 带 UTF-8 BOM", b"\xef\xbb\xbfoutbounds: []\n"),
+        ("toml 空文件", b""),
+        ("toml 只有注释", b"# nothing\n"),
+    ]:
+        _ext = "yaml" if _n.startswith("yaml") else ("toml" if _n.startswith("toml") else "json")
+        add_raw(_n, {f"a.{_ext}": _body}, ["-test", "-c", f"a.{_ext}"])
     return cases
 
 
