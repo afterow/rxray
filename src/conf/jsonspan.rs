@@ -3505,9 +3505,9 @@ fn xhttp_top_enum_error(raw: &str, tf: &[Field], head: &str) -> Option<String> {
             "{head}infra/conf: Failed to build XHTTP config. > infra/conf: uplinkHTTPMethod can be GET only in packet-up mode"
         ));
     }
+    // 官方只校验 `sessionIDPlacement`；旧字段 `sessionPlacement` 任意取值都放行（实测）。
     for (key, what) in [
         ("sessionIDPlacement", "session placement"),
-        ("sessionPlacement", "session placement"),
         ("seqPlacement", "seq placement"),
     ] {
         let Some(v) = get(key) else { continue };
@@ -10727,6 +10727,72 @@ mod mask_tests {
             r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{c}}}]}}"#
         ))
         .unwrap_or_default()
+    }
+
+    #[test]
+    fn xhttp_top_enum_values_match_official() {
+        // 合法值集合：path / query / header / cookie（缺省按 path）。
+        for p in ["path", "query", "header", "cookie", ""] {
+            assert!(
+                d(&format!(r#"{{"xhttpSettings":{{"seqPlacement":"{p}"}}}}"#)).is_empty(),
+                "seqPlacement={p} 应放行"
+            );
+        }
+        assert!(
+            d(r#"{"xhttpSettings":{"seqPlacement":"bogus"}}"#).ends_with(
+                "Failed to build XHTTP config. > infra/conf: unsupported seq placement: bogus"
+            )
+        );
+        assert!(
+            d(r#"{"xhttpSettings":{"sessionIDPlacement":"bogus"}}"#).ends_with(
+                "Failed to build XHTTP config. > infra/conf: unsupported session placement: bogus"
+            )
+        );
+        // 旧字段 `sessionPlacement` 官方不校验，任意取值都放行。
+        assert!(
+            d(r#"{"xhttpSettings":{"sessionPlacement":"bogus","sessionKey":"bogus"}}"#).is_empty()
+        );
+        assert!(d(r#"{"xhttpSettings":{"mode":"bogus"}}"#)
+            .ends_with("Failed to build XHTTP config. > infra/conf: unsupported mode: bogus"));
+        // padding placement 的缺省值是 queryInHeader，必须与 cookie/header/query 一起放行。
+        for p in ["queryInHeader", "cookie", "header", "query", ""] {
+            assert!(
+                d(&format!(
+                    r#"{{"xhttpSettings":{{"xPaddingPlacement":"{p}"}}}}"#
+                ))
+                .is_empty(),
+                "xPaddingPlacement={p} 应放行"
+            );
+        }
+        assert!(
+            d(r#"{"xhttpSettings":{"xPaddingPlacement":"bogus"}}"#).ends_with(
+                "Failed to build XHTTP config. > infra/conf: unsupported padding placement: bogus"
+            )
+        );
+        assert!(
+            d(r#"{"xhttpSettings":{"xPaddingMethod":"bogus"}}"#).ends_with(
+                "Failed to build XHTTP config. > infra/conf: unsupported padding method: bogus"
+            )
+        );
+        // cookie/header 的 uplink 位置与 GET 方法都只在 packet-up 模式下合法。
+        assert!(d(r#"{"xhttpSettings":{"uplinkDataPlacement":"cookie"}}"#)
+            .ends_with("infra/conf: UplinkDataPlacement can be cookie only in packet-up mode"));
+        assert!(
+            d(r#"{"xhttpSettings":{"mode":"packet-up","uplinkDataPlacement":"cookie"}}"#)
+                .is_empty()
+        );
+        assert!(d(r#"{"xhttpSettings":{"uplinkHTTPMethod":"GET"}}"#)
+            .ends_with("infra/conf: uplinkHTTPMethod can be GET only in packet-up mode"));
+        assert!(d(r#"{"xhttpSettings":{"mode":"packet-up","uplinkHTTPMethod":"get"}}"#).is_empty());
+        assert!(d(r#"{"xhttpSettings":{"serverMaxHeaderBytes":-1}}"#)
+            .ends_with("infra/conf: invalid negative value of maxHeaderBytes"));
+        // 枚举错必须压过协议 handler 错（官方先建 stream settings 再建 handler）。
+        let both = outbound_settings_error(
+            r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"1.2.3.4","port":443}]},"streamSettings":{"network":"xhttp","xhttpSettings":{"seqPlacement":"bogus"}}}]}"#,
+        )
+        .unwrap_or_default();
+        assert!(both.contains("unsupported seq placement: bogus"), "{both}");
+        assert!(!both.contains("VLESS vnext"), "{both}");
     }
 
     #[test]

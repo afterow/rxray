@@ -665,6 +665,20 @@ go-toml 取「后者覆盖」，toml_edit 直接报 duplicate key。现在解析
 `The following key was defined twice`，不被放过。单测 `toml_inline_table_duplicate_keys_last_wins`，
 config_diff 补 4 条用例（3 条覆盖 + 1 条仍报错）。
 
+**已修（12-25）**：xhttp 顶层枚举校验的时机与字段集合。`seqPlacement` / `sessionIDPlacement` /
+`mode` / `xPaddingPlacement` / `xPaddingMethod` / `uplinkDataPlacement` / `uplinkHTTPMethod`
+非法时，官方在**建 stream settings 期**就报（早于协议 handler 的 settings 解析），本仓原先要等
+到协议预检才报，会先冒出 `VLESS vnext: "users" should have one and only one member`。现在
+`stream_build_for` 的 `xhttpSettings` 分支一进来就跑这套枚举校验，顺序与官方一致：
+mode → xPaddingPlacement（缺省 `queryInHeader`）→ xPaddingMethod（缺省 `repeat-x`）→
+uplinkDataPlacement → uplinkHTTPMethod → sessionIDPlacement → seqPlacement → maxHeaderBytes 负数。
+
+顺带订正一处实测结论：**旧字段 `sessionPlacement` 官方完全不校验**，任意取值（`bogus`）都放行，
+真正被校验的是 `sessionIDPlacement`（报的文案也是 `unsupported session placement`）；
+`sessionKey` / `seqKey` / `httpVersion` 同样任意取值放行。另外这层枚举校验**不看 `network`**：
+`network` 缺省或写 `tcp` 时，`xhttpSettings` 里的枚举照样报错。单测
+`xhttp_top_enum_values_match_official`，config_diff 补 6 条用例。
+
 首轮扫出的真差异（都已修）：
 
 | 差异 | 官方行为 | 本仓原行为 | 修法 |
