@@ -331,6 +331,42 @@ def main():
         _yaml_case("cf-yaml-flow-tag",
                    b"inbounds: [{protocol: socks, port: 10800, settings: {}, tag: !!str 9}]\n",
                    0, "Configuration OK.")
+        # flow mapping 两项之间少逗号：行号指向缺逗号的键值行。
+        _yaml_case("cf-yaml-flow-map-missing-comma-eof",
+                   b"a: {b: 1\nc: 2\n",
+                   23, "yaml: line 1: did not find expected ',' or '}'")
+        _yaml_case("cf-yaml-flow-map-missing-comma-closed",
+                   b"a: {b: 1\nc: 2}\n",
+                   23, "yaml: line 1: did not find expected ',' or '}'")
+        _yaml_case("cf-yaml-flow-map-missing-comma-nested",
+                   b"a: {b: 1\n  c: 2}\n",
+                   23, "yaml: line 1: did not find expected ',' or '}'")
+        # 值折行与 sequence 折行合法。
+        _yaml_case("cf-yaml-flow-value-wrap", b"a: {b: hello\n  world}\n",
+                   0, "Configuration OK.")
+        # 块标量缩进指示符：0 与其它的两类文案，第 1 行不带行号。
+        _yaml_case("cf-yaml-block-indent-zero", b"a: |0\n  x\n",
+                   23, "yaml: found an indentation indicator equal to 0")
+        _yaml_case("cf-yaml-block-indent-zero-line2", b"a:\n  b: |0\n    x\n",
+                   23, "yaml: line 2: found an indentation indicator equal to 0")
+        _yaml_case("cf-yaml-block-indent-two-digit", b"a: |10\n  x\n",
+                   23, "yaml: did not find expected comment or line break")
+        _yaml_case("cf-yaml-block-indent-letter", b"a: |x\n  x\n",
+                   23, "yaml: did not find expected comment or line break")
+        _yaml_case("cf-yaml-block-indent-two", b"a: |2\n   x\n",
+                   0, "Configuration OK.")
+        # 值位置上又出现 `key: `。
+        _yaml_case("cf-yaml-value-extra-colon", b"a: b: c\n",
+                   23, "yaml: mapping values are not allowed in this context")
+        _yaml_case("cf-yaml-value-extra-colon-line2", b"a:\n  b: c: d\n",
+                   23, "yaml: line 2: mapping values are not allowed in this context")
+        _yaml_case("cf-yaml-value-merge-extra-colon", b"a: <<: 1\n",
+                   23, "yaml: mapping values are not allowed in this context")
+        # 块内容缩进不足：报在最后一个内容行。
+        _yaml_case("cf-yaml-block-short-indent", b"a: |\n  x\n b\n",
+                   23, "yaml: line 2: did not find expected key")
+        _yaml_case("cf-yaml-block-short-indent-deep", b"a: |\n    x\n  y\n",
+                   23, "yaml: line 2: did not find expected key")
 
         # 嵌套深度：官方上限 10000 层，超出报 `exceeded max depth` 带位置串。
         _deep_ok = os.path.join(tmp, "cf-deep-200.json")
@@ -374,6 +410,28 @@ def main():
                    "failed to convert map to json > json: unsupported value: +Inf")
         _toml_case("cf-toml-nan", b"log = nan\n",
                    "failed to convert map to json > json: unsupported value: NaN")
+        # 裸日期日越界：go-toml 交给 time.Parse，按该月实际天数（含闰年）判。
+        _toml_case("cf-toml-date-day-overflow", b"d = 1979-02-30\n",
+                   '(1, 5): parsing time "1979-02-30": day out of range')
+        _toml_case("cf-toml-date-day-overflow-apr", b"d = 1979-04-31\n",
+                   '(1, 5): parsing time "1979-04-31": day out of range')
+        _toml_case("cf-toml-date-day-overflow-leap", b"d = 2000-02-30\n",
+                   '(1, 5): parsing time "2000-02-30": day out of range')
+        _toml_case("cf-toml-date-day-overflow-nonleap", b"d = 1900-02-29\n",
+                   '(1, 5): parsing time "1900-02-29": day out of range')
+        # 数字越界文案：剥掉 `_` 与进制前缀后按 strconv 的字面量转述。
+        _toml_case("cf-toml-overflow-u64", b"d = 18446744073709551616\n",
+                   '(1, 5): strconv.ParseUint: parsing "18446744073709551616": value out of range')
+        _toml_case("cf-toml-overflow-i64", b"d = -9223372036854775809\n",
+                   '(1, 5): strconv.ParseInt: parsing "-9223372036854775809": value out of range')
+        _toml_case("cf-toml-overflow-plus", b"d = +9223372036854775808\n",
+                   '(1, 5): strconv.ParseUint: parsing "+9223372036854775808": invalid syntax')
+        _toml_case("cf-toml-overflow-hex", b"d = 0xFFFFFFFFFFFFFFFFF\n",
+                   '(1, 5): strconv.ParseUint: parsing "FFFFFFFFFFFFFFFFF": value out of range')
+        _toml_case("cf-toml-overflow-underscore", b"d = 99_999_999_999_999_999_999\n",
+                   '(1, 5): strconv.ParseUint: parsing "99999999999999999999": value out of range')
+        _toml_case("cf-toml-overflow-float", b"d = 1e400\n",
+                   '(1, 5): strconv.ParseFloat: parsing "1e400": value out of range')
 
         # ===== 批次 471：YAML/TOML 语法错末句与位置（矩阵 A1–A10，纯配置期）=====
         def write_b471(name, text):
