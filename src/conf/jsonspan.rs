@@ -14955,9 +14955,18 @@ mod rules_build_gap_tests {
     #[test]
     fn rules_multiple_items_order_and_full_valid() {
         // 第一条合法、第二条 domain 非法：遍历到第二条报错。
-        let raw = r#"{"routing":{"rules":[{"outboundTag":"d"},{"domain":"dotless:a.b"}]}}"#;
+        let raw = r#"{"routing":{"rules":[{"outboundTag":"d"},{"outboundTag":"d","domain":"dotless:a.b"}]}}"#;
         let e = rules_build_error(raw).unwrap();
         assert!(e.contains("illegal domain rule: dotless:a.b"), "{}", e);
+
+        // tag 判定前移：无 outboundTag/balancerTag 的规则先报 neither。
+        let raw = r#"{"routing":{"rules":[{"outboundTag":"d"},{"domain":"dotless:a.b"}]}}"#;
+        let e = rules_build_error(raw).unwrap();
+        assert!(
+            e.contains("neither outboundTag nor balancerTag is specified"),
+            "{}",
+            e
+        );
 
         // 完整合法 field rule：各字段均为合法形态（避开 geodata 成功路径）。
         let rule = r#"{

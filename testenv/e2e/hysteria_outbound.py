@@ -30,7 +30,7 @@ ECHO_PORT = 12453
 UDP_ECHO_PORT = 12455
 AUTH = "hysecret"
 # h3.crt 的 DER sha256：官方已删除 allowInsecure，客户端必须用 pin 信任自签证书。
-PIN = "2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923"
+PIN = "0e36d0801f367733eb36c072c43e81c645e1ac8b273d253162766e7038d2b58a"
 
 ok = 0
 fail = 0

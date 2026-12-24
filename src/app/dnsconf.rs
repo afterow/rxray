@@ -1562,12 +1562,24 @@ mod dns_server_from_address_gap_tests {
 
     #[test]
     fn dsfa_url_error_domain_with_colon() {
-        let err = dns_server_from_address("dns.example.com:53", None).unwrap_err();
+        // Go url.Parse 把 `dns.example.com:` 视作 scheme，故该串合法（经典 UDP DNS）。
+        let ok = dns_server_from_address("dns.example.com:53", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.kind, ServerKind::Udp);
+        assert_eq!(ok.host.as_deref(), Some("dns.example.com:53"));
+
+        // 首字符为冒号：missing protocol scheme。
+        let err = dns_server_from_address(":53", None).unwrap_err();
+        assert!(err.contains("missing protocol scheme"), "{err}");
+
+        // 无 scheme 但含冒号：first path segment in URL cannot contain colon。
+        let err = dns_server_from_address("a b:53", None).unwrap_err();
         assert!(
             err.contains("first path segment in URL cannot contain colon"),
             "{err}"
         );
-        assert!(err.contains(r#"parse "dns.example.com:53""#), "{err}");
+        assert!(err.contains(r#"parse "a b:53""#), "{err}");
     }
 
     #[test]
@@ -1774,8 +1786,8 @@ mod dns_server_entry_gap_tests {
 
     #[test]
     fn dse_address_url_error_propagates() {
-        let err =
-            dns_server_entry(&serde_json::json!({"address": "dns.example.com:53"})).unwrap_err();
+        // `dns.example.com:53` 按 Go url.Parse 合法，改用一个真正非法的形态验证错误透传。
+        let err = dns_server_entry(&serde_json::json!({"address": "a b:53"})).unwrap_err();
         assert!(
             err.contains("first path segment in URL cannot contain colon"),
             "{err}"

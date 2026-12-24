@@ -40,7 +40,7 @@ ASSET = os.path.join(ROOT, "bin")
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 # 与 testenv/certs/h3.crt 的 DER sha256 一致（xhttp_stream_one_h11.py 同款）。
-PIN = "2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923"
+PIN = "0e36d0801f367733eb36c072c43e81c645e1ac8b273d253162766e7038d2b58a"
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 PATH = "/up"
 

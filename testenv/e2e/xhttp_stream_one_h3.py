@@ -209,7 +209,7 @@ def client_cfg():
                     "tlsSettings": {
                         "serverName": "example.com",
                         "alpn": ["h3"],
-                        "pinnedPeerCertSha256": "2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923",
+                        "pinnedPeerCertSha256": "0e36d0801f367733eb36c072c43e81c645e1ac8b273d253162766e7038d2b58a",
                     },
                     "xhttpSettings": {
                         "path": "/x",

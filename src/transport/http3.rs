@@ -1395,7 +1395,7 @@ mod masque_quic_tests {
     #[tokio::test]
     async fn xhttp_quic_client_config_accepts_quic_params() {
         // 无 quicParams：用钉住证书建客户端配置（client_tls 无 CA 时要求 pin）。
-        let pin = "2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923";
+        let pin = "0e36d0801f367733eb36c072c43e81c645e1ac8b273d253162766e7038d2b58a";
         assert!(quic_client_config(None, Some(pin), None).await.is_ok());
         // 显式 quicParams（窗口/idle/keepAlive/最大流）应被 quinn 接受并完成 VarInt 转换。
         let q = QuicParams {

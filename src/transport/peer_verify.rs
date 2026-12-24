@@ -740,7 +740,7 @@ mod tests {
 
         // 配了 pcs 就走 pin 路径，不再叠加系统根（官方同：InsecureSkipVerify=true + 自定义校验）。
         let p = TlsClientPolicy::from_settings(
-            &ts(r#"{"pinnedPeerCertSha256":"2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923"}"#),
+            &ts(r#"{"pinnedPeerCertSha256":"0e36d0801f367733eb36c072c43e81c645e1ac8b273d253162766e7038d2b58a"}"#),
             Some("localhost"),
         )
         .unwrap();
