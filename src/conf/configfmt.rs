@@ -180,6 +180,10 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
     // 批次 471：保留 1-based 源行号，供 `yaml: line N:` 诊断回显（官方 go-yaml 只有行号、无列号）。
     // 跨行的引号标量（`- 'a\n\n  b'`，pyyaml 对多行字符串的默认写法）先按 flow scalar
     // 折叠规则拼成一条逻辑行，否则会被当未闭合引号报 `unexpected end of stream`。
+    // flow mapping 两项之间少了逗号：折叠成一行后换行信息已丢失，必须先按原始行判。
+    if let Some(e) = flow_mapping_missing_comma_error(text) {
+        return Err(e);
+    }
     for (line_no, raw, folded) in fold_flow_collections(fold_quoted_scalars(text)) {
         let in_block = block_bi.is_some();
         // 块标量内容里 `#` 是字面内容、空行是内容的一部分，都不能按 YAML 注释剥掉。
@@ -471,6 +475,103 @@ fn unclosed_quote(line: &str) -> Option<char> {
 
 /// 把跨行引号标量折叠成一行：单个换行折成空格，k 个空行折成 k 个换行（YAML flow scalar）。
 /// 扫到文件末尾仍未闭合时原样返回该行，交给上层保持 `unexpected end of stream` 诊断。
+/// 续行是否是「新的 flow mapping 键」（`k:` / `k :` / `k: v` / `k:}`）。
+/// 值折行的续行（`world}`）没有顶层冒号，不算新键。
+fn is_flow_key_line(t: &str) -> bool {
+    let b = t.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if q == b'"' && c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            b':' if depth == 0 => {
+                return match b.get(i + 1).copied() {
+                    None => true,
+                    Some(n) => matches!(n, b' ' | b'\t' | b'}' | b',' | b'\n' | b'\r'),
+                };
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// flow mapping 两项之间少了逗号：`a: {b: 1` 换行接 `c: 2}` 官方报
+/// `did not find expected ',' or '}'`，行号指向缺逗号处的键值行。
+/// 值折行（`{b: hello\n  world}`）与嵌套 flow sequence 折行（`{a: [1\n2]}`）都合法，
+/// 故只在「上一行不以逗号收尾、且续行出现新的 key」时判真。
+fn flow_mapping_missing_comma_error(text: &str) -> Option<String> {
+    let lines: Vec<(usize, String)> = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, strip_yaml_comment(l).trim_end().to_string()))
+        .collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let head = &lines[i].1;
+        if !flow_value_head(head) {
+            i += 1;
+            continue;
+        }
+        let mut acc = head.clone();
+        if flow_depth(&acc) <= 0 {
+            i += 1;
+            continue;
+        }
+        let mapping = head
+            .find(['[', '{'])
+            .map(|p| head.as_bytes()[p] == b'{')
+            .unwrap_or(false);
+        let mut prev = i;
+        i += 1;
+        while i < lines.len() {
+            let t = lines[i].1.trim();
+            if !t.is_empty() {
+                // 上一行以 `{`/`[` 或逗号收尾时，续行自然是新的一项（`log: {\n  x: 1\n}`）。
+                let head_end = acc.trim_end();
+                let prev_ends_sep =
+                    head_end.ends_with(',') || head_end.ends_with('{') || head_end.ends_with('[');
+                if mapping && !prev_ends_sep && is_flow_key_line(t) {
+                    return Some(format!(
+                        "yaml: line {}: did not find expected ',' or '}}'",
+                        lines[prev].0
+                    ));
+                }
+                prev = i;
+                acc.push(' ');
+                acc.push_str(t);
+            }
+            if flow_depth(&acc) <= 0 {
+                break;
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// 值以 `[`/`{` 开头时，把跨行的 flow 集合拼成一条逻辑行（官方 go-yaml 支持
 /// `log: {\n  loglevel: warning\n}` 这种写法）。
 fn fold_flow_collections(lines: Vec<(usize, String, bool)>) -> Vec<(usize, String, bool)> {
@@ -5986,6 +6087,28 @@ mod configfmt_fold_scalar_gap_tests {
                 "did not find expected ',' or ']'"
             };
             assert!(e.contains(want), "{token} → {e}");
+        }
+    }
+
+    #[test]
+    fn flow_mapping_missing_comma_matches_go_yaml() {
+        // 键值之间少了逗号：官方报 `did not find expected ',' or '}'`，行号指向键值行。
+        let bad = [
+            ("a: {b: 1\nc: 2\n", 1),
+            ("a: {b: 1\nc: 2}\n", 1),
+            ("a: {b: 1\n  c: 2}\n", 1),
+        ];
+        for (src, line) in bad {
+            let e = yaml_to_json(src).unwrap_err();
+            assert_eq!(
+                e,
+                format!("yaml: line {line}: did not find expected ',' or '}}'"),
+                "输入: {src:?}"
+            );
+        }
+        // 值折行与 flow sequence 折行都合法，不能误判。
+        for good in ["a: {b: hello\n  world}\n", "a: [1\n2]\n", "a: {b: 1\n}\n"] {
+            assert!(yaml_to_json(good).is_ok(), "误判: {good:?}");
         }
     }
 
