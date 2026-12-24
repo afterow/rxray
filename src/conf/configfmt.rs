@@ -790,6 +790,60 @@ fn unescape_double(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// go-yaml 在 flow 集合（`[...]` / `{...}`）未闭合时的两种诊断。
+///
+/// 实测（26.11.9）：解析器在「期望一个节点」的位置撞到行末/EOF 报
+/// `did not find expected node content`（`[`、`[1,`、`{`、`[\n`），
+/// 在「期望分隔符或闭合符」的位置撞到行末报 `did not find expected ',' or ']'`
+/// （`[1`、`{b: 1`）。判据就是某层最后一个完整节点之后是否还停在「等节点」：
+/// 空内容或以顶层逗号收尾都仍是 node 状态。
+fn flow_eof_error(inner: &str, close: char) -> String {
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let mut esc = false;
+    let mut has_content = false;
+    let mut last_is_comma = false;
+    for c in inner.chars() {
+        if let Some(q) = in_quote {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                in_quote = Some(c);
+                has_content = true;
+                last_is_comma = false;
+            }
+            '[' | '{' => {
+                depth += 1;
+                has_content = true;
+                last_is_comma = false;
+            }
+            ']' | '}' => {
+                depth -= 1;
+                last_is_comma = false;
+            }
+            ',' if depth == 0 => last_is_comma = true,
+            c if c.is_whitespace() => {}
+            _ => {
+                has_content = true;
+                last_is_comma = false;
+            }
+        }
+    }
+    if !has_content || last_is_comma {
+        "yaml: did not find expected node content".to_string()
+    } else {
+        format!("yaml: did not find expected ',' or '{close}'")
+    }
+}
+
 /// 解析流式集合 `[...]` / `{...}` 或标量。
 fn parse_scalar_token(s: &str) -> Result<Value, String> {
     let t = s.trim();
@@ -798,8 +852,9 @@ fn parse_scalar_token(s: &str) -> Result<Value, String> {
         return apply_tag(&tag, &body, &YAnchors::default());
     }
     if t.starts_with('[') {
-        if !t.starts_with('[') || !t.trim_end().ends_with(']') {
-            return Err("yaml: did not find expected ',' or ']'".to_string());
+        if !t.trim_end().ends_with(']') {
+            let body = t.trim_end();
+            return Err(flow_eof_error(&body[1..], ']'));
         }
         let inner = &t.trim_end()[1..t.trim_end().len() - 1];
         let items = split_flow(inner)?;
@@ -814,7 +869,8 @@ fn parse_scalar_token(s: &str) -> Result<Value, String> {
     }
     if t.starts_with('{') {
         if !t.trim_end().ends_with('}') {
-            return Err("yaml: did not find expected ',' or '}'".to_string());
+            let body = t.trim_end();
+            return Err(flow_eof_error(&body[1..], '}'));
         }
         let inner = &t.trim_end()[1..t.trim_end().len() - 1];
         let items = split_flow(inner)?;
@@ -5789,6 +5845,28 @@ mod configfmt_fold_scalar_gap_tests {
 
         let e = parse_scalar_token("'abc").unwrap_err();
         assert!(e.contains("unexpected end of stream"), "{}", e);
+    }
+
+    #[test]
+    fn flow_unterminated_eof_error_matches_go_yaml() {
+        // 期望「节点」时撞到行末：node content。
+        for token in ["[", "[1,", "{", "[ ", "[1, "] {
+            let e = parse_scalar_token(token).unwrap_err();
+            assert!(
+                e.contains("did not find expected node content"),
+                "{token} → {e}"
+            );
+        }
+        // 期望「分隔符/闭合符」时撞到行末：',' or ']' / '}'。
+        for token in ["[1", "{b: 1", "[1 2", "{b: 1, c: 2"] {
+            let e = parse_scalar_token(token).unwrap_err();
+            let want = if token.starts_with('{') {
+                "did not find expected ',' or '}'"
+            } else {
+                "did not find expected ',' or ']'"
+            };
+            assert!(e.contains(want), "{token} → {e}");
+        }
     }
 
     #[test]
