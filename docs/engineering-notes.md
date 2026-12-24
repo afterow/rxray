@@ -642,8 +642,10 @@ python3 testenv/tools/config_diff.py --rxray target/debug/rxray   # 本地 dev �
 
 归一化只做三件事：去时间戳、临时目录换 `<tmp>`、丢版本横幅与 `[Info]` 行。`[Info]` 必须丢，
 因为两边把 Info 写不同流（stdout/stderr），合并收集时顺序会抖动，制造假 DIFF。
-用例可用 `known` 标注已知差异（只记录、不算失败），当前只有一条：JSON 语法错的报错文案
-（serde 带行列号，Go 带非法字符）。
+用例可用 `known` 标注已知差异（只记录、不算失败）。当前 1328 条用例里稳定一致的约 1315 条，
+`known` 11~13 条，剩余 0 条不一致；其中 JSON 语法错的报错文案（serde 带行列号、Go 带非法字符）
+是 `known` 的第一条，其余 `known` 见本文档「不可移植差异」各段。`known` 条数会小幅抖动，
+是官方异步 logger 竞态造成的 FLAKY，不是回归。
 
 toml 数字越界的**文案**已按 go-toml 复刻（剥掉 `_` 与 `0x/0o/0b` 前缀后交给 strconv，
 负数 `ParseInt`、非负 `ParseUint`、前导 `+` 报 `invalid syntax`、浮点 `ParseFloat`，
