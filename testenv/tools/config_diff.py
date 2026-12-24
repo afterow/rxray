@@ -2487,6 +2487,64 @@ def builtin_cases() -> list[dict]:
     # ---- sockopt domainStrategy 值域（官方 switch 在 tcpFastOpen 之后） ----
     add('sockopt domainStrategy 未知', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'sockopt': {'domainStrategy': 'zzz'}}}]})
     add('sockopt domainStrategy 合法', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'sockopt': {'domainStrategy': 'UseIPv4v6'}}}]})
+    # ---- curvePreferences：官方 ParseCurveName 认不出的名字只 warning 后跳过，不失败 ----
+    _UNSET = object()
+
+    def _ss(tls=None, sockopt=_UNSET, network='tcp', security='tls'):
+        """拼 streamSettings：`tls` 给了就走 tls，`sockopt` 用哨兵区分「没写」与「显式 null」。"""
+        d = {'network': network, 'security': security}
+        if tls is not None:
+            d['security'] = 'tls'
+            d['tlsSettings'] = tls
+        if sockopt is not _UNSET:
+            d['sockopt'] = sockopt
+        return d
+
+    add('curvePreferences 全未知', vless_out(_ss(tls={'curvePreferences': ['bogus']})))
+    add('curvePreferences 别名不认', vless_out(_ss(tls={'curvePreferences': ['p-256', 'secp384r1']})))
+    add('curvePreferences 混合未知', vless_out(_ss(tls={'curvePreferences': ['bogus', 'x25519']})))
+    add('curvePreferences 元素非字符串', vless_out(_ss(tls={'curvePreferences': [123]})))
+    # ---- tlsSettings 类型/边界（`-test` 文案逐字） ----
+    for _n, _t in [
+        ('tls allowInsecure 字符串', {'allowInsecure': 'true'}),
+        ('tls pcs 非法 hex', {'pinnedPeerCertSha256': 'zz'}),
+        ('tls pcs 数字', {'pinnedPeerCertSha256': 123}),
+        ('tls vcn 数字', {'verifyPeerCertByName': 123}),
+        ('tls curvePreferences 非数组', {'curvePreferences': 'x25519'}),
+        ('tls minVersion 1.2', {'minVersion': '1.2'}),
+        ('tls minVersion 乱值', {'minVersion': 'bogus'}),
+        ('tls minVersion 数字', {'minVersion': 123}),
+        ('tls maxVersion 1.0', {'maxVersion': '1.0'}),
+        ('tls cipherSuites 字符串', {'cipherSuites': 'x'}),
+        ('tls enableSessionResumption 字符串', {'enableSessionResumption': 'x'}),
+        ('tls disableSystemRoot 字符串', {'disableSystemRoot': 'x'}),
+        ('tls rejectUnknownSni 字符串', {'rejectUnknownSni': 'x'}),
+        ('tls alpn 字符串', {'alpn': 'h2'}),
+        ('tls serverName 数字', {'serverName': 123}),
+        ('tls certificates 字符串', {'certificates': 'x'}),
+        ('tls certificates 空对象数组', {'certificates': [{}]}),
+        ('tls certificates 文件字段数字', {'certificates': [{'certificateFile': 123}]}),
+    ]:
+        add(_n, vless_out(_ss(tls=_t)))
+    # ---- sockopt 类型/边界 ----
+    for _n, _so in [
+        ('sockopt mark 字符串', {'mark': 'abc'}),
+        ('sockopt mark 浮点', {'mark': 1.5}),
+        ('sockopt tcpFastOpen 字符串', {'tcpFastOpen': 'yes'}),
+        ('sockopt tcpFastOpen 数字', {'tcpFastOpen': 1}),
+        ('sockopt tcpKeepAliveInterval 字符串', {'tcpKeepAliveInterval': 'x'}),
+        ('sockopt tcpCongestion 数字', {'tcpCongestion': 123}),
+        ('sockopt tcpCongestion 乱名', {'tcpCongestion': 'bogus'}),
+        ('sockopt interface 数字', {'interface': 123}),
+        ('sockopt dialerProxy 数字', {'dialerProxy': 123}),
+        ('sockopt acceptProxyProtocol 字符串', {'acceptProxyProtocol': 'true'}),
+        ('sockopt maxConns 字符串', {'maxConns': 'x'}),
+        ('sockopt tcpWindowClamp 负数', {'tcpWindowClamp': -1}),
+        ('sockopt tcpUserTimeout 浮点', {'tcpUserTimeout': 1.5}),
+        ('sockopt null', None),
+        ('sockopt 空数组', []),
+    ]:
+        add(_n, vless_out(_ss(sockopt=_so)))
     # ---- masqueSettings 非对象：解码期报 conf.MasqueConfig ----
     add('masqueSettings 数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'masque', 'settings': {}, 'streamSettings': {'network': 'masque', 'masqueSettings': []}}]})
     # ---- vmess vnext 成员的校验顺序：先 users 数量、后 address ----

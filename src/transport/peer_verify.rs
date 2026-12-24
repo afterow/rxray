@@ -191,44 +191,35 @@ pub struct TlsClientPolicy {
 
 /// 把 `curvePreferences` 名字解析成 IANA 组 ID。
 ///
-/// 词表对齐官方 v26.11.9 `transport/internet/tls/config.go` 的 `ParseCurveName`
-/// （`strings.ToLower` 后查表）：`curvep256`/`curvep384`/`curvep521`/`x25519`/
-/// `x25519mlkem768`/`secp256r1mlkem768`/`secp384r1mlkem1024`。
+/// 词表严格照官方 v26.11.9 `transport/internet/tls/config.go` 的 `ParseCurveName`：
+/// 只认 `curvep256`/`curvep384`/`curvep521`/`x25519`/`x25519mlkem768`/
+/// `secp256r1mlkem768`/`secp384r1mlkem1024`（`strings.ToLower` 后查表），
+/// **认不出的名字官方只 `errors.LogWarning` 然后跳过**，不报错也不落进配置
+/// （实测 `curvePreferences: ["bogus"]` 官方 `-test` 仍是 `Configuration OK.`）。
+/// 早期这里对未知名直接报错、还额外接受 `p-256` 一类别名，都与官方不一致，已按官方收掉。
 ///
 /// 自研握手已实现 P-256/P-384（ring ECDH）、P-521（p521 crate ECDH）、X25519、
 /// X25519MLKEM768、SecP256r1MLKEM768（0x11eb，ML-KEM768 + P-256 混合）与
-/// SecP384r1MLKEM1024（0x11ed，ML-KEM1024 + P-384 混合）；其余官方 token
-/// 显式报错而不是静默忽略，避免「supported_groups 发了但 key_share/ECDH 对不上」
-/// 的半接线状态。另接受 `p-256`/`secp256r1`、`p-384`/`secp384r1`、`p-521`/`secp521r1`
-/// 等常见别名作为对应曲线的友好写法。
+/// SecP384r1MLKEM1024（0x11ed，ML-KEM1024 + P-384 混合）。
 pub fn resolve_curve_names(names: &[String]) -> Result<Vec<u16>, String> {
     let mut out = Vec::with_capacity(names.len());
     for raw in names {
         let n = raw.trim().to_ascii_lowercase();
-        if n.is_empty() {
-            continue;
-        }
         let id = match n.as_str() {
             // 官方 canonical：curvep256 = tls.CurveP256 = 0x0017。
-            "curvep256" | "p-256" | "secp256r1" => 0x0017,
+            "curvep256" => 0x0017,
             "x25519" => 0x001d,
             "x25519mlkem768" => 0x11ec,
             // 官方 canonical：curvep384 = tls.CurveP384 = 0x0018（ring ECDH_P384）。
-            "curvep384" | "p-384" | "secp384r1" => 0x0018,
+            "curvep384" => 0x0018,
             // 官方 canonical：curvep521 = tls.CurveP521 = 0x0019（ring 无 P-521 ECDH，用 p521 crate）。
-            "curvep521" | "p-521" | "secp521r1" => 0x0019,
+            "curvep521" => 0x0019,
             // SecP256r1MLKEM768 = 0x11eb（IANA 4587）：ML-KEM768 + P-256 ECDH 混合。
             "secp256r1mlkem768" => 0x11eb,
             // SecP384r1MLKEM1024 = 0x11ed（IANA 4589）：ML-KEM1024 + P-384 ECDH 混合。
             "secp384r1mlkem1024" => 0x11ed,
-            other => {
-                return Err(format!(
-                    "infra/conf: curvePreferences: 不认识的曲线名 {other:?}（官方词表：curvep256 / \
-                     curvep384 / curvep521 / x25519 / x25519mlkem768 / secp256r1mlkem768 / \
-                     secp384r1mlkem1024；rxray 已实现 curvep256 / curvep384 / curvep521 / x25519 / \
-                     x25519mlkem768 / secp256r1mlkem768 / secp384r1mlkem1024）"
-                ));
-            }
+            // 官方只打 warning 后跳过（`strings.Builder` 那条日志不进 `-test` 输出）。
+            _ => continue,
         };
         if !out.contains(&id) {
             out.push(id);
@@ -571,18 +562,23 @@ mod tests {
                 .unwrap(),
             vec![0x0017, 0x001d, 0x11ec]
         );
-        // 去重 + 忽略空串/大小写空白；p-256/secp256r1 作为友好别名。
+        // 去重 + 忽略空串与首尾空白；官方没有的别名（p-256/secp256r1 等）一律不认。
         assert_eq!(
-            resolve_curve_names(&[" p-256 ".into(), "secp256r1".into()]).unwrap(),
+            resolve_curve_names(&[" curvep256 ".into(), "CURVEP256".into()]).unwrap(),
             vec![0x0017]
         );
-        // P-384 已实现（ring ECDH_P384），含友好别名；P-521 已实现（p521 crate），含别名。
+        assert!(
+            resolve_curve_names(&["p-256".into(), "secp256r1".into(), "p-384".into()])
+                .unwrap()
+                .is_empty()
+        );
+        // P-384 已实现（ring ECDH_P384）；P-521 已实现（p521 crate）。
         assert_eq!(
-            resolve_curve_names(&["curvep384".into(), "p-384".into(), "secp384r1".into()]).unwrap(),
+            resolve_curve_names(&["curvep384".into()]).unwrap(),
             vec![0x0018]
         );
         assert_eq!(
-            resolve_curve_names(&["curvep521".into(), "p-521".into(), "secp521r1".into()]).unwrap(),
+            resolve_curve_names(&["curvep521".into()]).unwrap(),
             vec![0x0019]
         );
         // SecP256r1MLKEM768（0x11eb）与 SecP384r1MLKEM1024（0x11ed）均已实现。
@@ -594,8 +590,15 @@ mod tests {
             resolve_curve_names(&["secp384r1mlkem1024".into()]).unwrap(),
             vec![0x11ed]
         );
-        // 未知名字显式报错（官方仅 warning 跳过，rxray 选择严格失败以暴露拼写错误）。
-        assert!(resolve_curve_names(&["curvep999".into()]).is_err());
+        // 未知名字按官方语义静默跳过（只打 warning），不落进配置、也不让 `-test` 失败。
+        assert!(resolve_curve_names(&["curvep999".into(), "bogus".into()])
+            .unwrap()
+            .is_empty());
+        // 好坏混着写时只保留认得的那些。
+        assert_eq!(
+            resolve_curve_names(&["bogus".into(), "x25519".into()]).unwrap(),
+            vec![0x001d]
+        );
         // 空列表 = 默认组合。
         assert!(resolve_curve_names(&[]).unwrap().is_empty());
     }
