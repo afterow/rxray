@@ -810,7 +810,7 @@ mod tests {
         let cfg = cfg_json(serde_json::json!({
             "url": "realm://tok@127.0.0.1:9000/myid",
             "stunServers": ["127.0.0.1:3478"],
-            "tlsConfig": {"pinnedPeerCertSha256": "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"}
+            "tlsConfig": {"pinnedPeerCertSha256": "2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923"}
         }));
         assert!(check_scheme(&cfg).is_ok());
 

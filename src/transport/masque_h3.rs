@@ -793,7 +793,7 @@ mod tests {
     async fn status_for(addr: SocketAddr, path: &str, capsule: Option<&str>) -> Option<String> {
         let cfg = crate::http3::quic_client_config(
             None,
-            Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"),
+            Some("2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923"),
             None,
         )
         .await
@@ -879,7 +879,7 @@ mod tests {
 
         let cfg = crate::http3::quic_client_config(
             None,
-            Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"),
+            Some("2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923"),
             None,
         )
         .await
@@ -1040,7 +1040,7 @@ mod tests {
         // 客户端
         let cfg = crate::http3::quic_client_config(
             None,
-            Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"),
+            Some("2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923"),
             None,
         )
         .await

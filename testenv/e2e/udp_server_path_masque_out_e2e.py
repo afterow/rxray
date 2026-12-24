@@ -40,7 +40,7 @@ PW = "pa55word"
 MQ_USER = "u1"
 MQ_PASS = "p1"
 # h3.crt 的 DER sha256（与 masque_official_interop.py 一致），客户端用 pin 信任自签证书。
-PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
+PIN = "2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923"
 fail = 0
 
 

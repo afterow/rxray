@@ -1131,7 +1131,7 @@ mod tests {
     // 用相对路径避免作者本机 /home/user/rxray 硬编码路径（见 b476/b479 修复记录）。
     const H3_CERT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testenv/certs/h3.crt");
     const H3_KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testenv/certs/h3.key");
-    const H3_PIN: &str = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be";
+    const H3_PIN: &str = "2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923";
 
     /// 进程内 HTTP/3 DoH 服务端：收请求体、原样回写（等价真实 DoH 的 h3 端点）。
     async fn h3_echo_server() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {

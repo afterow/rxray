@@ -28,7 +28,7 @@ OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(TESTENV, "bin", "
 RXRAY = os.path.join(ROOT, "target", "debug", "rxray")
 CERT = os.path.join(TESTENV, "certs", "h3.crt")
 KEY = os.path.join(TESTENV, "certs", "h3.key")
-PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
+PIN = "2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923"
 UUID = "b2c3d4e5-6789-4abc-8def-0123456789ab"
 
 results = []

@@ -34,7 +34,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "target", "debug", "rxray.exe")
 CERT = os.path.join(ROOT, "testenv", "certs", "h3.crt")
 KEY = os.path.join(ROOT, "testenv", "certs", "h3.key")
-PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
+PIN = "2a09cf64e104a603c504fb845d4b06e20f6b8dfc9e6d8683a45b3cf3b0013923"
 
 # 固定端口，避开 e2e 的 12346-60999 临时端口段
 M_IN = 25960
