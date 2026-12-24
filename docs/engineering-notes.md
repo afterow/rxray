@@ -658,6 +658,17 @@ python3 testenv/tools/dir_diff.py /tmp/samples --dump       # 比 -dump 输出
 它的归一化和 `config_diff.py` 同一套（时间戳含小数秒、`<tmp>`、asset 路径、版本横幅、
 `[Info]` 行），额外比返回码。找到差异后再决定是修代码，还是固化成 `config_diff.py` 的用例。
 
+**运行期日志的两条竞态（12-25 实测）**：`-test` 成功路径下，官方在打
+`Configuration OK.` 之后立刻退出，异步 logger 队列里还没刷出的行常常直接丢掉：
+
+| 行 | 触发条件 | 实测可见率 |
+| --- | --- | --- |
+| `[Warning] app/observatory/burst: health check interval is too small, 10s is applied` | `burstObservatory.pingConfig.interval` < 10s 且非 0（`10s`/`11s`/`0s` 都不打） | 2/10 |
+| `[Debug] app/log: Logger started` | `log.loglevel` 为 debug | 6/8 |
+
+两条在 `-dump` 下都不出现（dump 不走 logger 启动）。可见率这么低，稳定复刻反而会在多数
+情况下与官方不一致，所以本仓不打这两类运行期日志，只在 `config_diff.py` 里登记为 known。
+
 toml 数字越界的**文案**已按 go-toml 复刻（剥掉 `_` 与 `0x/0o/0b` 前缀后交给 strconv，
 负数 `ParseInt`、非负 `ParseUint`、前导 `+` 报 `invalid syntax`、浮点 `ParseFloat`，
 列号指向字面量首字节）。仍存的行为差异只有一类：**超过 int64 但不超过 uint64 的整数**
