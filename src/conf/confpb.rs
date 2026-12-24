@@ -8093,7 +8093,7 @@ fn parse_uuid(text: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let profiles = match obj.get("profiles") {
         Some(Value::Array(a)) => a.clone(),
         None | Some(Value::Null) => Vec::new(),

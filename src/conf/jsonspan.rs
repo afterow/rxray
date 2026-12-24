@@ -3751,6 +3751,12 @@ infra/conf: Failed to unmarshal \"extra\". > "
                         if ty.eq_ignore_ascii_case("udphop") {
                             return Some(format!("{mask_head}infra/conf: invalid mode "));
                         }
+                        // 官方 `Mask.Build` 对缺失/null 的 settings 传 `{}`：xmc 先判
+                        // `len(Profiles)==0`，于是直接报 `minecraft profiles are required`。
+                        // 注意 xmc 只注册在 tcp loader 上，udp 侧是 `unknown config id`。
+                        if fname == "tcp" && ty == "xmc" {
+                            return Some(format!("{mask_head}minecraft profiles are required"));
+                        }
                         continue;
                     };
                     if let Kind::Object(sf) = &st.value.kind {
@@ -3760,6 +3766,106 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                 .find(|f| f.key.eq_ignore_ascii_case(k))
                                 .filter(|f| !is_null(&f.value))
                         };
+                        // xmc（minecraft）的 `Build` 只做结构内校验，不依赖 Go 的字段级
+                        // 解码文案，直接复用 confpb 的实现：官方顺序是 profiles 空 →
+                        // password 空 → 逐个 profile（username / UUID / textures）。
+                        if fname == "tcp" && ty == "xmc" {
+                            // 官方 `encoding/json` 阶段先报字段级类型错，报错顺序按 JSON 里
+                            // 字段出现的先后（一次解码遇到第一个类型不符即停）。
+                            for f in sf {
+                                match f.key.to_ascii_lowercase().as_str() {
+                                    "hostname" | "password" => {
+                                        if !is_null(&f.value)
+                                            && !matches!(f.value.kind, Kind::Leaf("string"))
+                                        {
+                                            let go = f.key.to_ascii_lowercase();
+                                            return Some(format!(
+                                                "{mask_head}json: cannot unmarshal {} into Go struct field XMC.{go} of type string",
+                                                kind_name(&f.value.kind)
+                                            ));
+                                        }
+                                    }
+                                    "profiles" => {
+                                        if is_null(&f.value) {
+                                            continue;
+                                        }
+                                        let Kind::Array(items) = &f.value.kind else {
+                                            return Some(format!(
+                                                "{mask_head}json: cannot unmarshal {} into Go struct field XMC.profiles of type []conf.XMCProfile",
+                                                kind_name(&f.value.kind)
+                                            ));
+                                        };
+                                        for (i, it) in items.iter().enumerate() {
+                                            // `[]XMCProfile` 是值切片：`null` 元素解成零值结构体。
+                                            if matches!(it.kind, Kind::Leaf("null")) {
+                                                continue;
+                                            }
+                                            let Kind::Object(pf) = &it.kind else {
+                                                return Some(format!(
+                                                    "{mask_head}json: cannot unmarshal {} into XMC.profiles.{i} of type conf.XMCProfile",
+                                                    kind_name(&it.kind)
+                                                ));
+                                            };
+                                            for g in pf {
+                                                let gk = g.key.to_ascii_lowercase();
+                                                if !matches!(
+                                                    gk.as_str(),
+                                                    "username"
+                                                        | "uuid"
+                                                        | "texturesvalue"
+                                                        | "texturessignature"
+                                                ) {
+                                                    continue;
+                                                }
+                                                if !is_null(&g.value)
+                                                    && !matches!(g.value.kind, Kind::Leaf("string"))
+                                                {
+                                                    let go = match gk.as_str() {
+                                                        "texturesvalue" => "texturesValue",
+                                                        "texturessignature" => "texturesSignature",
+                                                        o => o,
+                                                    };
+                                                    return Some(format!(
+                                                        "{mask_head}json: cannot unmarshal {} into Go struct field XMC.profiles.{i}.{go} of type string",
+                                                        kind_name(&g.value.kind)
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(
+                                &raw[st.value.start..st.value.end],
+                            ) {
+                                if let serde_json::Value::Object(obj) = &mut v {
+                                    canon_keys(obj, &["hostname", "profiles", "password"]);
+                                    if let Some(serde_json::Value::Array(ps)) =
+                                        obj.get_mut("profiles")
+                                    {
+                                        for p in ps.iter_mut() {
+                                            if let serde_json::Value::Object(po) = p {
+                                                canon_keys(
+                                                    po,
+                                                    &[
+                                                        "username",
+                                                        "uuid",
+                                                        "texturesValue",
+                                                        "texturesSignature",
+                                                    ],
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(obj) = v.as_object() {
+                                    if let Err(e) = crate::conf::confpb::build_xmc_mask(obj) {
+                                        return Some(format!("{mask_head}{e}"));
+                                    }
+                                }
+                            }
+                        }
                         match ty.as_str() {
                             "fragment" => {
                                 if let Some(f) = sub("lengths") {
@@ -14615,5 +14721,65 @@ mod jsonspan_stream_network_tests {
         if let Some(msg) = inbound_build_error(cfg) {
             assert!(!msg.contains("XHTTP config"), "unexpected: {msg}");
         }
+    }
+}
+
+#[cfg(test)]
+mod xmc_mask_tests {
+    use super::*;
+
+    fn b(c: &str) -> String {
+        let cfg = [
+            r#"{"inbounds":[{"port":1,"protocol":"socks","settings":{},"streamSettings":{"finalmask":"#,
+            c,
+            r#"}}]}"#,
+        ]
+        .concat();
+        inbound_build_error(&cfg).unwrap_or_default()
+    }
+
+    #[test]
+    fn minecraft_mask_matches_official() {
+        // 官方 `XMC.Build` 先判 `len(Profiles)==0`：profiles 缺失 / null / 空数组都报必填。
+        assert!(b(r#"{"tcp":[{"type":"xmc","settings":{}}]}"#).ends_with(
+            "infra/conf: failed to build mask with type xmc > minecraft profiles are required"
+        ));
+        assert!(
+            b(r#"{"tcp":[{"type":"xmc","settings":{"profiles":null}}]}"#)
+                .ends_with("minecraft profiles are required")
+        );
+        // settings 缺失时官方按 `{}` 处理，同样报必填。
+        assert!(b(r#"{"tcp":[{"type":"xmc"}]}"#).ends_with("minecraft profiles are required"));
+        // 有 profiles 但 password 为空。
+        assert!(
+            b(r#"{"tcp":[{"type":"xmc","settings":{"profiles":[{"username":"abc"}]}}]}"#)
+                .ends_with("failed to build mask with type xmc > empty password")
+        );
+        // 字段级类型错来自 `encoding/json` 阶段，文案里的结构体名与路径是 Go 侧口径。
+        assert!(b(r#"{"tcp":[{"type":"xmc","settings":{"profiles":5}}]}"#).ends_with(
+            "cannot unmarshal number into Go struct field XMC.profiles of type []conf.XMCProfile"
+        ));
+        assert!(b(r#"{"tcp":[{"type":"xmc","settings":{"profiles":[5]}}]}"#)
+            .ends_with("cannot unmarshal number into XMC.profiles.0 of type conf.XMCProfile"));
+        assert!(
+            b(r#"{"tcp":[{"type":"xmc","settings":{"profiles":[{"username":5}]}}]}"#).ends_with(
+                "cannot unmarshal number into Go struct field XMC.profiles.0.username of type string"
+            )
+        );
+        assert!(b(r#"{"tcp":[{"type":"xmc","settings":{"hostname":5}}]}"#)
+            .ends_with("cannot unmarshal number into Go struct field XMC.hostname of type string"));
+        // `XMCProfile` 没有 password 字段：未知键被忽略，仍按 Build 顺序报 `empty password`。
+        assert!(b(
+            r#"{"tcp":[{"type":"xmc","settings":{"profiles":[{"username":"abc","password":5}]}}]}"#
+        )
+        .ends_with("> empty password"));
+        // xmc 只注册在 tcp loader 上：udp 侧是 `unknown config id: xmc`。
+        assert!(b(r#"{"udp":[{"type":"xmc","settings":{}}]}"#)
+            .ends_with("infra/conf: unknown config id: xmc"));
+        // 合法配置不在预检阶段报错。
+        assert!(!b(
+            r#"{"tcp":[{"type":"xmc","settings":{"profiles":[{"username":"abcdef","uuid":"00000000-0000-0000-0000-000000000000","texturesValue":"v","texturesSignature":"s"}],"password":"pw"}}]}"#
+        )
+        .contains("failed to build mask"));
     }
 }

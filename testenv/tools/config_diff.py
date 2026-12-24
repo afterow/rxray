@@ -2413,6 +2413,18 @@ def builtin_cases() -> list[dict]:
     add('socks accounts user null', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'accounts': [{'user': None, 'pass': 'p'}]}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     # ---- xmc profiles 元素字段类型（解码期，带下标） ----
     add('xmc profiles username 数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}, 'streamSettings': {'network': 'tcp', 'tcpSettings': {'header': {}, 'finalMask': {'tcp': [{'type': 'xmc', 'settings': {'password': 'p', 'profiles': [{'username': [], 'uuid': '00000000-0000-4000-8000-000000000001', 'texturesValue': 'v', 'texturesSignature': 's'}]}}]}}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- finalmask 的 xmc：官方先做 encoding/json 字段级解码，再按 XMC.Build 顺序校验 ----
+    for proto_ in ('socks', 'http'):
+        add(f'xmc settings 空（{proto_} 入站）', {'inbounds': [{'protocol': proto_, 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {}}]}}}]})
+    add('xmc settings 空（freedom 出站）', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {}}]}}}]})
+    add('xmc 缺 password（vless 入站）', {'inbounds': [{'protocol': 'vless', 'port': 10801, 'settings': {'clients': []}, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {'profiles': [{'username': 'a'}]}}]}}}]})
+    add('xmc profiles 数字', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': {'udp': True}, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {'profiles': 5}}]}}}]})
+    add('xmc profiles 元素数字', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': {'udp': True}, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {'profiles': [5]}}]}}}]})
+    add('xmc profiles 元素 username 数字', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': {'udp': True}, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {'profiles': [{'username': 5}]}}]}}}]})
+    add('xmc profiles 元素 texturesValue 数字', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': {'udp': True}, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {'profiles': [{'texturesValue': 5}]}}]}}}]})
+    add('xmc hostname 数字', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': {'udp': True}, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {'hostname': 5, 'profiles': [{'username': 'abc'}]}}]}}}]})
+    add('xmc profiles null（udp）', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': {'udp': True}, 'streamSettings': {'finalmask': {'udp': [{'type': 'xmc', 'settings': {'profiles': None}}]}}}]})
+    add('xmc profile 内 password 数字（未知键）', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': {'udp': True}, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {'profiles': [{'username': 'abc', 'password': 5}]}}]}}}]})
     # ---- masqueSettings 非对象：解码期报 conf.MasqueConfig ----
     add('masqueSettings 数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'masque', 'settings': {}, 'streamSettings': {'network': 'masque', 'masqueSettings': []}}]})
     # ---- vmess vnext 成员的校验顺序：先 users 数量、后 address ----
