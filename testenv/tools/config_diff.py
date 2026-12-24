@@ -2138,6 +2138,20 @@ def builtin_cases() -> list[dict]:
         "rules": [{"type": "field", "inboundTag": ["nope"], "outboundTag": "proxy"}]}})
     add("routing 规则 outboundTag 不存在", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
         "rules": [{"type": "field", "domain": ["a.com"], "outboundTag": "nope"}]}})
+    # ---- 路由规则：官方 switch 先定 TargetTag，再解析 domain/ip；outboundTag 存在时
+    #      balancerTag 被整个忽略（不再查 balancer 是否存在） ----
+    add("routing ip 非法无 tag", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
+        "rules": [{"ip": "zzz"}]}})
+    add("routing ip 空无 tag", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
+        "rules": [{"ip": ""}]}})
+    add("routing domain 错无 tag", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
+        "rules": [{"domain": "geosite:zzz"}]}})
+    add("routing port 值域错无 tag", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
+        "rules": [{"port": "70000"}]}})
+    add("routing 只 balancerTag 不存在", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
+        "rules": [{"domain": ["a.com"], "balancerTag": "b"}]}})
+    add("routing outbound 加不存在 balancer", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
+        "rules": [{"domain": ["a.com"], "outboundTag": "direct", "balancerTag": "b"}]}})
     add("dns 服务器端口越界", {"inbounds": [socks_in], "outbounds": [freedom], "dns": {"servers": ["8.8.8.8:99999"]}})
     add("stream network 非法", {"inbounds": [socks_in], "outbounds": [
         {"protocol": "freedom", "streamSettings": {"network": "bogus"}, "settings": {}}]})

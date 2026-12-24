@@ -2109,11 +2109,21 @@ pub(crate) fn router_create_error(cfg: &Config) -> Option<String> {
                     .to_string(),
             );
         }
-        if let Some(bal) = rule.balancer_tag.as_deref().filter(|b| !b.is_empty()) {
-            if !balancer_tags.iter().any(|t| t == bal) {
-                return Some(format!(
-                    "main: failed to create server > app/router: balancer {bal} not found"
-                ));
+        // 官方 `RouterRule.Build` 的 `switch`：`outboundTag` 非空时直接用它，
+        // `balancerTag` 整个被忽略（不再查 balancer 是否存在）。所以只有「只写了
+        // balancerTag」的规则才会走到 balancer 查找。
+        let has_outbound = rule
+            .outbound_tag
+            .as_deref()
+            .map(|t| !t.is_empty())
+            .unwrap_or(false);
+        if !has_outbound {
+            if let Some(bal) = rule.balancer_tag.as_deref().filter(|b| !b.is_empty()) {
+                if !balancer_tags.iter().any(|t| t == bal) {
+                    return Some(format!(
+                        "main: failed to create server > app/router: balancer {bal} not found"
+                    ));
+                }
             }
         }
     }

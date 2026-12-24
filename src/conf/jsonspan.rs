@@ -8454,6 +8454,25 @@ infra/conf: invalid field rule > infra/conf: unknown format of a string list: {}
                 }
             }
         }
+        // 官方 `RouterRule.Build`（`infra/conf/router.go` 的 `switch`）在 `json.Unmarshal`
+        // 之后第一件事就是定 TargetTag：outboundTag 优先、其次 balancerTag，两个都空直接报。
+        // 所以这条判定必须早于 domain / ip 等字段的 Build 期解析（decode 期的类型错仍在它之前）。
+        // 同时保持它在 routing 段内，好让出站构建阶段的错误排在后面。
+        let tag_of = |k: &str| {
+            fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case(k))
+                .and_then(|f| node_str(raw, &f.value))
+                .unwrap_or_default()
+        };
+        if tag_of("outboundTag").is_empty() && tag_of("balancerTag").is_empty() {
+            return Some(
+                "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > \
+infra/conf: neither outboundTag nor balancerTag is specified in routing rule"
+                    .to_string(),
+            );
+        }
         // 批次 329：`ip` / `source` 走 geodata 解析，空规则报 unsupported address family。
         for f in fields
             .iter()
@@ -8527,23 +8546,6 @@ common/geodata: {inner}"
                     ));
                 }
             }
-        }
-        // 官方 `RoutingConfig.Build` 逐条规则先定 TargetTag：两个 tag 都空直接报，
-        // 且这条属于 routing 段，必须早于出站构建（否则出站的 freedom/gRPC 错会抢跑）。
-        let tag_of = |k: &str| {
-            fields
-                .iter()
-                .find(|f| f.key.eq_ignore_ascii_case(k))
-                .and_then(|f| node_str(raw, &f.value))
-                .unwrap_or_default()
-        };
-        if tag_of("outboundTag").is_empty() && tag_of("balancerTag").is_empty() {
-            return Some(
-                "infra/conf: failed to build routing configuration > \
-infra/conf: invalid field rule > \
-infra/conf: neither outboundTag nor balancerTag is specified in routing rule"
-                    .to_string(),
-            );
         }
     }
     None
@@ -14705,6 +14707,26 @@ mod rules_build_gap_tests {
 
     fn err(rule: &str) -> String {
         rules_build_error(&wrap(rule)).unwrap_or_else(|| panic!("期望报错: {}", rule))
+    }
+
+    /// 官方 `RouterRule.Build` 的 `switch` 在字段 Build 之前：没有 tag 时先报 neither，
+    /// 哪怕同一条规则里的 `ip` / `domain` 也不合法。
+    #[test]
+    fn tag_switch_precedes_field_build() {
+        let e = rules_build_error(r#"{"routing":{"rules":[{"ip":"zzz"}]}}"#).unwrap();
+        assert!(
+            e.ends_with("neither outboundTag nor balancerTag is specified in routing rule"),
+            "{e}"
+        );
+        let e = rules_build_error(r#"{"routing":{"rules":[{"domain":"geosite:zzz"}]}}"#).unwrap();
+        assert!(
+            e.ends_with("neither outboundTag nor balancerTag is specified in routing rule"),
+            "{e}"
+        );
+        // 有出站 tag 之后才轮到字段解析报错。
+        let e =
+            rules_build_error(r#"{"routing":{"rules":[{"outboundTag":"d","ip":"zzz"}]}}"#).unwrap();
+        assert!(e.contains("illegal ip rule: zzz"), "{e}");
     }
 
     fn ok(rule: &str) -> bool {
