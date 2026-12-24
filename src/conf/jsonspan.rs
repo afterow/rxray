@@ -1797,10 +1797,10 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                         }
                         for k in ["destOverride", "domainsExcluded", "ipsExcluded"] {
                             if let Some(f) = field(v, k).filter(|f| !is_null(f)) {
-                                // 同上：裸字符串等价于单元素列表。
+                                // 同上：裸字符串等价于单元素列表；`null` 元素解成空串。
                                 let ok = matches!(f.kind, Kind::Leaf("string"))
                                     || matches!(&f.kind, Kind::Array(items)
-                                        if items.iter().all(|x| matches!(x.kind, Kind::Leaf("string"))));
+                                        if items.iter().all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))));
                                 if !ok {
                                     errs.push((
                                         err_offset(f),
@@ -7628,7 +7628,7 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                                         }
                                         let ok = matches!(h.value.kind, Kind::Leaf("string"))
                                             || matches!(&h.value.kind, Kind::Array(items)
-                                                if items.iter().all(|x| matches!(x.kind, Kind::Leaf("string"))));
+                                                if items.iter().all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))));
                                         if !ok {
                                             return Some(load(&format!(
                                                 "infra/conf: unknown format of a string list: {}",
@@ -15559,6 +15559,27 @@ mod jsonspan_stream_network_tests {
         if let Some(msg) = inbound_build_error(cfg) {
             assert!(!msg.contains("RAW config"), "unexpected: {msg}");
         }
+    }
+
+    // sniffing 的三个 `StringList` 字段：`null` 元素按空串处理，解码期不报
+    // `unknown format of a string list`，交给构建期（空串 → `unknown protocol:`）。
+    #[test]
+    fn sniffing_string_list_allows_null_items() {
+        for raw in [
+            r#"{"sniffing":{"enabled":true,"destOverride":["http",null]}}"#,
+            r#"{"sniffing":{"enabled":true,"domainsExcluded":["a.com",null]}}"#,
+            r#"{"sniffing":{"enabled":true,"ipsExcluded":["1.2.3.0/24",null]}}"#,
+        ] {
+            if let Some(msg) = inbound_build_error(raw) {
+                assert!(
+                    !msg.contains("unknown format of a string list"),
+                    "{raw} → {msg}"
+                );
+            }
+        }
+        // 元素是数字仍然报解码期错误。
+        let msg = err_of_inbound(r#"{"sniffing":{"enabled":true,"destOverride":["http",1]}}"#);
+        assert!(msg.contains("unknown format of a string list"), "{msg}");
     }
 
     #[test]

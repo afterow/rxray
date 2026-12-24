@@ -42,6 +42,9 @@ pub enum Kind {
     StrList,
     /// `StringList`：接受 `"a,b"` 字符串或数组，统一输出数组
     StrListFlex,
+    /// Xray 的 `*StringList` 字段：数组原样（`null` 元素解成空串），单字符串按 `,` 切分，
+    /// 不 trim、不过滤空段（`""` → `[""]`，`"a, b"` → `["a", " b"]`）
+    StrListCsv,
     /// `*string`：指针非 nil 即输出（空串也输出）
     StrPtr,
     /// `duration.Duration`：`"10s"` / 数字 → 纳秒整数
@@ -352,6 +355,28 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
             }
             (Kind::StrListFlex, Some(x)) => {
                 out.insert(f.name.to_string(), norm_strlist(x));
+            }
+            // `*StringList`：数组与 `[]string` 同规则；单字符串按 `,` 原样切分，
+            // 不 trim、不过滤空段（官方 `strings.Split` 的直译）。
+            (Kind::StrListCsv, Some(x)) => {
+                let v = match x {
+                    Value::Array(items) => Value::Array(
+                        items
+                            .iter()
+                            .map(|i| match i {
+                                Value::Null => Value::String(String::new()),
+                                other => other.clone(),
+                            })
+                            .collect(),
+                    ),
+                    Value::String(s) => Value::Array(
+                        s.split(',')
+                            .map(|part| Value::String(part.to_string()))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                };
+                out.insert(f.name.to_string(), v);
             }
 
             (Kind::Duration, Some(x)) => {
@@ -825,15 +850,15 @@ pub static SNIFFING: &[Field] = &[
     },
     Field {
         name: "destOverride",
-        kind: Kind::StrList,
+        kind: Kind::StrListCsv,
     },
     Field {
         name: "domainsExcluded",
-        kind: Kind::StrList,
+        kind: Kind::StrListCsv,
     },
     Field {
         name: "ipsExcluded",
-        kind: Kind::StrList,
+        kind: Kind::StrListCsv,
     },
     Field {
         name: "metadataOnly",
@@ -922,7 +947,7 @@ static DNS_SERVER: &[Field] = &[
     },
     Field {
         name: "domains",
-        kind: Kind::StrList,
+        kind: Kind::StrListCsv,
     },
     Field {
         name: "expectedIPs",
@@ -930,7 +955,7 @@ static DNS_SERVER: &[Field] = &[
     },
     Field {
         name: "expectIPs",
-        kind: Kind::StrList,
+        kind: Kind::StrListCsv,
     },
     Field {
         name: "queryStrategy",
@@ -962,7 +987,7 @@ static DNS_SERVER: &[Field] = &[
     },
     Field {
         name: "unexpectedIPs",
-        kind: Kind::StrList,
+        kind: Kind::StrListCsv,
     },
 ];
 
@@ -1071,7 +1096,7 @@ pub static TLS: &[Field] = &[
     },
     Field {
         name: "alpn",
-        kind: Kind::StrList,
+        kind: Kind::StrListCsv,
     },
     Field {
         name: "enableSessionResumption",
@@ -1103,7 +1128,7 @@ pub static TLS: &[Field] = &[
     },
     Field {
         name: "curvePreferences",
-        kind: Kind::StrList,
+        kind: Kind::StrListCsv,
     },
     Field {
         name: "masterKeyLog",
@@ -2183,6 +2208,42 @@ mod tests {
         let v = apply_schema(&json!({"min": "26.0", "max": ""}), VERSION);
         assert_eq!(v["min"], "26.0");
         assert!(v.get("max").is_none());
+    }
+
+    // 官方 `*StringList` 字段（TLS.alpn / curvePreferences、sniffing 三个列表、
+    // dns.servers 的 domains / expectIPs / unexpectedIPs）接受单字符串，
+    // dump 时按逗号原样切分：不 trim、不过滤空段。
+    #[test]
+    fn strlist_csv_matches_official_string_form() {
+        let s = apply_schema(
+            &json!({"enabled": true, "destOverride": "http, tls"}),
+            SNIFFING,
+        );
+        assert_eq!(s["destOverride"], json!(["http", " tls"]));
+        let s = apply_schema(&json!({"enabled": true, "destOverride": ""}), SNIFFING);
+        assert_eq!(s["destOverride"], json!([""]));
+        let s = apply_schema(&json!({"enabled": true, "destOverride": "a,,b,"}), SNIFFING);
+        assert_eq!(s["destOverride"], json!(["a", "", "b", ""]));
+        // 数组形态与普通 `[]string` 一致：`null` 元素解成空串。
+        let s = apply_schema(
+            &json!({"enabled": true, "destOverride": ["http", null]}),
+            SNIFFING,
+        );
+        assert_eq!(s["destOverride"], json!(["http", ""]));
+        let s = apply_schema(
+            &json!({"enabled": true, "domainsExcluded": "a.com", "ipsExcluded": "1.2.3.0/24"}),
+            SNIFFING,
+        );
+        assert_eq!(s["domainsExcluded"], json!(["a.com"]));
+        assert_eq!(s["ipsExcluded"], json!(["1.2.3.0/24"]));
+        let t = apply_schema(&json!({"alpn": "h2", "curvePreferences": "X25519"}), TLS);
+        assert_eq!(t["alpn"], json!(["h2"]));
+        assert_eq!(t["curvePreferences"], json!(["X25519"]));
+        let t = apply_schema(&json!({"alpn": "h2,http/1.1"}), TLS);
+        assert_eq!(t["alpn"], json!(["h2", "http/1.1"]));
+        // 普通 `[]string` 字段不吃字符串，此时该键不会出现在 dump 里。
+        let r = apply_schema(&json!({"serverNames": "a.com"}), REALITY);
+        assert!(r.get("serverNames").is_none());
     }
 
     #[test]

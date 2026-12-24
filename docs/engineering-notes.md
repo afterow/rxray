@@ -787,3 +787,33 @@ Run 'xray help <subcmd>' for details.
 
 `testenv/e2e/cli_parity_e2e.py` 把 37 组参数（顶层分发 / `run` / 生成器 / `base64` / `tls` /
 `convert` / `api`）逐字对拍官方输出与退出码，`version` 只比结构（版本串必然不同）。
+
+## `*StringList` 字段的单字符串形态（dump 归一化）
+
+Xray 里有两类字符串列表：普通 `[]string` 与它自己的 `StringList`（`type StringList []string`，
+带自定义 `UnmarshalJSON`）。只有后者吃裸字符串，所以「写字符串会不会报错」是区分二者的判据。
+
+`-test` 实测（20 余个字段逐个试）：
+
+| 字段 | 写字符串 | 写 `[...]` 含 `null` |
+| --- | --- | --- |
+| `tlsSettings.alpn` / `curvePreferences` | 接受 | 接受（`null` → `""`） |
+| `sniffing.destOverride` / `domainsExcluded` / `ipsExcluded` | 接受 | 接受 |
+| `dns.servers[].domains` / `expectIPs` / `unexpectedIPs` | 接受 | 接受 |
+| `realitySettings.serverNames` / `shortIds` | 报 `unknown format of a string list` | 接受 |
+| `httpSettings.trustedXForwardedFor` | 报错 | 接受 |
+| `tls.certificates[].certificate` / `key` | 报错 | 接受 |
+| `policy.levels[].address` / `expectedIPs` | 报错 | 接受 |
+
+`-dump` 时前八个字段**按逗号原样切分**成数组，是 `strings.Split(s, ",")` 的直接结果：
+
+- 不 trim：`"http, tls"` → `["http", " tls"]`（第二项带前导空格，`sniffing` 构建期会把它当
+  非法协议报 `unknown protocol:  tls`，所以这条只能靠 `-dump` 看到）
+- 不过滤空段：`""` → `[""]`，`"a,,b,"` → `["a", "", "b", ""]`
+- 数组形态与普通 `[]string` 同规则：`null` 元素解成空串
+
+实现上 `dumpnorm` 新增 `Kind::StrListCsv`（与 `StrListFlex` 的区别就在不 trim、不过滤空段），
+八个字段从 `StrList` 改挂到它；`jsonspan` 里 `sniffing` 的两处字符串列表校验（入站顶层与
+`vless.reverse.sniffing`）补上 `null` 元素容忍，与 `string_list_ok` 其它调用点一致。
+`config_diff` 补 12 条（tls alpn ×3 / curvePreferences / sniffing ×3 / reality serverNames /
+dns ×4），全量 1388 条。

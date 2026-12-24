@@ -3358,6 +3358,48 @@ protocol = "freedom"
     ]:
         _body = json.dumps({"outbounds": [{"protocol": "freedom", "tag": _tag}]}).encode()
         add_raw(_n, {"a.json": _body}, ["-dump", "-c", "a.json"])
+
+    # `*StringList` 字段的单字符串形态：官方接受字符串，dump 时按逗号原样切分
+    # （不 trim、不过滤空段）。普通 `[]string` 字段不吃字符串，-test 直接报错。
+    _sl_in = {"port": 10800, "protocol": "socks", "settings": {"udp": True}}
+    for _n, _ss, _want in [
+        ("tls alpn 为单字符串", {"security": "tls", "tlsSettings": {"alpn": "h2"}}, "dump"),
+        ("tls alpn 为逗号串", {"security": "tls", "tlsSettings": {"alpn": "h2,http/1.1"}}, "dump"),
+        ("tls alpn 为空串", {"security": "tls", "tlsSettings": {"alpn": ""}}, "dump"),
+        ("tls curvePreferences 为单字符串",
+         {"security": "tls", "tlsSettings": {"curvePreferences": "X25519"}}, "dump"),
+        ("sniffing destOverride 逗号串保留空格", {"sniff": "http, tls"}, "dump"),
+        ("sniffing domainsExcluded 单字符串", {"sniffdom": "a.com"}, "dump"),
+        ("sniffing ipsExcluded 单字符串", {"sniffips": "1.2.3.0/24"}, "dump"),
+        ("reality serverNames 为单字符串",
+         {"security": "reality", "realitySettings": {"serverNames": "a.com", "publicKey": "x"}}, "test"),
+    ]:
+        _cfg = {"inbounds": [], "outbounds": [{"protocol": "freedom"}]}
+        _in = dict(_sl_in)
+        if _ss.get("sniff") == "http, tls":
+            _in["sniffing"] = {"enabled": True, "destOverride": "http, tls"}
+        elif _ss.get("sniffdom"):
+            _in["sniffing"] = {"enabled": True, "domainsExcluded": _ss["sniffdom"]}
+        elif _ss.get("sniffips"):
+            _in["sniffing"] = {"enabled": True, "ipsExcluded": _ss["sniffips"]}
+        else:
+            _in["streamSettings"] = _ss
+        _cfg["inbounds"] = [_in]
+        add_raw(_n, {"a.json": json.dumps(_cfg).encode()}, [f"-{_want}", "-c", "a.json"])
+
+    # dns.servers 的三个 `*StringList` 字段同样吃字符串。
+    _dns_in = [_sl_in]
+    for _n, _ds in [
+        ("dns domains 为单字符串", {"domains": "a.com"}),
+        ("dns domains 为逗号串保留空格", {"domains": "a.com, b.com"}),
+        ("dns expectIPs 为单字符串", {"expectIPs": "geoip:cn"}),
+        ("dns unexpectedIPs 为单字符串", {"unexpectedIPs": "1.2.3.0/24"}),
+    ]:
+        _srv = {"address": "1.1.1.1"}
+        _srv.update(_ds)
+        _cfg = {"inbounds": _dns_in, "outbounds": [{"protocol": "freedom"}],
+                "dns": {"servers": [_srv]}}
+        add_raw(_n, {"a.json": json.dumps(_cfg).encode()}, ["-dump", "-c", "a.json"])
     return cases
 
 
