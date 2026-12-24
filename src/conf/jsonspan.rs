@@ -3431,6 +3431,107 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
     errs.into_iter().min_by_key(|(pos, _)| *pos)
 }
 
+/// 顶层 `xhttpSettings` 的枚举取值校验（官方 `SplitHTTPConfig.Build`）。
+/// 这一段必须留在 `stream build` 里：官方先建 stream settings 再建协议 handler，
+/// 所以 co​nfig 里同时有 `seqPlacement` 非法与 vless `vnext.users` 缺失时，
+/// 报的是前者。取值集合与 `app::checks::xhttp_build_check` 保持一致。
+fn xhttp_top_enum_error(raw: &str, tf: &[Field], head: &str) -> Option<String> {
+    let get = |k: &str| -> Option<String> {
+        tf.iter()
+            .find(|f| f.key.eq_ignore_ascii_case(k))
+            .and_then(|f| node_str(raw, &f.value))
+    };
+    let fail = |what: &str, v: &str| -> Option<String> {
+        Some(format!(
+            "{head}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported {what}: {v}"
+        ))
+    };
+    // 官方顺序：mode → xPaddingBytes → padding placement → padding method
+    // → uplinkDataPlacement → uplinkHTTPMethod → sessionIDPlacement → seqPlacement。
+    let mode = get("mode").unwrap_or_default();
+    if !(mode.is_empty()
+        || matches!(
+            mode.as_str(),
+            "auto" | "packet-up" | "stream-up" | "stream-one"
+        ))
+    {
+        return fail("mode", &mode);
+    }
+    let pad_place = get("xPaddingPlacement").unwrap_or_default();
+    let pad_place = if pad_place.is_empty() {
+        "queryInHeader".to_string()
+    } else {
+        pad_place
+    };
+    if !matches!(
+        pad_place.as_str(),
+        "cookie" | "header" | "query" | "queryInHeader"
+    ) {
+        return fail("padding placement", &pad_place);
+    }
+    let pad_method = get("xPaddingMethod").unwrap_or_default();
+    let pad_method = if pad_method.is_empty() {
+        "repeat-x".to_string()
+    } else {
+        pad_method
+    };
+    if !matches!(pad_method.as_str(), "repeat-x" | "tokenish") {
+        return fail("padding method", &pad_method);
+    }
+    let uplink = get("uplinkDataPlacement").unwrap_or_default();
+    let uplink = if uplink.is_empty() {
+        "auto".to_string()
+    } else {
+        uplink
+    };
+    match uplink.as_str() {
+        "auto" | "body" => {}
+        "cookie" | "header" if mode == "packet-up" => {}
+        "cookie" | "header" => {
+            return Some(format!(
+                "{head}infra/conf: Failed to build XHTTP config. > infra/conf: UplinkDataPlacement can be {uplink} only in packet-up mode"
+            ))
+        }
+        _ => return fail("uplink data placement", &uplink),
+    }
+    let method = get("uplinkHTTPMethod").unwrap_or_default();
+    let method = if method.is_empty() {
+        "POST".to_string()
+    } else {
+        method.to_uppercase()
+    };
+    if method == "GET" && mode != "packet-up" {
+        return Some(format!(
+            "{head}infra/conf: Failed to build XHTTP config. > infra/conf: uplinkHTTPMethod can be GET only in packet-up mode"
+        ));
+    }
+    for (key, what) in [
+        ("sessionIDPlacement", "session placement"),
+        ("sessionPlacement", "session placement"),
+        ("seqPlacement", "seq placement"),
+    ] {
+        let Some(v) = get(key) else { continue };
+        let v = if v.is_empty() { "path".to_string() } else { v };
+        if !matches!(v.as_str(), "path" | "cookie" | "header" | "query") {
+            return fail(what, &v);
+        }
+    }
+    // `serverMaxHeaderBytes` 负数在枚举校验之后。
+    if let Some(f) = tf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("serverMaxHeaderBytes"))
+    {
+        if matches!(f.value.kind, Kind::Leaf("number"))
+            && raw[f.value.start..f.value.end].starts_with('-')
+        {
+            return Some(format!(
+                "{head}infra/conf: Failed to build XHTTP config. > infra/conf: invalid negative value of maxHeaderBytes"
+            ));
+        }
+    }
+    None
+}
+
 /// `inbounds[]` 的 Build 期错误：端口缺失/null（AnyIP / specific ip）先于 settings 解析。
 /// `streamSettings` 的 **Build 期**三项校验（批次 245）。官方顺序：
 /// 入站「端口/listen → streamSettings → 协议 → settings」，出站「streamSettings → 协议 settings」，
@@ -3667,6 +3768,10 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
     for key in ["xhttpSettings", "splithttpSettings"] {
         if let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case(key)) {
             if let Kind::Object(tf) = &obj.value.kind {
+                // 顶层枚举取值：官方在 stream settings 构建期就报，早于协议 handler。
+                if let Some(msg) = xhttp_top_enum_error(raw, tf, &head) {
+                    return Some(msg);
+                }
                 if let Some(e) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("extra")) {
                     if !is_null(&e.value) && !matches!(e.value.kind, Kind::Object(_)) {
                         return Some(format!(
