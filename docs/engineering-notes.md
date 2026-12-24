@@ -651,6 +651,11 @@ toml 数字越界的**文案**已按 go-toml 复刻（剥掉 `_` 与 `0x/0o/0b` 
 （如 `x = 9223372036854775808`）官方用 `ParseUint` 存成 uint64 直接接受，本仓的
 `toml_edit` 只有 i64，只能报越界；要复刻需换解析路径或加哨兵回填，暂不追。
 
+另一类不可移植差异：go-toml 在「标量路径被表扩展」（`a = 1` 后写 `[a]`）时，
+报错文案里用 `%#v` 回显内部结构，例如
+`(2, 2): unknown type for path a (a): *toml.tomlValue (&toml.tomlValue{value:1, comment:"", ...})`。
+本仓报 `(2, 2): duplicated tables`，位置一致、后半段不可移植，登记为已知。
+
 首轮扫出的真差异（都已修）：
 
 | 差异 | 官方行为 | 本仓原行为 | 修法 |
