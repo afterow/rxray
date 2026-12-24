@@ -658,6 +658,13 @@ toml 数字越界的**文案**已按 go-toml 复刻（剥掉 `_` 与 `0x/0o/0b` 
 `(2, 2): unknown type for path a (a): *toml.tomlValue (&toml.tomlValue{value:1, comment:"", ...})`。
 本仓报 `(2, 2): duplicated tables`，位置一致、后半段不可移植，登记为已知。
 
+**已修（12-25）**：内联表内部的重复键（`log = {a = 1, a = 2}`、嵌套 `{y = {z = 1, z = 2}}`）
+go-toml 取「后者覆盖」，toml_edit 直接报 duplicate key。现在解析报重复键时按层扫描 `{...}`
+（跳过字符串与注释里的括号），把每个内联表里非最后出现的同键条目删掉后重试；字符串里的逗号
+与花括号不参与切分。跨行/顶层重复键（`log = {...}` 写两次）仍按官方报
+`The following key was defined twice`，不被放过。单测 `toml_inline_table_duplicate_keys_last_wins`，
+config_diff 补 4 条用例（3 条覆盖 + 1 条仍报错）。
+
 首轮扫出的真差异（都已修）：
 
 | 差异 | 官方行为 | 本仓原行为 | 修法 |

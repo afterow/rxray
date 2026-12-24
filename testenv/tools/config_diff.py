@@ -173,6 +173,16 @@ def builtin_cases() -> list[dict]:
         add(_n, {"inbounds": [{"protocol": "socks", "port": 10800,
                                "settings": {"auth": "noauth"}, "sniffing": _sn}],
                  "outbounds": [freedom]})
+    # toml 内联表重复键：go-toml 后者覆盖，只有跨行/顶层重复才报错。
+    for _n, _body in [
+        ("toml 内联表重复键", 'log = {loglevel = "warning", loglevel = "debug"}\n'),
+        ("toml 嵌套内联表重复键",
+         'log = {loglevel = "warning", dnsLog = false, loglevel = "debug"}\n'),
+        ("toml 内联表重复键含字符串逗号",
+         'log = {loglevel = "x, y", loglevel = "warning"}\n'),
+        ("toml 跨行重复键仍报错", 'log = {loglevel = "warning"}\nlog = {loglevel = "debug"}\n'),
+    ]:
+        add_raw(_n, {"config.toml": _body}, ["-c", "config.toml"])
     add_raw("wireguard peers endpoint 为数字",
             {"config.json": '{"inbounds": [{"tag": "wg-in", "protocol": "wireguard", "port": 29601, '
                             '"settings": {"secretKey": "YQ==", "address": ["10.0.0.1/32"], '
@@ -3235,7 +3245,7 @@ protocol = "freedom"
     add_raw("toml dotted key 后同名空表头（dump）", {"a.toml": b"log.level = 1\n[log]\n"},
             ["-dump", "-c", "a.toml"])
     add_raw("toml 内联表重复键（官方接受）", {"a.toml": b"log = {a = 1, a = 2}\n"},
-            ["-test", "-c", "a.toml"], known="内联表重复键：go-toml 后者覆盖前者，toml_edit 直接拒绝，暂不追")
+            ["-test", "-c", "a.toml"])
 
     # ---- 多文件合并 / confdir：逐文件错链与「语法错优先于类型错」 ----
     _ok = b'{"inbounds":[{"protocol":"socks","port":10800,"settings":{}}],"outbounds":[{"protocol":"freedom","settings":{}}]}'

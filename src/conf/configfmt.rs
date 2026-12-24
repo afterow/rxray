@@ -3930,6 +3930,200 @@ fn toml_drop_trailing_dotted_header(text: &str) -> Option<String> {
     Some(format!("{}\n", out.join("\n")))
 }
 
+/// 跳过从 `i` 起的一个 TOML 字符串（基本/字面量/多行），返回其后的字节位置。
+fn toml_skip_string(b: &[u8], i: usize) -> usize {
+    let triple = |q: u8| i + 2 < b.len() && b[i] == q && b[i + 1] == q && b[i + 2] == q;
+    if triple(b'"') || triple(b'\'') {
+        let q = b[i];
+        let mut j = i + 3;
+        while j + 2 < b.len() {
+            if b[j] == q && b[j + 1] == q && b[j + 2] == q {
+                return j + 3;
+            }
+            if q == b'"' && b[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            j += 1;
+        }
+        return b.len();
+    }
+    if b[i] == b'"' {
+        let mut j = i + 1;
+        while j < b.len() {
+            match b[j] {
+                b'\\' => j += 2,
+                b'"' => return j + 1,
+                _ => j += 1,
+            }
+        }
+        return b.len();
+    }
+    if b[i] == b'\'' {
+        let mut j = i + 1;
+        while j < b.len() && b[j] != b'\'' {
+            j += 1;
+        }
+        return (j + 1).min(b.len());
+    }
+    i + 1
+}
+
+/// 文本中所有内联表 `{ ... }` 的区间（按 `{` 位置），字符串与注释里的括号不算。
+fn toml_inline_table_spans(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => i = toml_skip_string(b, i),
+            b'{' => {
+                stack.push(i);
+                i += 1;
+            }
+            b'}' => {
+                if let Some(o) = stack.pop() {
+                    out.push((o, i));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// 把一段内联表内容按顶层逗号切成条目（`= `/`{`/`[` 与字符串内的逗号不切），返回条目区间。
+fn toml_split_inline_entries(inner: &str) -> Vec<(usize, usize)> {
+    let b = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut start = 0;
+    let mut depth = 0i32;
+    while i < b.len() {
+        match b[i] {
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => i = toml_skip_string(b, i),
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                out.push((start, i));
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < b.len() {
+        out.push((start, b.len()));
+    }
+    out.retain(|(s, e)| !inner[*s..*e].trim().is_empty());
+    out
+}
+
+/// 取一个 `key = value` 条目的键（去掉引号与首尾空白），取不到返回 None。
+fn toml_inline_entry_key(entry: &str) -> Option<String> {
+    let b = entry.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => {
+                let nxt = toml_skip_string(b, i);
+                if nxt > b.len() {
+                    return None;
+                }
+                i = nxt;
+            }
+            b'=' => {
+                let k = entry[..i].trim();
+                let k = k.trim_matches('"').trim_matches('\'').trim();
+                return if k.is_empty() {
+                    None
+                } else {
+                    Some(k.to_string())
+                };
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// go-toml v1 的内联表重复键取「后者覆盖」，toml_edit 直接报 duplicate key。
+/// 解析报重复键时把每层内联表里非最后出现的同键条目删掉，再交给上层重试。
+/// 只动 `{}` 内部，跨行/顶层重复键仍按官方报错。
+fn toml_dedupe_inline_table_keys(text: &str) -> Option<String> {
+    let mut cur = text.to_string();
+    let mut changed = false;
+    for _ in 0..8 {
+        let mut cand = toml_inline_table_spans(&cur);
+        cand.sort_by_key(|(o, c)| c - o);
+        let mut edited: Option<(usize, usize, String)> = None;
+        for (o, c) in cand {
+            let inner = &cur[o + 1..c];
+            let entries = toml_split_inline_entries(inner);
+            if entries.len() < 2 {
+                continue;
+            }
+            let keys: Vec<Option<String>> = entries
+                .iter()
+                .map(|(s, e)| toml_inline_entry_key(&inner[*s..*e]))
+                .collect();
+            let mut last: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            for (i, k) in keys.iter().enumerate() {
+                if let Some(k) = k {
+                    last.insert(k.as_str(), i);
+                }
+            }
+            let mut keep: Vec<&str> = Vec::new();
+            let mut dropped = false;
+            for (i, (s, e)) in entries.iter().enumerate() {
+                let keep_it = match &keys[i] {
+                    Some(k) => last.get(k.as_str()) == Some(&i),
+                    None => true,
+                };
+                if keep_it {
+                    keep.push(inner[*s..*e].trim());
+                } else {
+                    dropped = true;
+                }
+            }
+            if dropped {
+                edited = Some((o + 1, c, format!(" {} ", keep.join(", "))));
+                break;
+            }
+        }
+        match edited {
+            Some((s, e, ni)) => {
+                cur = format!("{}{}{}", &cur[..s], ni, &cur[e..]);
+                changed = true;
+            }
+            None => break,
+        }
+    }
+    if changed {
+        Some(cur)
+    } else {
+        None
+    }
+}
+
 /// go-toml v1 的字符串转义报错：非法转义、\x/\u 位数不足、行尾反斜杠未闭合。
 /// 列号统一落在字符串内容起始（开引号后一位）。
 fn toml_string_escape_error(text: &str) -> Option<String> {
@@ -5002,6 +5196,12 @@ pub fn toml_to_json(text: &str) -> Result<Value, String> {
                         .parse::<toml_edit::DocumentMut>()
                         .map(|d| sort_keys_deep(&toml_table_to_json(d.as_table())))
                         .map_err(|e: toml_edit::TomlError| toml_error_text(&e, &fixed));
+                }
+                // 内联表内重复键：官方后者覆盖，这里删掉较早的重复项后重试。
+                if let Some(fixed) = toml_dedupe_inline_table_keys(src) {
+                    if let Ok(d) = fixed.parse::<toml_edit::DocumentMut>() {
+                        return Ok(sort_keys_deep(&toml_table_to_json(d.as_table())));
+                    }
                 }
             }
             // 表头同行跟键值：go-toml v1 接受，toml_edit 拒绝，拆行后重试。
@@ -6257,6 +6457,26 @@ mod configfmt_fold_scalar_gap_tests {
         );
         // 同级键终止块是合法的（缩进回到块头列）。
         assert!(yaml_to_json("a: |\n  x\nb: 1\n").is_ok());
+    }
+
+    #[test]
+    fn toml_inline_table_duplicate_keys_last_wins() {
+        // 官方内联表重复键取后者覆盖，toml_edit 直接拒绝。
+        let v = toml_to_json("a = {b = 1, b = 2}\n").unwrap();
+        assert_eq!(v["a"]["b"], json!(2));
+        let v = toml_to_json("x = {y = {z = 1, z = 2}, y2 = [1, 2]}\n").unwrap();
+        assert_eq!(v["x"]["y"]["z"], json!(2));
+        assert_eq!(v["x"]["y2"][1], json!(2));
+        let v = toml_to_json("log = {loglevel = \"warning\", loglevel = \"debug\"}\n").unwrap();
+        assert_eq!(v["log"]["loglevel"], json!("debug"));
+        // 字符串里的逗号与花括号不参与切分。
+        let v = toml_to_json("a = {b = \"x, y}\", b = \"z\"}\n").unwrap();
+        assert_eq!(v["a"]["b"], json!("z"));
+        // 顶层/跨行重复键仍按官方报错，不被「内联表去重」放过。
+        assert_eq!(
+            toml_to_json("a = {b = 1}\na = {b = 2}\n").unwrap_err(),
+            "(2, 1): The following key was defined twice: a"
+        );
     }
 
     #[test]
