@@ -6282,8 +6282,11 @@ mod configfmt_fold_scalar_gap_tests {
         ] {
             assert_eq!(toml_to_json(src).unwrap_err(), want, "输入: {src:?}");
         }
-        // 闰年 2 月 29 日合法。
-        assert!(toml_to_json("d = 2000-02-29\n").is_ok());
+        // 闰年 2 月 29 日是合法日期，但裸日期过 map→JSON 一律报分隔符错误（列号指向值末字节）。
+        assert_eq!(
+            toml_to_json("d = 2000-02-29\n").unwrap_err(),
+            "(1, 15): parsing error: incorrect date/time separation character: "
+        );
     }
 
     #[test]

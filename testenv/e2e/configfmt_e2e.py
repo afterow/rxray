@@ -419,6 +419,11 @@ def main():
                    '(1, 5): parsing time "2000-02-30": day out of range')
         _toml_case("cf-toml-date-day-overflow-nonleap", b"d = 1900-02-29\n",
                    '(1, 5): parsing time "1900-02-29": day out of range')
+        # 合法裸日期也过不了 map→JSON，列号指向值末字节。
+        _toml_case("cf-toml-bare-date-valid", b"d = 2000-02-29\n",
+                   "(1, 15): parsing error: incorrect date/time separation character: ")
+        _toml_case("cf-toml-bare-date-valid-dashed", b"d = 1979-02-28\n",
+                   "(1, 15): parsing error: incorrect date/time separation character: ")
         # 数字越界文案：剥掉 `_` 与进制前缀后按 strconv 的字面量转述。
         _toml_case("cf-toml-overflow-u64", b"d = 18446744073709551616\n",
                    '(1, 5): strconv.ParseUint: parsing "18446744073709551616": value out of range')
