@@ -6889,6 +6889,24 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
                 }
             }
         }
+        // settings 不是对象时，官方只对**已注册**的出站协议报 `cannot unmarshal`；
+        // 未注册的协议（含 `null` / `nope` / `xdrive` / `mixed`）根本不解析 settings，
+        // 一律 `unknown config id`，settings 里写字符串、数组都放行（实测）。
+        if let Some(f) = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("settings"))
+        {
+            if !is_null(&f.value)
+                && !matches!(f.value.kind, Kind::Object(_))
+                && outbound_settings_type(&proto).is_none()
+            {
+                return Some(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol {proto} > \
+infra/conf: unknown config id: {proto}"
+                ));
+            }
+        }
         // 顺序上的最后一道：官方按出站顺序做 handler 级检查，出站 0 的这项必须早于
         // 出站 1 的 `protocol` 缺失（否则空元素会抢跑真正的 cipher 错）。
         if let Some(msg) = outbound_handler_required_error(raw, fields, &tag, &proto) {
@@ -10734,30 +10752,30 @@ mod mask_tests {
         // 合法值集合：path / query / header / cookie（缺省按 path）。
         for p in ["path", "query", "header", "cookie", ""] {
             assert!(
-                d(&format!(r#"{{"xhttpSettings":{{"seqPlacement":"{p}"}}}}"#)).is_empty(),
+                b(&format!(r#"{{"xhttpSettings":{{"seqPlacement":"{p}"}}}}"#)).is_empty(),
                 "seqPlacement={p} 应放行"
             );
         }
         assert!(
-            d(r#"{"xhttpSettings":{"seqPlacement":"bogus"}}"#).ends_with(
+            b(r#"{"xhttpSettings":{"seqPlacement":"bogus"}}"#).ends_with(
                 "Failed to build XHTTP config. > infra/conf: unsupported seq placement: bogus"
             )
         );
         assert!(
-            d(r#"{"xhttpSettings":{"sessionIDPlacement":"bogus"}}"#).ends_with(
+            b(r#"{"xhttpSettings":{"sessionIDPlacement":"bogus"}}"#).ends_with(
                 "Failed to build XHTTP config. > infra/conf: unsupported session placement: bogus"
             )
         );
         // 旧字段 `sessionPlacement` 官方不校验，任意取值都放行。
         assert!(
-            d(r#"{"xhttpSettings":{"sessionPlacement":"bogus","sessionKey":"bogus"}}"#).is_empty()
+            b(r#"{"xhttpSettings":{"sessionPlacement":"bogus","sessionKey":"bogus"}}"#).is_empty()
         );
-        assert!(d(r#"{"xhttpSettings":{"mode":"bogus"}}"#)
+        assert!(b(r#"{"xhttpSettings":{"mode":"bogus"}}"#)
             .ends_with("Failed to build XHTTP config. > infra/conf: unsupported mode: bogus"));
         // padding placement 的缺省值是 queryInHeader，必须与 cookie/header/query 一起放行。
         for p in ["queryInHeader", "cookie", "header", "query", ""] {
             assert!(
-                d(&format!(
+                b(&format!(
                     r#"{{"xhttpSettings":{{"xPaddingPlacement":"{p}"}}}}"#
                 ))
                 .is_empty(),
@@ -10765,26 +10783,26 @@ mod mask_tests {
             );
         }
         assert!(
-            d(r#"{"xhttpSettings":{"xPaddingPlacement":"bogus"}}"#).ends_with(
+            b(r#"{"xhttpSettings":{"xPaddingPlacement":"bogus"}}"#).ends_with(
                 "Failed to build XHTTP config. > infra/conf: unsupported padding placement: bogus"
             )
         );
         assert!(
-            d(r#"{"xhttpSettings":{"xPaddingMethod":"bogus"}}"#).ends_with(
+            b(r#"{"xhttpSettings":{"xPaddingMethod":"bogus"}}"#).ends_with(
                 "Failed to build XHTTP config. > infra/conf: unsupported padding method: bogus"
             )
         );
         // cookie/header 的 uplink 位置与 GET 方法都只在 packet-up 模式下合法。
-        assert!(d(r#"{"xhttpSettings":{"uplinkDataPlacement":"cookie"}}"#)
+        assert!(b(r#"{"xhttpSettings":{"uplinkDataPlacement":"cookie"}}"#)
             .ends_with("infra/conf: UplinkDataPlacement can be cookie only in packet-up mode"));
         assert!(
-            d(r#"{"xhttpSettings":{"mode":"packet-up","uplinkDataPlacement":"cookie"}}"#)
+            b(r#"{"xhttpSettings":{"mode":"packet-up","uplinkDataPlacement":"cookie"}}"#)
                 .is_empty()
         );
-        assert!(d(r#"{"xhttpSettings":{"uplinkHTTPMethod":"GET"}}"#)
+        assert!(b(r#"{"xhttpSettings":{"uplinkHTTPMethod":"GET"}}"#)
             .ends_with("infra/conf: uplinkHTTPMethod can be GET only in packet-up mode"));
-        assert!(d(r#"{"xhttpSettings":{"mode":"packet-up","uplinkHTTPMethod":"get"}}"#).is_empty());
-        assert!(d(r#"{"xhttpSettings":{"serverMaxHeaderBytes":-1}}"#)
+        assert!(b(r#"{"xhttpSettings":{"mode":"packet-up","uplinkHTTPMethod":"get"}}"#).is_empty());
+        assert!(b(r#"{"xhttpSettings":{"serverMaxHeaderBytes":-1}}"#)
             .ends_with("infra/conf: invalid negative value of maxHeaderBytes"));
         // 枚举错必须压过协议 handler 错（官方先建 stream settings 再建 handler）。
         let both = outbound_settings_error(
@@ -10793,6 +10811,27 @@ mod mask_tests {
         .unwrap_or_default();
         assert!(both.contains("unsupported seq placement: bogus"), "{both}");
         assert!(!both.contains("VLESS vnext"), "{both}");
+    }
+
+    #[test]
+    fn unknown_outbound_protocol_settings_shape() {
+        let e = |json: &str| outbound_settings_error(json).unwrap_or_default();
+        // 未注册的出站协议根本不解析 settings：任意形态都报 unknown config id。
+        assert!(
+            e(r#"{"outbounds":[{"protocol":"nope","settings":"oops"}]}"#)
+                .ends_with("protocol nope > infra/conf: unknown config id: nope")
+        );
+        assert!(e(r#"{"outbounds":[{"protocol":"null","settings":[1,2]}]}"#)
+            .ends_with("protocol null > infra/conf: unknown config id: null"));
+        // 已注册协议仍报 `cannot unmarshal ... into Go value of type conf.XConfig`。
+        assert!(e(r#"{"outbounds":[{"protocol":"freedom","settings":"oops"}]}"#).ends_with(
+            "protocol freedom > json: cannot unmarshal string into Go value of type conf.FreedomConfig"
+        ));
+        // stream settings 的错仍然更早。
+        assert!(e(
+            r#"{"outbounds":[{"protocol":"nope","settings":"x","streamSettings":{"xhttpSettings":{"seqPlacement":"bogus"}}}]}"#
+        )
+        .contains("unsupported seq placement: bogus"));
     }
 
     #[test]

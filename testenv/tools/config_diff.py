@@ -2905,6 +2905,9 @@ def builtin_cases() -> list[dict]:
     add_raw("xhttp 出站 seqPlacement 非法先于 vless settings 错", {"a.json": '{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"1.2.3.4","port":443}]},"streamSettings":{"network":"xhttp","xhttpSettings":{"seqPlacement":"bogus"}}}]}'}, ["-c", "a.json"])
     add_raw("xhttp 出站 sessionIDPlacement 非法", {"a.json": '{"outbounds":[{"protocol":"freedom","settings":{},"streamSettings":{"network":"xhttp","xhttpSettings":{"sessionIDPlacement":"bogus"}}}]}'}, ["-c", "a.json"])
     add_raw("xhttp 旧字段 sessionPlacement 任意值放行", {"a.json": '{"outbounds":[{"protocol":"freedom","settings":{},"streamSettings":{"network":"xhttp","xhttpSettings":{"sessionPlacement":"bogus","sessionKey":"bogus","seqKey":"bogus"}}}]}'}, ["-c", "a.json"])
+    # 未注册的出站协议不解析 settings：settings 写字符串/数组也只报 unknown config id
+    add_raw("未知出站协议 settings 为字符串", {"a.json": '{"outbounds":[{"protocol":"nope","settings":"oops"}]}'}, ["-c", "a.json"])
+    add_raw("未知出站协议 settings 为数组", {"a.json": '{"outbounds":[{"protocol":"null","settings":[1,2]}]}'}, ["-c", "a.json"])
     add_raw("xhttp 出站 xPaddingPlacement 非法", {"a.json": '{"outbounds":[{"protocol":"freedom","settings":{},"streamSettings":{"network":"xhttp","xhttpSettings":{"xPaddingPlacement":"bogus"}}}]}'}, ["-c", "a.json"])
     add_raw("xhttp 出站 uplink header 非 packet-up", {"a.json": '{"outbounds":[{"protocol":"freedom","settings":{},"streamSettings":{"network":"xhttp","xhttpSettings":{"uplinkDataPlacement":"header"}}}]}'}, ["-c", "a.json"])
     add_raw("xhttp 出站顶层枚举全合法", {"a.json": '{"outbounds":[{"protocol":"freedom","settings":{},"streamSettings":{"network":"xhttp","xhttpSettings":{"path":"/","seqPlacement":"path","sessionPlacement":"query","xPaddingPlacement":"queryInHeader","xPaddingMethod":"tokenish","mode":"packet-up","uplinkDataPlacement":"cookie","uplinkHTTPMethod":"get"}}}]}'}, ["-c", "a.json"])

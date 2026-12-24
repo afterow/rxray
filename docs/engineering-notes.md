@@ -679,6 +679,16 @@ uplinkDataPlacement → uplinkHTTPMethod → sessionIDPlacement → seqPlacement
 `network` 缺省或写 `tcp` 时，`xhttpSettings` 里的枚举照样报错。单测
 `xhttp_top_enum_values_match_official`，config_diff 补 6 条用例。
 
+**已修（12-25）**：未注册出站协议不解析 `settings`。官方 outbound 的 `settings` 是
+`json.RawMessage`，只有按协议分派到具体 handler 时才二次反序列化；协议没注册（`null`、`nope`、
+`xdrive`、`splithttp`、`mixed`、`dokodemo-door`、`tun` …）时连 settings 都不看，直接报
+`failed to load outbound detour config for protocol X > infra/conf: unknown config id: X`。
+本仓 `OutSettings` 是强类型 serde 结构，`settings` 写成 `"oops"` / `[1,2]` / `123` 会在解码期
+先炸成 `failed to read config file > invalid type: ...`。现在在 outbound Build 探测里判一条：
+`settings` 非对象且协议不在 `outbound_settings_type` 表里 → 直接报 `unknown config id`。
+20 个协议 × 4 种 settings 形态实测逐字一致，单测
+`unknown_outbound_protocol_settings_shape`，config_diff 补 2 条用例。
+
 首轮扫出的真差异（都已修）：
 
 | 差异 | 官方行为 | 本仓原行为 | 修法 |
