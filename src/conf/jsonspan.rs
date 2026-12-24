@@ -15607,36 +15607,41 @@ mod jsonspan_stream_network_tests {
 
     // sniffing 的三个 `StringList` 字段：`null` 元素按空串处理，解码期不报
     // `unknown format of a string list`，交给构建期（空串 → `unknown protocol:`）。
-    // 用 socks 入站承载，避免 VLESS 的 `decryption` 构建期校验抢在解码期错误之前。
+    // 走 `schema_decode_error`（解码期通用入口）：`inbound_build_error` 是构建期预检，
+    // 那里不产生 string list 文案，也不该被 VLESS 的 `decryption` 校验抢走。
     #[test]
     fn sniffing_string_list_allows_null_items() {
-        let err_socks = |sniff: &str| -> String {
-            let cfg = format!(
-                "{{\"inbounds\":[{{\"tag\":\"t\",\"protocol\":\"socks\",\"port\":1,\
-\"settings\":{{\"udp\":true}},\"sniffing\":{sniff}}}]}}"
+        let sniff = |body: &str| -> Option<String> {
+            let raw = format!(
+                "{{\"inbounds\":[{{\"port\":1080,\"protocol\":\"socks\",\"settings\":{{}},\
+\"sniffing\":{body}}}],\"outbounds\":[{{\"protocol\":\"freedom\"}}]}}"
             );
-            inbound_build_error(&cfg).expect("应当报错")
+            schema_decode_error(&raw).map(|(_, m)| m)
         };
-        for raw in [
-            r#"{"sniffing":{"enabled":true,"destOverride":["http",null]}}"#,
-            r#"{"sniffing":{"enabled":true,"domainsExcluded":["a.com",null]}}"#,
-            r#"{"sniffing":{"enabled":true,"ipsExcluded":["1.2.3.0/24",null]}}"#,
+        for body in [
+            r#"{"enabled":true,"destOverride":["http",null]}"#,
+            r#"{"enabled":true,"domainsExcluded":["a.com",null]}"#,
+            r#"{"enabled":true,"ipsExcluded":["1.2.3.0/24",null]}"#,
         ] {
-            if let Some(msg) = inbound_build_error(raw) {
+            if let Some(m) = sniff(body) {
                 assert!(
-                    !msg.contains("unknown format of a string list"),
-                    "{raw} → {msg}"
+                    !m.contains("unknown format of a string list"),
+                    "{body} → {m}"
                 );
             }
         }
-        // 元素是数字仍然报解码期错误。
-        let msg = err_socks(r#"{"enabled":true,"destOverride":["http",1]}"#);
-        assert!(msg.contains("unknown format of a string list"), "{msg}");
-        // 元素是对象/布尔同样报解码期错误。
-        let msg = err_socks(r#"{"enabled":true,"destOverride":["http",{}]}"#);
-        assert!(msg.contains("unknown format of a string list"), "{msg}");
-        let msg = err_socks(r#"{"enabled":true,"domainsExcluded":["a.com",true]}"#);
-        assert!(msg.contains("unknown format of a string list"), "{msg}");
+        // 数字 / 对象 / 布尔元素仍然报解码期错误。
+        for body in [
+            r#"{"enabled":true,"destOverride":["http",1]}"#,
+            r#"{"enabled":true,"destOverride":["http",{}]}"#,
+            r#"{"enabled":true,"domainsExcluded":["a.com",true]}"#,
+        ] {
+            let m = sniff(body).expect("应当报错");
+            assert!(
+                m.contains("unknown format of a string list"),
+                "{body} → {m}"
+            );
+        }
     }
 
     #[test]
