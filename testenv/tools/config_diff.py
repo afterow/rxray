@@ -173,6 +173,16 @@ def builtin_cases() -> list[dict]:
         add(_n, {"inbounds": [{"protocol": "socks", "port": 10800,
                                "settings": {"auth": "noauth"}, "sniffing": _sn}],
                  "outbounds": [freedom]})
+    # 三个 `StringList` 字段的元素 `null` 按空串处理，对象/布尔仍报解码期错误。
+    for _n, _sn in [
+        ("sniffer destOverride 元素为 null", {"enabled": True, "destOverride": ["http", None]}),
+        ("sniffer destOverride 元素为对象", {"enabled": True, "destOverride": ["http", {}]}),
+        ("sniffer domainsExcluded 元素为布尔", {"enabled": True, "domainsExcluded": ["a.com", True]}),
+        ("sniffer ipsExcluded 元素为 null", {"enabled": True, "ipsExcluded": ["1.2.3.0/24", None]}),
+    ]:
+        add(_n, {"inbounds": [{"protocol": "socks", "port": 10800,
+                               "settings": {"auth": "noauth"}, "sniffing": _sn}],
+                 "outbounds": [freedom]})
     # toml 内联表重复键：go-toml 后者覆盖，只有跨行/顶层重复才报错。
     for _n, _body in [
         ("toml 内联表重复键", 'log = {loglevel = "warning", loglevel = "debug"}\n'),
