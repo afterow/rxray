@@ -1069,6 +1069,34 @@ pub async fn accept_proxy_header(
     }
 }
 
+/// `sockopt.dialerProxy` 解析出来的「中转出站」：官方把拨号整体交给这个 outbound 的
+/// `Dispatch`（`transport/internet/dialer.go:280` 的 `redirect`），这里用最常见的两类
+/// 明文代理（socks5 / http CONNECT）实现同样的链路。
+#[derive(Debug, Clone, PartialEq)]
+pub enum DialerHopKind {
+    Socks,
+    Http,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DialerHop {
+    pub kind: DialerHopKind,
+    /// 已经 `join_host_port` 过的 `host:port`。
+    pub addr: String,
+    pub user: Option<String>,
+    pub pass: Option<String>,
+}
+
+/// 官方的 `net.JoinHostPort`：裸 IPv6 字面量（`::` / `2001:db8::1`）要加方括号，
+/// 否则 `:::8080` 不是合法 `SocketAddr`。
+pub(crate) fn join_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1276,33 +1304,5 @@ mod tests {
 
         // 复位，避免污染同进程后续测试。
         set_outbound_interface(None);
-    }
-}
-
-/// `sockopt.dialerProxy` 解析出来的「中转出站」：官方把拨号整体交给这个 outbound 的
-/// `Dispatch`（`transport/internet/dialer.go:280` 的 `redirect`），这里用最常见的两类
-/// 明文代理（socks5 / http CONNECT）实现同样的链路。
-#[derive(Debug, Clone, PartialEq)]
-pub enum DialerHopKind {
-    Socks,
-    Http,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct DialerHop {
-    pub kind: DialerHopKind,
-    /// 已经 `join_host_port` 过的 `host:port`。
-    pub addr: String,
-    pub user: Option<String>,
-    pub pass: Option<String>,
-}
-
-/// 官方的 `net.JoinHostPort`：裸 IPv6 字面量（`::` / `2001:db8::1`）要加方括号，
-/// 否则 `:::8080` 不是合法 `SocketAddr`。
-pub(crate) fn join_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
     }
 }
