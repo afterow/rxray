@@ -11,8 +11,10 @@ x25519mlkem768/secp256r1mlkem768/secp384r1mlkem1024`（大小写不敏感）。r
 
   1. `["curvep256"]`            → 仅 0x0017，key_share 65 字节（未压缩点）；
   2. `["x25519"]`               → 仅 0x001d，key_share 32 字节；
-  3. `["curvep256","x25519"]`   → 组与份额都按配置顺序保序；
-  4. 友好别名 `["p-256"]`       → 等价 curvep256（0x0017）。
+  3. `["curvep256","x25519"]`   → 组与份额都按配置顺序保序。
+
+词表外的名字（`p-256`、`secp256r1` 等）官方只 `errors.LogWarning` 后跳过，等价于空列表
+（退回默认组合），因此这里的 ClientHello 固定组不可断言，那类形态改由单测覆盖。
 
 真实握手（含 ring P-256 ECDH 运行时）另在本机用官方 26.11.9 `curvep256`-only 服务端
 人工验证过：rxray 显式 curvep256 可完成 TLS1.3 + vless 数据通路，x25519-only 被服务端
@@ -200,7 +202,6 @@ def main():
     run_case(["curvep256"], [0x0017], [(0x0017, 65)])
     run_case(["x25519"], [0x001d], [(0x001d, 32)])
     run_case(["curvep256", "x25519"], [0x0017, 0x001d], [(0x0017, 65), (0x001d, 32)])
-    run_case(["p-256"], [0x0017], [(0x0017, 65)])
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1
 
