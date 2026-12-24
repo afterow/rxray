@@ -2425,6 +2425,19 @@ def builtin_cases() -> list[dict]:
     add('xmc hostname 数字', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': {'udp': True}, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {'hostname': 5, 'profiles': [{'username': 'abc'}]}}]}}}]})
     add('xmc profiles null（udp）', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': {'udp': True}, 'streamSettings': {'finalmask': {'udp': [{'type': 'xmc', 'settings': {'profiles': None}}]}}}]})
     add('xmc profile 内 password 数字（未知键）', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': {'udp': True}, 'streamSettings': {'finalmask': {'tcp': [{'type': 'xmc', 'settings': {'profiles': [{'username': 'abc', 'password': 5}]}}]}}}]})
+    # ---- finalmask 各 mask 的 Build 期校验（早于协议 settings 解码） ----
+    add('tcp fragment', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': {'lengths': ['abc']}}]}}}]})
+    add('tcp fragment #2', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': {'lengths': ['1-2-3']}}]}}}]})
+    add('tcp fragment #3', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': {'maxSplit': 'x'}}]}}}]})
+    add('tcp header-custom', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'header-custom', 'settings': {'servers': [{'type': 'hex'}]}}]}}}]})
+    add('tcp header-custom #2', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'header-custom', 'settings': {'servers': [[{'type': 'hex'}]]}}]}}}]})
+    add('tcp noise', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'noise', 'settings': {}}]}}}]})
+    add('udp fragment', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'fragment', 'settings': {'lengths': ['abc']}}]}}}]})
+    add('udp xicmp', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'xicmp', 'settings': {'ips': ['x']}}]}}}]})
+    add('udp udphop', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'udphop', 'settings': {'mode': 'x'}}]}}}]})
+    add('udp realm', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'realm', 'settings': {}}]}}}]})
+    add('udp realm #2', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'realm', 'settings': {'url': 'ftp://h'}}]}}}]})
+    add('udp realm #3', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'realm', 'settings': {'url': 'realm://h:443'}}]}}}]})
     # ---- masqueSettings 非对象：解码期报 conf.MasqueConfig ----
     add('masqueSettings 数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'masque', 'settings': {}, 'streamSettings': {'network': 'masque', 'masqueSettings': []}}]})
     # ---- vmess vnext 成员的校验顺序：先 users 数量、后 address ----

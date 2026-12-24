@@ -243,6 +243,19 @@ fn canon_keys(obj: &mut serde_json::Map<String, serde_json::Value>, names: &[&st
     }
 }
 
+/// 官方 `conf.Int32Range` 只接受 `12` 或 `1-2` 这类文本（可带负号）。
+fn valid_int_range(s: &str) -> bool {
+    let digits = |t: &str| {
+        let t = t.strip_prefix('-').unwrap_or(t);
+        !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+    };
+    let body = s.strip_prefix('-').unwrap_or(s);
+    match body.split_once('-') {
+        None => digits(s),
+        Some((a, b)) => digits(a) && digits(b),
+    }
+}
+
 fn as_obj(v: &mut serde_json::Value) -> Option<&mut serde_json::Map<String, serde_json::Value>> {
     match v {
         serde_json::Value::Object(m) => Some(m),
@@ -3737,6 +3750,12 @@ infra/conf: Failed to unmarshal \"extra\". > "
                     if ty.is_empty() {
                         return Some(format!("{mask_head}infra/conf: unknown config id: "));
                     }
+                    // 不在本 loader 注册表里的 type：官方同样报 `unknown config id`。
+                    // tcp/udp 两张表的差异（xmc 只在 tcp、fragment 只在 tcp 等）由此natural
+                    // 覆盖，不能只看“是否为已知类型”。
+                    if !table.iter().any(|(t, _)| *t == ty.as_str()) {
+                        return Some(format!("{mask_head}infra/conf: unknown config id: {ty}"));
+                    }
                     // settings 是对象/缺失时交给协议侧的 mask 构建逻辑（filter/xmc/mkcp 等内部校验在那里）；
                     // 只有 settings 形态非法时，官方才在反序列化这一步失败。
                     let Some(st) = ef
@@ -3757,6 +3776,10 @@ infra/conf: Failed to unmarshal \"extra\". > "
                         if fname == "tcp" && ty == "xmc" {
                             return Some(format!("{mask_head}minecraft profiles are required"));
                         }
+                        // realm 的 url 缺失即空串：`url.Parse("")` 的 scheme 为空，报 invalid scheme。
+                        if fname == "udp" && ty == "realm" {
+                            return Some(format!("{mask_head}infra/conf: invalid scheme"));
+                        }
                         continue;
                     };
                     if let Kind::Object(sf) = &st.value.kind {
@@ -3766,6 +3789,133 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                 .find(|f| f.key.eq_ignore_ascii_case(k))
                                 .filter(|f| !is_null(&f.value))
                         };
+                        // 各 mask 的 `Build` 期校验（官方 `Mask.Build` 先跑它们，早于协议
+                        // settings 的解码），不覆盖这些时会被 settings 的解码错抢在前面。
+                        match (fname, ty.as_str()) {
+                            ("tcp", "fragment") => {
+                                for key in ["lengths", "delays"] {
+                                    let Some(f) = sub(key) else { continue };
+                                    let Kind::Array(items) = &f.value.kind else {
+                                        continue;
+                                    };
+                                    for it in items {
+                                        let Kind::Leaf("string") = &it.kind else {
+                                            continue;
+                                        };
+                                        let txt = node_str(raw, it).unwrap_or_default();
+                                        if !valid_int_range(&txt) {
+                                            return Some(format!(
+                                                "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            ("tcp", "header-custom") => {
+                                // 官方 `HeaderCustomTCP.Servers [][]TCPItem`：每个槽位是一组 item，
+                                // 传对象（而不是数组）时解成 `[]conf.TCPItem` 失败。
+                                if let Some(f) = sub("servers") {
+                                    if let Kind::Array(items) = &f.value.kind {
+                                        for (i, it) in items.iter().enumerate() {
+                                            let Kind::Array(pair) = &it.kind else {
+                                                if matches!(it.kind, Kind::Leaf("null")) {
+                                                    continue;
+                                                }
+                                                return Some(format!(
+                                                    "{mask_head}json: cannot unmarshal {} into HeaderCustomTCP.servers.{i} of type []conf.TCPItem",
+                                                    kind_name(&it.kind)
+                                                ));
+                                            };
+                                            for inner in pair {
+                                                let Kind::Object(of) = &inner.kind else {
+                                                    continue;
+                                                };
+                                                let t = of
+                                                    .iter()
+                                                    .find(|f| f.key.eq_ignore_ascii_case("type"))
+                                                    .filter(|f| !is_null(&f.value))
+                                                    .and_then(|f| node_str(raw, &f.value))
+                                                    .unwrap_or_default();
+                                                let has_packet = of.iter().any(|f| {
+                                                    f.key.eq_ignore_ascii_case("packet")
+                                                        && !is_null(&f.value)
+                                                });
+                                                // hex 缺 packet：官方把空串当 JSON 解析，报这个。
+                                                if t == "hex" && !has_packet {
+                                                    return Some(format!(
+                                                        "{mask_head}unexpected end of JSON input"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ("udp", "xicmp") => {
+                                if let Some(f) = sub("ips") {
+                                    if let Kind::Array(items) = &f.value.kind {
+                                        for it in items {
+                                            let Kind::Leaf("string") = &it.kind else {
+                                                continue;
+                                            };
+                                            let ip = node_str(raw, it).unwrap_or_default();
+                                            if ip.parse::<std::net::IpAddr>().is_err() {
+                                                return Some(format!(
+                                                    "{mask_head}ParseAddr({ip:?}): unable to parse IP"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ("udp", "udphop") => {
+                                let mode = sub("mode")
+                                    .and_then(|f| node_str(raw, &f.value))
+                                    .unwrap_or_default();
+                                // 官方按 `,` 切段后逐段查（不 trim），报错时给的是出错的那一段。
+                                for seg in mode.split(',') {
+                                    if !matches!(
+                                        seg.to_ascii_lowercase().as_str(),
+                                        "intervallocal" | "intervalremote" | "perconnremote"
+                                    ) {
+                                        return Some(format!(
+                                            "{mask_head}infra/conf: invalid mode {seg}"
+                                        ));
+                                    }
+                                }
+                            }
+                            ("udp", "realm") => {
+                                let url = sub("url")
+                                    .and_then(|f| node_str(raw, &f.value))
+                                    .unwrap_or_default();
+                                let (scheme, rest) = match url.split_once("://") {
+                                    Some((a, b)) => (a, b),
+                                    None => ("", url.as_str()),
+                                };
+                                // 官方 `errors.New("invalid scheme", u.Scheme)` 是可变参数拼接，
+                                // 不插空格，所以空 scheme 时末尾没有内容。
+                                if scheme != "realm" && scheme != "realm+http" {
+                                    return Some(format!(
+                                        "{mask_head}infra/conf: invalid scheme{scheme}"
+                                    ));
+                                }
+                                let (authority, path) = match rest.split_once('/') {
+                                    Some((a, p)) => (a, p),
+                                    None => (rest, ""),
+                                };
+                                let token = authority
+                                    .rsplit_once('@')
+                                    .map(|(u, _)| u)
+                                    .unwrap_or_default();
+                                if token.is_empty() {
+                                    return Some(format!("{mask_head}infra/conf: invalid token"));
+                                }
+                                if path.is_empty() {
+                                    return Some(format!("{mask_head}infra/conf: invalid id"));
+                                }
+                            }
+                            _ => {}
+                        }
                         // xmc（minecraft）的 `Build` 只做结构内校验，不依赖 Go 的字段级
                         // 解码文案，直接复用 confpb 的实现：官方顺序是 profiles 空 →
                         // password 空 → 逐个 profile（username / UUID / textures）。
@@ -3915,7 +4065,7 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                     let ok = matches!(
                                         f.value.kind,
                                         Kind::Leaf("string") | Kind::Leaf("number")
-                                    ) && is_int_text(txt.as_str());
+                                    ) && valid_int_range(&txt);
                                     if !ok {
                                         return Some(format!(
                                             "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
@@ -14781,5 +14931,134 @@ mod xmc_mask_tests {
             r#"{"tcp":[{"type":"xmc","settings":{"profiles":[{"username":"abcdef","uuid":"00000000-0000-0000-0000-000000000000","texturesValue":"v","texturesSignature":"s"}],"password":"pw"}}]}"#
         )
         .contains("failed to build mask"));
+    }
+}
+
+#[cfg(test)]
+mod mask_build_tests {
+    use super::*;
+
+    fn b(kind: &str, c: &str) -> String {
+        let cfg = [
+            r#"{"inbounds":[{"port":1,"protocol":"socks","settings":65536,"streamSettings":{"finalmask":{"#,
+            kind,
+            r#"":"#,
+            c,
+            r#"}}}]}"#,
+        ]
+        .concat();
+        inbound_build_error(&cfg).unwrap_or_default()
+    }
+
+    #[test]
+    fn unknown_mask_type_reports_config_id() {
+        // tcp 只有 filter/header-custom/fragment/sudoku/xmc；udp 没有 fragment 与 xmc。
+        assert!(b("tcp", r#"[{"type":"noise","settings":{}}]"#).ends_with(
+            "failed to build mask with type noise > infra/conf: unknown config id: noise"
+        ));
+        assert!(b(
+            "udp",
+            r#"[{"type":"fragment","settings":{"lengths":["abc"]}}]"#
+        )
+        .ends_with(
+            "failed to build mask with type fragment > infra/conf: unknown config id: fragment"
+        ));
+        assert!(b("udp", r#"[{"type":"xmc","settings":{}}]"#)
+            .ends_with("infra/conf: unknown config id: xmc"));
+        assert!(b("tcp", r#"[{"type":"realm","settings":{}}]"#)
+            .ends_with("infra/conf: unknown config id: realm"));
+    }
+
+    #[test]
+    fn fragment_range_text_is_validated() {
+        let want = "failed to build mask with type fragment > infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer.";
+        for bad in [
+            r#"{"lengths":["abc"]}"#,
+            r#"{"lengths":["1-"]}"#,
+            r#"{"lengths":["1-2-3"]}"#,
+            r#"{"lengths":[" 1"]}"#,
+            r#"{"delays":["1.5"]}"#,
+            r#"{"maxSplit":"x"}"#,
+        ] {
+            assert!(
+                b(
+                    "tcp",
+                    &format!(r#"[{{"type":"fragment","settings":{bad}}}]"#)
+                )
+                .ends_with(want),
+                "{bad}"
+            );
+        }
+        for good in [
+            r#"{"lengths":["1-2"]}"#,
+            r#"{"lengths":[5]}"#,
+            r#"{"lengths":["-1"]}"#,
+            r#"{"maxSplit":8}"#,
+        ] {
+            assert!(
+                !b(
+                    "tcp",
+                    &format!(r#"[{{"type":"fragment","settings":{good}}}]"#)
+                )
+                .contains("Invalid integer range"),
+                "{good}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_custom_servers_shape() {
+        // tcp 的 servers 是 `[][]TCPItem`：元素传对象即解码失败。
+        assert!(b("tcp", r#"[{"type":"header-custom","settings":{"servers":[{"type":"hex"}]}}]"#)
+            .ends_with("failed to build mask with type header-custom > json: cannot unmarshal object into HeaderCustomTCP.servers.0 of type []conf.TCPItem"));
+        // 数组槽位内的 hex item 缺 packet。
+        assert!(b(
+            "tcp",
+            r#"[{"type":"header-custom","settings":{"servers":[[{"type":"hex"}]]}}]"#
+        )
+        .ends_with("failed to build mask with type header-custom > unexpected end of JSON input"));
+        // udp 的 servers 是 `[]UDPItem`：对象形态合法，不在这里报。
+        assert!(!b(
+            "udp",
+            r#"[{"type":"header-custom","settings":{"servers":[{"type":"hex"}]}}]"#
+        )
+        .contains("failed to build mask"));
+    }
+
+    #[test]
+    fn xicmp_udphop_realm_build_errors() {
+        assert!(
+            b("udp", r#"[{"type":"xicmp","settings":{"ips":["x"]}}]"#).ends_with(
+                "failed to build mask with type xicmp > ParseAddr(\"x\"): unable to parse IP"
+            )
+        );
+        assert!(b("udp", r#"[{"type":"udphop","settings":{"mode":"x"}}]"#)
+            .ends_with("failed to build mask with type udphop > infra/conf: invalid mode x"));
+        // mode 是逗号分隔的多段：合法性逐段判断，报错给的是出错的那段。
+        assert!(b(
+            "udp",
+            r#"[{"type":"udphop","settings":{"mode":"a,perConnRemote"}}]"#
+        )
+        .ends_with("failed to build mask with type udphop > infra/conf: invalid mode a"));
+        assert!(!b(
+            "udp",
+            r#"[{"type":"udphop","settings":{"mode":"intervalRemote,perConnRemote"}}]"#
+        )
+        .contains("invalid mode"));
+        assert!(b("udp", r#"[{"type":"udphop","settings":{}}]"#)
+            .ends_with("failed to build mask with type udphop > infra/conf: invalid mode "));
+        assert!(
+            b("udp", r#"[{"type":"realm","settings":{"url":"ftp://h"}}]"#)
+                .ends_with("failed to build mask with type realm > infra/conf: invalid schemeftp")
+        );
+        assert!(b("udp", r#"[{"type":"realm","settings":{"url":"abc"}}]"#)
+            .ends_with("failed to build mask with type realm > infra/conf: invalid scheme"));
+        assert!(b(
+            "udp",
+            r#"[{"type":"realm","settings":{"url":"realm://h:443"}}]"#
+        )
+        .ends_with("failed to build mask with type realm > infra/conf: invalid token"));
+        assert!(b("udp", r#"[{"type":"realm"}]"#)
+            .ends_with("failed to build mask with type realm > infra/conf: invalid scheme"));
     }
 }
