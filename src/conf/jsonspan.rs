@@ -260,18 +260,108 @@ fn parse_int_range(s: &str) -> Option<(i64, i64)> {
     None
 }
 
-/// 取某个 `Int32Range` 节点的 `from`（数字即其本身，字符串按文本解析）。
+/// 取某个 `Int32Range` 节点的 `(from, to)`；官方 `ensureOrder` 会把它们排好序。
+fn node_range_pair(raw: &str, n: &Node) -> Option<(i64, i64)> {
+    let pair = match &n.kind {
+        Kind::Leaf("string") => parse_int_range(&node_str(raw, n)?)?,
+        Kind::Leaf("number") => {
+            let v = raw[n.start..n.end].trim().parse::<i64>().ok().or_else(|| {
+                raw[n.start..n.end]
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| v as i64)
+            })?;
+            (v, v)
+        }
+        _ => return None,
+    };
+    Some((pair.0.min(pair.1), pair.0.max(pair.1)))
+}
+
 fn node_range_min(raw: &str, n: &Node) -> Option<i64> {
-    match &n.kind {
-        Kind::Leaf("string") => parse_int_range(&node_str(raw, n)?).map(|(from, _)| from),
-        Kind::Leaf("number") => raw[n.start..n.end].trim().parse::<i64>().ok().or_else(|| {
-            raw[n.start..n.end]
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .map(|v| v as i64)
-        }),
-        _ => None,
+    node_range_pair(raw, n).map(|(from, _)| from)
+}
+
+fn node_range_max(raw: &str, n: &Node) -> Option<i64> {
+    node_range_pair(raw, n).map(|(_, to)| to)
+}
+
+/// 官方 `noiseExpPattern`：`<\s*([a-z]+)(?:\s+([^>]*?))?\s*>`。
+fn noise_exp_pattern() -> &'static regex::Regex {
+    static PAT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    PAT.get_or_init(|| regex::Regex::new(r"<\s*([a-z]+)(?:\s+([^>]*?))?\s*>").unwrap())
+}
+
+/// 官方 `parseNoiseExp`：整串只能由若干 `<key arg>` 组成，末段不允许残留非空白。
+fn check_noise_exp(exp: &str) -> Result<(), String> {
+    let mut last = 0usize;
+    let mut count = 0usize;
+    for c in noise_exp_pattern().captures_iter(exp) {
+        let whole = c.get(0).unwrap();
+        if !exp[last..whole.start()].trim().is_empty() {
+            return Err(format!(
+                "invalid noise exp near {}",
+                &exp[last..whole.start()]
+            ));
+        }
+        last = whole.end();
+        let key = c.get(1).map(|m| m.as_str()).unwrap_or("");
+        let arg = c.get(2).map(|m| m.as_str()).unwrap_or("");
+        check_noise_segment(key, arg)?;
+        count += 1;
+    }
+    if !exp[last..].trim().is_empty() {
+        return Err(format!("invalid noise exp near {}", &exp[last..]));
+    }
+    if count == 0 {
+        return Err(format!("empty noise exp: {exp}"));
+    }
+    Ok(())
+}
+
+/// 官方 `buildNoiseSegment` 的各 key 校验。
+fn check_noise_segment(key: &str, arg: &str) -> Result<(), String> {
+    let size = || -> Result<(), String> {
+        if arg.is_empty() {
+            return Err(format!("<{key}> in noise exp needs a size"));
+        }
+        let Some((lo, hi)) = parse_int_range(arg) else {
+            return Err(
+                "Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                    .to_string(),
+            );
+        };
+        if lo < 0 || hi < lo || hi > 65535 {
+            return Err(format!("invalid size in noise exp: {arg}"));
+        }
+        Ok(())
+    };
+    let no_arg = || -> Result<(), String> {
+        if arg.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("<{key}> in noise exp takes no argument"))
+        }
+    };
+    match key {
+        "b" => {
+            let joined: String = arg.split_whitespace().collect();
+            let hexstr = joined
+                .strip_prefix("0x")
+                .or_else(|| joined.strip_prefix("0X"))
+                .unwrap_or(&joined);
+            if hexstr.is_empty() {
+                return Err("empty bytes in noise exp".to_string());
+            }
+            if let Err(e) = crate::app::validate::go_hex_check(hexstr) {
+                return Err(format!("invalid hex in noise exp: {arg} > {e}"));
+            }
+            Ok(())
+        }
+        "r" | "rc" | "rd" => size(),
+        "t" | "c" | "n" => no_arg(),
+        _ => Err(format!("unknown <{key}> in noise exp")),
     }
 }
 
@@ -3857,38 +3947,205 @@ infra/conf: Failed to unmarshal \"extra\". > "
                         // 各 mask 的 `Build` 期校验（官方 `Mask.Build` 先跑它们，早于协议
                         // settings 的解码），不覆盖这些时会被 settings 的解码错抢在前面。
                         match (fname, ty.as_str()) {
-                            ("tcp", "fragment") => {
-                                // `maxSplit` 也是 `conf.Int32Range`，解码期就校验，
-                                // 因此先于 packets / lengths 的 Build 期检查。
-                                if let Some(f) = sub("maxSplit") {
-                                    let txt = node_str(raw, &f.value).unwrap_or_default();
-                                    let ok = match &f.value.kind {
-                                        Kind::Leaf("number") | Kind::Leaf("null") => true,
-                                        Kind::Leaf("string") => valid_int_range(&txt),
-                                        _ => false,
-                                    };
-                                    if !ok {
+                            ("udp", "noise") => {
+                                // 官方 `NoiseMask.Build`：脚本走 xlua 编译，否则逐个 item 校验。
+                                let script = sub("script")
+                                    .filter(|f| !is_null(&f.value))
+                                    .and_then(|f| node_str(raw, &f.value))
+                                    .unwrap_or_default();
+                                let items: Vec<&Node> = match sub("noise").map(|f| &f.value.kind) {
+                                    Some(Kind::Array(v)) => v.iter().collect(),
+                                    _ => Vec::new(),
+                                };
+                                if !script.is_empty() {
+                                    if !items.is_empty() {
                                         return Some(format!(
-                                            "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                                            "{mask_head}infra/conf: \"script\" and \"noise\" can't be used together"
                                         ));
                                     }
-                                }
-                                for key in ["lengths", "delays"] {
-                                    let Some(f) = sub(key) else { continue };
-                                    let Kind::Array(items) = &f.value.kind else {
-                                        continue;
+                                    let ext = std::path::Path::new(&script)
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("lua"));
+                                    let err = if !ext {
+                                        "Lua file extension must be .lua".to_string()
+                                    } else if std::path::Path::new(&script).is_absolute() {
+                                        format!("open {script}: no such file or directory")
+                                    } else {
+                                        "file does not exist".to_string()
                                     };
-                                    for it in items {
-                                        let Kind::Leaf("string") = &it.kind else {
+                                    return Some(format!(
+                                        "{mask_head}infra/conf: failed to compile the noise script > {err}"
+                                    ));
+                                }
+                                for it in items {
+                                    let Kind::Object(of) = &it.kind else { continue };
+                                    let g =
+                                        |k: &str| of.iter().find(|f| f.key.eq_ignore_ascii_case(k));
+                                    // 解码期：`rand` / `randRange` / `delay` 都是 `conf.Int32Range`。
+                                    for k in ["rand", "randRange", "delay"] {
+                                        let Some(f) = g(k).filter(|f| !is_null(&f.value)) else {
                                             continue;
                                         };
-                                        let txt = node_str(raw, it).unwrap_or_default();
-                                        if !valid_int_range(&txt) {
+                                        let ok = match &f.value.kind {
+                                            Kind::Leaf("number") => true,
+                                            Kind::Leaf("string") => parse_int_range(
+                                                &node_str(raw, &f.value).unwrap_or_default(),
+                                            )
+                                            .is_some(),
+                                            _ => false,
+                                        };
+                                        if !ok {
                                             return Some(format!(
                                                 "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
                                             ));
                                         }
                                     }
+                                    let packet = g("packet").filter(|f| !is_null(&f.value));
+                                    let rand_to = g("rand")
+                                        .filter(|f| !is_null(&f.value))
+                                        .and_then(|f| node_range_max(raw, &f.value))
+                                        .unwrap_or(0);
+                                    if packet.is_some() && rand_to > 0 {
+                                        return Some(format!(
+                                            "{mask_head}infra/conf: len(item.Packet) > 0 && item.Rand.To > 0"
+                                        ));
+                                    }
+                                    let ty = g("type")
+                                        .filter(|f| !is_null(&f.value))
+                                        .and_then(|f| node_str(raw, &f.value))
+                                        .unwrap_or_default();
+                                    if ty.eq_ignore_ascii_case("exp") {
+                                        let Some(p) = packet else {
+                                            return Some(format!(
+                                                "{mask_head}infra/conf: \"packet\" of noise \"type\": \"exp\" must be a string > unexpected end of JSON input"
+                                            ));
+                                        };
+                                        if !matches!(p.value.kind, Kind::Leaf("string")) {
+                                            return Some(format!(
+                                                "{mask_head}infra/conf: \"packet\" of noise \"type\": \"exp\" must be a string > json: cannot unmarshal {} into Go value of type string",
+                                                kind_name(&p.value.kind)
+                                            ));
+                                        }
+                                        let exp = node_str(raw, &p.value).unwrap_or_default();
+                                        if let Err(e) = check_noise_exp(&exp) {
+                                            return Some(format!("{mask_head}infra/conf: {e}"));
+                                        }
+                                        continue;
+                                    }
+                                    // `randRange` 缺省时是 0-255，越界即 `invalid randRange`。
+                                    let (mut lo, mut hi) = (0i64, 255i64);
+                                    if let Some(f) = g("randRange").filter(|f| !is_null(&f.value)) {
+                                        if let Some(pair) = node_range_pair(raw, &f.value) {
+                                            lo = pair.0;
+                                            hi = pair.1;
+                                        }
+                                    }
+                                    if lo < 0 || hi > 255 {
+                                        return Some(format!(
+                                            "{mask_head}infra/conf: invalid randRange"
+                                        ));
+                                    }
+                                    // `PraseByteSlice`：按 type 解 packet。
+                                    let Some(p) = packet else { continue };
+                                    let ty_l = ty.to_ascii_lowercase();
+                                    match ty_l.as_str() {
+                                        "" | "array" => {
+                                            if matches!(p.value.kind, Kind::Leaf("string")) {
+                                                let txt =
+                                                    node_str(raw, &p.value).unwrap_or_default();
+                                                if let Err(e) =
+                                                    crate::app::validate::go_base64_check(&txt)
+                                                {
+                                                    return Some(format!("{mask_head}{e}"));
+                                                }
+                                            }
+                                        }
+                                        "str" | "hex" | "base64" => {
+                                            if !matches!(p.value.kind, Kind::Leaf("string")) {
+                                                return Some(format!(
+                                                    "{mask_head}json: cannot unmarshal {} into Go value of type string",
+                                                    kind_name(&p.value.kind)
+                                                ));
+                                            }
+                                            let txt = node_str(raw, &p.value).unwrap_or_default();
+                                            let check = if ty_l == "hex" {
+                                                crate::app::validate::go_hex_check(&txt)
+                                            } else if ty_l == "base64" {
+                                                crate::app::validate::go_base64_check(&txt)
+                                            } else {
+                                                Ok(())
+                                            };
+                                            if let Err(e) = check {
+                                                return Some(format!("{mask_head}{e}"));
+                                            }
+                                        }
+                                        _ => {
+                                            return Some(format!(
+                                                "{mask_head}infra/conf: unknown type"
+                                            ))
+                                        }
+                                    }
+                                }
+                            }
+                            ("tcp", "fragment") => {
+                                // `lengths` / `delays` / `length` / `interval` / `maxSplit`
+                                // 都是 `conf.Int32Range`，解码期就校验，所以这些错误要先于
+                                // Build 期的 packets / lengths 末项检查报，且彼此按字段在 JSON
+                                // 里的出现顺序取第一个。
+                                let range_err = format!(
+                                    "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                                );
+                                let mut decode_errs: Vec<(usize, String)> = Vec::new();
+                                for key in ["lengths", "delays"] {
+                                    let Some(f) = sub(key) else { continue };
+                                    if is_null(&f.value) {
+                                        continue;
+                                    }
+                                    // 官方字段是 `[]conf.Int32Range`，非数组（非 null）直接解码失败。
+                                    let Kind::Array(items) = &f.value.kind else {
+                                        decode_errs.push((
+                                            f.value.start,
+                                            format!(
+                                                "{mask_head}json: cannot unmarshal {} into Go struct field FragmentMask.{key} of type []conf.Int32Range",
+                                                kind_name(&f.value.kind)
+                                            ),
+                                        ));
+                                        continue;
+                                    };
+                                    for it in items {
+                                        let ok = match &it.kind {
+                                            Kind::Leaf("number") | Kind::Leaf("null") => true,
+                                            Kind::Leaf("string") => valid_int_range(
+                                                &node_str(raw, it).unwrap_or_default(),
+                                            ),
+                                            _ => false,
+                                        };
+                                        if !ok {
+                                            decode_errs.push((it.start, range_err.clone()));
+                                            break;
+                                        }
+                                    }
+                                }
+                                for key in ["length", "maxSplit"] {
+                                    let Some(f) = sub(key) else { continue };
+                                    if is_null(&f.value) {
+                                        continue;
+                                    }
+                                    let ok = match &f.value.kind {
+                                        Kind::Leaf("number") => true,
+                                        Kind::Leaf("string") => valid_int_range(
+                                            &node_str(raw, &f.value).unwrap_or_default(),
+                                        ),
+                                        _ => false,
+                                    };
+                                    if !ok {
+                                        decode_errs.push((f.value.start, range_err.clone()));
+                                    }
+                                }
+                                if !decode_errs.is_empty() {
+                                    decode_errs.sort_by_key(|(pos, _)| *pos);
+                                    return Some(decode_errs.remove(0).1);
                                 }
                                 // Build 期：packets 走 ParseRangeString，非法是
                                 // `invalid range string: X`，解析出 0 则是 `PacketsFrom can't be 0`。
@@ -4183,6 +4440,32 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                                     "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
                                                 ));
                                             }
+                                        }
+                                    }
+                                }
+                            }
+                            // `filter` 在 tcp / udp 两张表里都注册，官方 `Filter.Build`
+                            // 先把两组 IP 规则整体解析，任一非法就整体报错。
+                            "filter" => {
+                                for key in ["blockedSourceIPs", "allowedSourceIPs"] {
+                                    let Some(f) = sub(key) else { continue };
+                                    let Kind::Array(items) = &f.value.kind else {
+                                        continue;
+                                    };
+                                    for (i, it) in items.iter().enumerate() {
+                                        let Kind::Leaf("string") = &it.kind else {
+                                            return Some(format!(
+                                                "{mask_head}json: cannot unmarshal {} into Filter.{key}.{i} of type string",
+                                                kind_name(&it.kind)
+                                            ));
+                                        };
+                                        let txt = node_str(raw, it).unwrap_or_default();
+                                        if let Err(e) =
+                                            crate::app::validate::check_geodata_ip_rule(&txt)
+                                        {
+                                            return Some(format!(
+                                                "{mask_head}infra/conf: invalid \"{key}\" > {e}"
+                                            ));
                                         }
                                     }
                                 }
@@ -15173,6 +15456,124 @@ mod mask_build_tests {
         .ends_with("failed to build mask with type realm > infra/conf: invalid token"));
         assert!(b("udp", r#"[{"type":"realm"}]"#)
             .ends_with("failed to build mask with type realm > infra/conf: invalid scheme"));
+    }
+
+    #[test]
+    fn noise_mask_build_errors() {
+        let head = "failed to build mask with type noise > infra/conf: ";
+        // 脚本：非 .lua 结尾先报扩展名，.lua 找不到报不存在；脚本与 noise 互斥。
+        assert!(b(
+            "udp",
+            r#"[{"type":"noise","settings":{"script":"return 1"}}]"#
+        )
+        .ends_with(&format!(
+            "{head}failed to compile the noise script > Lua file extension must be .lua"
+        )));
+        assert!(
+            b("udp", r#"[{"type":"noise","settings":{"script":"x.lua"}}]"#).ends_with(&format!(
+                "{head}failed to compile the noise script > file does not exist"
+            ))
+        );
+        assert!(b(
+            "udp",
+            r#"[{"type":"noise","settings":{"script":"x","noise":[{}]}}]"#
+        )
+        .ends_with(&format!(
+            "{head}\"script\" and \"noise\" can't be used together"
+        )));
+        // item：packet 与 rand 互斥。
+        assert!(b(
+            "udp",
+            r#"[{"type":"noise","settings":{"noise":[{"packet":"aGk=","rand":1}]}}]"#
+        )
+        .ends_with(&format!("{head}len(item.Packet) > 0 && item.Rand.To > 0")));
+        // exp：缺 packet、空 exp、前段残留、未知 key、缺长度、长度越界、无参 key 带参。
+        assert!(b(
+            "udp",
+            r#"[{"type":"noise","settings":{"noise":[{"type":"exp"}]}}]"#
+        )
+        .ends_with(&format!(
+            "{head}\"packet\" of noise \"type\": \"exp\" must be a string > unexpected end of JSON input"
+        )));
+        for (exp, want) in [
+            ("", "empty noise exp: "),
+            ("abc", "invalid noise exp near abc"),
+            ("<x 1>", "unknown <x> in noise exp"),
+            ("<r>", "<r> in noise exp needs a size"),
+            ("<r 0-70000>", "invalid size in noise exp: 0-70000"),
+            ("<c 1>", "<c> in noise exp takes no argument"),
+            ("<b>", "empty bytes in noise exp"),
+        ] {
+            let cfg = format!(
+                r#"[{{"type":"noise","settings":{{"noise":[{{"type":"exp","packet":{}}}]}}}}]"#,
+                serde_json::Value::String(exp.to_string())
+            );
+            assert!(b("udp", &cfg).ends_with(&format!("{head}{want}")), "{exp}");
+        }
+        // packet 解码：hex / base64 / 未知 type / 类型错。
+        assert!(b(
+            "udp",
+            r#"[{"type":"noise","settings":{"noise":[{"type":"hex","packet":"zz"}]}}]"#
+        )
+        .ends_with(
+            "failed to build mask with type noise > encoding/hex: invalid byte: U+007A 'z'"
+        ));
+        assert!(b(
+            "udp",
+            r#"[{"type":"noise","settings":{"noise":[{"type":"base64","packet":"zz"}]}}]"#
+        )
+        .ends_with("failed to build mask with type noise > illegal base64 data at input byte 0"));
+        assert!(b(
+            "udp",
+            r#"[{"type":"noise","settings":{"noise":[{"type":"unknown","packet":"zz"}]}}]"#
+        )
+        .ends_with(&format!("{head}unknown type")));
+        assert!(b(
+            "udp",
+            r#"[{"type":"noise","settings":{"noise":[{"type":"hex","packet":1}]}}]"#
+        )
+        .ends_with(
+            "failed to build mask with type noise > json: cannot unmarshal number into Go value of type string"
+        ));
+        // randRange 越界（缺省 0-255）。
+        assert!(b(
+            "udp",
+            r#"[{"type":"noise","settings":{"noise":[{"randRange":"0-300"}]}}]"#
+        )
+        .ends_with(&format!("{head}invalid randRange")));
+        assert!(b(
+            "udp",
+            r#"[{"type":"noise","settings":{"noise":[{"randRange":"-1-2"}]}}]"#
+        )
+        .ends_with(&format!("{head}invalid randRange")));
+    }
+
+    #[test]
+    fn filter_mask_build_errors() {
+        let head = "failed to build mask with type filter > ";
+        for key in ["blockedSourceIPs", "allowedSourceIPs"] {
+            assert!(b(
+                "udp",
+                &format!(r#"[{{"type":"filter","settings":{{"{key}":["x"]}}}}]"#)
+            )
+            .ends_with(&format!(
+                "{head}infra/conf: invalid \"{key}\" > common/geodata: illegal ip rule: x > common/geodata: unsupported address family"
+            )));
+        }
+        assert!(b(
+            "tcp",
+            r#"[{"type":"filter","settings":{"blockedSourceIPs":["1.2.3.4/33"]}}]"#
+        )
+        .ends_with(&format!(
+            "{head}infra/conf: invalid \"blockedSourceIPs\" > common/geodata: illegal ip rule: 1.2.3.4/33 > common/geodata: CIDR prefix length 33 exceeds max 32"
+        )));
+        assert!(b(
+            "udp",
+            r#"[{"type":"filter","settings":{"blockedSourceIPs":[1]}}]"#
+        )
+        .ends_with(&format!(
+            "{head}json: cannot unmarshal number into Filter.blockedSourceIPs.0 of type string"
+        )));
     }
 }
 

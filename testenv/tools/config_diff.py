@@ -2429,6 +2429,37 @@ def builtin_cases() -> list[dict]:
     add('tcp fragment', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': {'lengths': ['abc']}}]}}}]})
     add('tcp fragment #2', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': {'lengths': ['1-2-3']}}]}}}]})
     add('tcp fragment #3', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': {'maxSplit': 'x'}}]}}}]})
+    add('udp noise 脚本非 lua', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'script': 'x'}}]}}}]})
+    add('udp noise packet 与 rand 互斥', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'packet': 'aGk=', 'rand': 1}]}}]}}}]})
+    add('udp noise exp 非法', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp', 'packet': 'abc'}]}}]}}}]})
+    add('udp noise hex 非法', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'hex', 'packet': 'zz'}]}}]}}}]})
+    add('udp filter blockedSourceIPs 非法', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'filter', 'settings': {'blockedSourceIPs': ['x']}}]}}}]})
+    add('tcp filter allowedSourceIPs 非法', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'filter', 'settings': {'allowedSourceIPs': ['x']}}]}}}]})
+    add('udp noise 脚本与 noise 互斥', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'script': 'x', 'noise': [{}]}}]}}}]})
+    add('udp noise 脚本内容非 lua', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'script': 'return 1'}}]}}}]})
+    add('udp noise randRange 字符串越界', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'randRange': '0-300'}]}}]}}}]})
+    add('udp noise randRange 数字越界', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'randRange': 300}]}}]}}}]})
+    add('udp noise base64 非法', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'base64', 'packet': 'zz'}]}}]}}}]})
+    add('udp noise hex packet 类型错', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'hex', 'packet': 1}]}}]}}}]})
+    add('udp noise 未知 type', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'unknown', 'packet': 'zz'}]}}]}}}]})
+    add('udp noise exp 空', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp', 'packet': ''}]}}]}}}]})
+    add('udp noise exp 缺 packet', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp'}]}}]}}}]})
+    add('udp filter CIDR 前缀越界', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'filter', 'settings': {'blockedSourceIPs': ['1.2.3.4/33']}}]}}}]})
+    add('udp filter 元素类型错', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'filter', 'settings': {'blockedSourceIPs': [1]}}]}}}]})
+    add('udp noise exp 空字节', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp', 'packet': '<b>'}]}}]}}}]})
+    add('udp noise exp 未知 key', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp', 'packet': '<x 1>'}]}}]}}}]})
+    add('udp noise exp 前残留', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp', 'packet': 'abc<r 1>'}]}}]}}}]})
+    add('udp noise exp 缺长度', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp', 'packet': '<r>'}]}}]}}}]})
+    add('udp noise exp 长度越界', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp', 'packet': '<r 0-70000>'}]}}]}}}]})
+    add('udp noise exp 无参 key 带参', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp', 'packet': '<c 1>'}]}}]}}}]})
+    add('udp noise 脚本相对 lua 不存在', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'script': 'x.lua'}}]}}}]})
+    for _n, _s in [('lengths 非数组', {'lengths': 'x'}), ('lengths 对象', {'lengths': {}}),
+                   ('delays 非数组', {'delays': 'x'}), ('lengths 为 null', {'lengths': None}),
+                   ('lengths 数字 + maxSplit 错', {'lengths': 5, 'maxSplit': 'y'}),
+                   ('maxSplit 错 + lengths 数字', {'maxSplit': 'y', 'lengths': 5}),
+                   ('interval 未知键', {'interval': 'abc'}),
+                   ('lengths 布尔元素', {'lengths': [True]})]:
+        add('tcp fragment decode ' + _n, {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': _s}]}}}]})
     for _n, _s in [('lengths 空', {'lengths': []}), ('lengths 末项 0', {'lengths': [0]}),
                    ('lengths 文本 0', {'lengths': ['0']}), ('length 缺省', {}),
                    ('packets 非法', {'packets': 'abc'}), ('packets 为 0', {'packets': '0'}),

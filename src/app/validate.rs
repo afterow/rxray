@@ -1277,6 +1277,10 @@ fn check_geodata_domain_rule(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn check_geodata_ip_rule(raw: &str) -> Result<(), String> {
+    check_final_rule_ip(raw)
+}
+
 fn check_final_rule_ip(raw: &str) -> Result<(), String> {
     let wrap = |inner: String| format!("common/geodata: illegal ip rule: {raw} > {inner}");
     let mut rest = raw;
