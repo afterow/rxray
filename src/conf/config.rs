@@ -2988,6 +2988,22 @@ pub(crate) fn decode_span_error_pos(text: &str, path: &str) -> Option<(usize, St
             span_err = Some((pos, None, use_doc, msg));
         }
     }
+    // 构建期顺序：官方先 port/listen，再 BuildStreamSettings（含 finalmask），
+    // 最后按协议解析 settings。若按位置选中的是 settings 类型错误，
+    // 而同配置的流设置本身有错，官方会先报流设置。
+    if let Some((_, _, _, msg)) = span_err.as_ref() {
+        let settings_like = msg.contains("Go value of type conf.")
+            || msg.contains("Go struct field conf.")
+            || msg.contains("failed to load inbound detour config for protocol")
+            || msg.contains("failed to load outbound detour config for protocol");
+        if settings_like && !msg.contains("unknown config id") {
+            if let Some((pos, smsg)) = crate::jsonspan::stream_settings_error(text) {
+                let use_doc = !(smsg.starts_with("infra/conf: unknown format of a string list")
+                    || smsg.starts_with("infra/conf: Invalid integer range"));
+                span_err = Some((pos, None, use_doc, smsg));
+            }
+        }
+    }
     if let Some((pos, char_override, use_doc, msg)) = span_err {
         let format = {
             let f = crate::pbjson::format_of(path);
