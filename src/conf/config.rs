@@ -3378,6 +3378,14 @@ impl Config {
                     return Err(observatory_decode_chain(dmsg.clone(), path));
                 }
             }
+            // 官方先 Build 流设置（含 finalmask）再按协议解析 settings。本仓的 settings
+            // 类型错在解码期就返回，会挡住 Build 期更早的错误；这里用同一份配置跑一遍
+            // 构建探测，命中非 settings 类错误就改用构建期文案。
+            if settings_like_msg(&msg) && !msg.contains("unknown config id") {
+                if let Some(bmsg) = build_probe_error(&value) {
+                    return Err(bmsg);
+                }
+            }
             return Err(msg);
         }
         // 无其它解码期错误时，observatory duration 仍可能先撞（span 版能回显原文）。
@@ -5143,4 +5151,46 @@ mod json_position_tests {
         let e = err(r#"{"a":1,}x"#);
         assert!(e.contains("at line 1 char 8 >"), "{e}");
     }
+}
+
+/// settings 反序列化/构建阶段的错误（可让位于更早的流设置构建错误）。
+fn settings_like_msg(m: &str) -> bool {
+    m.contains("Go value of type conf.")
+        || m.contains("Go struct field conf.")
+        || m.contains("failed to load inbound detour config for protocol")
+        || m.contains("failed to load outbound detour config for protocol")
+}
+
+/// 用规范化后的配置逐个跑官方 build 顺序，返回第一个非 settings 类错误。
+fn build_probe_error(value: &serde_json::Value) -> Option<String> {
+    let mut v = value.clone();
+    crate::jsonspan::normalize_struct_keys(&mut v);
+    crate::jsonspan::dedupe_xhttp_alias(&mut v);
+    for (sec, inbound) in [("inbounds", true), ("outbounds", false)] {
+        let Some(arr) = v.get(sec).and_then(|x| x.as_array()) else {
+            continue;
+        };
+        for item in arr {
+            let tag = item
+                .get("tag")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
+            let r = if inbound {
+                crate::conf::confpb::build_inbound_for_api(item)
+            } else {
+                crate::conf::confpb::build_outbound_for_api(item)
+            };
+            let Err(e) = r else { continue };
+            if e.chars().any(|c| c as u32 > 0x2fff) {
+                continue; // 本仓自有中文文案，不作为官方措辞采用
+            }
+            let inner = e.strip_prefix("infra/conf: ").unwrap_or(&e);
+            let kind = if inbound { "inbound" } else { "outbound" };
+            return Some(format!(
+                "infra/conf: failed to build {kind} config with tag {tag} > infra/conf: {inner}"
+            ));
+        }
+    }
+    None
 }
