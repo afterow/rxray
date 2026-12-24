@@ -1436,16 +1436,22 @@ fn parse_block_scalar(
         }
     };
     let mut parts: Vec<String> = Vec::new();
+    // 最后一行被吞进块内容的源行号：缩进不足的行在它上面报错（同 go-yaml）。
+    let mut last_content_no = head_line;
     while *pos < lines.len() && lines[*pos].indent > ind {
         let raw_line = &lines[*pos];
-        if hint.is_some() && raw_line.indent < block_indent && !raw_line.text.is_empty() {
-            // 内容行没达到显式缩进指示符要求的列，go-yaml 在块头行报错。
-            return Err(format!("yaml: line {head_line}: did not find expected key"));
+        if !raw_line.text.trim().is_empty() && raw_line.indent < block_indent {
+            // 缩进比块缩进浅、但又不是同级键的行：go-yaml 在最后一个内容行报
+            // `did not find expected key`（`a: |\n  x\n b` → line 2）。
+            return Err(format!(
+                "yaml: line {last_content_no}: did not find expected key"
+            ));
         }
         let pad = raw_line.indent.saturating_sub(block_indent);
         let mut s = " ".repeat(pad);
         s.push_str(&raw_line.text);
         parts.push(s);
+        last_content_no = raw_line.line;
         *pos += 1;
     }
     // 尾部空行单独计数：clip 砍掉、strip 砍掉、keep 原样保留。
@@ -6228,6 +6234,29 @@ mod configfmt_fold_scalar_gap_tests {
         for good in ["a: {b: hello\n  world}\n", "a: [1\n2]\n", "a: {b: 1\n}\n"] {
             assert!(yaml_to_json(good).is_ok(), "误判: {good:?}");
         }
+    }
+
+    #[test]
+    fn yaml_block_scalar_short_indent_matches_go() {
+        // 块内容缩进确定后，缩进更浅又不是同级键的行：go-yaml 在最后一个内容行报错。
+        assert_eq!(
+            yaml_to_json("a: |\n  x\n b\n").unwrap_err(),
+            "yaml: line 2: did not find expected key"
+        );
+        assert_eq!(
+            yaml_to_json("a: |\n  x\n  y\n b\n").unwrap_err(),
+            "yaml: line 3: did not find expected key"
+        );
+        assert_eq!(
+            yaml_to_json("k: 1\na: |\n  x\n b\n").unwrap_err(),
+            "yaml: line 3: did not find expected key"
+        );
+        assert_eq!(
+            yaml_to_json("a: |\n    x\n  y\n").unwrap_err(),
+            "yaml: line 2: did not find expected key"
+        );
+        // 同级键终止块是合法的（缩进回到块头列）。
+        assert!(yaml_to_json("a: |\n  x\nb: 1\n").is_ok());
     }
 
     #[test]
