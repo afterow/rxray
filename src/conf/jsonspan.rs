@@ -243,6 +243,38 @@ fn canon_keys(obj: &mut serde_json::Map<String, serde_json::Value>, names: &[&st
     }
 }
 
+/// 解析官方 `conf.Int32Range` 的文本形态，返回 `(from, to)`；非法返回 `None`。
+fn parse_int_range(s: &str) -> Option<(i64, i64)> {
+    if let Ok(v) = s.parse::<i64>() {
+        return Some((v, v));
+    }
+    for (i, ch) in s.char_indices() {
+        if ch == '-' && i > 0 {
+            let (a, b) = (&s[..i], &s[i + 1..]);
+            return match (a.parse::<i64>(), b.parse::<i64>()) {
+                (Ok(x), Ok(y)) => Some((x, y)),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// 取某个 `Int32Range` 节点的 `from`（数字即其本身，字符串按文本解析）。
+fn node_range_min(raw: &str, n: &Node) -> Option<i64> {
+    match &n.kind {
+        Kind::Leaf("string") => parse_int_range(&node_str(raw, n)?).map(|(from, _)| from),
+        Kind::Leaf("number") => raw[n.start..n.end].trim().parse::<i64>().ok().or_else(|| {
+            raw[n.start..n.end]
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|v| v as i64)
+        }),
+        _ => None,
+    }
+}
+
 /// 官方 `conf.Int32Range` 只接受 `12` 或 `1-2` 这类文本（可带负号）。
 fn valid_int_range(s: &str) -> bool {
     let digits = |t: &str| {
@@ -3826,6 +3858,21 @@ infra/conf: Failed to unmarshal \"extra\". > "
                         // settings 的解码），不覆盖这些时会被 settings 的解码错抢在前面。
                         match (fname, ty.as_str()) {
                             ("tcp", "fragment") => {
+                                // `maxSplit` 也是 `conf.Int32Range`，解码期就校验，
+                                // 因此先于 packets / lengths 的 Build 期检查。
+                                if let Some(f) = sub("maxSplit") {
+                                    let txt = node_str(raw, &f.value).unwrap_or_default();
+                                    let ok = match &f.value.kind {
+                                        Kind::Leaf("number") | Kind::Leaf("null") => true,
+                                        Kind::Leaf("string") => valid_int_range(&txt),
+                                        _ => false,
+                                    };
+                                    if !ok {
+                                        return Some(format!(
+                                            "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                                        ));
+                                    }
+                                }
                                 for key in ["lengths", "delays"] {
                                     let Some(f) = sub(key) else { continue };
                                     let Kind::Array(items) = &f.value.kind else {
@@ -3842,6 +3889,52 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                             ));
                                         }
                                     }
+                                }
+                                // Build 期：packets 走 ParseRangeString，非法是
+                                // `invalid range string: X`，解析出 0 则是 `PacketsFrom can't be 0`。
+                                let packets = sub("packets")
+                                    .and_then(|f| node_str(raw, &f.value))
+                                    .unwrap_or_default();
+                                if !packets.is_empty() && !packets.eq_ignore_ascii_case("tlshello")
+                                {
+                                    match parse_int_range(&packets) {
+                                        None => {
+                                            return Some(format!(
+                                                "{mask_head}infra/conf: Invalid PacketsFrom > infra/conf: invalid range string: {packets}"
+                                            ))
+                                        }
+                                        Some((0, _)) => {
+                                            return Some(format!(
+                                                "{mask_head}infra/conf: PacketsFrom can't be 0"
+                                            ))
+                                        }
+                                        Some(_) => {}
+                                    }
+                                }
+                                // Build 期：`lengths` 非空时取末项的 min，否则取 `length` 的
+                                // min（缺省即 0）；为 0 就报这条。
+                                let last_min = match sub("lengths") {
+                                    Some(f) => match &f.value.kind {
+                                        Kind::Array(items) => {
+                                            items.last().and_then(|it| node_range_min(raw, it))
+                                        }
+                                        _ => None,
+                                    },
+                                    None => None,
+                                };
+                                let min_is_zero = match last_min {
+                                    Some(v) => v == 0,
+                                    None => match sub("length") {
+                                        Some(f) => node_range_min(raw, &f.value)
+                                            .map(|v| v == 0)
+                                            .unwrap_or(false),
+                                        None => true,
+                                    },
+                                };
+                                if min_is_zero {
+                                    return Some(format!(
+                                        "{mask_head}infra/conf: last lengths entry min can't be 0"
+                                    ));
                                 }
                             }
                             ("tcp", "header-custom") => {
@@ -4091,18 +4184,6 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                                 ));
                                             }
                                         }
-                                    }
-                                }
-                                if let Some(f) = sub("maxSplit") {
-                                    let txt = node_str(raw, &f.value).unwrap_or_default();
-                                    let ok = matches!(
-                                        f.value.kind,
-                                        Kind::Leaf("string") | Kind::Leaf("number")
-                                    ) && valid_int_range(&txt);
-                                    if !ok {
-                                        return Some(format!(
-                                            "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
-                                        ));
                                     }
                                 }
                             }
@@ -14972,14 +15053,13 @@ mod mask_build_tests {
     use super::*;
 
     fn b(kind: &str, c: &str) -> String {
-        let cfg = [
-            r#"{"inbounds":[{"port":1,"protocol":"socks","settings":65536,"streamSettings":{"finalmask":{"#,
-            kind,
-            r#"":"#,
-            c,
-            r#"}}}]}"#,
-        ]
-        .concat();
+        let mut cfg = String::from(
+            "{\"inbounds\":[{\"port\":1,\"protocol\":\"socks\",\"settings\":65536,\"streamSettings\":{\"finalmask\":{\"",
+        );
+        cfg.push_str(kind);
+        cfg.push_str("\":");
+        cfg.push_str(c);
+        cfg.push_str("}}}]}");
         inbound_build_error(&cfg).unwrap_or_default()
     }
 

@@ -2429,6 +2429,16 @@ def builtin_cases() -> list[dict]:
     add('tcp fragment', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': {'lengths': ['abc']}}]}}}]})
     add('tcp fragment #2', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': {'lengths': ['1-2-3']}}]}}}]})
     add('tcp fragment #3', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': {'maxSplit': 'x'}}]}}}]})
+    for _n, _s in [('lengths 空', {'lengths': []}), ('lengths 末项 0', {'lengths': [0]}),
+                   ('lengths 文本 0', {'lengths': ['0']}), ('length 缺省', {}),
+                   ('packets 非法', {'packets': 'abc'}), ('packets 为 0', {'packets': '0'}),
+                   ('packets 合法', {'packets': '1-2'}), ('maxSplit 数字', {'maxSplit': 8}),
+                   ('maxSplit 布尔', {'maxSplit': True}), ('maxSplit 字符串', {'maxSplit': 'abc'}),
+                   ('lengths 合法 + length 0', {'lengths': ['1-2'], 'length': 0})]:
+        add('tcp fragment build ' + _n, {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'fragment', 'settings': _s}]}}}]})
+    for _n, _s in [('lengths 空', {'lengths': []}), ('packets 非法', {'packets': 'abc'}),
+                   ('maxSplit 布尔', {'maxSplit': True})]:
+        add('udp fragment build ' + _n, {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'fragment', 'settings': _s}]}}}]})
     add('tcp header-custom', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'header-custom', 'settings': {'servers': [{'type': 'hex'}]}}]}}}]})
     add('tcp header-custom #2', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'header-custom', 'settings': {'servers': [[{'type': 'hex'}]]}}]}}}]})
     add('tcp noise', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'tcp': [{'type': 'noise', 'settings': {}}]}}}]})
