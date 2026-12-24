@@ -3963,13 +3963,41 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                             "{mask_head}infra/conf: \"script\" and \"noise\" can't be used together"
                                         ));
                                     }
+                                    // 官方 `filesystem.ResolveLuaFile`：先看扩展名，绝对路径直接用，
+                                    // 相对路径依次在 CONFDIR、CONFIG、当前目录、可执行文件目录里找。
+                                    // 找到后官方会真编译 Lua；rxray 没有 Lua 前端，沿用既有的兜底文案。
                                     let ext = std::path::Path::new(&script)
                                         .extension()
                                         .and_then(|e| e.to_str())
                                         .is_some_and(|e| e.eq_ignore_ascii_case("lua"));
+                                    let path = std::path::Path::new(&script);
+                                    let found = if !ext {
+                                        false
+                                    } else if path.is_absolute() {
+                                        path.exists()
+                                    } else {
+                                        let dirs = [
+                                            std::env::var("XRAY_LOCATION_CONFDIR")
+                                                .unwrap_or_default(),
+                                            std::env::var("XRAY_LOCATION_CONFIG")
+                                                .unwrap_or_default(),
+                                            ".".to_string(),
+                                            std::env::current_exe()
+                                                .ok()
+                                                .and_then(|p| {
+                                                    p.parent().map(|d| d.display().to_string())
+                                                })
+                                                .unwrap_or_default(),
+                                        ];
+                                        dirs.iter()
+                                            .filter(|d| !d.is_empty())
+                                            .any(|d| std::path::Path::new(d).join(&script).exists())
+                                    };
                                     let err = if !ext {
                                         "Lua file extension must be .lua".to_string()
-                                    } else if std::path::Path::new(&script).is_absolute() {
+                                    } else if found {
+                                        "rxray has no Lua runtime".to_string()
+                                    } else if path.is_absolute() {
                                         format!("open {script}: no such file or directory")
                                     } else {
                                         "file does not exist".to_string()

@@ -283,7 +283,8 @@ def test_config():
     check("noise 三种形态 -test 通过", p.returncode == 0, (p.stdout + p.stderr).strip()[:200])
 
     cases = [
-        ("script 需 Lua", {"script": "noise.lua"}, "Lua runtime"),
+        # 脚本不存在时官方就是 `file does not exist`（不是 Lua 运行时问题）。
+        ("script 不存在", {"script": "noise.lua"}, "failed to compile the noise script"),
         (
             "packet 与 rand 互斥",
             {"noise": [{"type": "str", "packet": "abc", "rand": "8-16"}]},
@@ -293,6 +294,17 @@ def test_config():
         ("未知 type", {"noise": [{"type": "nope", "packet": "x"}]}, "unknown type"),
         ("exp 非法", {"noise": [{"type": "exp", "packet": "<b 0xzz>"}]}, "invalid hex in noise exp"),
     ]
+    # 真实存在的 .lua：官方会编译执行，rxray 没有 Lua 前端，只能给自己的兜底文案（KNOWN）。
+    with tempfile.NamedTemporaryFile("w", suffix=".lua", delete=False) as f:
+        f.write("local x = 1\n")
+        lua_path = f.name
+    p = subprocess.run(
+        [BIN, "run", "-test", "-c", write_cfg(client_cfg({"script": lua_path}))],
+        capture_output=True, text=True,
+    )
+    out = p.stdout + p.stderr
+    check("存在 lua 脚本走 rxray 兜底", p.returncode != 0 and "rxray has no Lua runtime" in out, out.strip()[:200])
+
     for name, noise, want in cases:
         p = subprocess.run([BIN, "run", "-test", "-c", write_cfg(client_cfg(noise))], capture_output=True, text=True)
         out = p.stdout + p.stderr
