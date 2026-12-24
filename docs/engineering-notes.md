@@ -689,6 +689,16 @@ uplinkDataPlacement → uplinkHTTPMethod → sessionIDPlacement → seqPlacement
 20 个协议 × 4 种 settings 形态实测逐字一致，单测
 `unknown_outbound_protocol_settings_shape`，config_diff 补 2 条用例。
 
+**新增 known（12-25）**：`-dump` 对 `routing.rules` 元素保留原文重复键。官方 elements 是
+`json.RawMessage`，`-dump` 时原样回显，所以 `{"outboundTag":"direct","outboundTag":"blocked"}`
+在 dump 里两行都出现（`-test` 侧取后者，两侧一致）；本仓 Value 解析后只剩最后一个键。
+与「routing rule 数字指数大写 E / 不带加号」同源（RawMessage 原文保真），登记 known。
+
+另补 10 条一致用例固化「各 transport 的 settings 写成非对象」：出站 tcp/ws/grpc/kcp/tls/sockopt、
+`network` 缺省或不匹配时的 xhttp/tcp，以及入站 xhttp/ws。规律是解码期一律报
+`cannot unmarshal string into Go struct field Config.outbounds.0.streamSettings.X of type conf.Y`，
+且**不看 `network`**（`network: ws` 时 `tcpSettings: "oops"` 照样报）。
+
 首轮扫出的真差异（都已修）：
 
 | 差异 | 官方行为 | 本仓原行为 | 修法 |

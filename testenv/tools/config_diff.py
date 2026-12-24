@@ -615,6 +615,17 @@ def builtin_cases() -> list[dict]:
         ["-dump", "-c", "config.json"],
         known="重复键+PortList 追加语义，Value 解析后已丢失重复键",
     )
+    # routing.rules 的元素是 json.RawMessage，官方 dump 原样回显，重复键两行都保留。
+    add_raw(
+        "routing rules 元素重复键（dump）",
+        {
+            "config.json": '{"inbounds": [{"port": 10800, "protocol": "socks", "settings": {"udp": true}}], '
+            '"outbounds": [{"protocol": "freedom"}], "routing": {"rules": [{"type": "field", '
+            '"outboundTag": "direct", "outboundTag": "blocked", "domain": ["a.com"]}]}}'
+        },
+        ["-dump", "-c", "config.json"],
+        known="rules 元素按 RawMessage 原样回显，本仓 Value 解析后只留最后一个重复键",
+    )
 
     add_raw(
         "JSON 数字超出 float64 范围（未知字段）",
@@ -2908,6 +2919,17 @@ def builtin_cases() -> list[dict]:
     # 未注册的出站协议不解析 settings：settings 写字符串/数组也只报 unknown config id
     add_raw("未知出站协议 settings 为字符串", {"a.json": '{"outbounds":[{"protocol":"nope","settings":"oops"}]}'}, ["-c", "a.json"])
     add_raw("未知出站协议 settings 为数组", {"a.json": '{"outbounds":[{"protocol":"null","settings":[1,2]}]}'}, ["-c", "a.json"])
+    # ---- 各 transport 的 settings 写成非对象：解码期一律报 cannot unmarshal，且不看 network ----
+    add_raw("出站 tcpSettings 非对象", {"a.json": '{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"tcp","tcpSettings":"oops"}}]}'}, ["-c", "a.json"])
+    add_raw("出站 wsSettings 非对象", {"a.json": '{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"ws","wsSettings":"oops"}}]}'}, ["-c", "a.json"])
+    add_raw("出站 grpcSettings 非对象", {"a.json": '{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"grpc","grpcSettings":"oops"}}]}'}, ["-c", "a.json"])
+    add_raw("出站 kcpSettings 非对象", {"a.json": '{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"kcp","kcpSettings":"oops"}}]}'}, ["-c", "a.json"])
+    add_raw("出站 tlsSettings 非对象", {"a.json": '{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"tls","tlsSettings":"oops"}}]}'}, ["-c", "a.json"])
+    add_raw("出站 sockopt 非对象", {"a.json": '{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"tcp","sockopt":"oops"}}]}'}, ["-c", "a.json"])
+    add_raw("出站 xhttpSettings 非对象且 network 缺省", {"a.json": '{"outbounds":[{"protocol":"freedom","streamSettings":{"xhttpSettings":"oops"}}]}'}, ["-c", "a.json"])
+    add_raw("出站 tcpSettings 非对象且 network 为 ws", {"a.json": '{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"ws","tcpSettings":"oops"}}]}'}, ["-c", "a.json"])
+    add_raw("入站 xhttpSettings 非对象", {"a.json": '{"inbounds":[{"port":10800,"protocol":"socks","settings":{"udp":true},"streamSettings":{"network":"xhttp","xhttpSettings":"oops"}}],"outbounds":[{"protocol":"freedom"}]}'}, ["-c", "a.json"])
+    add_raw("入站 wsSettings 非对象", {"a.json": '{"inbounds":[{"port":10800,"protocol":"socks","settings":{"udp":true},"streamSettings":{"network":"ws","wsSettings":"oops"}}],"outbounds":[{"protocol":"freedom"}]}'}, ["-c", "a.json"])
     add_raw("xhttp 出站 xPaddingPlacement 非法", {"a.json": '{"outbounds":[{"protocol":"freedom","settings":{},"streamSettings":{"network":"xhttp","xhttpSettings":{"xPaddingPlacement":"bogus"}}}]}'}, ["-c", "a.json"])
     add_raw("xhttp 出站 uplink header 非 packet-up", {"a.json": '{"outbounds":[{"protocol":"freedom","settings":{},"streamSettings":{"network":"xhttp","xhttpSettings":{"uplinkDataPlacement":"header"}}}]}'}, ["-c", "a.json"])
     add_raw("xhttp 出站顶层枚举全合法", {"a.json": '{"outbounds":[{"protocol":"freedom","settings":{},"streamSettings":{"network":"xhttp","xhttpSettings":{"path":"/","seqPlacement":"path","sessionPlacement":"query","xPaddingPlacement":"queryInHeader","xPaddingMethod":"tokenish","mode":"packet-up","uplinkDataPlacement":"cookie","uplinkHTTPMethod":"get"}}}]}'}, ["-c", "a.json"])
