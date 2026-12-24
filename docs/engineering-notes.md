@@ -308,6 +308,24 @@ CARGO_PROFILE_RELEASE_DEBUG=false CARGO_BUILD_JOBS=1 cargo build --release --job
 注意早期用 04:48 的旧 release 二进制测出过 rxray 1319 vs 官方 1484，那是陈旧产物，
 重新编译后差距消失——**性能数字必须用当前 master 重新编译的 release 二进制**。
 
+### 2026-12-25 复测（thin LTO + 交错采样 + 内存口径）
+
+本机负载比 12-10 那时更高（绝对值整体下滑），单跑「先 A 后 B」会明显偏向后者，
+这次改用 `--interleave 4`（两版交替、每版 20 个样本）压顺序偏差，release 直接用
+`Cargo.toml` 的 `lto = "thin"`（`CARGO_BUILD_JOBS=1 cargo build --release --jobs 1`，
+本机 9m31s 通过，无 OOM）：
+
+| 实现 | 吞吐中位 | 延迟中位 | 空闲 RSS | 负载 VmHWM | 启动到可连 |
+| --- | --- | --- | --- | --- | --- |
+| rxray | 1294.5 MB/s | 1.45 ms | 9.8 MB | 9.8 MB | 53.5 ms |
+| 官方 26.11.9 | 1208.0 MB/s | 1.55 ms | 29.1 MB | 29.1 MB | 53.9 ms |
+| 比值 | 1.07x | 0.94x | 0.33x | 0.33x | 0.99x |
+
+同一天先用 **12-16 编的旧 release**（LTO 关闭那版）单跑，量到 rxray 1223 vs 官方 2222，
+再单跑一次 1193 vs 1369——两次都没复现出 1.0x，换成交错采样才收敛到 1.07x。
+结论不变：**结论方向由「当前 master 重编 + 交错采样」决定，单跑一次的相对值不可信**；
+内存侧 rxray 常驻约为官方三分之一（Go 运行时 GC 预留 + 堆保留），启动耗时打平。
+
 `--chain` 场景（vmess client→server→freedom，16MB×2 轮，数字噪声较大只看量级）：
 
 | 实现 | 吞吐中位 |
