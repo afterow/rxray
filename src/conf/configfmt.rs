@@ -1143,6 +1143,89 @@ fn block_head_rest(trimmed: &str) -> bool {
 
 /// 解析块标量头指示符：`|`/`>` 后跟可任意顺序的 `+`/`-` 与一位缩进数字。
 /// 返回 (是否折叠, 是否 chomp 掉尾换行, 是否保留尾空行, 缩进指示符)。
+/// 值位置上又冒出 `key: `（`a: b: c`、`a: <<: 1`）：go-yaml 报
+/// `mapping values are not allowed in this context`。
+/// 以 flow 集合、引号、tag/anchor、块标量起头的都是合法值形态，直接放过；
+/// 其余形态只在顶层（跳过引号与 `[]`/`{}` 内部）出现「冒号 + 空白/行尾」时判真。
+fn yaml_value_has_extra_colon(rest: &str) -> bool {
+    let t = rest.trim_start();
+    let Some(&first) = t.as_bytes().first() else {
+        return false;
+    };
+    if matches!(
+        first,
+        b'[' | b'{' | b'"' | b'\'' | b'&' | b'*' | b'!' | b'|' | b'>'
+    ) {
+        return false;
+    }
+    let chars: Vec<char> = t.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut depth = 0i32;
+    for (i, &c) in chars.iter().enumerate() {
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' {
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth -= 1,
+            ':' if depth == 0 && chars.get(i + 1).is_none_or(|n| n.is_whitespace()) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// go-yaml 的 `scanner_error`：problem_mark 落在第 1 行时不带行号，否则 `line N:`。
+fn yaml_scanner_diag(line: usize, msg: &str) -> String {
+    if line <= 1 {
+        format!("yaml: {msg}")
+    } else {
+        format!("yaml: line {line}: {msg}")
+    }
+}
+
+/// 块标量头 `|`/`>` 的缩进指示符错误：`|0`（含 `|+0`）报 indentation indicator equal to 0，
+/// 其余非法字符（`|x`、`|10`、`|1x`）报 did not find expected comment or line break。
+/// 返回 `Some(true)` 表示「指示符为 0」。
+fn block_indicator_error(v: &str) -> Option<bool> {
+    let mut it = v.chars();
+    match it.next()? {
+        '|' | '>' => {}
+        _ => return None,
+    }
+    let mut seen_digit = false;
+    let mut zero = false;
+    let mut bad = false;
+    for c in it {
+        match c {
+            '+' | '-' => {}
+            '0' if !seen_digit => {
+                zero = true;
+                seen_digit = true;
+            }
+            '1'..='9' if !seen_digit => seen_digit = true,
+            _ => bad = true,
+        }
+    }
+    if zero {
+        Some(true)
+    } else if bad {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// 块标量头 `|2` 的提示缩进（dash 序之外，官方从 1..=9 只取一个数字）。
 fn parse_block_indicator(v: &str) -> Option<(bool, bool, bool, Option<usize>)> {
     let mut it = v.chars();
     let first = it.next()?;
@@ -1633,6 +1716,22 @@ fn parse_node(
                 None => rest_owned,
             }
         };
+        // 块标量头的缩进指示符非法（`|0`、`|10`、`|x`）：先于一切解析报 scanner 诊断。
+        if let Some(zero) = block_indicator_error(&rest) {
+            let msg = if zero {
+                "found an indentation indicator equal to 0"
+            } else {
+                "did not find expected comment or line break"
+            };
+            return Err(yaml_scanner_diag(line.line, msg));
+        }
+        // 值里又出现 `key: `（`a: b: c`、`a: <<: 1`）：go-yaml 的 mapping values 诊断。
+        if yaml_value_has_extra_colon(&rest) {
+            return Err(yaml_scanner_diag(
+                line.line,
+                "mapping values are not allowed in this context",
+            ));
+        }
         *pos += 1;
         let value = if let Some((fold, strip_tail, keep, hint)) = parse_block_indicator(&rest) {
             parse_block_scalar(lines, pos, ind, line.line, fold, strip_tail, keep, hint)?
@@ -2957,6 +3056,22 @@ fn toml_time_tail_error(
 }
 
 /// 扫描 local date/time 值，复刻 go-toml v1 的词法与 Go `time.Parse` 的报错文案。
+/// 该月实际天数（含闰年），供 toml 裸日期的 `day out of range` 判定。
+fn toml_days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 31,
+    }
+}
+
 fn toml_date_error(text: &str) -> Option<String> {
     let mut ml: Option<char> = None;
     for (idx, raw) in text.lines().enumerate() {
@@ -3052,7 +3167,10 @@ fn toml_date_error(text: &str) -> Option<String> {
                                 "({line_no}, {s}): parsing time \"{full}\": month out of range"
                             ));
                         }
-                        if day == 0 || day > 31 {
+                        // 日越界按该月实际天数判（`1979-02-30`、`2000-02-30`、`1900-02-29`），
+                        // go-toml 交给 time.Parse，文案是 `day out of range`。
+                        let year: u32 = tok[..4].parse().unwrap_or(0);
+                        if day == 0 || day > toml_days_in_month(year, month) {
                             return Some(format!(
                                 "({line_no}, {s}): parsing time \"{full}\": day out of range"
                             ));
@@ -6110,6 +6228,79 @@ mod configfmt_fold_scalar_gap_tests {
         for good in ["a: {b: hello\n  world}\n", "a: [1\n2]\n", "a: {b: 1\n}\n"] {
             assert!(yaml_to_json(good).is_ok(), "误判: {good:?}");
         }
+    }
+
+    #[test]
+    fn toml_bare_date_day_overflow_matches_go() {
+        // 日越界按该月实际天数判（含闰年），文案与列号同官方 time.Parse。
+        for (src, want) in [
+            (
+                "d = 1979-02-30\n",
+                "(1, 5): parsing time \"1979-02-30\": day out of range",
+            ),
+            (
+                "d = 1979-04-31\n",
+                "(1, 5): parsing time \"1979-04-31\": day out of range",
+            ),
+            (
+                "d = 2000-02-30\n",
+                "(1, 5): parsing time \"2000-02-30\": day out of range",
+            ),
+            (
+                "d = 1900-02-29\n",
+                "(1, 5): parsing time \"1900-02-29\": day out of range",
+            ),
+        ] {
+            assert_eq!(toml_to_json(src).unwrap_err(), want, "输入: {src:?}");
+        }
+        // 闰年 2 月 29 日合法。
+        assert!(toml_to_json("d = 2000-02-29\n").is_ok());
+    }
+
+    #[test]
+    fn yaml_block_indicator_errors_match_go() {
+        // 指示符为 0：第 1 行不带行号，第 2 行起带。
+        assert_eq!(
+            yaml_to_json("a: |0\n  x\n").unwrap_err(),
+            "yaml: found an indentation indicator equal to 0"
+        );
+        assert_eq!(
+            yaml_to_json("a:\n  b: |0\n    x\n").unwrap_err(),
+            "yaml: line 2: found an indentation indicator equal to 0"
+        );
+        // 其它非法指示符字符。
+        for src in ["a: |10\n  x\n", "a: |x\n  x\n", "a: |1x\n  x\n"] {
+            assert_eq!(
+                yaml_to_json(src).unwrap_err(),
+                "yaml: did not find expected comment or line break",
+                "输入: {src:?}"
+            );
+        }
+        // `|2` 与 `|2+` 都合法。
+        assert!(yaml_to_json("a: |2\n   x\n").is_ok());
+        assert!(yaml_to_json("a: |2+\n   x\n").is_ok());
+    }
+
+    #[test]
+    fn yaml_extra_colon_in_value_matches_go() {
+        // 值位置上又出现 `key: `：mapping values 诊断，行号同 scanner_error 口径。
+        assert_eq!(
+            yaml_to_json("a: b: c\n").unwrap_err(),
+            "yaml: mapping values are not allowed in this context"
+        );
+        assert_eq!(
+            yaml_to_json("a:\n  b: c: d\n").unwrap_err(),
+            "yaml: line 2: mapping values are not allowed in this context"
+        );
+        assert_eq!(
+            yaml_to_json("a: <<: 1\n").unwrap_err(),
+            "yaml: mapping values are not allowed in this context"
+        );
+        // flow 集合、引号值、URL 里的冒号都不是 mapping value。
+        assert!(yaml_to_json("a: http://x\n").is_ok());
+        assert!(yaml_to_json("a: \"x: y\"\n").is_ok());
+        let e = yaml_to_json("x: {[a]: 1}\n").unwrap_err();
+        assert!(!e.contains("mapping values"), "{e}");
     }
 
     #[test]
