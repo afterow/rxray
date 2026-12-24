@@ -3328,6 +3328,63 @@ mod config_json_depth_tests {
     }
 }
 
+fn ci_value<'a>(o: &'a serde_json::Value, k: &str) -> Option<&'a serde_json::Value> {
+    o.as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(k))
+        .map(|(_, v)| v)
+}
+
+/// 官方 `FakeDNSPostProcessingStage` 的告警分支：`dns.servers` 里用了 `fakedns`，
+/// 却没有任何 inbound 的 sniffing 里带 `fakedns` / `fakedns+others` 的 destOverride。
+/// 官方这个 stage 是 `Config.Build` 的第一步，所以这条 Warning 排在其它构建期告警之前。
+fn fakedns_dest_override_warning(value: &serde_json::Value) -> bool {
+    let uses_fakedns = ci_value(value, "dns")
+        .and_then(|d| ci_value(d, "servers"))
+        .and_then(|s| s.as_array())
+        .map(|servers| {
+            servers.iter().any(|s| {
+                let addr = match s {
+                    serde_json::Value::String(t) => Some(t.as_str()),
+                    other => ci_value(other, "address").and_then(|a| a.as_str()),
+                };
+                addr.is_some_and(|a| a.eq_ignore_ascii_case("fakedns"))
+            })
+        })
+        .unwrap_or(false);
+    if !uses_fakedns {
+        return false;
+    }
+    let sniff_ok = ci_value(value, "inbounds")
+        .and_then(|i| i.as_array())
+        .map(|items| {
+            items.iter().any(|ib| {
+                let Some(sn) = ci_value(ib, "sniffing").filter(|v| v.is_object()) else {
+                    return false;
+                };
+                if !ci_value(sn, "enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+                ci_value(sn, "destOverride").is_some_and(|d| {
+                    let hit = |t: &str| {
+                        t.eq_ignore_ascii_case("fakedns")
+                            || t.eq_ignore_ascii_case("fakedns+others")
+                    };
+                    match d {
+                        serde_json::Value::String(t) => hit(t),
+                        serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_str()).any(hit),
+                        _ => false,
+                    }
+                })
+            })
+        })
+        .unwrap_or(false);
+    !sniff_ok
+}
+
 impl Config {
     pub fn load(path: &str) -> Result<Self, String> {
         let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
@@ -3401,6 +3458,14 @@ impl Config {
         // 报错链是 `failed to decode config: &{Name:x Format:json} > failed to read config file > …`。
         if let Some(err) = observatory_decode_error(&value) {
             return Err(observatory_decode_chain(err, path));
+        }
+        // `Config.Build` 最开始是 FakeDNS 后处理（唯一注册的 post-processing stage），
+        // 它可能先打一条「定义了 FakeDNS 但没开 destOverride」的告警。
+        if fakedns_dest_override_warning(&value) {
+            crate::app::log::warn_pending(
+                "infra/conf: Defined FakeDNS but haven't enabled FakeDNS destOverride at any inbound."
+                    .to_string(),
+            );
         }
         // 官方 `Config.Build` 的第一个配置段就是 `api`，`APIConfig.Build` 只校验
         // `tag` 非空；它要压过后面入站/出站的错误。

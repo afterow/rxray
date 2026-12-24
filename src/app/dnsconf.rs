@@ -585,16 +585,30 @@ pub(crate) fn dns_address_url_error(addr: &str) -> Option<&'static str> {
     if addr.chars().any(|c| c.is_control()) {
         return Some("net/url: invalid control character in URL");
     }
-    // 有合法 scheme（`xxx://`）时冒号不算「第一段路径里有冒号」。
-    let has_scheme = match addr.find("://") {
-        Some(i) if i > 0 => {
-            let s = &addr[..i];
-            let mut cs = s.chars();
-            cs.next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
-                && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    // 官方走 Go 的 `url.Parse`：`getScheme` 只要求首字符是字母、后续为字母/数字/`+`/`-`/`.`，
+    // 遇第一个 `:` 就算拿到 scheme（`tag:nope`、`dns.example.com:53` 都算，因此不报错）；
+    // 首字符就是 `:` 报 `missing protocol scheme`，其余情形（无 scheme 但串里有 `:`）
+    // 才是 `first path segment in URL cannot contain colon`。
+    let mut has_scheme = false;
+    for (i, c) in addr.char_indices() {
+        if c.is_ascii_alphabetic() {
+            continue;
         }
-        _ => false,
-    };
+        if c.is_ascii_digit() || matches!(c, '+' | '-' | '.') {
+            if i == 0 {
+                break; // 数字开头 → 没有 scheme
+            }
+            continue;
+        }
+        if c == ':' {
+            if i == 0 {
+                return Some("missing protocol scheme");
+            }
+            has_scheme = true;
+            break;
+        }
+        break; // 其它字符 → 没有 scheme
+    }
     if !has_scheme && addr.contains(':') {
         return Some("first path segment in URL cannot contain colon");
     }

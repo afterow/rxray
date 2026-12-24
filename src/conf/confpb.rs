@@ -10512,6 +10512,49 @@ fn apply_fakedns_postprocess(obj: &mut Map<String, Value>) {
         "useip6" | "useipv6" => (false, true),
         _ => (true, true),
     };
+    // 官方在注入池之后统一检查：没有任何 inbound 开 `fakedns`/`fakedns+others`
+    // 的 destOverride 就打这条 Warning（`FakeDNSPostProcessingStage` 末尾）。
+    let sniff_enabled = get_ci(obj, "inbounds")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items.iter().any(|ib| {
+                let Some(obj) = ib.as_object() else {
+                    return false;
+                };
+                let Some(sn) = get_ci(obj, "sniffing").and_then(|v| v.as_object()) else {
+                    return false;
+                };
+                let enabled = get_ci(sn, "enabled")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                if !enabled {
+                    return false;
+                }
+                let hit = |v: &Value| -> bool {
+                    match v {
+                        Value::String(s) => {
+                            s.eq_ignore_ascii_case("fakedns")
+                                || s.eq_ignore_ascii_case("fakedns+others")
+                        }
+                        Value::Array(a) => a.iter().any(|x| {
+                            x.as_str().is_some_and(|s| {
+                                s.eq_ignore_ascii_case("fakedns")
+                                    || s.eq_ignore_ascii_case("fakedns+others")
+                            })
+                        }),
+                        _ => false,
+                    }
+                };
+                get_ci(sn, "destOverride").is_some_and(hit)
+            })
+        })
+        .unwrap_or(false);
+    if !sniff_enabled {
+        crate::app::log::warn_pending(
+            "infra/conf: Defined FakeDNS but haven't enabled FakeDNS destOverride at any inbound."
+                .to_string(),
+        );
+    }
     let has_fakedns = obj.keys().any(|k| k.eq_ignore_ascii_case("fakedns"));
     if !has_fakedns {
         let value = if v4 && v6 {

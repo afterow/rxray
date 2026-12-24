@@ -2183,6 +2183,21 @@ def builtin_cases() -> list[dict]:
     add("xh xPaddingBytes 负数", xh({"xPaddingBytes": -2}))
     add("xmux cMaxReuseTimes 超界", xh({"xmux": {"cMaxReuseTimes": 4294967296}}))
     add("xmux maxConcurrency 负数", xh({"xmux": {"maxConcurrency": -1}}))
+    # dns 服务器地址形态：官方走 Go `url.Parse`（`getScheme` 语义），`tag:` / 域名带端口都算有 scheme。
+    def dns_only(addr):
+        return {"inbounds": [{"port": 1080, "protocol": "socks", "settings": {"auth": "noauth"}}],
+                "outbounds": [{"protocol": "freedom", "settings": {}}], "dns": {"servers": [addr]}}
+    add("dns tag 前缀地址", dns_only("tag:nope"))
+    add("dns 域名带端口", dns_only("dns.example.com:53"))
+    add("dns 冒号开头", dns_only(":53"))
+    add("dns 数字开头带冒号", dns_only("1abc:53"))
+    add("dns 空格带冒号", dns_only("a b:53"))
+    add("dns 未知 scheme", dns_only("bogus://1.1.1.1"))
+    add("dns 只有 fakedns 无 destOverride", dns_only("fakedns"))
+    add("dns fakedns 且 inbound 开 destOverride", {
+        "inbounds": [{"port": 1080, "protocol": "socks", "settings": {"auth": "noauth"},
+                      "sniffing": {"enabled": True, "destOverride": ["http", "fakedns"]}}],
+        "outbounds": [{"protocol": "freedom", "settings": {}}], "dns": {"servers": ["fakedns"]}})
     add("dns 服务器端口越界", {"inbounds": [socks_in], "outbounds": [freedom], "dns": {"servers": ["8.8.8.8:99999"]}})
     add("stream network 非法", {"inbounds": [socks_in], "outbounds": [
         {"protocol": "freedom", "streamSettings": {"network": "bogus"}, "settings": {}}]})
