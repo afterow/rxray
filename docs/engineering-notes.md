@@ -645,6 +645,12 @@ python3 testenv/tools/config_diff.py --rxray target/debug/rxray   # 本地 dev �
 用例可用 `known` 标注已知差异（只记录、不算失败），当前只有一条：JSON 语法错的报错文案
 （serde 带行列号，Go 带非法字符）。
 
+toml 数字越界的**文案**已按 go-toml 复刻（剥掉 `_` 与 `0x/0o/0b` 前缀后交给 strconv，
+负数 `ParseInt`、非负 `ParseUint`、前导 `+` 报 `invalid syntax`、浮点 `ParseFloat`，
+列号指向字面量首字节）。仍存的行为差异只有一类：**超过 int64 但不超过 uint64 的整数**
+（如 `x = 9223372036854775808`）官方用 `ParseUint` 存成 uint64 直接接受，本仓的
+`toml_edit` 只有 i64，只能报越界；要复刻需换解析路径或加哨兵回填，暂不追。
+
 首轮扫出的真差异（都已修）：
 
 | 差异 | 官方行为 | 本仓原行为 | 修法 |

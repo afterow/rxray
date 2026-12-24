@@ -3187,6 +3187,75 @@ fn is_bare_date(s: &str) -> bool {
         && b[8..].iter().all(u8::is_ascii_digit)
 }
 
+/// 整数/浮点越界：go-toml 把字面量剥掉下划线与进制前缀后交给 `strconv`，文案形如
+/// `(2, 5): strconv.ParseUint: parsing "18446744073709551616": value out of range`。
+///
+/// 实测（26.11.9）细节：负数走 `ParseInt`（文案里保留 `-`）；非负走 `ParseUint`，
+/// 前导 `+` 不被 Go 接受故报 `invalid syntax`；`0x`/`0o`/`0b` 前缀与 `_` 都不进文案；
+/// 列号指向字面量首字节（数组里也指向元素本身，不看 `[`）。
+fn toml_overflow_go_text(msg: &str, line: usize, line_text: &str, col0: usize) -> Option<String> {
+    let is_float = msg.contains("floating-point number overflowed");
+    if !is_float && !msg.contains("integer number overflowed") {
+        return None;
+    }
+    let bytes = line_text.as_bytes();
+    let mut i = col0.min(bytes.len());
+    let mut start = i;
+    for _ in 0..2 {
+        while i < bytes.len()
+            && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'[' || bytes[i] == b'{')
+        {
+            i += 1;
+        }
+        start = i;
+        if i < bytes.len() {
+            break;
+        }
+    }
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_whitespace() || matches!(c, ',' | ']' | '}' | '#' | '[' | '{') {
+            break;
+        }
+        i += 1;
+    }
+    let token = &line_text[start..i];
+    if token.is_empty() {
+        return None;
+    }
+    let col = start + 1;
+    if is_float {
+        return Some(format!(
+            "({line}, {col}): strconv.ParseFloat: parsing \"{token}\": value out of range"
+        ));
+    }
+    let plain = token.replace('_', "");
+    let (neg, body) = match plain.strip_prefix('-') {
+        Some(rest) => (true, rest.to_string()),
+        None => (false, plain),
+    };
+    let mut digits = body.as_str();
+    for p in ["0x", "0X", "0o", "0O", "0b", "0B"] {
+        if let Some(rest) = digits.strip_prefix(p) {
+            digits = rest;
+            break;
+        }
+    }
+    if neg {
+        return Some(format!(
+            "({line}, {col}): strconv.ParseInt: parsing \"-{digits}\": value out of range"
+        ));
+    }
+    let reason = if digits.starts_with('+') {
+        "invalid syntax"
+    } else {
+        "value out of range"
+    };
+    Some(format!(
+        "({line}, {col}): strconv.ParseUint: parsing \"{digits}\": {reason}"
+    ))
+}
+
 fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     let msg = e.message().to_string();
     let Some(sp) = e.span() else {
@@ -3199,6 +3268,11 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
         None => upto.len(),
     };
     let line_text = text.lines().nth(line - 1).unwrap_or("");
+
+    // 数字越界：go-toml 把字面量剥掉下划线与进制前缀后直接交给 `strconv`。
+    if let Some(out) = toml_overflow_go_text(&msg, line, line_text, col0) {
+        return out;
+    }
 
     // JSON 内容当 toml 解析：官方 `keys cannot contain { character`（列指向 `{`）。
     if msg.contains("invalid key-value pair") {
@@ -5528,6 +5602,52 @@ tags = [\"a\", \"b\"]
         assert_eq!(config_format_by_ext("stdin:"), "json");
         assert_eq!(config_format_by_ext("a.txt"), "");
         assert_eq!(config_format_by_ext("nodot"), "");
+    }
+
+    #[test]
+    fn toml_number_overflow_matches_go_strconv() {
+        // 官方把字面量剥掉下划线与进制前缀后交给 strconv，文案、列号都按此复刻。
+        let cases = [
+            (
+                "x = 18446744073709551616\n",
+                "(1, 5): strconv.ParseUint: parsing \"18446744073709551616\": value out of range",
+            ),
+            (
+                "x = -9223372036854775809\n",
+                "(1, 5): strconv.ParseInt: parsing \"-9223372036854775809\": value out of range",
+            ),
+            (
+                "x = +9223372036854775808\n",
+                "(1, 5): strconv.ParseUint: parsing \"+9223372036854775808\": invalid syntax",
+            ),
+            (
+                "x = 0xFFFFFFFFFFFFFFFFF\n",
+                "(1, 5): strconv.ParseUint: parsing \"FFFFFFFFFFFFFFFFF\": value out of range",
+            ),
+            (
+                "x = 99_999_999_999_999_999_999\n",
+                "(1, 5): strconv.ParseUint: parsing \"99999999999999999999\": value out of range",
+            ),
+            (
+                "x = -9_223_372_036_854_775_809\n",
+                "(1, 5): strconv.ParseInt: parsing \"-9223372036854775809\": value out of range",
+            ),
+            (
+                "x = 0o7777777777777777777777\n",
+                "(1, 5): strconv.ParseUint: parsing \"7777777777777777777777\": value out of range",
+            ),
+            (
+                "x = 1e400\n",
+                "(1, 5): strconv.ParseFloat: parsing \"1e400\": value out of range",
+            ),
+            (
+                "x = [1e400]\n",
+                "(1, 6): strconv.ParseFloat: parsing \"1e400\": value out of range",
+            ),
+        ];
+        for (src, want) in cases {
+            assert_eq!(toml_to_json(src).unwrap_err(), want, "输入: {src:?}");
+        }
     }
 
     #[test]
