@@ -3392,10 +3392,17 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
             return Some(format!("{head}infra/conf: Unknown security \"{sec}\"."));
         }
     }
-    if let Some(obj) = ss_fields
+    // 官方 `StreamConfig.Build` 在 `RAWSettings != nil` 时把它赋给 `TCPSettings`，
+    // 两者走同一段 RAW 构建；都出现时以 rawSettings 为准。
+    let raw_like = ss_fields
         .iter()
-        .find(|f| f.key.eq_ignore_ascii_case("tcpSettings"))
-    {
+        .find(|f| f.key.eq_ignore_ascii_case("rawSettings"))
+        .or_else(|| {
+            ss_fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("tcpSettings"))
+        });
+    if let Some(obj) = raw_like {
         if let Kind::Object(tf) = &obj.value.kind {
             if let Some(h) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("header")) {
                 let raw_tcp = format!("{head}infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > ");
@@ -3687,6 +3694,32 @@ infra/conf: Failed to unmarshal \"extra\". > "
                 if !ok {
                     return Some(format!(
                         "{head}infra/conf: Failed to build sockopt. > infra/conf: tcpFastOpen: only boolean and integer value is acceptable"
+                    ));
+                }
+            }
+            if let Some(t) = tf
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("domainStrategy"))
+                .filter(|f| !is_null(&f.value))
+            {
+                let v = node_str(raw, &t.value).unwrap_or_default();
+                let ok = matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "" | "asis"
+                        | "useip"
+                        | "useipv4"
+                        | "useipv6"
+                        | "useipv4v6"
+                        | "useipv6v4"
+                        | "forceip"
+                        | "forceipv4"
+                        | "forceipv6"
+                        | "forceipv4v6"
+                        | "forceipv6v4"
+                );
+                if !ok {
+                    return Some(format!(
+                        "{head}infra/conf: Failed to build sockopt. > infra/conf: unsupported domain strategy: {v}"
                     ));
                 }
             }
@@ -15060,5 +15093,48 @@ mod mask_build_tests {
         .ends_with("failed to build mask with type realm > infra/conf: invalid token"));
         assert!(b("udp", r#"[{"type":"realm"}]"#)
             .ends_with("failed to build mask with type realm > infra/conf: invalid scheme"));
+    }
+}
+
+#[cfg(test)]
+mod stream_build_order_tests {
+    use super::*;
+
+    fn b(ss: &str) -> String {
+        let cfg = [
+            r#"{"inbounds":[{"port":1,"protocol":"socks","settings":65536,"streamSettings":"#,
+            ss,
+            r#"}]}"#,
+        ]
+        .concat();
+        inbound_build_error(&cfg).unwrap_or_default()
+    }
+
+    #[test]
+    fn raw_settings_share_tcp_header_build() {
+        let want = "infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > infra/conf: unknown config id: zzz";
+        assert!(b(r#"{"network":"raw","rawSettings":{"header":{"type":"zzz"}}}"#).ends_with(want));
+        // tcpSettings 走同一段。
+        assert!(b(r#"{"tcpSettings":{"header":{"type":"zzz"}}}"#).ends_with(want));
+        // 两者同时给时以 rawSettings 为准。
+        assert!(b(
+            r#"{"rawSettings":{"header":{"type":"aaa"}},"tcpSettings":{"header":{"type":"zzz"}}}"#
+        )
+        .ends_with("infra/conf: unknown config id: aaa"));
+    }
+
+    #[test]
+    fn sockopt_domain_strategy_value() {
+        assert!(b(r#"{"sockopt":{"domainStrategy":"zzz"}}"#).ends_with(
+            "infra/conf: Failed to build sockopt. > infra/conf: unsupported domain strategy: zzz"
+        ));
+        // 大小写不敏感，空串与 AsIs 都合法。
+        for ok in [
+            r#"{"sockopt":{"domainStrategy":"UseIPv4v6"}}"#,
+            r#"{"sockopt":{"domainStrategy":""}}"#,
+            r#"{"sockopt":{"domainStrategy":"AsIs"}}"#,
+        ] {
+            assert!(!b(ok).contains("unsupported domain strategy"), "{ok}");
+        }
     }
 }

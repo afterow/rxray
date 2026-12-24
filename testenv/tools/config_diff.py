@@ -2438,6 +2438,12 @@ def builtin_cases() -> list[dict]:
     add('udp realm', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'realm', 'settings': {}}]}}}]})
     add('udp realm #2', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'realm', 'settings': {'url': 'ftp://h'}}]}}}]})
     add('udp realm #3', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'realm', 'settings': {'url': 'realm://h:443'}}]}}}]})
+    # ---- rawSettings 与 tcpSettings 共用 RAW 构建（settings 错之前先报） ----
+    add('rawSettings header 未知类型', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'network': 'raw', 'rawSettings': {'header': {'type': 'zzz'}}}}]})
+    add('rawSettings 覆盖 tcpSettings', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'rawSettings': {'header': {'type': 'aaa'}}, 'tcpSettings': {'header': {'type': 'zzz'}}}}]})
+    # ---- sockopt domainStrategy 值域（官方 switch 在 tcpFastOpen 之后） ----
+    add('sockopt domainStrategy 未知', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'sockopt': {'domainStrategy': 'zzz'}}}]})
+    add('sockopt domainStrategy 合法', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536, 'streamSettings': {'sockopt': {'domainStrategy': 'UseIPv4v6'}}}]})
     # ---- masqueSettings 非对象：解码期报 conf.MasqueConfig ----
     add('masqueSettings 数组', {'inbounds': [{'protocol': 'socks', 'port': 10800, 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'masque', 'settings': {}, 'streamSettings': {'network': 'masque', 'masqueSettings': []}}]})
     # ---- vmess vnext 成员的校验顺序：先 users 数量、后 address ----
