@@ -356,29 +356,29 @@ fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
         let on: i32 = 1;
         unsafe { set(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, &on) }?;
         if let Some(idle) = opts.tcp_keep_alive_idle {
-            let v = idle.max(1) as i32;
+            let v = idle.max(1);
             unsafe { set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &v) }?;
         }
         if let Some(interval) = opts.tcp_keep_alive_interval {
-            let v = interval.max(1) as i32;
+            let v = interval.max(1);
             unsafe { set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &v) }?;
         }
     }
     if let Some(ms) = opts.tcp_user_timeout {
-        let v: u32 = ms;
+        let v: i32 = ms;
         if let Err(e) = unsafe { set(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, &v) } {
             eprintln!("rxray: sockopt tcpUserTimeout: {e}");
         }
     }
     if let Some(mss) = opts.tcp_max_seg {
-        let v: i32 = mss as i32;
+        let v: i32 = mss;
         if let Err(e) = unsafe { set(fd, libc::IPPROTO_TCP, libc::TCP_MAXSEG, &v) } {
             eprintln!("rxray: sockopt tcpMaxSeg: {e}");
         }
     }
     if let Some(clamp) = opts.tcp_window_clamp {
         // 官方 `applyOptions` 也设 `TCP_WINDOW_CLAMP`（收窄接收窗口，省内存）。
-        let v: i32 = clamp as i32;
+        let v: i32 = clamp;
         if let Err(e) = unsafe { set(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, &v) } {
             eprintln!("rxray: sockopt tcpWindowClamp: {e}");
         }
@@ -515,7 +515,7 @@ fn apply_mark_and_dev(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> 
         }
     }
     if let Some(mark) = opts.mark {
-        let v: u32 = mark as u32;
+        let v: i32 = mark;
         // 官方 `applyOutboundSocketOptions` 对 mark 失败只 `LogInfoInner`（非致命），
         // 只有 interface 的失败被包成 `BindError` 让拨号整体失败——这里照同一口径。
         if let Err(e) = unsafe { set(fd, libc::SOL_SOCKET, libc::SO_MARK, &v) } {
@@ -532,13 +532,13 @@ fn apply_mark_and_dev(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> 
 fn apply_inbound_mark(sock: &socket2::Socket, opts: &Sockopt) {
     use std::os::fd::AsRawFd;
     if let Some(mark) = opts.mark {
-        let v: u32 = mark as u32;
+        let v: i32 = mark;
         let rc = unsafe {
             libc::setsockopt(
                 sock.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_MARK,
-                &v as *const u32 as *const libc::c_void,
+                &v as *const i32 as *const libc::c_void,
                 std::mem::size_of::<u32>() as libc::c_uint,
             )
         };
@@ -589,13 +589,13 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
     fn apply_inbound(sock: &socket2::Socket, opts: &Sockopt, addr: SocketAddr) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         if let Some(mark) = opts.mark {
-            let v: u32 = mark as u32;
+            let v: i32 = mark;
             let rc = unsafe {
                 libc::setsockopt(
                     sock.as_raw_fd(),
                     libc::SOL_SOCKET,
                     libc::SO_MARK,
-                    &v as *const u32 as *const libc::c_void,
+                    &v as *const i32 as *const libc::c_void,
                     std::mem::size_of::<u32>() as libc::c_uint,
                 )
             };
@@ -645,22 +645,13 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
             || opts.tcp_keep_alive_interval.is_some();
         if keepalive {
             if let Some(idle) = opts.tcp_keep_alive_idle {
-                if let Err(e) = set_i32(
-                    fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_KEEPIDLE,
-                    idle.max(1) as i32,
-                ) {
+                if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle.max(1)) {
                     eprintln!("rxray: sockopt tcpKeepAliveIdle: {e}");
                 }
             }
             if let Some(interval) = opts.tcp_keep_alive_interval {
-                if let Err(e) = set_i32(
-                    fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_KEEPINTVL,
-                    interval.max(1) as i32,
-                ) {
+                if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, interval.max(1))
+                {
                     eprintln!("rxray: sockopt tcpKeepAliveInterval: {e}");
                 }
             }
@@ -669,13 +660,13 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
             }
         }
         if let Some(ms) = opts.tcp_user_timeout {
-            let v: u32 = ms;
+            let v: i32 = ms;
             let rc = unsafe {
                 libc::setsockopt(
                     fd,
                     libc::IPPROTO_TCP,
                     libc::TCP_USER_TIMEOUT,
-                    &v as *const u32 as *const libc::c_void,
+                    &v as *const i32 as *const libc::c_void,
                     std::mem::size_of::<u32>() as libc::c_uint,
                 )
             };
@@ -687,7 +678,7 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
             }
         }
         if let Some(mss) = opts.tcp_max_seg {
-            if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_MAXSEG, mss as i32) {
+            if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_MAXSEG, mss) {
                 eprintln!("rxray: sockopt tcpMaxSeg: {e}");
             }
         }
@@ -713,7 +704,7 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
             }
         }
         if let Some(clamp) = opts.tcp_window_clamp {
-            if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, clamp as i32) {
+            if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, clamp) {
                 eprintln!("rxray: sockopt tcpWindowClamp: {e}");
             }
         }

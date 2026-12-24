@@ -1113,7 +1113,7 @@ fn kind_matches(raw: &str, n: &Node, expect: &str) -> bool {
         "array" => matches!(n.kind, Kind::Array(_)),
         "map" => matches!(n.kind, Kind::Object(_)),
         "int32" | "int64" => match n.kind {
-            Kind::Leaf("number") => is_int_text(&raw[n.start..n.end]),
+            Kind::Leaf("number") => int_fits(&raw[n.start..n.end], expect),
             _ => false,
         },
         // 无符号整数：负数在 Go 的 `json.Unmarshal` 里同样是类型错（批次 279）。
@@ -1126,11 +1126,31 @@ fn kind_matches(raw: &str, n: &Node, expect: &str) -> bool {
                 match expect {
                     "uint8" => t.parse::<u64>().map(|v| v <= 255).unwrap_or(false),
                     "uint16" => t.parse::<u64>().map(|v| v <= 65535).unwrap_or(false),
-                    _ => true,
+                    "uint32" => t
+                        .parse::<u64>()
+                        .map(|v| v <= u32::MAX as u64)
+                        .unwrap_or(false),
+                    // 超过 u64 的整数（如 2^64）在 Go 里也是 `of type uint64` 的类型错。
+                    _ => t.parse::<u64>().is_ok(),
                 }
             }
             _ => false,
         },
+        _ => true,
+    }
+}
+
+/// 整数字面量能否装进目标整型（越界为 Go 的 `UnmarshalTypeError`，不是语法错）。
+fn int_fits(t: &str, go_type: &str) -> bool {
+    if !is_int_text(t) {
+        return false;
+    }
+    let Ok(v) = t.parse::<i128>() else {
+        return false;
+    };
+    match go_type {
+        "int32" => (i32::MIN as i128..=i32::MAX as i128).contains(&v),
+        "int64" => (i64::MIN as i128..=i64::MAX as i128).contains(&v),
         _ => true,
     }
 }
@@ -1144,7 +1164,12 @@ fn go_kind_text(raw: &str, node: &Node, go_type: &str) -> String {
             // Go 只在目标是整数类型时把字面量带上（`number 2.5 into … of type int32`）；
             // 目标是 string/bool/… 时只报 `number`（批次 318）。
             let integer_target = go_type.starts_with("int") || go_type.starts_with("uint");
-            if integer_target && (!is_int_text(t) || go_type.starts_with("uint")) {
+            // 越界整数官方也把值带出来（`number 2147483648 into … of type int32`）。
+            let over = integer_target
+                && !go_type.starts_with("uint")
+                && is_int_text(t)
+                && !int_fits(t, go_type);
+            if integer_target && (!is_int_text(t) || go_type.starts_with("uint") || over) {
                 format!("number {t}")
             } else {
                 "number".to_string()
@@ -10319,6 +10344,36 @@ mod stream_tests {
 #[cfg(test)]
 mod deep_stream_tests {
     use super::*;
+
+    /// `int32` / `uint32` 目标超界时按 Go 的 `UnmarshalTypeError` 报，并把字面量带出来。
+    #[test]
+    fn integer_overflow_is_type_error_with_literal() {
+        assert!(int_fits("2147483647", "int32"));
+        assert!(!int_fits("2147483648", "int32"));
+        assert!(int_fits("-2147483648", "int32"));
+        assert!(!int_fits("-2147483649", "int32"));
+        assert!(!int_fits("5.5", "int32"));
+        assert!(int_fits("9007199254740993", "int64"));
+
+        let raw = r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"tcp","sockopt":{"mark":2147483648}}}]}"#;
+        let (pos, msg) = stream_settings_error(raw).expect("越界要报错");
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal number 2147483648 into Go struct field Config.outbounds.0.streamSettings.sockopt.mark of type int32"
+        );
+        // char 位置 = 数字字面量最后一个字节（1 起）。
+        let end = raw.find("2147483648").unwrap() + "2147483648".len();
+        assert_eq!(pos, end);
+
+        // uint32 同理（`happyEyeballs` 是匿名结构体，路径只有 `.字段`）。
+        let raw = r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"tcp","sockopt":{"happyEyeballs":{"interleave":4294967296}}}}]}"#;
+        let (_, msg) = stream_settings_error(raw).expect("uint32 越界要报错");
+        assert!(
+            msg.ends_with("into Go struct field .interleave of type uint32"),
+            "{msg}"
+        );
+        assert!(msg.contains("number 4294967296"), "{msg}");
+    }
     fn d(c: &str) -> String {
         let (pos, msg) = stream_settings_error(&format!(
             r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{c}}}]}}"#

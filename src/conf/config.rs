@@ -601,6 +601,19 @@ where
     })
 }
 
+/// 宽松 `int32`：与官方一致，负数合法、越界与非整数丢成 `None`，交给 `jsonspan`
+/// 按 `json: cannot unmarshal number … of type int32` 报（解码期不先炸）。
+fn de_lenient_i32<'de, D>(d: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(serde_json::Value::Number(n)) => n.as_i64().and_then(|x| i32::try_from(x).ok()),
+        _ => None,
+    })
+}
+
 fn de_lenient_u32<'de, D>(d: D) -> Result<Option<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -792,20 +805,6 @@ where
     Ok(de_lenient_i32(d)?.unwrap_or(0))
 }
 
-fn de_lenient_i32<'de, D>(d: D) -> Result<Option<i32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v = Option::<serde_json::Value>::deserialize(d)?;
-    Ok(match v {
-        Some(serde_json::Value::Number(n)) => n
-            .as_i64()
-            .and_then(|x| i32::try_from(x).ok())
-            .or_else(|| n.as_u64().and_then(|x| i32::try_from(x).ok())),
-        _ => None,
-    })
-}
-
 fn de_lenient_i64<'de, D>(d: D) -> Result<Option<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -981,7 +980,7 @@ pub struct InSettings {
     #[serde(default)]
     pub padding: Option<String>,
     /// `protocol: hysteria` 入站：官方 `HysteriaServerConfig.version`（只认 2）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_i32")]
     pub version: Option<i32>,
     /// VLESS 入站的 TLS fallback：非 VLESS 的 TLS 客户端会被中继到这里。
     #[serde(default)]
@@ -2296,23 +2295,23 @@ pub struct Sockopt {
     #[serde(
         default,
         rename = "tcpKeepAliveInterval",
-        deserialize_with = "de_lenient_u32"
+        deserialize_with = "de_lenient_i32"
     )]
-    pub tcp_keep_alive_interval: Option<u32>,
+    pub tcp_keep_alive_interval: Option<i32>,
     #[serde(
         default,
         rename = "tcpKeepAliveIdle",
-        deserialize_with = "de_lenient_u32"
+        deserialize_with = "de_lenient_i32"
     )]
-    pub tcp_keep_alive_idle: Option<u32>,
+    pub tcp_keep_alive_idle: Option<i32>,
     #[serde(
         default,
         rename = "tcpUserTimeout",
-        deserialize_with = "de_lenient_u32"
+        deserialize_with = "de_lenient_i32"
     )]
-    pub tcp_user_timeout: Option<u32>,
-    #[serde(default, rename = "tcpMaxSeg", deserialize_with = "de_lenient_u32")]
-    pub tcp_max_seg: Option<u32>,
+    pub tcp_user_timeout: Option<i32>,
+    #[serde(default, rename = "tcpMaxSeg", deserialize_with = "de_lenient_i32")]
+    pub tcp_max_seg: Option<i32>,
     /// 官方 JSON 名是 `tcpCongestion`；Go 的 encoding/json 大小写不敏感，所以小写
     /// `tcpcongestion` 官方也认，这里用 alias 同时收下。
     #[serde(
@@ -2327,11 +2326,11 @@ pub struct Sockopt {
         default,
         rename = "tcpWindowClamp",
         alias = "tcp_window_clamp",
-        deserialize_with = "de_lenient_u32"
+        deserialize_with = "de_lenient_i32"
     )]
-    pub tcp_window_clamp: Option<u32>,
-    #[serde(default)]
+    pub tcp_window_clamp: Option<i32>,
     /// 官方是 `int32`（`infra/conf` 的 `SocketConfig.Mark`），负数合法、超过 i32 在解码期报错。
+    #[serde(default, deserialize_with = "de_lenient_i32")]
     pub mark: Option<i32>,
     #[serde(default, deserialize_with = "de_lenient_string")]
     pub interface: Option<String>,
@@ -2511,7 +2510,12 @@ pub fn parse_range_string(s: &str) -> Option<(i64, i64)> {
 fn range_from_json(v: &serde_json::Value) -> Option<(i64, i64)> {
     match v {
         serde_json::Value::String(s) => parse_range_string(s),
-        serde_json::Value::Number(n) => n.as_i64().map(|x| (x, x)),
+        // 官方 `Int32Range.UnmarshalJSON` 先试 `string`、再试 `int32`：数字超出 i32 就
+        // 落到 `Invalid integer range`（字符串形态则由 `ParseRangeString` 解析后截断）。
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .filter(|x| (i32::MIN as i64..=i32::MAX as i64).contains(x))
+            .map(|x| (x, x)),
         _ => None,
     }
 }
@@ -3878,6 +3882,32 @@ mod policy_tests {
         assert_eq!(parse_range_string("a-b"), None);
         assert_eq!(parse_range_string("-abc"), None);
         assert_eq!(parse_range_string("1-2-3"), None);
+    }
+
+    /// 官方 `Int32Range.UnmarshalJSON`：先试 `string`，再试 `int32`；数字超出 i32 直接
+    /// 落到 `Invalid integer range`（字符串形态由 `ParseRangeString` 解析后截断）。
+    #[test]
+    fn int32_range_rejects_out_of_range_number() {
+        let parsed: Result<RangeConfig, _> = serde_json::from_str("2147483647");
+        let v = parsed.expect("i32 上界合法");
+        assert_eq!((v.from, v.to), (2147483647, 2147483647));
+        let parsed: Result<RangeConfig, _> = serde_json::from_str("-2147483648");
+        assert_eq!(parsed.expect("i32 下界合法").from, -2147483648);
+
+        for bad in [
+            "2147483648",
+            "-2147483649",
+            "4294967296",
+            "5.5",
+            "true",
+            "[1]",
+        ] {
+            let e = serde_json::from_str::<RangeConfig>(bad).expect_err(bad);
+            assert_eq!(e.to_string(), INVALID_INT_RANGE, "{bad}");
+        }
+        // 字符串形态：int64 范围内都接受（再按 i32 截断），与官方一致。
+        let parsed: Result<RangeConfig, _> = serde_json::from_str("\"4294967296\"");
+        assert_eq!(parsed.expect("字符串超界仍接受").from, 0);
     }
 }
 

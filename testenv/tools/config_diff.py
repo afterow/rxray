@@ -2152,6 +2152,37 @@ def builtin_cases() -> list[dict]:
         "rules": [{"domain": ["a.com"], "balancerTag": "b"}]}})
     add("routing outbound 加不存在 balancer", {"inbounds": [socks_in], "outbounds": [freedom], "routing": {
         "rules": [{"domain": ["a.com"], "outboundTag": "direct", "balancerTag": "b"}]}})
+    # 整数越界：int32/uint32 目标在解码期报 Go 类型错（带 `at line 1 char <数字末位>`）。
+    def so(sock):
+        return {"inbounds": [{"port": 1080, "protocol": "vless", "settings": {"clients": [], "decryption": "none"},
+                              "streamSettings": {"network": "tcp", "sockopt": sock}}]}
+    add("sockopt mark 超界", so({"mark": 2147483648}))
+    add("sockopt mark 负超界", so({"mark": -2147483649}))
+    add("sockopt mark 负数合法", so({"mark": -5}))
+    add("sockopt tcpKeepAliveIdle 超界", so({"tcpKeepAliveIdle": 2147483648}))
+    add("sockopt tcpKeepAliveInterval 负数", so({"tcpKeepAliveInterval": -3}))
+    add("sockopt tcpWindowClamp 超界", so({"tcpWindowClamp": 4294967296}))
+    add("sockopt tcpUserTimeout 负超界", so({"tcpUserTimeout": -2147483649}))
+    add("sockopt tcpMaxSeg 超界", so({"tcpMaxSeg": 2147483648}))
+    add("happyEyeballs tryDelayMs 超界", so({"happyEyeballs": {"tryDelayMs": 18446744073709551616}}))
+    add("happyEyeballs interleave 超界", so({"happyEyeballs": {"interleave": 4294967296}}))
+    add("hysteria version 超界", {"inbounds": [{"port": 1080, "protocol": "vless",
+        "settings": {"clients": [], "decryption": "none"},
+        "streamSettings": {"network": "hysteria", "hysteriaSettings": {"version": 2147483648}}}]})
+    # Int32Range 字段：数字超出 i32 走 `Invalid integer range`（字符串形态仍然截断）。
+    def xh(extra):
+        base = {"path": "/"}
+        base.update(extra)
+        return {"inbounds": [{"port": 1080, "protocol": "vless",
+                              "settings": {"clients": [], "decryption": "none"},
+                              "streamSettings": {"network": "xhttp", "xhttpSettings": base}}]}
+    add("xh scMaxEachPostBytes 超界", xh({"scMaxEachPostBytes": 4294967296}))
+    add("xh scMaxEachPostBytes 负数", xh({"scMaxEachPostBytes": -1}))
+    add("xh scMinPostsIntervalMs 超界", xh({"scMinPostsIntervalMs": 4294967296}))
+    add("xh xPaddingBytes 超界", xh({"xPaddingBytes": 4294967296}))
+    add("xh xPaddingBytes 负数", xh({"xPaddingBytes": -2}))
+    add("xmux cMaxReuseTimes 超界", xh({"xmux": {"cMaxReuseTimes": 4294967296}}))
+    add("xmux maxConcurrency 负数", xh({"xmux": {"maxConcurrency": -1}}))
     add("dns 服务器端口越界", {"inbounds": [socks_in], "outbounds": [freedom], "dns": {"servers": ["8.8.8.8:99999"]}})
     add("stream network 非法", {"inbounds": [socks_in], "outbounds": [
         {"protocol": "freedom", "streamSettings": {"network": "bogus"}, "settings": {}}]})
