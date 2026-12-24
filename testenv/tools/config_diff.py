@@ -2453,6 +2453,8 @@ def builtin_cases() -> list[dict]:
     add('udp noise exp 长度越界', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp', 'packet': '<r 0-70000>'}]}}]}}}]})
     add('udp noise exp 无参 key 带参', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'noise': [{'type': 'exp', 'packet': '<c 1>'}]}}]}}}]})
     add('udp noise 脚本相对 lua 不存在', {'inbounds': [{'port': 1, 'protocol': 'socks', 'settings': 65536, 'streamSettings': {'finalmask': {'udp': [{'type': 'noise', 'settings': {'script': 'x.lua'}}]}}}]})
+    add('router 规则空 + dns nameserver 无 scheme', {'dns': {'servers': ['127.0.0.1:15353']}, 'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536}], 'outbounds': [{'protocol': 'freedom'}], 'routing': {'rules': [{'domain': ['']}]}})
+    add('router 规则空（无 dns 干扰）', {'inbounds': [{'protocol': 'socks', 'port': 10801, 'settings': 65536}], 'outbounds': [{'protocol': 'freedom'}], 'routing': {'rules': [{'domain': ['']}]}})
     for _n, _s in [('lengths 非数组', {'lengths': 'x'}), ('lengths 对象', {'lengths': {}}),
                    ('delays 非数组', {'delays': 'x'}), ('lengths 为 null', {'lengths': None}),
                    ('lengths 数字 + maxSplit 错', {'lengths': 5, 'maxSplit': 'y'}),

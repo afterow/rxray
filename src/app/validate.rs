@@ -2078,6 +2078,48 @@ infra/conf: unknown balancing strategy: {other}"
     }
 }
 
+/// 官方 `app/router` 建 server 期：规则必须至少有一个「匹配字段」，balancerTag 必须存在。
+///
+/// 这一步在 `core.New` 里排在 `app/dns` 之后，所以单独暴露给 boot，由它按官方顺序
+/// 在 DNS 建客户端之后再报。
+pub(crate) fn router_create_error(cfg: &Config) -> Option<String> {
+    let routing = cfg.routing.as_ref()?;
+    let balancer_tags: Vec<String> = routing.balancers.iter().map(|b| b.tag.clone()).collect();
+    for rule in &routing.rules {
+        let has_field = !rule.domain.is_empty()
+            || !rule.domains.is_empty()
+            || !rule.ip.is_empty()
+            || rule.port.is_some()
+            || !rule.network.is_empty()
+            || !rule.source.is_empty()
+            || !rule.source_ip.is_empty()
+            || !rule.local_ip.is_empty()
+            || rule.local_port.is_some()
+            || !rule.user.is_empty()
+            || !rule.protocol.is_empty()
+            || rule
+                .inbound_tag
+                .as_ref()
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+            || !rule.attrs.is_empty();
+        if !has_field {
+            return Some(
+                "main: failed to create server > app/router: this rule has no effective fields"
+                    .to_string(),
+            );
+        }
+        if let Some(bal) = rule.balancer_tag.as_deref().filter(|b| !b.is_empty()) {
+            if !balancer_tags.iter().any(|t| t == bal) {
+                return Some(format!(
+                    "main: failed to create server > app/router: balancer {bal} not found"
+                ));
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn validate_config(cfg: &Config) -> Result<(), String> {
     // `core.New`（建 handler/server）阶段的错误要等**所有配置层检查**跑完才报：
     // 官方 `-test` 先 `Config.Build` 完全部 inbounds/outbounds，再做一次 core 构造。
@@ -3113,40 +3155,6 @@ infra/conf: empty selector list"
         });
         if needs_obs && cfg.observatory.is_none() && cfg.burst_observatory.is_none() {
             return Err("CREATE_ANY:core: not all dependencies are resolved.".to_string());
-        }
-        // 官方 `app/router` 建 server 期：规则必须至少有一个「匹配字段」，balancerTag 必须存在。
-        let balancer_tags: Vec<String> = routing.balancers.iter().map(|b| b.tag.clone()).collect();
-        for rule in &routing.rules {
-            let has_field = !rule.domain.is_empty()
-                || !rule.domains.is_empty()
-                || !rule.ip.is_empty()
-                || rule.port.is_some()
-                || !rule.network.is_empty()
-                || !rule.source.is_empty()
-                || !rule.source_ip.is_empty()
-                || !rule.local_ip.is_empty()
-                || rule.local_port.is_some()
-                || !rule.user.is_empty()
-                || !rule.protocol.is_empty()
-                || rule
-                    .inbound_tag
-                    .as_ref()
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false)
-                || !rule.attrs.is_empty();
-            if !has_field {
-                return Err(
-                    "CREATE_RAW:main: failed to create server > app/router: this rule has no effective fields"
-                        .to_string(),
-                );
-            }
-            if let Some(bal) = rule.balancer_tag.as_deref().filter(|b| !b.is_empty()) {
-                if !balancer_tags.iter().any(|t| t == bal) {
-                    return Err(format!(
-                        "CREATE_RAW:main: failed to create server > app/router: balancer {bal} not found"
-                    ));
-                }
-            }
         }
         // 官方 `app/router` 不在加载期校验 `rule.outboundTag` 是否存在（`-test` 放行），
         // 缺 tag 只在运行期 `routedDispatch` 里 `non existing outTag` 并关掉这条 link，

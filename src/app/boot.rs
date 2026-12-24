@@ -152,6 +152,13 @@ pub(crate) async fn async_main() {
                         println!("Failed to start: {e}");
                         std::process::exit(23);
                     }
+                    // 官方 `core.New` 里 `app/dns` 在 `app/router` 之前建，所以规则校验
+                    // 要排在 DNS 之后才报。
+                    if let Some(e) = crate::app::validate::router_create_error(&cfg) {
+                        flush_pending_warnings();
+                        println!("Failed to start: {e}");
+                        std::process::exit(23);
+                    }
                     // 官方 `-test` 也会创建 `app/router`，带 `localIP` 的规则那条
                     // warning 就是建条件时打的（批次 346）。
                     let _ = route::Router::from_config(&cfg);
@@ -226,6 +233,11 @@ transport/internet: failed to listen on address: {addr} > {inner}"
                 std::process::exit(23);
             }
             if let Some(e) = dns_script_prepare_error(&cfg) {
+                flush_pending_warnings();
+                println!("Failed to start: {e}");
+                std::process::exit(23);
+            }
+            if let Some(e) = crate::app::validate::router_create_error(&cfg) {
                 flush_pending_warnings();
                 println!("Failed to start: {e}");
                 std::process::exit(23);
