@@ -3087,6 +3087,7 @@ fn parse_cidr(text: &str) -> Result<Value, String> {
         None => (text, ""),
     };
     let ip: std::net::IpAddr = ip_str
+        .trim()
         .parse()
         .map_err(|_| format!("illegal ip rule: {text} (unsupported address family)"))?;
     let max_prefix: u32 = if ip.is_ipv4() { 32 } else { 128 };

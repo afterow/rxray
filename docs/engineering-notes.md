@@ -817,3 +817,31 @@ Xray 里有两类字符串列表：普通 `[]string` 与它自己的 `StringList
 `vless.reverse.sniffing`）补上 `null` 元素容忍，与 `string_list_ok` 其它调用点一致。
 `config_diff` 补 12 条（tls alpn ×3 / curvePreferences / sniffing ×3 / reality serverNames /
 dns ×4），全量 1388 条。
+
+## 出站 `settings` 的「官方根本没有这个键」
+
+两头协议（wireguard / hysteria / masque）的 `settings` 结构体字段很少，官方 `json.Unmarshal`
+对**结构体里不存在的键一律忽略**。本仓把出站 `settings` 统一解到扁平的 `OutSettings`
+（ss/socks/http/freedom/dns 共用），于是共享字段的严格类型会把官方的「忽略」误报成
+`invalid type: ... expected ...`。
+
+实测（`-test`，字段写成明显错误的类型）：
+
+| 协议 | 严格（会报类型错） | 忽略（写什么都不报） |
+| --- | --- | --- |
+| `masque` | `address`（`invalid address: <原值>`）、`port`（uint16）、`remoteDNS`（[]string） | `userName` / `password` / `privateKey` / `publicKey` / `level` / `email` / `udpIdleTimeout` / `masquerade` / `host` / `path` |
+| `hysteria` | `version`（int32）、`address`、`port` | `auth` / `up` / `down` / `obfs` / `level` / `email` / `udpIdleTimeout` / `masquerade` / `network` |
+| `wireguard` | `secretKey`（string）、`isClient` / `noKernelTun`（bool）、`address`、`mtu`（int32）、`peers`、`reserved`（[]uint8）、`remoteDNS` | `workers` / `domainStrategy` / `noise` |
+| `freedom` | `domainStrategy` / `targetStrategy` / `redirect` / `noise`（`conf.Noise`） | `workers` / `network` |
+| `dns` | `network`（`conf.Network`）、`port` / `level` / `nonIPQuery` / `blockTypes` | — |
+
+处理方式：`OutSettings` 里 `password` / `network` / `workers` / `domainStrategy` 改成宽松解码
+（非期望类型 → `None`），真实类型错交给 `jsonspan` 的预检按协议报原文案 —— 预检在 serde 之前跑，
+所以 `freedom.domainStrategy` / `dns.network` / `ss.network` 的严格性不受影响。
+
+另外 `freedom.noise` 的**报错时机**：`noise` 为数字 / 字符串 / 数组时官方在解码期就报
+`json: cannot unmarshal X into Go struct field FreedomConfig.noise of type conf.Noise`；
+只有对象（和 `null`）才进 Build 期报 removed feature。`jsonspan` 的 freedom 段补了这条非对象检查。
+
+`masque` 的 `password` 还有个 dump 细节：既然官方不解析，`-dump` 就**原样回显**
+（`"password": 1` / `{}` / `["x"]` 都照抄），本仓 `settings` 走 `Kind::Raw` 直接输出原始值，天然一致。

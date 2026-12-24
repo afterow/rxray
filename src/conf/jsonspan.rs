@@ -7392,6 +7392,20 @@ infra/conf: failed to load outbound detour config for protocol freedom > {inner}
                     }
                 }
             }
+            // 已移除的 `noise`：官方 `FreedomConfig.noise` 是 `*conf.Noise`，
+            // 非对象（含字符串/数字/数组）在解码期就报 `of type conf.Noise`；
+            // `null` 与对象才进 Build 期（对象报 removed feature）。
+            "noise" => {
+                if is_null(&f.value) {
+                    continue;
+                }
+                if !matches!(f.value.kind, Kind::Object(_)) {
+                    return Some(load(&format!(
+                        "json: cannot unmarshal {} into Go struct field FreedomConfig.noise of type conf.Noise",
+                        kind_name(&f.value.kind)
+                    )));
+                }
+            }
             "noises" => {
                 if is_null(&f.value) {
                     continue;
@@ -8184,7 +8198,9 @@ fn ip_rule_error(rule: &str) -> Option<String> {
         Some((a, b)) => (a, Some(b)),
         None => (r, None),
     };
-    let ip: std::net::IpAddr = match ip_str.parse() {
+    // 官方 `net.ParseAddress` 会 trim IP 段的空白（`" 1.2.3.0/24"` 合法），
+    // 但 CIDR 前缀段不 trim（`"1.2.3.0/ 24"` 报 `invalid CIDR prefix length:  24`）。
+    let ip: std::net::IpAddr = match ip_str.trim().parse() {
         Ok(ip) => ip,
         Err(_) => return Some("unsupported address family".to_string()),
     };
@@ -14765,6 +14781,34 @@ mod ip_rule_tests {
         // 反向不影响 CIDR 超界判定。
         let e = err("!1.2.3.0/33");
         assert!(e.contains("exceeds max 32"), "{}", e);
+    }
+
+    // IP 段两侧空白被 trim（官方 `net.ParseAddress`），前缀段原样参与解析。
+    #[test]
+    fn ip_rule_trims_ip_segment_only() {
+        for rule in [
+            " 1.2.3.0/24",
+            "\t1.2.3.0/24",
+            "1.2.3.0 /24",
+            " 1.2.3.0 /24",
+            "1.2.3.4 ",
+            " ::1/128",
+            "! 1.2.3.0/24",
+        ] {
+            assert!(ip_rule_error(rule).is_none(), "{:?}", rule);
+        }
+        // 前缀段的空白不 trim：报错文案里的前缀保持原样。
+        let e = err("1.2.3.0/ 24");
+        assert!(e.contains("invalid CIDR prefix length:  24"), "{:?}", e);
+        assert!(e.contains("parsing \" 24\""), "{:?}", e);
+        let e = err("\t1.2.3.0/24\t");
+        assert!(e.contains("invalid CIDR prefix length: 24\t"), "{:?}", e);
+        // IP 段 trim 后仍然非法 → 报不支持（文案由调用方补原文）。
+        let e = err(" 1.2.3.999");
+        assert!(e.contains("unsupported address family"), "{:?}", e);
+        // `geoip:` 前缀匹配用未 trim 的原文，前导空格时落到 IP 解析。
+        let e = err(" geoip:zzz");
+        assert!(e.contains("unsupported address family"), "{:?}", e);
     }
 
     #[test]

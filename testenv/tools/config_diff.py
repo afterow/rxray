@@ -3167,6 +3167,10 @@ protocol = "freedom"
     add('dns servers domains 为空数组', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8', 'domains': []}]}})
     add('dns servers expectIPs 前缀非法', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8', 'expectIPs': ['bogus:xxx']}]}})
     add('dns servers outboundTag 悬空放行', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8', 'outboundTag': 'nope'}]}})
+    # expectIPs 逗号串带空格：官方 IP 段 trim、前缀段不 trim。
+    add('dns servers expectIPs 逗号串带空格', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8', 'expectIPs': 'geoip:cn, 1.2.3.0/24'}]}})
+    add('dns servers expectIPs 前缀段带空格报错', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8', 'expectIPs': ['1.2.3.0/ 24']}]}})
+    add('dns servers expectIPs IP 段带空格放行', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8', 'expectIPs': [' 1.2.3.0/24', '1.2.3.0 /24', '! 1.2.3.0/24']}]}})
     add('dns hosts 值为非 IP 字符串放行', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'hosts': {'a.com': 'not-an-ip'}}})
     add('dns server 全字段组合', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'tag': 'dns-in', 'servers': [{'address': '8.8.8.8', 'port': 5353, 'domains': ['geosite:cn'], 'expectIPs': ['geoip:cn'], 'skipFallback': True, 'queryStrategy': 'UseIPv4', 'tag': 't1', 'clientIP': '1.2.3.4'}]}})
     add('dns 顶层三个 disable 开关', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8'}], 'disableCache': True, 'disableFallback': True, 'disableFallbackIfMatch': True}})
@@ -3400,6 +3404,38 @@ protocol = "freedom"
         _cfg = {"inbounds": _dns_in, "outbounds": [{"protocol": "freedom"}],
                 "dns": {"servers": [_srv]}}
         add_raw(_n, {"a.json": json.dumps(_cfg).encode()}, ["-dump", "-c", "a.json"])
+
+    # 出站 `settings` 里「官方结构体没有该键」因此任何类型都被忽略的字段：
+    # 共享扁平结构下必须宽松解码，否则会把官方的「忽略」误报成解码期类型错。
+    _ob_base = {"inbounds": [socks_in]}
+    _MADDR = {"address": "1.2.3.4", "port": 443}
+    _HY2 = {"version": 2, "address": "1.2.3.4", "port": 443}
+    _WG = {"secretKey": "aGVsbG8=", "address": ["10.0.0.1/32"]}
+    for _n, _proto, _st in [
+        ("masque password 为数字", "masque", dict(_MADDR, password=1)),
+        ("masque password 为对象", "masque", dict(_MADDR, password={})),
+        ("masque password 为数组", "masque", dict(_MADDR, password=["x"])),
+        ("masque userName 为数字", "masque", dict(_MADDR, userName=1)),
+        ("masque level 为字符串", "masque", dict(_MADDR, level="x")),
+        ("hysteria network 为布尔", "hysteria", dict(_HY2, network=True)),
+        ("hysteria auth 为布尔", "hysteria", dict(_HY2, auth=True)),
+        ("hysteria up 为布尔", "hysteria", dict(_HY2, up=True)),
+        ("hysteria obfs 为数字", "hysteria", dict(_HY2, obfs=1)),
+        ("wireguard workers 为字符串", "wireguard", dict(_WG, workers="x")),
+        ("wireguard domainStrategy 为数字", "wireguard", dict(_WG, domainStrategy=1)),
+        ("freedom workers 为字符串", "freedom", {"workers": "x"}),
+        ("freedom network 为数字", "freedom", {"network": 1}),
+        ("shadowsocks network 为数字", "shadowsocks",
+         {"network": 1, "method": "aes-128-gcm", "password": "p"}),
+        # freedom `noise` 是 `*conf.Noise`：非对象在解码期报类型错，对象/`null` 才进 Build 期。
+        ("freedom noise 为数字", "freedom", {"noise": 1}),
+        ("freedom noise 为字符串", "freedom", {"noise": "x"}),
+        ("freedom noise 为空数组", "freedom", {"noise": []}),
+        ("freedom noise 为空对象", "freedom", {"noise": {}}),
+    ]:
+        _cfg = dict(_ob_base)
+        _cfg["outbounds"] = [{"protocol": _proto, "tag": "o", "settings": _st}]
+        add(_n, _cfg)
     return cases
 
 

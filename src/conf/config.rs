@@ -1439,7 +1439,9 @@ pub struct OutSettings {
     #[serde(default)]
     pub encryption: Option<String>,
     /// 扁平 ss/trojan 出站：`password`（官方 `ShadowsocksClientConfig`/`TrojanClientConfig`）。
-    #[serde(default)]
+    /// masque 出站也读同名键，但官方对它**不做类型校验**（`password: 1` / `{}` / `[]`
+    /// 都能过 -test，dump 原样回显），所以这里宽松解码，类型错由 `jsonspan` 按协议补报。
+    #[serde(default, deserialize_with = "de_lenient_string")]
     pub password: Option<String>,
     /// 扁平 shadowsocks 出站：`method`（cipher）。
     #[serde(default)]
@@ -1496,7 +1498,9 @@ pub struct OutSettings {
     #[serde(default, rename = "userLevel")]
     pub user_level: Option<u32>,
     /// `dns` outbound：上游网络（`tcp` / `udp`），缺省跟随来源。
-    #[serde(default)]
+    /// 只有 dns 出站认这个键（且严格：数字报 `DNSOutboundConfig.network of type conf.Network`，
+    /// 由 `jsonspan` 补报）；freedom / hysteria / shadowsocks 等官方结构体没有它，写什么都忽略。
+    #[serde(default, deserialize_with = "de_lenient_string")]
     pub network: Option<String>,
     /// `dns` outbound：非 A/AAAA 查询的处理方式，官方取值 `reject`（缺省）/`drop`/`skip`。
     #[serde(default, rename = "nonIPQuery")]
@@ -1520,12 +1524,20 @@ pub struct OutSettings {
     pub peers: Option<Vec<crate::wireguard_out::WgPeer>>,
     #[serde(default)]
     pub mtu: Option<i32>,
-    #[serde(default, rename = "workers")]
+    /// 官方 `FreedomConfig` / `WireGuardConfig` 都**没有**这个字段，写什么都被忽略，
+    /// 因此宽松解码（类型错由 `jsonspan` 按协议补报）。
+    #[serde(default, rename = "workers", deserialize_with = "de_lenient_i32")]
     pub workers: Option<i32>,
     /// WARP 的 3 字节握手扰动；官方 proto 是 `bytes`，JSON 里是 base64/数组。
     #[serde(default)]
     pub reserved: Option<serde_json::Value>,
-    #[serde(default, rename = "domainStrategy")]
+    /// freedom 出站严格取 string（`FreedomConfig.domainStrategy`，类型错由 `jsonspan` 报）；
+    /// wireguard 官方结构体没有这个字段，写数字也不报错，故此处宽松解码。
+    #[serde(
+        default,
+        rename = "domainStrategy",
+        deserialize_with = "de_lenient_string"
+    )]
     pub domain_strategy: Option<String>,
     /// 官方用它切到内核 TUN；rxray 只有用户态 netstack，接受但忽略。
     #[serde(default, rename = "noKernelTun")]
