@@ -3162,6 +3162,15 @@ protocol = "freedom"
     # ---- header-custom：`type` 为空时 packet 按 `[]byte` 解（字符串走 base64） ----
     add('hc 服务端缺 type 但 packet 是 base64', {'inbounds': [{'tag': 'i', 'port': 1080, 'protocol': 'socks', 'settings': {}, 'streamSettings': {'network': 'tcp', 'finalmask': {'udp': [{'type': 'header-custom', 'settings': {'server': [[{'packet': '0a0b'}]]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
     add('hc 服务端缺 type 且 packet 非法 base64', {'inbounds': [{'tag': 'i', 'port': 1080, 'protocol': 'socks', 'settings': {}, 'streamSettings': {'network': 'tcp', 'finalmask': {'udp': [{'type': 'header-custom', 'settings': {'server': [[{'packet': '!!!a'}]]}}]}}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}]})
+    # ---- DNS server 的少见形态：port 写成字符串、空 domains、expectIPs 前缀非法、outboundTag 悬空 ----
+    add('dns servers port 为字符串', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8', 'port': '5353'}]}})
+    add('dns servers domains 为空数组', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8', 'domains': []}]}})
+    add('dns servers expectIPs 前缀非法', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8', 'expectIPs': ['bogus:xxx']}]}})
+    add('dns servers outboundTag 悬空放行', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8', 'outboundTag': 'nope'}]}})
+    add('dns hosts 值为非 IP 字符串放行', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'hosts': {'a.com': 'not-an-ip'}}})
+    add('dns server 全字段组合', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'tag': 'dns-in', 'servers': [{'address': '8.8.8.8', 'port': 5353, 'domains': ['geosite:cn'], 'expectIPs': ['geoip:cn'], 'skipFallback': True, 'queryStrategy': 'UseIPv4', 'tag': 't1', 'clientIP': '1.2.3.4'}]}})
+    add('dns 顶层三个 disable 开关', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': [{'address': '8.8.8.8'}], 'disableCache': True, 'disableFallback': True, 'disableFallbackIfMatch': True}})
+    add('dns 用 fakedns 且 inbound 未开 destOverride', {'inbounds': [{'port': 10800, 'protocol': 'socks', 'settings': {'udp': True}}], 'outbounds': [{'protocol': 'freedom', 'settings': {}}], 'dns': {'servers': ['fakedns'], 'hosts': {'domain:full:a.com': ['1.2.3.4', '5.6.7.8']}}})
     # ---- JSONC 注释：纯注释只报 EOF；注释内非法字节被剥掉；位置串按剥注释后字节 ----
     for _name, _body in [
         ("jsonc 只有行注释", b"// c\n"),

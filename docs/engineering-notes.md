@@ -642,10 +642,21 @@ python3 testenv/tools/config_diff.py --rxray target/debug/rxray   # 本地 dev �
 
 归一化只做三件事：去时间戳、临时目录换 `<tmp>`、丢版本横幅与 `[Info]` 行。`[Info]` 必须丢，
 因为两边把 Info 写不同流（stdout/stderr），合并收集时顺序会抖动，制造假 DIFF。
-用例可用 `known` 标注已知差异（只记录、不算失败）。当前 1328 条用例里稳定一致的约 1315 条，
+用例可用 `known` 标注已知差异（只记录、不算失败）。当前 1368 条用例里稳定一致的约 1355 条，
 `known` 11~13 条，剩余 0 条不一致；其中 JSON 语法错的报错文案（serde 带行列号、Go 带非法字符）
 是 `known` 的第一条，其余 `known` 见本文档「不可移植差异」各段。`known` 条数会小幅抖动，
 是官方异步 logger 竞态造成的 FLAKY，不是回归。
+
+开新维度时手写的一批样本用 `dir_diff.py` 批扫（不进内置用例集，只比「有意义的那几行」）：
+
+```bash
+python3 testenv/tools/dir_diff.py /tmp/samples              # 只扫 .json
+python3 testenv/tools/dir_diff.py /tmp/samples --all        # 连 .yaml/.toml 一起
+python3 testenv/tools/dir_diff.py /tmp/samples --dump       # 比 -dump 输出
+```
+
+它的归一化和 `config_diff.py` 同一套（时间戳含小数秒、`<tmp>`、asset 路径、版本横幅、
+`[Info]` 行），额外比返回码。找到差异后再决定是修代码，还是固化成 `config_diff.py` 的用例。
 
 toml 数字越界的**文案**已按 go-toml 复刻（剥掉 `_` 与 `0x/0o/0b` 前缀后交给 strconv，
 负数 `ParseInt`、非负 `ParseUint`、前导 `+` 报 `invalid syntax`、浮点 `ParseFloat`，
