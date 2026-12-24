@@ -158,6 +158,21 @@ def builtin_cases() -> list[dict]:
                        ("routing rules 元素为空对象", {})]:
         add(_n, {"inbounds": [{"protocol": "socks", "port": 10800, "settings": {}}],
                  "outbounds": [freedom], "routing": {"rules": [_rules]}})
+    # sniffer 段：字段类型与枚举值的报错文案。
+    for _n, _sn in [("sniffer enabled 为字符串", {"enabled": "yes"}),
+                    ("sniffer enabled 为数字", {"enabled": 1}),
+                    ("sniffer destOverride 为字符串", {"enabled": True, "destOverride": "http"}),
+                    ("sniffer destOverride 元素为数字", {"enabled": True, "destOverride": [1]}),
+                    ("sniffer destOverride 含未知协议",
+                     {"enabled": True, "destOverride": ["http", "unknown"]}),
+                    ("sniffer domainsExcluded 为字符串",
+                     {"enabled": True, "domainsExcluded": "x.com"}),
+                    ("sniffer metadataOnly 为数字", {"enabled": True, "metadataOnly": 1}),
+                    ("sniffer routeOnly 为字符串", {"enabled": True, "routeOnly": "x"}),
+                    ("sniffer 正常启用", {"enabled": True, "destOverride": ["http", "tls"]})]:
+        add(_n, {"inbounds": [{"protocol": "socks", "port": 10800,
+                               "settings": {"auth": "noauth"}, "sniffing": _sn}],
+                 "outbounds": [freedom]})
     add_raw("wireguard peers endpoint 为数字",
             {"config.json": '{"inbounds": [{"tag": "wg-in", "protocol": "wireguard", "port": 29601, '
                             '"settings": {"secretKey": "YQ==", "address": ["10.0.0.1/32"], '
