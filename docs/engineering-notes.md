@@ -1523,6 +1523,30 @@ rxray ios 客户端取回 `CURVE-OK`。回归：`outbound_tls_default_hello_e2e.
 `CURVE-OK`。`outbound_tls_default_hello_e2e.py` 增加 firefox 断言（套件表 17 项无
 GREASE、组表 7 项、`key_share` 三段含 65B、扩展顺序固定 15 项、ECH 281B），共 33 条。
 
+## `-format` 是「覆盖每个文件的扩展名」，取值先过别名表（2026-12-26）
+
+查 CLI 维度时顺手比了 `-format`，发现本仓把它当成了「只影响 `-confdir` 收哪些后缀」，
+读文件时仍按扩展名挑解码器。官方 `core.LoadConfig` 不是这样：
+
+- `formatName != "auto"` 时，**所有文件**都按它解码，扩展名完全不看（`-c x.json -format pb`
+  就是把 json 字节当 protobuf 解，报 `proto: cannot parse invalid wire-format data`；
+  `-c x.pb -format json` 则报 `invalid character '\x12' looking for beginning of value`）。
+- 取值先过 `core.GetFormatByExtension`：`pb` 与 `protobuf` 等价、`yml`→`yaml`、
+  `jsonc`→`json`；**认不出的取值（含 `auto`）归一成 `auto`**，也就是退回扩展名，
+  而不是报错。大小写不敏感（`-format PB` 同样走 protobuf）。
+- `-format pb` 且给了多个文件时，`LoadConfig` 在 `hasProtobuf` 分支直接报
+  `core: Only one protobuf config file is allowed`，不会去合并。
+- `-dump` 是例外：它走 `core.GetMergedConfig`，只按扩展名挑解码器，`-format` 完全不参与。
+
+修法：新增 `loader::format_flag_name()` 做别名归一（`""` 即 auto），`effective_config_format`
+先用它、再退回扩展名；`pb_requested` 因此能认出 `-format pb`。`confdir_exts` 本来就按
+官方正则的 default 分支处理未知取值，不用动。
+
+`testenv/e2e/cli_parity_e2e.py` 加了 15 条 `-format` 用例（含 `-dump` 忽略 `-format`、
+`-format pb` 读 stdin），并特意给两侧各喂一份独立的 stdin 字节与文件路径——`diff` 里两个
+子进程继承同一个文件描述符会共享偏移，先读的那个把字节吃光，后一个读到 EOF，会把
+「pb 解 json 必失败」比成「官方 OK」的假绿。
+
 ## wireguard 入站的数据面 e2e（2026-12-26）
 
 `wireguard` 入站（`src/app/wginbound.rs` + `src/proto/l3stack.rs`）一直在，但 testenv 里

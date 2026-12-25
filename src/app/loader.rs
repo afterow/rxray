@@ -175,12 +175,26 @@ pub(crate) fn pb_requested(paths: &[String]) -> bool {
 }
 
 /// 官方 `getConfigFormat`：`-format` 非 auto 时优先，否则看扩展名（批次 361）。
+///
+/// 取值先过官方 `core.GetFormatByExtension` 的别名表：`pb` 与 `protobuf` 等价，
+/// `yml`→`yaml`、`jsonc`→`json`，认不出的取值（含 `auto`）一律退回扩展名。
 pub(crate) fn effective_config_format(p: &str) -> String {
-    let f = FORMAT_FLAG_ARG.lock_ok().clone();
-    if !f.is_empty() && !f.eq_ignore_ascii_case("auto") {
-        return f;
+    let f = format_flag_name();
+    if !f.is_empty() {
+        return f.to_string();
     }
     crate::configfmt::config_format(p).to_string()
+}
+
+/// `-format` 的取值归一化（官方 `GetFormatByExtension(*format)`，空串即 `auto`）。
+pub(crate) fn format_flag_name() -> &'static str {
+    match FORMAT_FLAG_ARG.lock_ok().as_str() {
+        "pb" | "protobuf" => "protobuf",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "json" | "jsonc" => "json",
+        _ => "",
+    }
 }
 
 /// `.pb` 的 `-test` 校验：官方不经 `infra/conf.Build`，错误只有「读文件」「wire 解码」
@@ -333,6 +347,28 @@ pub(crate) fn load_checked_paths(paths: &[String]) -> Result<Config, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `-format` 的取值按官方 `GetFormatByExtension` 归一：`pb`≡`protobuf`、
+    /// `yml`→`yaml`、`jsonc`→`json`，认不出的取值等同 `auto`（返回空串）。
+    #[test]
+    fn format_flag_aliases() {
+        let probe = |v: &str, p: &str| {
+            *FORMAT_FLAG_ARG.lock_ok() = v.to_string();
+            (format_flag_name(), effective_config_format(p))
+        };
+        assert_eq!(probe("pb", "x.json"), ("protobuf", "protobuf".to_string()));
+        assert_eq!(
+            probe("protobuf", "x.json"),
+            ("protobuf", "protobuf".to_string())
+        );
+        assert_eq!(probe("yml", "x.json"), ("yaml", "yaml".to_string()));
+        assert_eq!(probe("jsonc", "x.pb"), ("json", "json".to_string()));
+        // auto / 未知取值 → 退回扩展名
+        assert_eq!(probe("auto", "x.json"), ("", "json".to_string()));
+        assert_eq!(probe("auto", "x.pb"), ("", "protobuf".to_string()));
+        assert_eq!(probe("bogus", "x.toml"), ("", "toml".to_string()));
+        *FORMAT_FLAG_ARG.lock_ok() = "auto".to_string();
+    }
 
     #[test]
     fn compare_versions_equal_with_padding() {
