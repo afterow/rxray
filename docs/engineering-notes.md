@@ -1201,3 +1201,32 @@ dns `qType` 口径），1.5 秒跑完，正好钉住这次修的分支。
 顺带修掉一个真 bug：`firefox_version` 漏了官方的 `/30 + 128`，运行时算出 `rv:842.0`。
 这个错误只有 `cargo test` 能发现（本地 OOM 跑不了，CI 上才炸出来），所以 UA 相关的
 单测都改成「固定种子 + 固定日期」再断言，KAT 字节用例优先现场调官方二进制取真值。
+
+## JSON 数字字面量的边界（`0` 后紧跟数字的收尾差异）
+
+变异对拍（`config_fuzz.py`，三轮共 470 例：单处 120、两处 200、三处 150）全部一致，
+但**手写的非法数字字面量**仍能分出差异：这是 `encoding/json` scanner 与 `serde_json`
+在「数字什么时候结束」上的分歧，`config_fuzz.py` 只做保持 JSON 合法的变异，覆盖不到。
+
+官方 scanner 读到 `0` 就认为数字结束（JSON 不允许前导零），随后按「值已结束」的状态
+报错，措辞随容器变；`serde_json` 会把整段当数字继续扫，统一报 `invalid number`。
+本仓原映射把 `invalid number` 一律落成 `in numeric literal`，于是这几条口径错：
+
+| 输入 | 官方 | 本仓（修前） |
+|---|---|---|
+| `{"a":01}` | char 7 `invalid character '1' after object key:value pair` | `'1' in numeric literal` |
+| `{"a":-01}` | char 8 `'1' after object key:value pair` | 同上 |
+| `{"a":00}` | char 7 `'0' after object key:value pair` | 同上 |
+| `{"a":[1,01]}` | char 10 `'1' after array element` | 同上 |
+
+修法是 `config.rs::leading_zero_state_kind`：只在「错字是数字、且前一个字节是 `0`、
+这个 `0` 又不是更长数字或小数的一部分」时命中，再按 `innermost_container` 选措辞；
+`{"a":0.01}` 合法（`.` 能继续这个数字），不会被误伤。
+
+同一轮还确认了这些输入两边本来就一致（不需要改）：`1.`、`1.2.3`、`1e`、`1e+`、
+`1e1e1`、`.5`、`0e`、`1..2`、`0x1`、`1.0`、`1e3`、`1E3`、`-0`、`0.0`、`1e400`、
+`9007199254740993`、`80.000`、`1_0`、`4294967296`（超范围）、`1.5`。
+
+观测噪声两则：`port` 写 `4294967295`（uint32 上限）时官方 `-test` 会卡住不返回
+（本仓立即 `Configuration OK`），属官方行为，不做复刻；`port` 写 `" 80"` 这类带前导
+空格的串也会让官方长时间不返回，同样不追。

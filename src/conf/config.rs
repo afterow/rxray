@@ -3097,8 +3097,18 @@ pub fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String>
             ch = Some(c);
         }
     }
+    // Go 的 scanner 在 `0` 后紧跟数字时把 `0` 当成完整数字收尾，随后按「值已结束」的
+    // 状态报错；serde 统一报 `invalid number`，直接落进下面 `in numeric literal` 就会
+    // 与官方不同（真值与判定见 `leading_zero_state_kind`）。
+    let early_kind = if body.starts_with("invalid number") {
+        leading_zero_state_kind(text, line_start(text, e.line()) + byte_off)
+    } else {
+        None
+    };
     // `trailing comma` 的字符是容器的闭符，措辞按所在容器定。
-    let kind = if body.starts_with("trailing comma") {
+    let kind = if let Some(k) = early_kind {
+        k
+    } else if body.starts_with("trailing comma") {
         match innermost_container(text, line_start(text, e.line()) + byte_off) {
             Some('{') => "looking for beginning of object key string",
             Some('[') => "looking for beginning of value",
@@ -3242,6 +3252,45 @@ fn innermost_container(text: &str, pos: usize) -> Option<char> {
         }
     }
     stack.last().map(|&c| c as char)
+}
+
+/// Go scanner 对「`0` 后面紧跟数字」的特殊收尾：它把 `0`（或 `-0`）当成一个完整数字
+/// 结束掉，紧接着按「值已结束」的状态报错，因此措辞取决于所在容器——对象里是
+/// `after object key:value pair`，数组里是 `after array element`，顶层是
+/// `after top-level value`。serde 把这类输入统一报成 `invalid number`，必须在通用映射
+/// 之前拦下，否则会落成 `in numeric literal`。
+///
+/// 官方 26.11.9 实测真值：
+/// `{"a":01}` → char 7 `'1' after object key:value pair`；
+/// `{"a":-01}` → char 8 `'1' after object key:value pair`；
+/// `{"a":00}` → char 7 `'0' after object key:value pair`；
+/// `{"a":[1,01]}` → char 10 `'1' after array element`。
+/// `{"a":0.01}` 合法（`0` 后面的 `.` 能继续这个数字），所以只在错字是数字时命中。
+fn leading_zero_state_kind(text: &str, pos: usize) -> Option<&'static str> {
+    let b = text.as_bytes();
+    if pos >= b.len() || !b[pos].is_ascii_digit() {
+        return None;
+    }
+    // 错字前一个字节必须是 `0`，且这个 `0` 不能是更长数字（`10`）或小数（`0.0`）的一部分。
+    if pos == 0 || b[pos - 1] != b'0' {
+        return None;
+    }
+    let before = if pos >= 2 && b[pos - 2] == b'-' {
+        pos - 2
+    } else {
+        pos - 1
+    };
+    if before > 0 {
+        let c = b[before - 1];
+        if c.is_ascii_digit() || c == b'.' {
+            return None;
+        }
+    }
+    Some(match innermost_container(text, pos) {
+        Some('{') => "after object key:value pair",
+        Some('[') => "after array element",
+        _ => "after top-level value",
+    })
 }
 
 /// Go `SyntaxError` 里字符的显示形式（`'b'` / `'\x00'` / `'\\'`）。
@@ -5237,6 +5286,38 @@ mod json_position_tests {
             e.contains("json: cannot unmarshal string into Go struct field Config.log"),
             "{e}"
         );
+    }
+
+    /// `0` 后面紧跟数字：官方 scanner 把 `0` 当完整数字收尾，措辞按容器定
+    /// （对象 `after object key:value pair`、数组 `after array element`），
+    /// 而不是 serde 的 `invalid number`。
+    #[test]
+    fn leading_zero_number_follows_go_state_rule() {
+        let cases = [
+            (
+                r#"{"a":01}"#,
+                "at line 1 char 7 > invalid character '1' after object key:value pair",
+            ),
+            (
+                r#"{"a":-01}"#,
+                "at line 1 char 8 > invalid character '1' after object key:value pair",
+            ),
+            (
+                r#"{"a":00}"#,
+                "at line 1 char 7 > invalid character '0' after object key:value pair",
+            ),
+            (
+                r#"{"a":[1,01]}"#,
+                "at line 1 char 10 > invalid character '1' after array element",
+            ),
+        ];
+        for (text, want) in cases {
+            let e = err(text);
+            assert_eq!(e, format!("parse 0.json: {want}"), "{text}");
+        }
+        // `0` 后面的 `.` 能继续这个数字，属于合法输入，不能被上面这条规则误伤。
+        let e = err(r#"{"a":0.01}"#);
+        assert!(!e.contains("invalid character"), "{e}");
     }
 
     #[test]
