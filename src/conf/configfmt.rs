@@ -5735,6 +5735,9 @@ pub fn load_config_value(path: &str) -> Result<Value, String> {
     };
     let parsed: Value = serde_json::from_str(&cleaned)
         .map_err(|e| format!("failed to decode config: failed to read config file: {}", e))?;
+    // `convert pb` 这条链也走这里：`h2Params` / xdrive `template` 在官方是
+    // `json.RawMessage`，pb 里存源文件原文，先登记再构建。
+    crate::conf::rawjson::record_from_source(&cleaned);
     Ok(parsed)
 }
 

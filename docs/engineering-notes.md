@@ -1051,3 +1051,54 @@ const LENIENT_RAWURL: GeneralPurpose = GeneralPurpose::new(
 回归：`cli_parity_e2e.py` 从 64 条加到 82 条，新增的 18 条是**不做归一化**的确定性用例
 （`run_raw`，直接逐字比 stdout+stderr），因为原有用例的正则会把 32 字符以上的密钥长串
 统一替换成 `<rand>`，正好把这类差异吃掉。
+
+## `convert pb` 对拍：官方会实体化默认值（2026-12-25）
+
+新增维度：`convert pb`（JSON → 官方 conf 结构体 → ProtoBuf 二进制）。比 `-test`/`-dump`
+多考一层——配置里没写的字段，官方在 pb 里会**补成默认值实体**，这些默认值文本对拍看不到。
+
+脚本：`testenv/tools/convert_pb_diff.py`（对 `testenv/configs` 全量，逐字节比对）。
+现状：**一致 297 / 不一致 0 / 双方都失败 2 / 共 299**（那 2 条是故意的非法配置，两边都应报错）。
+
+这个维度第一次跑出两处真实差异，都已修：
+
+### 1. 默浏览器 UA / Client-Hints 版本号
+
+tcp `httpSettings` 没配 `headers` 时，官方用 `utils.ChromeUA` / `utils.ChromeUACH`；
+它们不是常量，而是**按 CPU 指纹播种的 Go rand** 现算出来的：
+
+- `common/utils/browser.go` 的 `GetRandomizer()` 用 `fnv.New64()`——注意是 **FNV-1**（先乘
+  后异或），不是常见的 FNV-1a；哈希对象是 cpuid 六个字段拼成的十进制串
+  （`family model physical_cores logical_cores cache_line threads_per_core`），
+  再 `rand.New(rand.NewSource(int64(sum)))`。
+- 包级 `var` 的声明顺序决定抽取顺序：`CurlVersion` → `FirefoxVersion` → `SafariVersion`
+  → `ChromeVersion`，每个各取一次 `Float64()`；**Chrome 拿的是第 4 次**。少抽一次就错一代版本。
+- `chrome_version = 144 + ((unixday - 20466 - 35) - floor(r²*105)) / 35`，所以同一台机器
+  上「今天」算出来的版本号会随日期推进，本仓不能写死常量。
+
+复刻在 `src/util/browser.rs`（`CpuFingerprint`/`fnv1_64`/各版本函数/`greased_ch_ua`/
+`defaults()`），`src/conf/confpb.rs` 的 `chrome_*` 全部改为委托它。
+
+核对方式（本机真值，AMD EPYC 9Y24，2 vCPU）：cpuid `family=25 model=17 phys=8 logical=16
+cacheline=64 tpc=2` → 种子串 `"2517816642"` → FNV-1 `15607874731656162549`
+（int64 `-2838869342053389067`）→ 四次 `Float64()` = `0.89275952846698881 /
+0.50074203113430737 / 0.70226645682325783 / 0.87883355855881129` → `Chrome/150`、
+`curl/8.20.0`、`rv:156.0`、`Version/27.1`。单测里把这些值写死，日期固定 day=20812。
+
+踩过的坑：素数常量曾误写成 `0x1000_0000_01b3`（多两个 0），以及误用 FNV-1a，
+两者都会让种子完全不对、版本号差好几代。
+
+### 2. `h2Params` / xdrive `template` 写的是源文件原文
+
+官方这两个字段是 `json.RawMessage`（`infra/conf/transport_method.go`），
+`convert pb` 写进 pb 的是**配置源文件里的原始字节**，缩进、换行、空格一个不改；
+单行源就输出单行。本仓原来用 `serde_json::to_string` 写紧凑形态，字节数就对不上
+（`rx-xhttp-h2params.json`：官方 1102 / 本仓 1015）。
+
+问题在于 serde 解析成 `Value` 后原文已丢。做法：加载期用 AST（`jsonspan`）扫出这些字段的
+源切片，按「紧凑序列化 → 原文」登记到 `src/conf/rawjson.rs` 的全局表，构建 pb 时回查，
+查不到才退回紧凑形态。两个入口都要挂：`mergeconf::load_merged_inner`（`-test`/`-dump`/run）
+与 `configfmt::load_config_value`（`convert pb` 自己那条链）。
+
+副产品：`rawjson` 的表是全局的，同一份紧凑文本对应多种缩进时以后登记者为准，
+与官方「后文件覆盖前文件」的合并语义一致。

@@ -16349,3 +16349,37 @@ mod stream_build_order_tests {
         }
     }
 }
+
+/// 递归收集所有「值为对象/数组」的 RawMessage 字段原文（`h2Params`、`template` 等）。
+/// 返回源文本切片，缩进与换行原样保留——官方 `convert pb` 写进 ProtoBuf 的正是这些字节。
+pub fn raw_message_values(raw: &str, keys: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(root) = parse(raw) else {
+        return out;
+    };
+    collect_raw_messages(raw, &root, keys, &mut out);
+    out
+}
+
+fn collect_raw_messages(raw: &str, node: &Node, keys: &[&str], out: &mut Vec<String>) {
+    match &node.kind {
+        Kind::Object(fields) => {
+            for f in fields {
+                if matches!(f.value.kind, Kind::Object(_) | Kind::Array(_))
+                    && keys.iter().any(|k| f.key.eq_ignore_ascii_case(k))
+                {
+                    if let Some(text) = raw.get(f.value.start..f.value.end) {
+                        out.push(text.to_string());
+                    }
+                }
+                collect_raw_messages(raw, &f.value, keys, out);
+            }
+        }
+        Kind::Array(items) => {
+            for item in items {
+                collect_raw_messages(raw, item, keys, out);
+            }
+        }
+        Kind::Leaf(_) => {}
+    }
+}

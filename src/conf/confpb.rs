@@ -4273,56 +4273,18 @@ fn transport_config(protocol: &str, settings: Value) -> Value {
 /// 为基准，按天数推进。官方还叠了一个 CPU 播种的随机量（`floor(rng^2*105)`），
 /// 这里取 0，即该 35 天窗口的上界，因此与官方当日版本多数情况下一致、跨窗口时可能
 /// 相差 1～3 个小版本。
+/// 官方 `common/utils.browser.go` 的 Chrome 版本（CPU 指纹播种的 Go rand 决定偏移）。
 fn chrome_major_version() -> i64 {
-    let days = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86400) as i64)
-        .unwrap_or(0);
-    let time_diff = days - 20466 - 35; // 20466 = 2026-01-13 的 unix day
-    if time_diff < 0 {
-        return 144;
-    }
-    144 + time_diff / 35
+    crate::util::browser::default_chrome_version()
 }
-
-const CLIENT_HINT_GREASE_NA: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
-const CLIENT_HINT_VERSION_NA: [&str; 3] = ["8", "99", "24"];
-const CLIENT_HINT_SHUFFLE3: [[usize; 3]; 6] = [
-    [0, 1, 2],
-    [0, 2, 1],
-    [1, 0, 2],
-    [1, 2, 0],
-    [2, 0, 1],
-    [2, 1, 0],
-];
 
 /// 复刻 `getGreasedChUa(majorVersion, "chrome")`。
 fn chrome_ua_ch(version: i64) -> String {
-    let seed = version as usize;
-    let na = CLIENT_HINT_GREASE_NA;
-    let invalid = format!(
-        "\"Not{}A{}Brand\";v=\"{}\"",
-        na[seed % na.len()],
-        na[(seed + 1) % na.len()],
-        CLIENT_HINT_VERSION_NA[seed % 3]
-    );
-    let ungreased = [
-        invalid,
-        format!("\"Chromium\";v=\"{version}\""),
-        format!("\"Google Chrome\";v=\"{version}\""),
-    ];
-    let order = CLIENT_HINT_SHUFFLE3[seed % 6];
-    let mut shuffled = vec![String::new(); ungreased.len()];
-    for (i, e) in order.iter().enumerate() {
-        shuffled[*e] = ungreased[i].clone();
-    }
-    shuffled.join(", ")
+    crate::util::browser::greased_ch_ua(version, "chrome")
 }
 
 fn chrome_user_agent(version: i64) -> String {
-    format!(
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version}.0.0.0 Safari/537.36"
-    )
+    crate::util::browser::chrome_ua(version)
 }
 
 fn http_header_message(name: &str, values: &[String]) -> Value {
@@ -5472,8 +5434,10 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         out.insert("sessionIDTable".into(), json!(session_table));
     }
     if let Some(h2) = obj.get("h2Params").filter(|v| !v.is_null()) {
-        // 官方写 json.RawMessage 原文；这里写紧凑序列化（与 xdrive template 同）。
-        let text = serde_json::to_string(h2).map_err(|e| format!("invalid h2Params: {e}"))?;
+        // 官方 `H2Params` 是 `json.RawMessage`：写进 pb 的是源文件原文（缩进原样保留），
+        // 加载期已在 `rawjson` 登记过，这里回查不到才退回紧凑序列化。
+        let compact = serde_json::to_string(h2).map_err(|e| format!("invalid h2Params: {e}"))?;
+        let text = crate::conf::rawjson::lookup(&compact).unwrap_or(compact);
         out.insert("h2Params".into(), bytes_value(text.as_bytes()));
     }
     Ok(typed("xray.transport.internet.splithttp.Config", out))
@@ -5989,10 +5953,10 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
         }
     }
     if let Some(t) = get_ci(obj, "template").filter(|v| !v.is_null()) {
-        out.insert(
-            "template".into(),
-            json!(serde_json::to_string(t).unwrap_or_default()),
-        );
+        // 同 `h2Params`：官方 `Template` 是 `json.RawMessage`，pb 里存源文件原文。
+        let compact = serde_json::to_string(t).unwrap_or_default();
+        let text = crate::conf::rawjson::lookup(&compact).unwrap_or(compact);
+        out.insert("template".into(), json!(text));
     }
     if service == "s3" {
         let s3 = get_ci(obj, "s3")

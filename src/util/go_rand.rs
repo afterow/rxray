@@ -700,6 +700,16 @@ impl GoRand {
         (prod >> 32) as i32
     }
 
+    /// Go `(*Rand).Float64`：`float64(Int63()) / (1<<63)`，抽到正好 1 时重抽。
+    pub fn float64(&mut self) -> f64 {
+        loop {
+            let f = (self.int63() as f64) / (1u64 << 63) as f64;
+            if f != 1.0 {
+                return f;
+            }
+        }
+    }
+
     pub fn shuffle(&mut self, n: usize, mut swap: impl FnMut(usize, usize)) {
         if n < 2 {
             return;

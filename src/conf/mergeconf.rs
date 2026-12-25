@@ -301,6 +301,9 @@ fn load_merged_inner(
                 }
             }
         }
+        // `h2Params` / xdrive `template` 在官方是 `json.RawMessage`：`convert pb` 写的是
+        // 源文件原文（含缩进），这里按「紧凑文本 → 原文」登记，供 confpb 回查。
+        crate::conf::rawjson::record_from_source(&cleaned);
         // strict 走官方 `json.Unmarshal`：整个输入必须恰好是一个值，尾部多出的 token 报
         // `<前缀> > invalid character '/' after top-level value`，且不带位置串。
         if crate::configfmt::strict_json_enabled() {
