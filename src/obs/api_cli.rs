@@ -856,9 +856,39 @@ fn load_arg(arg: &str) -> Result<Vec<u8>, String> {
 }
 
 /// 只取配置里的 inbound/outbound 段（官方 `serial.DecodeJSONConfig` 的等价）。
+///
+/// 官方这里也用 `serial.DecodeJSONConfig`，所以错误文案必需是它那一层：
+/// 空输入 `infra/conf/serial: failed to read config file > EOF`、
+/// 语法错 `infra/conf/serial: failed to read config file at line L char C > <Go 措辞>`，
+/// 外层再由调用方包上 `failed to decode <arg>: `。
 fn decode_section(bytes: &[u8], key: &str, arg: &str) -> Result<Vec<Value>, String> {
-    let v: Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("failed to decode {arg}: {e}"))?;
+    let raw = String::from_utf8_lossy(bytes).to_string();
+    let text = crate::configfmt::decode_json_text(&raw)
+        .map_err(|e| format!("failed to decode {arg}: {e}"))?;
+    let mut de = serde_json::Deserializer::from_str(&text);
+    de.disable_recursion_limit();
+    let v = <Value as serde::Deserialize>::deserialize(serde_stacker::Deserializer::new(&mut de))
+        .map_err(|e| {
+        let mut detail =
+            crate::conf::config::go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
+        // `xray.json.strict=true` 时官方走 `json.Unmarshal`：语法错不带位置串。
+        if crate::configfmt::strict_json_enabled() {
+            if let Some(i) = detail
+                .find(" > ")
+                .filter(|_| detail.starts_with("at line "))
+            {
+                detail = detail[i + 3..].to_string();
+            }
+        }
+        let sep = if detail.starts_with("at line ") {
+            " "
+        } else {
+            " > "
+        };
+        format!(
+            "failed to decode {arg}: infra/conf/serial: failed to read config file{sep}{detail}"
+        )
+    })?;
     Ok(v.get(key)
         .and_then(|x| x.as_array())
         .cloned()
@@ -1352,6 +1382,31 @@ mod tests {
             vals: m,
             pos: Vec::new(),
         }
+    }
+
+    /// 官方 `api adi` 用 `serial.DecodeJSONConfig` 解码，错误文案是它那一层。
+    #[test]
+    fn decode_section_reports_serial_style_errors() {
+        // 空输入 → `failed to read config file > EOF`。
+        assert_eq!(
+            decode_section(b"", "inbounds", "stdin:").unwrap_err(),
+            "failed to decode stdin:: infra/conf/serial: failed to read config file > EOF"
+        );
+        // 语法错 → 带 Go 的位置串与措辞。
+        assert_eq!(
+            decode_section(b"{bad", "inbounds", "bad.json").unwrap_err(),
+            "failed to decode bad.json: infra/conf/serial: failed to read config file at line 1 char 2 > \
+invalid character 'b' looking for beginning of object key string"
+        );
+        // 正常输入仍然只取指定段。
+        let got = decode_section(
+            br#"{"inbounds":[{"tag":"a"}],"outbounds":[]}"#,
+            "inbounds",
+            "x",
+        )
+        .expect("应当解析成功");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["tag"], "a");
     }
 
     #[test]

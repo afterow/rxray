@@ -123,6 +123,11 @@ CASES = [
     ("convert --help 当未知子命令", ["convert", "--help"]),
     ("convert -h 当未知子命令", ["convert", "-h"]),
     ("api 未知子命令", ["api", "bogus"]),
+    # `api adi` 的配置解码走官方 `serial.DecodeJSONConfig`：空 stdin / 语法错 / 目录
+    # 三条失败路径的文案都要逐字对齐（官方带 `infra/conf/serial:` 前缀与 Go 措辞）。
+    ("api adi 空 stdin", ["api", "adi"]),
+    ("api adi 坏 JSON", ["api", "adi", "adi_bad.json"]),
+    ("api adi 目录", ["api", "adi", "adi_dir"]),
 ]
 
 # 帮助与 Go `flag` 位置参数语义（随机输出已归一化，可逐字比）。
@@ -229,6 +234,10 @@ def main():
     import tempfile
 
     workdir = tempfile.mkdtemp(prefix="cli-parity-")
+    # `api adi` 的坏 JSON / 目录用例需要真实文件与目录。
+    with open(os.path.join(workdir, "adi_bad.json"), "w") as fh:
+        fh.write("{bad")
+    os.makedirs(os.path.join(workdir, "adi_dir"), exist_ok=True)
     for name, args in CASES:
         orc, oout = run(OFFICIAL, args, workdir)
         rrc, rout = run(BIN, args, workdir)

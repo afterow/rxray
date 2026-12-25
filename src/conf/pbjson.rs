@@ -1063,6 +1063,10 @@ pub(crate) fn read_input(path: &str) -> Result<Vec<u8>, String> {
         return Ok(buf);
     }
     std::fs::read(path).map_err(|e| {
+        // 官方走 `os.ReadFile`：目录报 `read <path>: is a directory`（动词是 read 而不是 open）。
+        if e.kind() == std::io::ErrorKind::IsADirectory {
+            return format!("failed to load config: read {path}: is a directory");
+        }
         let reason = match e.kind() {
             std::io::ErrorKind::NotFound => "no such file or directory".to_string(),
             std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
@@ -1307,6 +1311,20 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// 目录走 `os.ReadFile` 语义：动词是 `read`，理由是 `is a directory`。
+    #[test]
+    fn read_input_dir_uses_read_verb() {
+        let dir = std::env::temp_dir();
+        let err = read_input(dir.to_str().expect("tmp 路径")).expect_err("目录应当报错");
+        assert_eq!(
+            err,
+            format!(
+                "failed to load config: read {}: is a directory",
+                dir.display()
+            )
+        );
+    }
+
     #[test]
     fn convert_rejects_help_flag_as_unknown_command() {
         // 官方 `xray convert --help` 不是 usage，而是 unknown command（rc=2）：
