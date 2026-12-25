@@ -86,6 +86,11 @@ def main():
         action="store_true",
         help="保留官方 [Debug] 运行期日志行（默认过滤，见 strip_ts 注释）",
     )
+    ap.add_argument(
+        "--only",
+        default="",
+        help="逗号分隔的文件名，只跑这几条（e2e 里用，把最贵的创建期检查钉住）",
+    )
     ap.add_argument("-k", "--keyword", default="")
     args = ap.parse_args()
 
@@ -99,6 +104,9 @@ def main():
     )
     if args.keyword:
         cfgs = [c for c in cfgs if args.keyword in os.path.basename(c)]
+    if args.only:
+        wanted = {n.strip() for n in args.only.split(",") if n.strip()}
+        cfgs = [c for c in cfgs if os.path.basename(c) in wanted]
 
     workdir = tempfile.mkdtemp(prefix="pbconfig-")
     pb = os.path.join(workdir, "in.pb")

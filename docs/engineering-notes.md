@@ -1166,5 +1166,9 @@ worker on …` 走异步 buffered logger，进程退出时可能来不及刷；`
 health check interval is too small` 由创建期 goroutine 打，同一份配置两次结果不同。
 脚本默认过滤（`--keep-debug` 才比），与 `dir_diff.py` 同口径。
 
+CI 里跑不动 300 条，所以只挑了三条「只在创建期才会报错」的配置进 e2e
+（`testenv/e2e/pbconfig_e2e.py`：hysteria/masque 传输校验、dns nameserver 解析、
+dns `qType` 口径），1.5 秒跑完，正好钉住这次修的分支。
+
 注意：`-dump` 对 pb 输入没有意义——官方与两边都输出 `{}`（pb 没有 JSON 原文可回显），
 所以这条维度的有效模式是 `-test`。
