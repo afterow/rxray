@@ -962,6 +962,11 @@ typed 反序列化——本仓 `Config` 是严格 typed 结构，官方绝大多
   `dumpnorm` 的 `DNS_SERVER` 表里把 `expectedIPs` 从 `Kind::StrList` 改成 `Kind::StrListCsv`，
   `"geoip:cn,geoip:us"` 现在 dump 成 `["geoip:cn","geoip:us"]`。
 
-剩余 7 条已知（`-dump` 侧，均需 RawMessage 原文保真，暂不追）：重复 `port` 键、`routing.rules`
-元素重复键、`routing.rules` 数字指数补 `+` / `E` 归一为 `e`，以及 3 条 toml 表语义（官方回显
-Go 内部类型 `*toml.tomlValue`，不可移植）。
+`routing.rules` 的原文保真（本轮）：官方 `RuleList` 是 `[]json.RawMessage`，dump 时整段
+回显原始字节，只由 `json.Indent` 重排空白。`jsonspan` 新增 `reprint_pretty`（用 AST 的字节
+span 原样输出每个 token，4 空格一级缩进）与 `routing_rules_reprint`；`mergeconf` 在逐文件
+加载时记住**最后一次**出现的 `routing.rules` 原文，`dump_text` 把该数组换成占位串，序列化后
+连同缩进替换回去。重复键、`1e999`、大写 `E`、字符串里的 `\u2028` 转义序列因此都能逐字符一致。
+
+剩余 4 条已知（`-dump` 侧）：重复 `port` 键（`PortList` 追加语义，Value 解析后已丢重复键），
+以及 3 条 toml 表语义（官方回显 Go 内部类型 `*toml.tomlValue`，不可移植）。

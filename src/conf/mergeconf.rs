@@ -195,25 +195,28 @@ fn decode_error(path: &str, format: &str, err: &str) -> String {
 
 /// 读文件 → `serde_json::Value` → 合并；错误文案按官方 dump 的链复刻。
 pub fn load_merged(paths: &[String]) -> Result<Value, String> {
-    load_merged_inner(paths, false, false).map(|(v, _)| v)
+    load_merged_inner(paths, false, false).map(|(v, _, _)| v)
 }
 
 /// 官方 `core.GetMergedConfig`（`-dump`）：格式只按扩展名判断，`-format` 不参与。
-pub fn load_merged_by_ext(paths: &[String]) -> Result<Value, String> {
-    load_merged_inner(paths, false, true).map(|(v, _)| v)
+pub fn load_merged_by_ext(paths: &[String]) -> Result<(Value, Option<Vec<String>>), String> {
+    load_merged_inner(paths, false, true).map(|(v, _, rules)| (v, rules))
 }
 
 /// 同上，但把 `Override` 期间的 Info 日志一并返回（`run`/`-test` 需要逐行打印）。
 pub fn load_merged_logged(paths: &[String], verbose: bool) -> Result<(Value, Vec<String>), String> {
-    load_merged_inner(paths, verbose, false)
+    load_merged_inner(paths, verbose, false).map(|(v, logs, _)| (v, logs))
 }
 
 fn load_merged_inner(
     paths: &[String],
     verbose: bool,
     by_ext: bool,
-) -> Result<(Value, Vec<String>), String> {
+) -> Result<(Value, Vec<String>, Option<Vec<String>>), String> {
     let mut files: Vec<(String, Value)> = Vec::with_capacity(paths.len());
+    // 官方 `routing.rules` 是 `[]json.RawMessage`：dump 时整段回显原始字节（只重排空白）。
+    // 合并时后文件的 `rules` 整段覆盖前文件，所以这里保留**最后一次**出现的原文。
+    let mut rules_raw: Option<Vec<String>> = None;
     for p in paths {
         let fmt = if by_ext {
             crate::configfmt::config_format_by_ext(p)
@@ -348,9 +351,13 @@ fn load_merged_inner(
             // 官方 `mergeConfigs` 在每个文件解码成功后才打 `Reading config`（批次 314）
             crate::print_serial_log(p);
         }
+        if let Some(rs) = crate::jsonspan::routing_rules_reprint(&cleaned) {
+            rules_raw = Some(rs);
+        }
         files.push((p.clone(), v));
     }
-    Ok(merge_configs_logged(&files))
+    let (merged, logs) = merge_configs_logged(&files);
+    Ok((merged, logs, rules_raw))
 }
 
 /// 官方 `encoding/json` 只对「struct → map」的层做键排序，`json.RawMessage`
@@ -418,10 +425,27 @@ fn normalize_log(v: &Value) -> Value {
 
 /// 官方 `reflect.MarshalToJson` 的输出形态：4 空格缩进、map 键按字母序、末尾换行、
 /// 不转义 HTML。零值字段的补全不在本批范围内。
-pub fn dump_text(v: &Value) -> String {
+pub fn dump_text(v: &Value, rules_raw: Option<&[String]>) -> String {
     // 先按官方反射序列化规则补全零值字段 / 丢未知键，再做键序与 log 规范化。
     let normalized = crate::dumpnorm::normalize(v);
-    let v = &normalized;
+    // `routing.rules` 是 `[]json.RawMessage`：整段回显原始字节（只重排空白）。这里先把
+    // 该数组换成占位串，序列化后连同缩进一起替换回原文。
+    let placeholder = "\u{1}rxray-rules\u{1}";
+    let with_ph = match (rules_raw, &normalized) {
+        (Some(_), Value::Object(m)) => {
+            let mut m2 = m.clone();
+            if let Some(Value::Object(r)) = m2.get("routing").cloned() {
+                if r.contains_key("rules") {
+                    let mut r2 = r.clone();
+                    r2.insert("rules".to_string(), Value::String(placeholder.to_string()));
+                    m2.insert("routing".to_string(), Value::Object(r2));
+                }
+            }
+            Value::Object(m2)
+        }
+        _ => normalized.clone(),
+    };
+    let v = &with_ph;
     // 顶层键按字母序；log 走官方 `LogConfig` 的规范化；其余按 struct→map 的排序规则递归。
     let sorted = match v {
         Value::Object(m) => {
@@ -449,10 +473,24 @@ pub fn dump_text(v: &Value) -> String {
     let mut s = s
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
+    // 占位串在 serde 输出里是 `"\u0001rxray-rules\u0001"`（控制字符被转义）。
+    if let Some(els) = rules_raw {
+        let rendered = render_rules(els);
+        s = s.replace("\"\\u0001rxray-rules\\u0001\"", &rendered);
+    }
     if !s.ends_with('\n') {
         s.push('\n');
     }
     s
+}
+
+/// `routing.rules` 数组的官方回显形态：元素前 12 空格缩进、闭括号 8 空格。
+fn render_rules(els: &[String]) -> String {
+    if els.is_empty() {
+        return "[]".to_string();
+    }
+    let body: Vec<String> = els.iter().map(|e| format!("            {e}")).collect();
+    format!("[\n{}\n        ]", body.join(",\n"))
 }
 
 #[cfg(test)]
@@ -633,7 +671,7 @@ mod tests {
     fn dump_sorts_struct_layers_but_keeps_raw_subtrees() {
         // struct → map 的层（顶层、inbounds 元素、嵌套 struct）按字母序；RawMessage 子树保序。
         let v = json!({"routing": {"script": "x", "rules": [{"type": "field", "a": 1}]}, "log": {"loglevel": "warning"}});
-        let text = dump_text(&v);
+        let text = dump_text(&v, None);
         assert!(text.starts_with("{\n    \"log\""), "{text}");
         // rules 元素是 RawMessage：键序原样（type 在 a 前）
         let ti = text.find("\"type\"").unwrap();
@@ -641,7 +679,7 @@ mod tests {
         assert!(ti < ai, "{text}");
 
         let raw = json!({"inbounds": [{"protocol": "socks", "tag": "t", "port": 1234, "settings": {"z": 1, "a": 2}}]});
-        let text = dump_text(&raw);
+        let text = dump_text(&raw, None);
         // 元素键排序（port < protocol < settings < tag），settings 内部原样保序
         assert!(
             text.contains("\"port\": 1234,\n            \"protocol\": \"socks\""),
@@ -659,7 +697,7 @@ mod tests {
             "a.json",
             json!({"log": {"loglevel": "warning", "access": "none", "dnsLog": true}}),
         )]);
-        let text = dump_text(&out);
+        let text = dump_text(&out, None);
         assert!(text.contains("\"dnsLog\": true"), "{text}");
         assert!(text.contains("\"logLevel\": \"warning\""), "{text}");
         assert!(!text.contains("loglevel"), "{text}");
@@ -698,9 +736,12 @@ mod mergeconf_dump_escape_tests {
         // Go `encoding/json` 把 U+2028/U+2029 转义（JS 里的换行符），serde_json 不转义。
         // 走真实配置字段（dump_text 会按官方结构体丢未知键）。
         let mk = |tag: &str| {
-            dump_text(&json!({"inbounds": [{
-                "protocol": "socks", "port": 10800, "settings": {}, "tag": tag
-            }]}))
+            dump_text(
+                &json!({"inbounds": [{
+                    "protocol": "socks", "port": 10800, "settings": {}, "tag": tag
+                }]}),
+                None,
+            )
         };
         let out = mk("a\u{2028}b\u{2029}c");
         assert!(out.contains("a\\u2028b\\u2029c"), "{out}");
@@ -994,7 +1035,7 @@ mod mergeconf_load_tests {
             "unexpected: {logs:?}"
         );
         // 只要结果时日志被丢弃，内容一致。
-        assert_eq!(load_merged_by_ext(&[a, b]).unwrap(), v);
+        assert_eq!(load_merged_by_ext(&[a, b]).unwrap().0, v);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1002,8 +1043,9 @@ mod mergeconf_load_tests {
     fn toml_file_is_loaded() {
         let dir = tmpdir("toml");
         let p = put(&dir, "c.toml", "[log]\nloglevel = \"warning\"\n");
-        let v = load_merged_by_ext(&[p]).unwrap();
+        let (v, rules) = load_merged_by_ext(&[p]).unwrap();
         assert_eq!(v, json!({"log": {"loglevel": "warning"}}));
+        assert!(rules.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

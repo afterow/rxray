@@ -15,6 +15,8 @@ pub struct Node {
 
 pub struct Field {
     pub key: String,
+    /// 键的字符串 token 起始偏移（开引号位置），原文保真回显用。
+    pub key_start: usize,
     /// 键的字符串 token 结束偏移（含结尾引号之后），官方 map key 报错用这个位置。
     pub key_end: usize,
     pub value: Node,
@@ -83,6 +85,7 @@ impl<'a> Parser<'a> {
                     let value = self.value()?;
                     fields.push(Field {
                         key,
+                        key_start: start,
                         key_end,
                         value,
                     });
@@ -1601,6 +1604,77 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
 /// 合法形态：数字（i32 范围内）或字符串（`"114"`、`""`、`"-114-514"`、`"1-2"`、
 /// 反序的 `"200-100"` 也合法——官方 `ensureOrder` 会自己排）。其余报
 /// `infra/conf: Invalid integer range, expected either string of form "1-2" or plain integer.`
+/// 把 AST 节点按官方 `json.Indent` 的口径重排空白：4 空格一级缩进，
+/// 但所有 token（键名、字符串、数字、`true/false/null`）用**输入原文切片**，
+/// 因此重复键、数字指数写法（`1e999`、大写 `E`）、字符串转义序列都原样保留。
+///
+/// `indent` 是该值首行之前的缩进层级（首行不加缩进，由调用方拼）。
+pub fn reprint_pretty(raw: &str, node: &Node, indent: usize) -> String {
+    let mut out = String::new();
+    write_node(raw, node, indent, &mut out);
+    out
+}
+
+fn write_node(raw: &str, node: &Node, indent: usize, out: &mut String) {
+    match &node.kind {
+        Kind::Leaf(_) => out.push_str(raw.get(node.start..node.end).unwrap_or("null")),
+        Kind::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str(&" ".repeat(indent + 4));
+                write_node(raw, it, indent + 4, out);
+            }
+            out.push('\n');
+            out.push_str(&" ".repeat(indent));
+            out.push(']');
+        }
+        Kind::Object(fields) => {
+            if fields.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str(&" ".repeat(indent + 4));
+                out.push_str(raw.get(f.key_start..f.key_end).unwrap_or("\"\""));
+                out.push_str(": ");
+                write_node(raw, &f.value, indent + 4, out);
+            }
+            out.push('\n');
+            out.push_str(&" ".repeat(indent));
+            out.push('}');
+        }
+    }
+}
+
+/// 取 `routing.rules` 每个元素的原文保真回显（元素首行前的 12 空格缩进由调用方拼）。
+/// 官方 `RoutingConfig.RuleList` 是 `[]json.RawMessage`，dump 时整段原样回显。
+pub fn routing_rules_reprint(raw: &str) -> Option<Vec<String>> {
+    let root = parse(raw)?;
+    let Kind::Object(fields) = &root.kind else {
+        return None;
+    };
+    let routing = fields.iter().find(|f| f.key == "routing")?;
+    let Kind::Object(rfields) = &routing.value.kind else {
+        return None;
+    };
+    let rules = rfields.iter().find(|f| f.key == "rules")?;
+    let Kind::Array(items) = &rules.value.kind else {
+        return None;
+    };
+    Some(items.iter().map(|n| reprint_pretty(raw, n, 12)).collect())
+}
+
 pub fn int_range_decode_error(raw: &str) -> Option<String> {
     const KEYS: [&str; 8] = [
         "xPaddingBytes",

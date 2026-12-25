@@ -86,7 +86,7 @@ pub(crate) async fn async_main() {
                 .collect();
             // 官方 `-dump` 走 `core.GetMergedConfig`：格式只按扩展名挑，`-format` 不参与。
             match crate::mergeconf::load_merged_by_ext(&paths) {
-                Ok(v) => print!("{}", crate::mergeconf::dump_text(&v)),
+                Ok((v, rules)) => print!("{}", crate::mergeconf::dump_text(&v, rules.as_deref())),
                 Err(e) => {
                     println!("{e}");
                     std::process::exit(23);
