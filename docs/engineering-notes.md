@@ -881,3 +881,25 @@ dns ×4），全量 1388 条。
 二进制体积 43.1 MB vs 33.8 MB，但本地为省内存用
 `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256` 构建（脚本推荐口径），
 `Cargo.toml` 里 `lto = "thin"` + `strip = "symbols"` 的正式发布构建产物更小，这一项不作为结论。
+
+## 对拍口径：`null` 字段与官方运行期 Debug 日志
+
+**`null` 字段**：官方 `json.Unmarshal` 把 `null` 写进结构体指针/切片/map 字段等于留零值，因此
+`sniffing` / `streamSettings` / `mux` / 入站 `settings` / `tag` / 出站 `settings` / 出站
+`streamSettings` / `dns` / `routing` / `log` / `inbounds` / `outbounds` / `sockopt` / `tlsSettings` /
+`vmess.settings.clients` 写 `null` 都等价缺省，`-test` 与 `-dump` 都过。唯一例外是
+`port: null`：官方报
+`infra/conf: failed to build inbound config with tag  > infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour.`
+（`tag` 为空时两个空格里什么都没有）。16 条样本已固化进 `config_diff`。
+
+**运行期 Debug 日志不可对拍**：`loglevel` 为 `debug` 时官方会打
+`[Debug] app/log: Logger started` 和每个入站一条
+`[Debug] app/proxyman/inbound: creating stream worker on <addr>:<port>`（缺省 listen 显示 `0.0.0.0`），
+但这两行走异步 buffered logger，**进程退出时随机丢行、彼此顺序也随机**。同一份双入站配置连跑
+5 次，`creating stream worker` 分别出现 2 / 2 / 1 / 2 / 1 条；`Logger started` 8 次里 6 次可见，
+且位置会在 `[Warning]` 之前或之后漂移。本仓 `-test` 不实例化运行时、恒不打这两行，属不可稳定复刻。
+因此 `dir_diff.py` 默认过滤 `[Debug]` 行（`--keep-debug` 可保留），并对不一致条目按 `--retry`
+（默认 3）两侧重采样，输出集有交集即判 `FLAKY`（抖动），与真正的不一致分开计数。
+
+按此口径扫 `testenv/configs` 299 条真实配置（`-test`）：一致 291 / 不一致 0 / 抖动 7，剩余抖动
+全部是官方自身的异步日志丢行（vmess/ss 客户端、burst interval 警告）。

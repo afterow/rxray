@@ -3523,6 +3523,42 @@ protocol = "freedom"
          {"inbounds": [socks_in], "outbounds": [freedom], "stats": {"bone": 1}}),
     ]:
         add(_n, _c)
+
+    # 各层字段写 `null`：官方 `json.Unmarshal` 把它当「该层留空」等同缺省，
+    # 只有 `port: null` 例外（`Listen on AnyIP but no Port(s) set in InboundDetour.`）。
+    for _n, _c in [
+        ("null sniffing", {"inbounds": [dict(socks_in, sniffing=None)], "outbounds": [freedom]}),
+        ("null streamSettings",
+         {"inbounds": [dict(socks_in, streamSettings=None)], "outbounds": [freedom]}),
+        ("null mux", {"inbounds": [dict(socks_in, mux=None)], "outbounds": [freedom]}),
+        ("null 入站 settings",
+         {"inbounds": [{"protocol": "socks", "port": 10800, "settings": None}],
+          "outbounds": [freedom]}),
+        ("null tag", {"inbounds": [dict(socks_in, tag=None)], "outbounds": [freedom]}),
+        ("null port",
+         {"inbounds": [{"protocol": "socks", "port": None, "settings": {}}],
+          "outbounds": [freedom]}),
+        ("null 出站 settings",
+         {"inbounds": [socks_in], "outbounds": [{"protocol": "freedom", "settings": None}]}),
+        ("null 出站 streamSettings",
+         {"inbounds": [socks_in], "outbounds": [dict(freedom, streamSettings=None)]}),
+        ("null dns", {"inbounds": [socks_in], "outbounds": [freedom], "dns": None}),
+        ("null routing", {"inbounds": [socks_in], "outbounds": [freedom], "routing": None}),
+        ("null log", {"inbounds": [socks_in], "outbounds": [freedom], "log": None}),
+        ("null inbounds", {"inbounds": None, "outbounds": [freedom]}),
+        ("null outbounds", {"inbounds": [socks_in], "outbounds": None}),
+        ("null sockopt",
+         {"inbounds": [dict(socks_in, streamSettings={"network": "tcp", "sockopt": None})],
+          "outbounds": [freedom]}),
+        ("null vmess clients",
+         {"inbounds": [{"protocol": "vmess", "port": 10800, "settings": {"clients": None}}],
+          "outbounds": [freedom]}),
+        ("null tlsSettings",
+         {"inbounds": [dict(socks_in, streamSettings={"network": "tcp", "security": "tls",
+                                                      "tlsSettings": None})],
+          "outbounds": [freedom]}),
+    ]:
+        add(_n, _c)
     return cases
 
 
