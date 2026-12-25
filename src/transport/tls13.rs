@@ -657,7 +657,7 @@ fn build_chrome_client_hello(
     random: &[u8; 32],
     eph_pub: &[u8; 32],
     mlkem_ek: Option<&[u8]>,
-    _alpn: &[String],
+    alpn: &[String],
 ) -> Vec<u8> {
     let mut rng = OsRng;
     // 官方每条 hello 的 GREASE **每个位置独立随机**：实测同一条 hello 里套件、头/尾两个
@@ -724,9 +724,20 @@ fn build_chrome_client_hello(
     // ALPS：官方 spec 自带，ping 也照发（服务端忽略）
     exts.push((0x44cd, vec![0, 3, 2, b'h', b'2']));
     exts.push((27, vec![2, 0, 2]));
-    // ALPN：spec 里固定 h2 / http/1.1
+    // ALPN：配置为空时按官方默认发 h2 / http/1.1；配置了协议就照配置发。
+    //
+    // 官方 uTLS 应用 chrome spec 时会把 ALPN 换成 spec 自带的 h2/http1.1（实测
+    // `alpn: ["http/1.1"]` 也照发 h2+http/1.1），因为它**会按协商结果切换上层协议**
+    // （xhttp/ws 的 h2 与 http/1.1 两条实现都在）。rxray 只有 http/1.1 那条实现，
+    // 照抄官方会把 xhttp 协商成 h2 然后按 http/1.1 说话，直接把连接说坏
+    // （`xhttp_packet_up_tls` 的 official-server-rxray-client 三跑两挂、卡在 4~5 个
+    // 分片）。所以这里按配置发：只有 masque h2 显式传 ["h2","http/1.1"] 以对齐官方。
+    let protos: Vec<&[u8]> = if alpn.is_empty() {
+        vec![b"h2".as_slice(), b"http/1.1".as_slice()]
+    } else {
+        alpn.iter().map(|s| s.as_bytes()).collect()
+    };
     {
-        let protos = [b"h2".as_slice(), b"http/1.1".as_slice()];
         let mut list = Vec::new();
         for p in protos {
             list.push(p.len() as u8);
@@ -853,6 +864,7 @@ fn build_firefox_client_hello(
     eph_pub: &[u8; 32],
     mlkem_ek: Option<&[u8]>,
     p256_pub: &[u8],
+    alpn: &[String],
 ) -> Vec<u8> {
     let mut rng = OsRng;
     const SUITES: [u16; 17] = [
@@ -883,9 +895,13 @@ fn build_firefox_client_hello(
         exts.push((10, b));
     }
     exts.push((11, vec![1, 0])); // ec_point_formats: uncompressed
-                                 // ALPN：Firefox 指纹自带的 h2 / http/1.1（配置里的 alpn 同样被指纹覆盖）
+                                 // ALPN：与 chrome 形态同一套规则——配置为空发 h2 / http/1.1，配置了照配置发。
+    let protos: Vec<&[u8]> = if alpn.is_empty() {
+        vec![b"h2".as_slice(), b"http/1.1".as_slice()]
+    } else {
+        alpn.iter().map(|s| s.as_bytes()).collect()
+    };
     {
-        let protos = [b"h2".as_slice(), b"http/1.1".as_slice()];
         let mut list = Vec::new();
         for p in protos {
             list.push(p.len() as u8);
@@ -1516,7 +1532,14 @@ where
         None
     };
     let mut hello = if let Some(ref p256_pub) = firefox_pub {
-        build_firefox_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, p256_pub)
+        build_firefox_client_hello(
+            sni,
+            &random,
+            eph_pub.as_bytes(),
+            mlkem_for_hello,
+            p256_pub,
+            alpn,
+        )
     } else if chrome_fingerprint && explicit_shares.is_none() {
         build_chrome_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, alpn)
     } else {

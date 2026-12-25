@@ -193,7 +193,7 @@ impl MasqueH2 {
                 &sni,
                 None,
                 &s.policy,
-                vec!["h2".to_string()],
+                vec!["h2".to_string(), "http/1.1".to_string()],
                 auth,
             )
             .await?
@@ -204,7 +204,7 @@ impl MasqueH2 {
                 None,
                 s.pin,
                 s.allow_self_signed,
-                vec!["h2".to_string()],
+                vec!["h2".to_string(), "http/1.1".to_string()],
             )
             .await?
         } else {
@@ -213,7 +213,7 @@ impl MasqueH2 {
                 &sni,
                 None,
                 &s.policy,
-                vec!["h2".to_string()],
+                vec!["h2".to_string(), "http/1.1".to_string()],
             )
             .await?
         };

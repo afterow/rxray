@@ -1330,14 +1330,48 @@ GREASE 扩展互不相同、`0xca34` 固定 186 字节、假 ECH 长度在官方
 
 改法是给 ALPN 那三个握手入口各加一个 Chrome 版（`connect_with_alpn_chrome`、
 `connect_with_alpn_policy_chrome`、`connect_with_alpn_policy_auth_chrome`），
-`masque_h2.rs` 的三条拨号分支（WARP 认证 / pin+自签 / pcs·vcn policy）全部切过去。
-`build_chrome_client_hello` 的 ALPN 本来就是写死 `h2`/`http/1.1`，正好和官方实测一致，
-不需要再参数化——它的 `alpn` 入参保持不用，注释里已说明这一点。
+`masque_h2.rs` 的三条拨号分支（WARP 认证 / pin+自签 / pcs·vcn policy）全部切过去，
+并显式传 `["h2", "http/1.1"]`，与官方实测的 ALPN 表逐字节一致。
+
+**但「指纹覆盖 ALPN」这条规则不能推广到所有传输**，见下一节：它依赖官方客户端会按协商
+结果切换上层协议，而 rxray 没有那套自适应，照抄会把连接说坏。
 
 改后重抓：字节数 1917（差额来自 GREASE 值与假 ECH 长度随机），组表、`key_share`、
 19 个扩展、ALPN `h2`+`http/1.1` 与官方逐项一致。回归：`masque_path` 11、`masque_config`
 22、`masque_tcp_target_close` 2、`masque_udp_v6_h2` 4、`masque_official_interop` 7
 （官方服务端 + rxray 客户端、反方向都通），全绿。
+
+### 指纹形态的 ALPN 只在「能自适应协议」时才能覆盖（2026-12-26）
+
+把默认出站改成 Chrome 形态后，全量 CI 里 `xhttp_packet_up_tls.py` 的
+`official-server-rxray-client` 象限开始抖动：payload 12039B、客户端
+`scMaxEachPostBytes=1024` 强制切 12 片，但服务端只回 4~5 片（got=4096/5120/9216），
+连跑三次一中两挂，串行重跑也不稳。
+
+定位过程（关键是做对照，不要盲改）：
+
+1. 把该用例复制一份，只给**客户端**加 `curvePreferences: ["x25519"]`（让 hello 退回
+   标准形态），连跑三次 **3/3 通过**；原用例同环境 1 过 2 挂 → 差异锁定在 hello 形态。
+2. 该用例的客户端配置写 `alpn = ["http/1.1"]`，而 Chrome 形态的 hello 按指纹发
+   `h2` + `http/1.1`（这正是上一节 masque 的结论）。官方服务端默认 `NextProtos` 是
+   `h2` 在前，于是**协商出 h2**。
+3. 官方客户端能这么做，是因为它按协商结果换实现（xhttp 的 h2 与 http/1.1 两套都在，
+   `dialer` 里看 `NegotiatedProtocol`）；rxray 只有 http/1.1 那套写死实现，于是在一条
+   已声明 h2 的连接上按 http/1.1 说话——不是握手失败，而是分片写到一半卡死，所以表现
+   成「随机截断」。
+
+改法：`build_chrome_client_hello` / `build_firefox_client_hello` 的 `alpn` 参数从
+「不用」改为「配置为空才发官方的 `h2`+`http/1.1`，配置了协议就照配置发」。masque 两个
+入口继续显式传 `["h2", "http/1.1"]`，保持与官方逐字节一致；其余传输按配置走，避免
+声明了自己不会说的协议。
+
+这是**有意差异**：官方把 ALPN 覆盖成 `h2`+`http/1.1`，rxray 在配置了 `alpn` 时照配置
+发。等哪天补上 h2 版 xhttp/ws 客户端自适应，再考虑完全对齐。
+
+回归：`xhttp_packet_up_tls` 连续三次 15/15 全过（修前 1 过 2 挂）；
+`outbound_tls_default_hello` 33 条、`outbound_tls_curve_preferences` 6 条、
+`masque_path` 11 / `masque_config` 22 / `masque_tcp_target_close` 2 /
+`masque_udp_v6_h2` 4 / `masque_official_interop` 7 全绿。
 
 ### `fingerprint: firefox` 的 Firefox 形态（2026-12-26）
 
