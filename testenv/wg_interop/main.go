@@ -12,18 +12,23 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
+	"time"
 
 	"golang.org/x/crypto/curve25519"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
 )
+
+// 客户端模式下由 tcpClient 接管从隧道收到的内层包；服务端模式仍走下面的自动应答。
+var tc *tcpClient
 
 type fakeTUN struct {
 	in     chan []byte
@@ -56,6 +61,10 @@ func (t *fakeTUN) Write(bufs [][]byte, offset int) (int, error) {
 	for _, b := range bufs {
 		pkt := append([]byte(nil), b[offset:]...)
 		fmt.Printf("IN %s\n", hex.EncodeToString(pkt))
+		if tc != nil {
+			tc.handle(pkt)
+			continue
+		}
 		// 收到 rxray 的 ICMP echo request，立刻回一个 echo reply
 		if reply := icmpEchoReply(pkt); reply != nil {
 			fmt.Printf("OUT %s\n", hex.EncodeToString(reply))
@@ -112,11 +121,18 @@ func checksum(b []byte) uint16 {
 }
 
 func main() {
-	peerHex := flag.String("peer", "", "rxray 端静态公钥（hex）")
-	addr := flag.String("addr", "127.0.0.1:0", "rxray 端 UDP 地址")
+	peerHex := flag.String("peer", "", "对端（WG 服务端）静态公钥（hex）")
+	addr := flag.String("addr", "127.0.0.1:0", "对端 UDP 地址")
+	mode := flag.String("mode", "server", "server=当被连的对端；client=主动连 WG 服务端并发 TCP")
+	srcIP := flag.String("src", "10.0.0.2", "client 模式下内层源 IP")
+	dstIP := flag.String("dst", "10.0.0.1", "client 模式下内层目的 IP")
+	dport := flag.Int("dport", 80, "client 模式下内层目的端口")
+	payload := flag.String("payload", "wg-tcp-ok", "client 模式下发给目的端的负载")
+	tcpd := flag.Bool("tcpd", false, "client 模式下逐包打印收到的 TCP 头")
 	port := flag.Int("port", 0, "监听端口，0 表示随机")
 	verbose := flag.Bool("v", false, "wireguard-go 详细日志")
 	flag.Parse()
+	tcpDebug = *tcpd
 
 	priv, privHex := newPrivate()
 	pubHex := pubHexOf(priv)
@@ -125,13 +141,19 @@ func main() {
 	if *verbose {
 		level = device.LogLevelVerbose
 	}
-	dev := device.NewDevice(newFakeTUN(), conn.NewDefaultBind(), device.NewLogger(level, "wg-go-probe: "))
+	tun0 := newFakeTUN()
+	dev := device.NewDevice(tun0, conn.NewDefaultBind(), device.NewLogger(level, "wg-go-probe: "))
 	defer dev.Close()
 
 	// 注意 UAPI 顺序：`public_key` 之后的键全部属于「当前 peer」，
 	// 所以 `listen_port` 必须写在 `public_key` 之前，否则报 invalid UAPI peer key。
-	cfg := fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\nallowed_ip=10.0.0.2/32\nendpoint=%s\n",
-		privHex, *port, *peerHex, *addr)
+	allowed := "10.0.0.2/32"
+	if *mode == "client" {
+		// 客户端是「把内层任意目的都发给这个 peer」，不能只放行 10.0.0.2。
+		allowed = "0.0.0.0/0"
+	}
+	cfg := fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\nallowed_ip=%s\nendpoint=%s\n",
+		privHex, *port, *peerHex, allowed, *addr)
 	if err := dev.IpcSet(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "IpcSet: %v\n", err)
 		os.Exit(1)
@@ -144,7 +166,30 @@ func main() {
 	fmt.Printf("READY %d\n", effectivePort(dev, *port))
 	os.Stdout.Sync()
 
+	if *mode == "client" {
+		// 等服务端配置好、进程起来再发包：先 PUB/READY，再等 stdin 一行 "GO"。
+		fmt.Println("CLIENT-IDLE")
+		os.Stdout.Sync()
+		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+			fmt.Println("TCP ABORT")
+			os.Exit(1)
+		}
+		runTcpClient(tun0, *srcIP, *dstIP, uint16(*dport), []byte(*payload))
+	}
+
 	select {}
+}
+
+// runTcpClient 发一条内层 TCP 连接，把结果按行打到 stdout，失败直接退出码 1。
+func runTcpClient(t *fakeTUN, srcIP, dstIP string, dport uint16, payload []byte) {
+	tc = startTcpClient(t.in, srcIP, dstIP, 40000, dport, payload)
+	select {
+	case <-tc.done:
+		os.Exit(0)
+	case <-time.After(20 * time.Second):
+		fmt.Println("TCP TIMEOUT")
+		os.Exit(1)
+	}
 }
 
 func effectivePort(dev *device.Device, want int) int {

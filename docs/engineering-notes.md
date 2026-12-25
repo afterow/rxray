@@ -1518,3 +1518,36 @@ rxray ios 客户端取回 `CURVE-OK`。回归：`outbound_tls_default_hello_e2e.
 数据面用官方 26.11.9 服务端 + rxray `fingerprint: firefox` 客户端跑通取回
 `CURVE-OK`。`outbound_tls_default_hello_e2e.py` 增加 firefox 断言（套件表 17 项无
 GREASE、组表 7 项、`key_share` 三段含 65B、扩展顺序固定 15 项、ECH 281B），共 33 条。
+
+## wireguard 入站的数据面 e2e（2026-12-26）
+
+`wireguard` 入站（`src/app/wginbound.rs` + `src/proto/l3stack.rs`）一直在，但 testenv 里
+只有出站用例，入站数据面**零覆盖**——于是补了一套：`testenv/e2e/wireguard_inbound_e2e.py`。
+
+探针侧复用 `testenv/wg_interop`（wireguard-go + 内存假 TUN），这次给它加了客户端模式：
+
+- `-mode=client`：主动发 SYN、等 SYN-ACK、发 payload、处理后继数据与 FIN，逐状态打
+  `TCP ESTABLISHED / TCP DATA <hex> / TCP ECHO <hex> / TCP CLOSED / TCP RST / TCP TIMEOUT`；
+  `-tcpd` 把每个进出包的 flags/seq/ack 打出来（排查半关闭就靠它）。
+- client 模式的 `allowed_ip` 是 `0.0.0.0/0`，启动后打 `PUB` / `READY` / `CLIENT-IDLE`，
+  等 stdin 一行 `GO` 才发包（服务端配置这时已经起来了）。
+- 重建：`cd testenv/wg_interop && GOFLAGS=-mod=mod GOPROXY=off go build -o ../../testenv/bin/wg_go_peer .`
+  （`testenv/bin/` 在 `.gitignore` 里，探针二进制不入库。）
+
+用例本体的结构：本机起一个 socks5（不解析目的，一律连回显）当出站，回显服务只回一次
+就 `shutdown(SHUT_WR)`；rxray 侧与官方侧各跑一遍同一份配置（`noKernelTun: true`、`mtu:
+1420`、`peers[0].allowedIPs: ["10.0.0.2/32"]`，内层目的固定 `1.2.3.4`），断言七件事：
+配置被接受、NoiseIK 应答侧握手完成、内层负载原样回显、会话正常收尾（客户端看到
+`TCP CLOSED`）、回显目标确实被连上、socks 出站这一段被走到、官方与 rxray 结论一致。
+
+两个踩过的坑：
+
+- **不能用 `freedom` 出站**。官方 `proxy/freedom/freedom.go` 的 `getDefaultFinalRule`
+  对 `inbound.Name` 属于 `vless/vmess/trojan/hysteria/wireguard/masque`（以及
+  `shadowsocks*`）的一律返回 `defaultBlockPrivateRule`，内层打私有/环回目标会被
+  blackhole，两侧日志都出现「target blocked by a finalrule」。改走 socks 出站绕开。
+- **回显必须「回完就关」**，否则测的不是同一件事。官方 WG 入站走 gVisor forwarder，
+  收到客户端 FIN 会**整条连接关掉**并回 FIN；本仓 `l3stack` 走的是半关闭语义
+  （先 `shutdown()` 写侧，等目标也 EOF 才 `close_socket()` 回 FIN）。目标端不关时，
+  官方立刻回 FIN、本仓一直等——这是**有意保留的差异**：半关闭不会丢掉「客户端关写侧
+  之后才回来的响应」。让回显回完即关，两边都收敛到「服务端发 FIN」，官方就能当参照物。
