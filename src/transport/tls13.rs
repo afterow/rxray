@@ -1300,6 +1300,137 @@ fn build_ios_client_hello(
     msg
 }
 
+/// `fingerprint: hellogolang`：Go `crypto/tls` 原生 ClientHello。
+///
+/// 抓包实测官方 26.11.9 的 `hellogolang` 长度恒为 **1533**，**完全没有 GREASE**、
+/// 没有 padding、扩展顺序完全按 Go 源码（`crypto/tls/handshake_client.go` 的
+/// `makeClientHello`）拼：SNI → ec_point_formats → renegotiation_info →
+/// extended_master_secret → SCT → status_request → supported_curves →
+/// signature_algorithms → signature_algorithms_cert → ALPN → supported_versions →
+/// key_share。
+///
+/// - 13 个套件：`c02b c02f c02c c030 cca9 cca8 c009 c013 c00a c014 1301 1302 1303`
+///   （Go 的 `cipherSuites()` 顺序，TLS 1.3 三件排在最后）；压缩方式 `00`；
+/// - 组表 7 项：`11ec 11eb 11ed 001d 0017 0018 0019`（三个混合组齐全，**无个性化**）；
+/// - `key_share` 1258 字节：混合份额 1216B + X25519 32B（Go 只为前两组预发份额）；
+/// - 签名算法 13 项，另带 `signature_algorithms_cert(0x32)` 15 项；
+/// - `supported_versions` 只有 `0304 0303`；`session_id` 32 字节。
+fn build_golang_client_hello(
+    sni: &str,
+    random: &[u8; 32],
+    eph_pub: &[u8; 32],
+    mlkem_ek: Option<&[u8]>,
+    alpn: &[String],
+) -> Vec<u8> {
+    const SUITES: [u16; 13] = [
+        0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc009, 0xc013, 0xc00a, 0xc014, 0x1301,
+        0x1302, 0x1303,
+    ];
+    const SIG_ALGS: [u16; 13] = [
+        0x0904, 0x0905, 0x0906, 0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601,
+        0x0503, 0x0603,
+    ];
+    const SIG_ALGS_CERT: [u16; 15] = [
+        0x0904, 0x0905, 0x0906, 0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601,
+        0x0503, 0x0603, 0x0201, 0x0203,
+    ];
+
+    let mut exts: Vec<(u16, Vec<u8>)> = Vec::new();
+    if !sni.is_empty() {
+        let name = sni.as_bytes();
+        let mut body = Vec::with_capacity(name.len() + 5);
+        body.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        body.extend_from_slice(name);
+        exts.push((0, body));
+    }
+    exts.push((0x0b, vec![1, 0]));
+    exts.push((0xff01, vec![0]));
+    exts.push((0x17, Vec::new()));
+    exts.push((0x12, Vec::new()));
+    exts.push((0x05, vec![1, 0, 0, 0, 0]));
+    {
+        let groups: [u16; 7] = [0x11ec, 0x11eb, 0x11ed, 0x001d, 0x0017, 0x0018, 0x0019];
+        let mut b = Vec::with_capacity(groups.len() * 2 + 2);
+        b.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
+        for g in groups {
+            b.extend_from_slice(&g.to_be_bytes());
+        }
+        exts.push((0x0a, b));
+    }
+    for (id, algs) in [(0x0du16, &SIG_ALGS[..]), (0x32, &SIG_ALGS_CERT[..])] {
+        let mut b = Vec::with_capacity(algs.len() * 2 + 2);
+        b.extend_from_slice(&((algs.len() * 2) as u16).to_be_bytes());
+        for a in algs {
+            b.extend_from_slice(&a.to_be_bytes());
+        }
+        exts.push((id, b));
+    }
+    // ALPN：与其它指纹形态同一套规则——配置为空发 h2 / http/1.1。
+    let protos: Vec<&[u8]> = if alpn.is_empty() {
+        vec![b"h2".as_slice(), b"http/1.1".as_slice()]
+    } else {
+        alpn.iter().map(|s| s.as_bytes()).collect()
+    };
+    {
+        let mut list = Vec::new();
+        for p in protos {
+            list.push(p.len() as u8);
+            list.extend_from_slice(p);
+        }
+        let mut b = Vec::with_capacity(list.len() + 2);
+        b.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        b.extend_from_slice(&list);
+        exts.push((0x10, b));
+    }
+    exts.push((0x2b, vec![4, 3, 4, 3, 3]));
+    {
+        let mut list = Vec::new();
+        if let Some(ek) = mlkem_ek {
+            list.extend_from_slice(&0x11ecu16.to_be_bytes());
+            list.extend_from_slice(&((ek.len() + 32) as u16).to_be_bytes());
+            list.extend_from_slice(ek);
+            list.extend_from_slice(eph_pub);
+        }
+        list.extend_from_slice(&0x001du16.to_be_bytes());
+        list.extend_from_slice(&32u16.to_be_bytes());
+        list.extend_from_slice(eph_pub);
+        let mut b = Vec::with_capacity(list.len() + 2);
+        b.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        b.extend_from_slice(&list);
+        exts.push((0x33, b));
+    }
+
+    let mut ext_bytes = Vec::new();
+    for (id, body) in &exts {
+        ext_bytes.extend_from_slice(&id.to_be_bytes());
+        ext_bytes.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        ext_bytes.extend_from_slice(body);
+    }
+
+    let mut msg = Vec::with_capacity(ext_bytes.len() + 128);
+    msg.push(1u8);
+    msg.extend_from_slice(&[0, 0, 0]);
+    msg.extend_from_slice(&0x0303u16.to_be_bytes());
+    msg.extend_from_slice(random);
+    msg.push(32);
+    msg.extend_from_slice(&[0u8; 32]); // session id：调用方随后覆盖成随机值 / REALITY 加密值
+    msg.extend_from_slice(&((SUITES.len() * 2) as u16).to_be_bytes());
+    for s in SUITES {
+        msg.extend_from_slice(&s.to_be_bytes());
+    }
+    msg.push(1);
+    msg.push(0);
+    msg.extend_from_slice(&(ext_bytes.len() as u16).to_be_bytes());
+    msg.extend_from_slice(&ext_bytes);
+    let len = msg.len() - 4;
+    msg[1] = (len >> 16) as u8;
+    msg[2] = (len >> 8) as u8;
+    msg[3] = (len & 0xff) as u8;
+    msg
+}
+
 /// Firefox（uTLS `HelloFirefox_Auto`）形态的 ClientHello。
 ///
 /// 抓包实测官方 26.11.9 `fingerprint: firefox` 的固定形状（多次抓取逐字节可比，
@@ -2009,6 +2140,10 @@ where
     {
         // edge 形态没有 11ec 混合组，`mlkem_for_hello` 在这里用不上
         build_edge_client_hello(sni, &random, eph_pub.as_bytes(), alpn, None, 209)
+    } else if policy.and_then(|p| p.fingerprint.as_deref()) == Some("hellogolang")
+        && explicit_shares.is_none()
+    {
+        build_golang_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, alpn)
     } else if policy.and_then(|p| p.fingerprint.as_deref()) == Some("ios")
         && explicit_shares.is_none()
     {

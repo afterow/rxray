@@ -1294,7 +1294,8 @@ rxray 修了两处：
   P-521-only、`secp384r1mlkem1024`-only 服务端握手的唯一手段，纯增强能力、不影响
   与官方互通。对应断言在 `outbound_tls_curve_preferences_e2e.py`（该文件 docstring
   已同步改写，不再声称 P-384/P-521 未实现）。
-- **除 `chrome`/`firefox`/`safari`/`edge`/`qq`/`ios` 以外的指纹仍未实现**（`android`/`360`/
+- **除 `chrome`/`firefox`/`safari`/`edge`/`qq`/`ios`/`hellogolang` 以外的指纹仍未实现**
+  （`android`/`360`/
   `qq`/`random`/`randomized`/`hellogolang`/`unsafe` 等）：官方各自有独立 spec，目前一律
   按 chrome 形态发；配置期只校验名字合法性（这一点与官方一致）。
 - **配置了 `alpn` 时 rxray 照配置发**，官方指纹形态会覆盖成 `h2`+`http/1.1`
@@ -1451,6 +1452,25 @@ random / session_id / GREASE 值 / 密钥份额。回归：`outbound_tls_default
 实现在 `build_ios_client_hello`。归一化比对 517 = 517、15 个扩展逐项一致；官方服务端 +
 rxray ios 客户端取回 `CURVE-OK`。回归：`outbound_tls_default_hello_e2e.py` 扩到
 **62 条断言全过**。
+
+### `fingerprint: hellogolang`：Go `crypto/tls` 原生 hello（2026-12-26）
+
+长度恒为 **1533**，和前面几种完全不同的一点：**一个 GREASE 都没有**，也没有 padding，
+扩展顺序就是 Go 源码 `makeClientHello` 的书写顺序：
+
+`SNI, 0x0b, 0xff01, 0x17, 0x12, 0x05, 0x0a, 0x0d, 0x32, 0x10, 0x2b, 0x33`（12 项）。
+
+- 13 个套件：`c02b c02f c02c c030 cca9 cca8 c009 c013 c00a c014 1301 1302 1303`
+  ——Go 的 `cipherSuites()` 顺序，TLS 1.3 三件排在**最后**（与所有浏览器指纹相反）；
+- 组表 7 项：`11ec 11eb 11ed 001d 0017 0018 0019`，三个混合组齐全；
+- `key_share` 1258 字节，只为前两组预发份额（Go 的 `defaultCurvePreferences` 行为）；
+- 有 `signature_algorithms_cert(0x32)` 15 项，这是 Go 客户端独有、浏览器指纹都没有的扩展；
+- `supported_versions` 只有 `0304 0303`。
+
+实现在 `build_golang_client_hello`。归一化比对 1533 = 1533，12 个扩展的类型与长度逐项
+一致，**唯一不同的就是 `key_share` 里的随机份额**（连签名算法表都逐字节相同）；官方服务端
++ rxray hellogolang 客户端取回 `CURVE-OK`。回归：`outbound_tls_default_hello_e2e.py`
+扩到 **69 条断言全过**。
 
 ### `fingerprint: firefox` 的 Firefox 形态（2026-12-26）
 

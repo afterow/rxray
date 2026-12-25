@@ -19,7 +19,7 @@ rxray 早期默认发的是「标准 hello」：`supported_groups` 只有
   5. **头尾两个 GREASE 扩展是两个不同的值**（官方每处独立随机，早期这里复用同一个
      值，等于少一个 GREASE 扩展类型）。
 
-还会锁定 `fingerprint: firefox`／`safari`／`edge`／`qq`／`ios` 五套形态（官方会换整套套件表、组表
+还会锁定 `fingerprint: firefox`／`safari`／`edge`／`qq`／`ios`／`hellogolang` 六套形态（官方会换整套套件表、组表
 与 key_share，扩展顺序也不再打乱）：
 
   6. 17 个套件、无 GREASE；组表 `11ec 001d 0017 0018 0019 0100 0101`；
@@ -383,6 +383,32 @@ def assert_ios(tag, parsed):
           f"got={pad}")
 
 
+GOLANG_SUITES = [0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8, 0xC009, 0xC013,
+                 0xC00A, 0xC014, 0x1301, 0x1302, 0x1303]
+GOLANG_EXTS = [0x0000, 0x000B, 0xFF01, 0x0017, 0x0012, 0x0005, 0x000A, 0x000D, 0x0032,
+               0x0010, 0x002B, 0x0033]
+
+
+def assert_golang(tag, parsed):
+    suites, groups, shares, exts = parsed
+    check(f"{tag} 套件 13 项、无 GREASE、TLS1.3 三件排最后",
+          suites == GOLANG_SUITES, f"got={[hex(s) for s in suites]}")
+    check(f"{tag} supported_groups 7 项三个混合组齐全",
+          groups == [0x11EC, 0x11EB, 0x11ED, 0x001D, 0x0017, 0x0018, 0x0019],
+          f"got={[hex(g) for g in groups]}")
+    check(f"{tag} key_share 两段 {[(hex(g), n) for g, n in shares]}",
+          shares == [(0x11EC, 1216), (0x001D, 32)], f"got={shares}")
+    types = [t for t, _ in exts]
+    check(f"{tag} 扩展 12 项、顺序按 Go 源码", types == GOLANG_EXTS,
+          f"got={[hex(t) for t in types]}")
+    check(f"{tag} 完全没有 GREASE", not [t for t in types if is_grease(t)],
+          f"got={[hex(t) for t in types]}")
+    sig_cert = [ln for t, ln in exts if t == 0x0032]
+    check(f"{tag} signature_algorithms_cert 32 字节 {sig_cert}", sig_cert == [32],
+          f"got={sig_cert}")
+    check(f"{tag} 没有 padding", not [t for t in types if t == 0x0015])
+
+
 def main():
     if not os.path.exists(RXRAY):
         print(f"  FAIL 找不到 rxray 二进制: {RXRAY}")
@@ -429,6 +455,11 @@ def main():
     p = capture_hello("ios", {"serverName": "example.com", "fingerprint": "ios"})
     if p:
         assert_ios("ios", p)
+
+    print("[fingerprint=hellogolang]")
+    p = capture_hello("hellogolang", {"serverName": "example.com", "fingerprint": "hellogolang"})
+    if p:
+        assert_golang("hellogolang", p)
 
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1
