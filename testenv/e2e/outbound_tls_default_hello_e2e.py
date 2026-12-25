@@ -19,7 +19,7 @@ rxray 早期默认发的是「标准 hello」：`supported_groups` 只有
   5. **头尾两个 GREASE 扩展是两个不同的值**（官方每处独立随机，早期这里复用同一个
      值，等于少一个 GREASE 扩展类型）。
 
-还会锁定 `fingerprint: firefox`／`safari`／`edge` 三套形态（官方会换整套套件表、组表
+还会锁定 `fingerprint: firefox`／`safari`／`edge`／`qq` 四套形态（官方会换整套套件表、组表
 与 key_share，扩展顺序也不再打乱）：
 
   6. 17 个套件、无 GREASE；组表 `11ec 001d 0017 0018 0019 0100 0101`；
@@ -326,6 +326,31 @@ def assert_edge(tag, parsed):
           f"got={[hex(t) for t in types]}")
 
 
+QQ_EXTS = EDGE_EXTS[:14] + [0x4469]
+
+
+def assert_qq(tag, parsed):
+    suites, groups, shares, exts = parsed
+    check(f"{tag} 套件 16 项（GREASE + 15，与 edge 同表）",
+          len(suites) == 16 and is_grease(suites[0]) and suites[1:] == EDGE_SUITES,
+          f"got={[hex(s) for s in suites]}")
+    check(f"{tag} supported_groups 无 11ec {[hex(g) for g in groups]}",
+          len(groups) == 4 and groups[1:] == [0x001D, 0x0017, 0x0018] and is_grease(groups[0]),
+          f"got={[hex(g) for g in groups]}")
+    got = [("grease" if is_grease(g) else g, n) for g, n in shares]
+    check(f"{tag} key_share={got}", got == [("grease", 1), (0x001D, 32)], f"got={got}")
+    types = [t for t, _ in exts]
+    check(f"{tag} 扩展 18 项：edge 骨架多一个 0x4469 ALPS",
+          len(types) == 18 and is_grease(types[0]) and is_grease(types[-2])
+          and types[1:-2] == QQ_EXTS and types[-1] == 0x0015,
+          f"got={[hex(t) for t in types]}")
+    alps = [ln for t, ln in exts if t == 0x4469]
+    check(f"{tag} ALPS(0x4469) 5 字节（内容 0003026832，与 Chrome 的 0x44cd 同形不同 id）",
+          alps == [5], f"got={alps}")
+    pad = [ln for t, ln in exts if t == 0x0015]
+    check(f"{tag} 尾部 padding 固定 200 字节（edge 是 209）{pad}", pad == [200], f"got={pad}")
+
+
 def main():
     if not os.path.exists(RXRAY):
         print(f"  FAIL 找不到 rxray 二进制: {RXRAY}")
@@ -362,6 +387,11 @@ def main():
     p = capture_hello("edge", {"serverName": "example.com", "fingerprint": "edge"})
     if p:
         assert_edge("edge", p)
+
+    print("[fingerprint=qq]")
+    p = capture_hello("qq", {"serverName": "example.com", "fingerprint": "qq"})
+    if p:
+        assert_qq("qq", p)
 
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1

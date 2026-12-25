@@ -1294,7 +1294,7 @@ rxray 修了两处：
   P-521-only、`secp384r1mlkem1024`-only 服务端握手的唯一手段，纯增强能力、不影响
   与官方互通。对应断言在 `outbound_tls_curve_preferences_e2e.py`（该文件 docstring
   已同步改写，不再声称 P-384/P-521 未实现）。
-- **除 `chrome`/`firefox`/`safari`/`edge` 以外的指纹仍未实现**（`ios`/`android`/`360`/
+- **除 `chrome`/`firefox`/`safari`/`edge`/`qq` 以外的指纹仍未实现**（`ios`/`android`/`360`/
   `qq`/`random`/`randomized`/`hellogolang`/`unsafe` 等）：官方各自有独立 spec，目前一律
   按 chrome 形态发；配置期只校验名字合法性（这一点与官方一致）。
 - **配置了 `alpn` 时 rxray 照配置发**，官方指纹形态会覆盖成 `h2`+`http/1.1`
@@ -1416,6 +1416,22 @@ random / session_id / GREASE 值 / 密钥份额。回归：`outbound_tls_default
 实现在 `build_edge_client_hello`。归一化比对 517 = 517，17 个扩展的类型与长度逐项一致，
 差异只在 GREASE 值 / 随机数 / X25519 份额；官方服务端 + rxray edge 客户端取回
 `CURVE-OK`。回归：`outbound_tls_default_hello_e2e.py` 扩到 **49 条断言全过**。
+
+### `fingerprint: qq` 的 QQ 形态（2026-12-26）
+
+和 Edge **共用同一副骨架**（长度同样恰好 517、16 个套件、组表 `1d 17 18`、`key_share`
+43 字节、签名算法 8 项、`supported_versions` 带 `0302 0301`），只有两处不同：
+
+| 项 | QQ | Edge |
+|---|---|---|
+| ALPS 扩展 | 有，id `0x4469`、内容 `0003026832`（`h2`） | 没有 |
+| 尾部 padding `0x15` | 200 字节 | 209 字节 |
+
+所以没有复制一份实现，而是把 `build_edge_client_hello` 参数化成「可选 ALPS + padding
+长度」，edge 传 `(None, 209)`、qq 传 `(Some((0x4469, ..h2..)), 200)`。归一化比对
+517 = 517，18 个扩展逐项一致（差异只在 GREASE 值 / 随机数 / X25519 份额）；官方服务端
++ rxray qq 客户端取回 `CURVE-OK`。回归：`outbound_tls_default_hello_e2e.py` 扩到
+**55 条断言全过**，edge 那 8 条也仍然全绿（参数化没有破坏原形态）。
 
 ### `fingerprint: firefox` 的 Firefox 形态（2026-12-26）
 

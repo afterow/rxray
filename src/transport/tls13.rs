@@ -986,7 +986,11 @@ fn build_safari_client_hello(
     msg
 }
 
-/// Edge（uTLS `HelloEdge_85` / `HelloEdge_Auto`）形态的 ClientHello。
+/// Edge / QQ（uTLS `HelloEdge_Auto` / `HelloQQ_Auto`）共用的形态构造器。
+///
+/// 两者骨架完全一样（长度都恰好 517），差别只有两处：QQ 多一个 ALPS 扩展
+/// `0x4469`（id 与 Chrome 的 `0x44cd` 不同、内容同为 `h2`），且尾部 padding 是 200
+/// 字节而不是 209。所以这里把这两个差异做成参数，不复制一份实现。
 ///
 /// 抓包实测官方 26.11.9 `fingerprint: edge`：长度恒为 **517**（比其它形态短很多，因为
 /// 组表里没有 X25519MLKEM768，`key_share` 只有 43 字节），除随机/GREASE 外逐字节确定：
@@ -994,16 +998,18 @@ fn build_safari_client_hello(
 ///   009c 009d 002f 0035`（与 Chrome 同序，只是少了 GREASE 之外无差异）；
 /// - 组表 4 项：GREASE + `001d 0017 0018`（**没有 11ec 混合组**）；
 /// - `key_share` 43 字节：GREASE 1B + X25519 32B；
-/// - 17 个扩展、顺序固定：`GREASE, SNI, 0x17, 0xff01, 0x0a, 0x0b, 0x23, 0x10, 0x05,
-///   0x0d, 0x12, 0x33, 0x2d, 0x2b, 0x1b, GREASE, 0x15`；
+/// - 扩展顺序固定：`GREASE, SNI, 0x17, 0xff01, 0x0a, 0x0b, 0x23, 0x10, 0x05, 0x0d,
+///   0x12, 0x33, 0x2d, 0x2b, 0x1b`（QQ 在这里多一个 `0x4469` ALPS）, `GREASE, 0x15`；
 /// - 签名算法 8 项：`0403 0804 0401 0503 0805 0501 0806 0601`；
 /// - `supported_versions` 11 字节：GREASE + `0304 0303 0302 0301`；
-/// - `cert_compression` = `020002`（zlib + brotli），尾部固定 209 字节全零 padding（0x15）。
+/// - `cert_compression` = `020002`（zlib + brotli），尾部全零 padding 0x15（Edge 209、QQ 200）。
 fn build_edge_client_hello(
     sni: &str,
     random: &[u8; 32],
     eph_pub: &[u8; 32],
     alpn: &[String],
+    alps: Option<(u16, Vec<u8>)>,
+    padding: usize,
 ) -> Vec<u8> {
     let mut rng = OsRng;
     let grease_suite = next_grease(&mut rng);
@@ -1103,9 +1109,13 @@ fn build_edge_client_hello(
         ],
     ));
     exts.push((0x1b, vec![2, 0, 2]));
+    // QQ 独有：ALPS（0x4469，内容 h2）。Edge 没有这个扩展。
+    if let Some((id, body)) = alps {
+        exts.push((id, body));
+    }
     exts.push((grease_ext_b, vec![0]));
-    // 尾部固定 209 字节全零 padding（RFC 7685，扩展体就是 padding 本身，长度一字不多）
-    exts.push((0x15, vec![0u8; 209]));
+    // 尾部全零 padding（RFC 7685，扩展体就是 padding 本身）：Edge 209、QQ 200
+    exts.push((0x15, vec![0u8; padding]));
 
     let mut ext_bytes = Vec::new();
     for (id, body) in &exts {
@@ -1845,7 +1855,18 @@ where
         && explicit_shares.is_none()
     {
         // edge 形态没有 11ec 混合组，`mlkem_for_hello` 在这里用不上
-        build_edge_client_hello(sni, &random, eph_pub.as_bytes(), alpn)
+        build_edge_client_hello(sni, &random, eph_pub.as_bytes(), alpn, None, 209)
+    } else if policy.and_then(|p| p.fingerprint.as_deref()) == Some("qq")
+        && explicit_shares.is_none()
+    {
+        build_edge_client_hello(
+            sni,
+            &random,
+            eph_pub.as_bytes(),
+            alpn,
+            Some((0x4469, vec![0, 3, 2, b'h', b'2'])),
+            200,
+        )
     } else if chrome_fingerprint && explicit_shares.is_none() {
         build_chrome_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, alpn)
     } else {
