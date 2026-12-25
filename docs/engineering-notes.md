@@ -1294,7 +1294,7 @@ rxray 修了两处：
   P-521-only、`secp384r1mlkem1024`-only 服务端握手的唯一手段，纯增强能力、不影响
   与官方互通。对应断言在 `outbound_tls_curve_preferences_e2e.py`（该文件 docstring
   已同步改写，不再声称 P-384/P-521 未实现）。
-- **除 `chrome`/`firefox`/`safari` 以外的指纹仍未实现**（`ios`/`android`/`edge`/`360`/
+- **除 `chrome`/`firefox`/`safari`/`edge` 以外的指纹仍未实现**（`ios`/`android`/`360`/
   `qq`/`random`/`randomized`/`hellogolang`/`unsafe` 等）：官方各自有独立 spec，目前一律
   按 chrome 形态发；配置期只校验名字合法性（这一点与官方一致）。
 - **配置了 `alpn` 时 rxray 照配置发**，官方指纹形态会覆盖成 `h2`+`http/1.1`
@@ -1399,6 +1399,23 @@ GREASE 扩展互不相同、`0xca34` 固定 186 字节、假 ECH 长度在官方
 random / session_id / GREASE 值 / 密钥份额。回归：`outbound_tls_default_hello_e2e.py`
 扩到 **41 条断言全过**（新增 8 条 safari 断言）；官方服务端 + rxray safari 客户端数据面
 取回 `CURVE-OK`。
+
+### `fingerprint: edge` 的 Edge 形态（2026-12-26）
+
+长度恒为 **517**，是到现在为止最短的形态（组表里没有 X25519MLKEM768，`key_share`
+只有 43 字节）：
+
+- 16 个套件：GREASE + `1301 1302 1303 c02b … 0035`，与 Chrome 同序；
+- 组表 4 项：GREASE + `001d 0017 0018`，**没有 11ec**；
+- 17 个扩展、顺序固定：`GREASE, SNI, 0x17, 0xff01, 0x0a, 0x0b, 0x23, 0x10, 0x05,
+  0x0d, 0x12, 0x33, 0x2d, 0x2b, 0x1b, GREASE, 0x15`；
+- 签名算法 8 项（无 ML-DSA）；`supported_versions` 11 字节，带 `0302 0301` 两个老版本；
+- `cert_compression` 是 `020002`（zlib+brotli，Safari 是 `020001`）；
+- 尾部 **固定 209 字节全零 padding**（`0x15`，RFC 7685 里扩展体本身就是 padding）。
+
+实现在 `build_edge_client_hello`。归一化比对 517 = 517，17 个扩展的类型与长度逐项一致，
+差异只在 GREASE 值 / 随机数 / X25519 份额；官方服务端 + rxray edge 客户端取回
+`CURVE-OK`。回归：`outbound_tls_default_hello_e2e.py` 扩到 **49 条断言全过**。
 
 ### `fingerprint: firefox` 的 Firefox 形态（2026-12-26）
 

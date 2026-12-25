@@ -19,8 +19,8 @@ rxray 早期默认发的是「标准 hello」：`supported_groups` 只有
   5. **头尾两个 GREASE 扩展是两个不同的值**（官方每处独立随机，早期这里复用同一个
      值，等于少一个 GREASE 扩展类型）。
 
-还会锁定 `fingerprint: firefox` 与 `fingerprint: safari` 两套形态（官方会换整套套件表、
-组表与 key_share，扩展顺序也不再打乱）：
+还会锁定 `fingerprint: firefox`／`safari`／`edge` 三套形态（官方会换整套套件表、组表
+与 key_share，扩展顺序也不再打乱）：
 
   6. 17 个套件、无 GREASE；组表 `11ec 001d 0017 0018 0019 0100 0101`；
   7. `key_share` 三段且带 P-256：1216B + 32B + 65B，总长 1327B；
@@ -293,6 +293,39 @@ def assert_safari(tag, parsed):
     check(f"{tag} supported_versions 7 字节 {ver}", ver == [7])
 
 
+EDGE_SUITES = [0x1301, 0x1302, 0x1303, 0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8,
+               0xC013, 0xC014, 0x009C, 0x009D, 0x002F, 0x0035]
+EDGE_EXTS = [0x0000, 0x0017, 0xFF01, 0x000A, 0x000B, 0x0023, 0x0010, 0x0005, 0x000D,
+             0x0012, 0x0033, 0x002D, 0x002B, 0x001B]
+
+
+def assert_edge(tag, parsed):
+    suites, groups, shares, exts = parsed
+    check(f"{tag} 套件 16 项（GREASE + 15）",
+          len(suites) == 16 and is_grease(suites[0]) and suites[1:] == EDGE_SUITES,
+          f"got={[hex(s) for s in suites]}")
+    check(f"{tag} supported_groups 无 11ec 混合组 {[hex(g) for g in groups]}",
+          len(groups) == 4 and groups[1:] == [0x001D, 0x0017, 0x0018] and is_grease(groups[0]),
+          f"got={[hex(g) for g in groups]}")
+    got = [("grease" if is_grease(g) else g, n) for g, n in shares]
+    check(f"{tag} key_share={got}", got == [("grease", 1), (0x001D, 32)], f"got={got}")
+    ks = [ln for t, ln in exts if t == 0x0033]
+    check(f"{tag} key_share 扩展体 43 字节 {ks}", ks == [43], f"got={ks}")
+    types = [t for t, _ in exts]
+    check(f"{tag} 扩展 17 项、顺序固定、中间不打乱",
+          len(types) == 17 and is_grease(types[0]) and is_grease(types[-2])
+          and types[1:-2] == EDGE_EXTS and types[-1] == 0x0015,
+          f"got={[hex(t) for t in types]}")
+    pad = [ln for t, ln in exts if t == 0x0015]
+    check(f"{tag} 尾部 padding 固定 209 字节 {pad}", pad == [209], f"got={pad}")
+    ver = [ln for t, ln in exts if t == 0x002B]
+    check(f"{tag} supported_versions 11 字节（GREASE+0304 0303 0302 0301）{ver}",
+          ver == [11], f"got={ver}")
+    check(f"{tag} 无假 ECH / 无 ALPS / 无 0xca34",
+          not [t for t in types if t in (0xFE0D, 0x44CD, 0xCA34)],
+          f"got={[hex(t) for t in types]}")
+
+
 def main():
     if not os.path.exists(RXRAY):
         print(f"  FAIL 找不到 rxray 二进制: {RXRAY}")
@@ -324,6 +357,11 @@ def main():
     p = capture_hello("safari", {"serverName": "example.com", "fingerprint": "safari"})
     if p:
         assert_safari("safari", p)
+
+    print("[fingerprint=edge]")
+    p = capture_hello("edge", {"serverName": "example.com", "fingerprint": "edge"})
+    if p:
+        assert_edge("edge", p)
 
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1

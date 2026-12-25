@@ -986,6 +986,157 @@ fn build_safari_client_hello(
     msg
 }
 
+/// Edge（uTLS `HelloEdge_85` / `HelloEdge_Auto`）形态的 ClientHello。
+///
+/// 抓包实测官方 26.11.9 `fingerprint: edge`：长度恒为 **517**（比其它形态短很多，因为
+/// 组表里没有 X25519MLKEM768，`key_share` 只有 43 字节），除随机/GREASE 外逐字节确定：
+/// - 16 个套件：GREASE + `1301 1302 1303 c02b c02f c02c c030 cca9 cca8 c013 c014
+///   009c 009d 002f 0035`（与 Chrome 同序，只是少了 GREASE 之外无差异）；
+/// - 组表 4 项：GREASE + `001d 0017 0018`（**没有 11ec 混合组**）；
+/// - `key_share` 43 字节：GREASE 1B + X25519 32B；
+/// - 17 个扩展、顺序固定：`GREASE, SNI, 0x17, 0xff01, 0x0a, 0x0b, 0x23, 0x10, 0x05,
+///   0x0d, 0x12, 0x33, 0x2d, 0x2b, 0x1b, GREASE, 0x15`；
+/// - 签名算法 8 项：`0403 0804 0401 0503 0805 0501 0806 0601`；
+/// - `supported_versions` 11 字节：GREASE + `0304 0303 0302 0301`；
+/// - `cert_compression` = `020002`（zlib + brotli），尾部固定 209 字节全零 padding（0x15）。
+fn build_edge_client_hello(
+    sni: &str,
+    random: &[u8; 32],
+    eph_pub: &[u8; 32],
+    alpn: &[String],
+) -> Vec<u8> {
+    let mut rng = OsRng;
+    let grease_suite = next_grease(&mut rng);
+    let grease_ext_a = next_grease(&mut rng);
+    let grease_ext_b = next_grease(&mut rng);
+    let grease_curve = next_grease(&mut rng);
+    let grease_ver = next_grease(&mut rng);
+    let grease_ks = grease_curve;
+
+    const SUITES: [u16; 15] = [
+        0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
+        0x009c, 0x009d, 0x002f, 0x0035,
+    ];
+
+    let mut exts: Vec<(u16, Vec<u8>)> = Vec::new();
+    exts.push((grease_ext_a, Vec::new()));
+    if !sni.is_empty() {
+        let name = sni.as_bytes();
+        let mut body = Vec::with_capacity(name.len() + 5);
+        body.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        body.extend_from_slice(name);
+        exts.push((0, body));
+    }
+    exts.push((0x17, Vec::new()));
+    exts.push((0xff01, vec![0]));
+    {
+        let groups = [grease_curve, 0x001d, 0x0017, 0x0018];
+        let mut b = Vec::with_capacity(groups.len() * 2 + 2);
+        b.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
+        for g in groups {
+            b.extend_from_slice(&g.to_be_bytes());
+        }
+        exts.push((0x0a, b));
+    }
+    exts.push((0x0b, vec![1, 0]));
+    exts.push((0x23, Vec::new()));
+    // ALPN：与其它指纹形态同一套规则——配置为空发 h2 / http/1.1。
+    let protos: Vec<&[u8]> = if alpn.is_empty() {
+        vec![b"h2".as_slice(), b"http/1.1".as_slice()]
+    } else {
+        alpn.iter().map(|s| s.as_bytes()).collect()
+    };
+    {
+        let mut list = Vec::new();
+        for p in protos {
+            list.push(p.len() as u8);
+            list.extend_from_slice(p);
+        }
+        let mut b = Vec::with_capacity(list.len() + 2);
+        b.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        b.extend_from_slice(&list);
+        exts.push((0x10, b));
+    }
+    exts.push((0x05, vec![1, 0, 0, 0, 0]));
+    {
+        let algs: [u16; 8] = [
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+        ];
+        let mut b = Vec::with_capacity(algs.len() * 2 + 2);
+        b.extend_from_slice(&((algs.len() * 2) as u16).to_be_bytes());
+        for a in algs {
+            b.extend_from_slice(&a.to_be_bytes());
+        }
+        exts.push((0x0d, b));
+    }
+    exts.push((0x12, Vec::new()));
+    {
+        let mut list = Vec::new();
+        list.extend_from_slice(&grease_ks.to_be_bytes());
+        list.extend_from_slice(&1u16.to_be_bytes());
+        list.push(0);
+        list.extend_from_slice(&0x001du16.to_be_bytes());
+        list.extend_from_slice(&32u16.to_be_bytes());
+        list.extend_from_slice(eph_pub);
+        let mut b = Vec::with_capacity(list.len() + 2);
+        b.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        b.extend_from_slice(&list);
+        exts.push((0x33, b));
+    }
+    exts.push((0x2d, vec![1, 1]));
+    exts.push((
+        0x2b,
+        vec![
+            10,
+            (grease_ver >> 8) as u8,
+            grease_ver as u8,
+            3,
+            4,
+            3,
+            3,
+            3,
+            2,
+            3,
+            1,
+        ],
+    ));
+    exts.push((0x1b, vec![2, 0, 2]));
+    exts.push((grease_ext_b, vec![0]));
+    // 尾部固定 209 字节全零 padding（RFC 7685，扩展体就是 padding 本身，长度一字不多）
+    exts.push((0x15, vec![0u8; 209]));
+
+    let mut ext_bytes = Vec::new();
+    for (id, body) in &exts {
+        ext_bytes.extend_from_slice(&id.to_be_bytes());
+        ext_bytes.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        ext_bytes.extend_from_slice(body);
+    }
+
+    let mut msg = Vec::with_capacity(ext_bytes.len() + 128);
+    msg.push(1u8);
+    msg.extend_from_slice(&[0, 0, 0]);
+    msg.extend_from_slice(&0x0303u16.to_be_bytes());
+    msg.extend_from_slice(random);
+    msg.push(32);
+    msg.extend_from_slice(&[0u8; 32]); // session id：调用方随后覆盖成随机值 / REALITY 加密值
+    msg.extend_from_slice(&((SUITES.len() * 2 + 2) as u16).to_be_bytes());
+    msg.extend_from_slice(&grease_suite.to_be_bytes());
+    for s in SUITES {
+        msg.extend_from_slice(&s.to_be_bytes());
+    }
+    msg.push(1);
+    msg.push(0);
+    msg.extend_from_slice(&(ext_bytes.len() as u16).to_be_bytes());
+    msg.extend_from_slice(&ext_bytes);
+    let len = msg.len() - 4;
+    msg[1] = (len >> 16) as u8;
+    msg[2] = (len >> 8) as u8;
+    msg[3] = (len & 0xff) as u8;
+    msg
+}
+
 /// Firefox（uTLS `HelloFirefox_Auto`）形态的 ClientHello。
 ///
 /// 抓包实测官方 26.11.9 `fingerprint: firefox` 的固定形状（多次抓取逐字节可比，
@@ -1690,6 +1841,11 @@ where
         && explicit_shares.is_none()
     {
         build_safari_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, alpn)
+    } else if policy.and_then(|p| p.fingerprint.as_deref()) == Some("edge")
+        && explicit_shares.is_none()
+    {
+        // edge 形态没有 11ec 混合组，`mlkem_for_hello` 在这里用不上
+        build_edge_client_hello(sni, &random, eph_pub.as_bytes(), alpn)
     } else if chrome_fingerprint && explicit_shares.is_none() {
         build_chrome_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, alpn)
     } else {
