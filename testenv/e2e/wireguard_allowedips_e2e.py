@@ -121,8 +121,24 @@ def wait_up(port, deadline=15):
     return False
 
 
+def port_busy(port):
+    """端口被上一轮残留进程占着时，本用例会「两侧同时连不上」，要提前点明。"""
+    s = socket.socket()
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", port))
+        return False
+    except OSError:
+        return True
+    finally:
+        s.close()
+
+
 def run_case(label, binary, cfg_path, log_path, expect_data, port=SOCKS_PORT):
     """跑一次：返回 (REP 码, 是否拿到 wg-tcp-ok, 连接是否被对端关闭)。"""
+    if port_busy(port):
+        check(f"{label} 端口 {port} 未被占用", False, f"先 pkill -f '{binary} run' 再重跑")
+        return None, False, False
     errlog = open(log_path, "w")
     proc = subprocess.Popen([binary, "run", "-c", cfg_path], stdout=errlog, stderr=errlog, text=True)
     try:
@@ -178,10 +194,6 @@ def main():
     os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
     workdir = tempfile.mkdtemp(prefix="wg-allowedips-")
     secret, our_pub = v6.gen_key()
-    peer, go_port, go_pub = v6.start_peer(our_pub, os.path.join(ROOT, "logs", "wireguard-allowedips-peer.log"))
-    if peer is None:
-        print("wireguard-go 对端起不来")
-        return 1
 
     cases = [
         ("[1] allowedIPs 覆盖目标（fd00::/8）", ["fd00::/8"], True),
@@ -191,6 +203,14 @@ def main():
     ]
     results = {}
     for idx, (title, allowed, expect_data) in enumerate(cases):
+        # 每个用例起一套独立对端：wireguard-go 的内存假 TUN 只服务有限条 flow，
+        # 复用同一 peer 连跑三轮时后面几轮会「两侧同时拿不到数据」，看起来像被测代码坏了。
+        peer, go_port, go_pub = v6.start_peer(
+            our_pub, os.path.join(ROOT, "logs", f"wireguard-allowedips-peer-{idx}.log")
+        )
+        if peer is None:
+            check(f"{title}：wireguard-go 对端起不来", False)
+            continue
         cfg = build_cfg(secret, go_pub, go_port, allowed, port=SOCKS_PORT + idx * 2)
         cfg_path = os.path.join(workdir, f"case{idx}.json")
         with open(cfg_path, "w") as f:
@@ -209,9 +229,8 @@ def main():
             f"rxray={res['rxray']} official={res['official']}",
         )
         results[idx] = res
-
-    peer.kill()
-    peer.wait()
+        peer.kill()
+        peer.wait()
 
     print(f"\n结果: {ok} passed, {fail} failed")
     return 0 if fail == 0 else 1
