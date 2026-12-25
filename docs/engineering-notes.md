@@ -903,3 +903,20 @@ dns ×4），全量 1388 条。
 
 按此口径扫 `testenv/configs` 299 条真实配置（`-test`）：一致 291 / 不一致 0 / 抖动 7，剩余抖动
 全部是官方自身的异步日志丢行（vmess/ss 客户端、burst interval 警告）。
+
+## 标量字段量级与类型口径（`port` 是 uint32）
+
+`port` 在官方结构体里是 `uint32`（不是 `uint16`）：`port: 70000` 能通过 `-test`，不会报端口越界；
+而 `port` 写成对象 / 数组 / 布尔 / 小数 / 负数时，先由 `PortRange.UnmarshalJSON` 回显原文，再附 Go 解码错：
+
+```
+infra/conf: invalid port: {"a": 1} > json: cannot unmarshal object into Go value of type uint32
+```
+
+顶层结构体字段写错类型则不带 `infra/conf:` 前缀，直接是
+`json: cannot unmarshal <kind> into Go struct field Config.<路径> of type <Go 类型>`，
+例如 `Config.policy.levels.0.handshake of type uint32`、`Config.dns of type conf.DNSConfig`、
+`Config.routing of type conf.RouterConfig`。`listen` 走自己的 `invalid address: <原文>` 前缀。
+
+两个反直觉点：`mux.concurrency` 写字符串（`"x"`）或负数都**不报错**（该字段不做类型/范围校验）；
+`port: 70000` 同样接受。16 条样本实测与官方逐字一致（含 `char` 位置），已固化进 `config_diff`。

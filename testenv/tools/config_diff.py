@@ -3524,6 +3524,55 @@ protocol = "freedom"
     ]:
         add(_n, _c)
 
+    # 标量字段写错类型：`port` 走 `infra/conf: invalid port: <原文> > json: cannot unmarshal
+    # <kind> into Go value of type uint32`（`port` 是 uint32，70000 也接受，不做 0-65535 检查）；
+    # 顶层结构体字段走 `json: cannot unmarshal <kind> into Go struct field Config.<path> of type <T>`。
+    for _n, _c in [
+        ("类型错 port 为对象",
+         {"inbounds": [{"protocol": "socks", "port": {"a": 1}, "settings": {}}],
+          "outbounds": [freedom]}),
+        ("类型错 port 为数组",
+         {"inbounds": [{"protocol": "socks", "port": [1], "settings": {}}],
+          "outbounds": [freedom]}),
+        ("类型错 port 为布尔",
+         {"inbounds": [{"protocol": "socks", "port": True, "settings": {}}],
+          "outbounds": [freedom]}),
+        ("类型错 port 为小数",
+         {"inbounds": [{"protocol": "socks", "port": 10800.5, "settings": {}}],
+          "outbounds": [freedom]}),
+        ("类型错 port 为负数",
+         {"inbounds": [{"protocol": "socks", "port": -1, "settings": {}}],
+          "outbounds": [freedom]}),
+        ("port 超过 65535 仍接受",
+         {"inbounds": [{"protocol": "socks", "port": 70000, "settings": {}}],
+          "outbounds": [freedom]}),
+        ("类型错 listen 为数字", {"inbounds": [dict(socks_in, listen=1234)],
+                                "outbounds": [freedom]}),
+        ("mux concurrency 为字符串仍接受",
+         {"inbounds": [dict(socks_in, mux={"enabled": True, "concurrency": "x"})],
+          "outbounds": [freedom]}),
+        ("mux concurrency 为负数仍接受",
+         {"inbounds": [dict(socks_in, mux={"enabled": True, "concurrency": -3})],
+          "outbounds": [freedom]}),
+        ("类型错 policy 数值字段为字符串",
+         {"inbounds": [socks_in], "outbounds": [freedom],
+          "policy": {"levels": {"0": {"handshake": "x"}}}}),
+        ("类型错 policy 数值字段为对象",
+         {"inbounds": [socks_in], "outbounds": [freedom],
+          "policy": {"levels": {"0": {"connIdle": {}}}}}),
+        ("类型错 log.loglevel 为数字",
+         {"inbounds": [socks_in], "outbounds": [freedom], "log": {"loglevel": 1}}),
+        ("类型错 log.access 为数字",
+         {"inbounds": [socks_in], "outbounds": [freedom], "log": {"access": 1}}),
+        ("类型错 stats 为布尔",
+         {"inbounds": [socks_in], "outbounds": [freedom], "stats": True}),
+        ("类型错 dns 为布尔",
+         {"inbounds": [socks_in], "outbounds": [freedom], "dns": True}),
+        ("类型错 routing 为数组",
+         {"inbounds": [socks_in], "outbounds": [freedom], "routing": []}),
+    ]:
+        add(_n, _c)
+
     # 各层字段写 `null`：官方 `json.Unmarshal` 把它当「该层留空」等同缺省，
     # 只有 `port: null` 例外（`Listen on AnyIP but no Port(s) set in InboundDetour.`）。
     for _n, _c in [
