@@ -71,7 +71,7 @@ pub(crate) async fn handle_udp_direct(
                     *client_peer.lock_ok() = Some(peer);
                     crate::session::log_info(
                         sid,
-                        format!("proxy/socks: client UDP connection from udp:{}:{},", peer.ip(), peer.port())
+                        format!("proxy/socks: client UDP connection from udp:{},", crate::logsink::fmt_addr(peer.ip(), peer.port()))
                             .trim_end_matches(','),
                     );
                 } else {
@@ -350,7 +350,7 @@ pub(crate) async fn handle_udp_direct(
                             crate::session::log_info(
                                 sid,
                                 &udp_dispatcher_line(
-                                    &format!("udp:{host}:{port}"),
+                                    &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
                                     &out_tag,
                                     rule_tag.as_deref(),
                                 ),
@@ -359,7 +359,7 @@ pub(crate) async fn handle_udp_direct(
                         if !out_tag.is_empty() {
                             access_pending = Some((
                                 format!("udp:{peer}"),
-                                format!("udp:{host}:{port}"),
+                                format!("udp:{}", crate::logsink::fmt_host(&host, port)),
                                 udp_access_detour(in_tag, &out_tag, hit),
                             ));
                         }
@@ -501,7 +501,8 @@ pub(crate) async fn handle_udp_direct(
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "proxy/freedom: connection opened to udp:{host}:{port}, local endpoint {local_ep}, remote endpoint {addr}"
+                            "proxy/freedom: connection opened to udp:{}, local endpoint {local_ep}, remote endpoint {addr}",
+                            crate::logsink::fmt_host(&host, port)
                         ),
                     );
                     // freedom `noises`：新目标的第一个真实包之前先发噪声（官方对 DNS 53 端口跳过）。

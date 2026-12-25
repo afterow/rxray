@@ -48,7 +48,7 @@ pub(crate) fn mixed_sniff_access(
             if access_to_url {
                 format!("//{}:{}", req.host, req.port)
             } else {
-                format!("tcp:{}:{}", req.host, req.port)
+                format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port))
             }
         }
     };
@@ -465,7 +465,7 @@ pub(crate) async fn dispatch_stream_resolved<C>(
     // `transport/internet: dialing to tcp:<dest>`（Debug）。都在 access 行之前。
     let mut dispatcher_out: Option<String> = None;
     if let Some(sid) = access_sid {
-        let dest = format!("tcp:{}:{}", req.host, req.port);
+        let dest = format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port));
         // 官方 `default route` 与实际出站类型无关：只看 `PickRoute` 有没有命中规则（批次 440）。
         // 官方 `outTag := route.GetOutboundTag()`：命中规则时取规则目标（balancer 取成员、
         // freedom 取自身 tag），handler 不存在时只告警、不打 detour 行（批次 442）。
@@ -887,7 +887,7 @@ pub(crate) async fn dial_through_dispatcher(
     // 官方这条路径也过 dispatcher，日志与入站转发同款（DNS 拨号没有 session id）：
     // `app/dispatcher: default route for tcp:<dest>` 或
     // `app/dispatcher: taking detour [<tag>] for [tcp:<dest>]`，随后是拨号行。
-    let dest = format!("tcp:{host}:{port}");
+    let dest = format!("tcp:{}", crate::logsink::fmt_host(host, port));
     crate::log_line(
         crate::LogLevel::Info,
         &format!("app/dispatcher: default route for {dest}"),
@@ -903,12 +903,12 @@ pub(crate) async fn dial_through_dispatcher(
             if let Some(server) = p.vnexts.first().map(|v| v.server.clone()) {
                 crate::log_line(
                     crate::LogLevel::Info,
-                    &format!("transport/internet/tcp: dialing TCP to tcp:{server}"),
+                    &format!("transport/internet/tcp: dialing TCP to tcp:{}", crate::logsink::fmt_hp(&server)),
                 );
             } else if let Some((addr, _, _)) = p.ss_server.as_ref() {
                 crate::log_line(
                     crate::LogLevel::Info,
-                    &format!("transport/internet/tcp: dialing TCP to tcp:{addr}"),
+                    &format!("transport/internet/tcp: dialing TCP to tcp:{}", crate::logsink::fmt_hp(addr)),
                 );
             }
         }
@@ -916,7 +916,7 @@ pub(crate) async fn dial_through_dispatcher(
         | Target::Misc(crate::app::router::MiscOutbound::Http { addr, .. }, _) => {
             crate::log_line(
                 crate::LogLevel::Info,
-                &format!("transport/internet/tcp: dialing TCP to tcp:{addr}"),
+                &format!("transport/internet/tcp: dialing TCP to tcp:{}", crate::logsink::fmt_hp(addr)),
             );
         }
         _ => {}
@@ -1102,8 +1102,8 @@ where
         crate::session::log_info(
             id,
             &format!(
-                "app/reverse: dispatching request to tcp:{}:{} via {out_tag}",
-                req.host, req.port
+                "app/reverse: dispatching request to tcp:{} via {out_tag}",
+                crate::logsink::fmt_host(&req.host, req.port)
             ),
         );
     }

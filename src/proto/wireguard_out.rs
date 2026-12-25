@@ -159,6 +159,36 @@ impl WgSettings {
     }
 }
 
+/// 单个 peer 是否放行 `ip`。
+///
+/// 官方 `infra/conf/wireguard.go:50`：`allowedIPs` **缺省（nil）** 时补
+/// `["0.0.0.0/0", "::0/0"]`（等效全放行）；写成 `[]` 才是「一条路由都没有」。
+/// JSON 里就是「键不出现」与「键为空数组」的区别，serde 用 `Option<Vec<_>>` 区分。
+fn peer_allows(peer: &WgPeer, ip: std::net::IpAddr) -> bool {
+    match peer.allowed_ips.as_deref() {
+        None => true,
+        Some(list) => list.iter().any(|c| match parse_cidr(c) {
+            Ok((base, prefix)) => prefix_contains(base, prefix, ip),
+            Err(_) => false,
+        }),
+    }
+}
+
+impl WgSettings {
+    /// 目标是否落在任一 peer 的 `allowedIPs` 内。
+    ///
+    /// 官方把每条 `allowed_ip` 原样写进 wireguard-go 的 UAPI，由 netstack 当路由表用：
+    /// 不在任何 allowedIPs 内的目标根本没有路由，包不会进隧道（握手也不发起）。
+    /// 本仓此前不看这个字段，会把这类目标也塞进隧道。
+    pub fn allows(&self, ip: std::net::IpAddr) -> bool {
+        self.peers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|p| peer_allows(p, ip))
+    }
+}
+
 /// 解析官方允许的密钥写法：优先按 64 位 hex，其次 32 字节 base64。
 pub fn parse_key(s: &str) -> Result<[u8; 32], String> {
     use base64::Engine as _;
@@ -248,6 +278,29 @@ impl WgDevice {
             },
         })
     }
+}
+
+/// 某个 CIDR 是否包含 `ip`（v4 与 v6 不互通，前缀按位比）。
+fn prefix_contains(base: IpAddress, prefix: u8, ip: std::net::IpAddr) -> bool {
+    let (base_bytes, ip_bytes): (Vec<u8>, Vec<u8>) = match (base, ip) {
+        (IpAddress::Ipv4(b), std::net::IpAddr::V4(v)) => (b.0.to_vec(), v.octets().to_vec()),
+        (IpAddress::Ipv6(b), std::net::IpAddr::V6(v)) => (b.0.to_vec(), v.octets().to_vec()),
+        _ => return false,
+    };
+    let bits = prefix as usize;
+    if bits > base_bytes.len() * 8 {
+        return false;
+    }
+    let full = bits / 8;
+    if base_bytes[..full] != ip_bytes[..full] {
+        return false;
+    }
+    let rem = bits % 8;
+    if rem == 0 {
+        return true;
+    }
+    let mask = 0xffu8 << (8 - rem);
+    (base_bytes[full] & mask) == (ip_bytes[full] & mask)
 }
 
 fn parse_cidr(s: &str) -> Result<(IpAddress, u8), String> {
@@ -357,6 +410,8 @@ pub struct WireguardOutbound {
     dev: WgDevice,
     driver: Mutex<Option<Arc<Driver>>>,
     ip_strategy: IpStrategy,
+    /// 所有 peer 的 `allowedIPs` 并集（官方 netstack 的路由表口径）。
+    allowed: Vec<(IpAddress, u8)>,
 }
 
 impl std::fmt::Debug for WireguardOutbound {
@@ -383,10 +438,28 @@ impl WireguardOutbound {
             .unwrap_or("");
         let ip_strategy = IpStrategy::parse(raw)
             .ok_or_else(|| format!("wireguard: 不支持 domainStrategy {raw}"))?;
+        let mut allowed = Vec::new();
+        for peer in s.peers.as_deref().unwrap_or_default() {
+            match peer.allowed_ips.as_deref() {
+                // 缺省即官方补的 `0.0.0.0/0` + `::0/0`
+                None => {
+                    allowed.push((IpAddress::v4(0, 0, 0, 0), 0));
+                    allowed.push((IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 0), 0));
+                }
+                Some(list) => {
+                    for cidr in list {
+                        if let Ok((base, prefix)) = parse_cidr(cidr) {
+                            allowed.push((base, prefix));
+                        }
+                    }
+                }
+            }
+        }
         Ok(WireguardOutbound {
             dev: WgDevice::build(s)?,
             driver: Mutex::new(None),
             ip_strategy,
+            allowed,
         })
     }
 
@@ -404,6 +477,13 @@ impl WireguardOutbound {
             .unwrap_or(0)
             % n;
         Some(*c[idx])
+    }
+
+    /// 目标是否被 peer 的 `allowedIPs` 放行（官方 netstack 没有路由就发不出去）。
+    pub fn allowed_target(&self, ip: std::net::IpAddr) -> bool {
+        self.allowed
+            .iter()
+            .any(|(base, prefix)| prefix_contains(*base, *prefix, ip))
     }
 
     pub fn local_public_key(&self) -> [u8; 32] {
@@ -437,7 +517,11 @@ impl WireguardOutbound {
         Ok(d)
     }
 
-    pub async fn connect_tcp(&self, dst: SocketAddr) -> io::Result<WgStream> {
+    pub async fn connect_tcp(&self, dst: SocketAddr) -> io::Result<WgTcp> {
+        if !self.allowed_target(dst.ip()) {
+            // 官方的观察结果就是「连上了但一个字节都不来」，见 `DeadConn` 注释。
+            return Ok(WgTcp::Dead(DeadConn));
+        }
         let d = self.driver()?;
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (back_tx, back_rx) = mpsc::unbounded_channel();
@@ -465,16 +549,19 @@ impl WireguardOutbound {
                 ))
             }
         }
-        Ok(WgStream {
+        Ok(WgTcp::Live(WgStream {
             out: out_tx,
             back: back_rx,
             partial: None,
             off: 0,
             eof: false,
-        })
+        }))
     }
 
     pub async fn connect_udp(&self, dst: SocketAddr) -> io::Result<WgUdp> {
+        if !self.allowed_target(dst.ip()) {
+            return Ok(WgUdp::Dead);
+        }
         let d = self.driver()?;
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (back_tx, back_rx) = mpsc::unbounded_channel();
@@ -502,7 +589,7 @@ impl WireguardOutbound {
                 ))
             }
         }
-        Ok(WgUdp {
+        Ok(WgUdp::Live {
             out: out_tx,
             back: back_rx,
         })
@@ -599,25 +686,131 @@ impl AsyncWrite for WgStream {
 }
 
 /// 隧道内的 UDP 会话。
-pub struct WgUdp {
-    out: mpsc::UnboundedSender<Vec<u8>>,
-    back: mpsc::UnboundedReceiver<Vec<u8>>,
+pub enum WgUdp {
+    /// 目标在 `allowedIPs` 内，走真实隧道。
+    Live {
+        out: mpsc::UnboundedSender<Vec<u8>>,
+        back: mpsc::UnboundedReceiver<Vec<u8>>,
+    },
+    /// 目标不在任何 peer 的 `allowedIPs` 内：官方 netstack 没有路由，
+    /// 报文被静默丢弃（不回 ICMP，也永远收不到回包）。
+    Dead,
 }
 
 impl WgUdp {
     pub async fn send(&self, data: &[u8]) -> io::Result<()> {
-        self.out
-            .send(data.to_vec())
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wireguard UDP 会话已关闭"))
+        match self {
+            WgUdp::Live { out, .. } => out.send(data.to_vec()).map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "wireguard UDP 会话已关闭")
+            }),
+            WgUdp::Dead => Ok(()),
+        }
     }
 
     pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
-        match self.back.recv().await {
-            Some(v) => Ok(v),
-            None => Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "wireguard UDP 会话已关闭",
-            )),
+        match self {
+            WgUdp::Live { back, .. } => match back.recv().await {
+                Some(v) => Ok(v),
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "wireguard UDP 会话已关闭",
+                )),
+            },
+            WgUdp::Dead => std::future::pending().await,
+        }
+    }
+}
+
+/// `allowedIPs` 之外的目标：TCP 侧同样「连上但永远没有数据」。
+///
+/// 官方 `proxy/wireguard` 用 gVisor netstack + `allowed_ip` 当路由表，SOCKS 先把
+/// 成功回执发出去、随后 `DialContext` 卡在没有路由的目标上，客户端看到的就是
+/// 「连接建立后一直空着」，直到 `connIdle` 把它收掉。这里用「读永远 Pending、
+/// 写直接丢弃」复刻同一观察结果：不发包、不报错、也不提前关连接。
+pub struct DeadConn;
+
+impl AsyncRead for DeadConn {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl AsyncWrite for DeadConn {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// 隧道内 TCP 的两态句柄：真实会话或「没有任何路由」的黑洞。
+pub enum WgTcp {
+    Live(WgStream),
+    Dead(DeadConn),
+}
+
+impl AsyncRead for WgTcp {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            WgTcp::Live(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            WgTcp::Dead(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for WgTcp {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            WgTcp::Live(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            WgTcp::Dead(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            WgTcp::Live(s) => std::pin::Pin::new(s).poll_flush(cx),
+            WgTcp::Dead(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            WgTcp::Live(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            WgTcp::Dead(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -1192,6 +1385,42 @@ mod tests {
         let mut pkt = vec![0x45, 0, 0, 20];
         pkt.resize(64, 0);
         assert_eq!(ip_len(&pkt), 20);
+    }
+
+    /// `allowedIPs` 当路用：v4 / v6 各按前缀比，且不同族互不放行。
+    #[test]
+    fn allowed_ips_filter_targets() {
+        let s: WgSettings = serde_json::from_str(
+            r#"{"secretKey":"a","peers":[{"publicKey":"b","allowedIPs":["10.0.0.0/8","fd00::/64"]}]}"#,
+        )
+        .unwrap();
+        assert!(s.allows("10.1.2.3".parse().unwrap()));
+        assert!(!s.allows("11.0.0.1".parse().unwrap()));
+        assert!(s.allows("fd00::1".parse().unwrap()));
+        assert!(!s.allows("fd01::1".parse().unwrap()));
+        assert!(!s.allows("::ffff:10.1.2.3".parse().unwrap()));
+
+        // 前缀边界：/31 只放行同两个地址，/0 放行整族
+        let s: WgSettings = serde_json::from_str(
+            r#"{"secretKey":"a","peers":[{"allowedIPs":["10.0.0.0/31"]},{"allowedIPs":["::/0"]}]}"#,
+        )
+        .unwrap();
+        assert!(s.allows("10.0.0.1".parse().unwrap()));
+        assert!(!s.allows("10.0.0.2".parse().unwrap()));
+        assert!(s.allows("2001:db8::1".parse().unwrap()));
+
+        // 没写 allowedIPs（键缺省）时官方补 `0.0.0.0/0` + `::0/0`，等于全放行。
+        let s: WgSettings =
+            serde_json::from_str(r#"{"secretKey":"a","peers":[{"publicKey":"b"}]}"#).unwrap();
+        assert!(s.allows("10.0.0.1".parse().unwrap()));
+        assert!(s.allows("2001:db8::1".parse().unwrap()));
+
+        // 显式空数组才是「一条路由都没有」，什么都不放行。
+        let s: WgSettings =
+            serde_json::from_str(r#"{"secretKey":"a","peers":[{"publicKey":"b","allowedIPs":[]}]}"#)
+                .unwrap();
+        assert!(!s.allows("10.0.0.1".parse().unwrap()));
+        assert!(!s.allows("2001:db8::1".parse().unwrap()));
     }
 
     #[test]

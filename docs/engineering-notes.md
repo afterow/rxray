@@ -1630,3 +1630,47 @@ UDP 发往目标地址，等于绕过出站——表现为 wireguard 入站打�
   （先 `shutdown()` 写侧，等目标也 EOF 才 `close_socket()` 回 FIN）。目标端不关时，
   官方立刻回 FIN、本仓一直等——这是**有意保留的差异**：半关闭不会丢掉「客户端关写侧
   之后才回来的响应」。让回显回完即关，两边都收敛到「服务端发 FIN」，官方就能当参照物。
+
+## wireguard 出站的 `allowedIPs` 是路由表，不是装饰（2026-12-26）
+
+官方 `proxy/wireguard/client.go` 把每个 peer 的 `allowed_ip` 原样写进 wireguard-go 的
+UAPI（`route_allowed_ips=true`），也就是交给 netstack 当**路由表**用。于是内层目的地必须
+命中某个 peer 的 `allowedIPs` 才有路由；越界时 `DialContext` 一直挂着：SOCKS 侧**已经
+回过 `REP=0`**（连接算建立成功），但一个字节都不会进隧道，不报错、也不关连接。
+
+rxray 早期完全无视这个字段，任何内层目标都照发（数据漏进隧道），属于真实差异。改法：
+
+- `WgSettings::allows(ip)` 取**所有 peer** `allowedIPs` 的并集做前缀匹配（`prefix_contains`，
+  逐条 `parse_cidr`），一个 `allowedIPs` 都不给就什么都不放行；
+- `WireguardOutbound.allowed` 在构造期预解析，`allowed_target(ip)` 判定；
+- 越界时 `connect_tcp` 返回 `WgTcp::Dead(DeadConn)`（读永远 `Pending`、写直接吞掉）、
+  `connect_udp` 返回 `WgUdp::Dead`（`send` 成功、`recv` 永远 `pending`），复刻官方
+  「连上但没数据」；`WgTcp`/`WgUdp` 因此从结构体改成两态枚举，读写方法逐条转发。
+
+`testenv/e2e/wireguard_allowedips_e2e.py` 覆盖三条：`allowedIPs: ["fd00::/8"]` 覆盖目标
+（正向对照，防「一律拒绝」式假通过）、`["10.0.0.0/8"]` 与 `[fd00::1]:80` 不匹配
+（`REP=0` + 2.5s 无数据 + 连接不被关）、完全不给 `allowedIPs`；三条都比 rxray 与官方结论。
+
+## 日志里 IPv6 目标必须带方括号（2026-12-26）
+
+`socks + freedom` 连 `[::1]:26621` 时，官方日志是 `tcp:[::1]:26621`，本仓写成
+`tcp:::1:26621`——少一对**方括号**，而且出现在整条链路上：`proxy/socks: TCP Connect
+request to`、`app/dispatcher: default route for`、`transport/internet/tcp: dialing TCP
+to`、accepted 行的 `to`、`proxy/freedom: connection opened to`。
+
+官方口径在 `common/net/address.go:165`：`ipv6Address.String()` 返回 `"[" + ip + "]"`，
+`Destination.NetAddr()/String()` 只是 `Address.String() + ":" + Port.String()`，所以
+v6 目标天然带方括号，域名与 IPv4 原样。本仓各处自己拼 `format!("tcp:{}:{}", host, port)`，
+只在少数地方（`serve.rs` 的 mux 行、vless/vmess/trojan 服务端）手工判过 `contains(':')`。
+
+修法：`obs::logsink::fmt_host(host, port)` 收口——能 `parse::<IpAddr>()` 就走已有的
+`fmt_addr`（v4 原样、v6 加方括号），否则当域名拼 `host:port`；已带方括号的输入不会重复加。
+所有 `tcp:`/`udp:` 目标串（dispatch / router / run / serve / outbound / udp / udpdirect /
+socksout / mux / trojan_server / `socks_connect_line`）统一改走它，源地址侧继续用
+`fmt_addr`。另外两处是协议文本而非日志，同样要带方括号：
+
+- access 行的 `to`（`AccessMessage.To` 是 `destination.String()`），含 `orig_to`；
+- 链式 http 出站的 `CONNECT <target> HTTP/1.1` 与 `Host:` 头：官方
+  `proxy/http/client.go:79` 用 `target.NetAddr()`。
+
+单测 `fmt_host_brackets_ipv6` 钉住 v4/域名/v6/映射地址/已带括号五种输入。

@@ -86,13 +86,14 @@ pub(crate) async fn handle_udp(
                 crate::log_line(
                     crate::LogLevel::Debug,
                     &format!(
-                        "[{sid}] proxy/socks: send packet to udp:{host}:{port} with {} bytes",
+                        "[{sid}] proxy/socks: send packet to udp:{} with {} bytes",
+                        crate::logsink::fmt_host(&host, port),
                         payload.len()
                     ),
                 );
                 crate::log_line(
                     crate::LogLevel::Debug,
-                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{host}:{port}"),
+                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{}", crate::logsink::fmt_host(&host, port)),
                 );
                 if !sessions.contains_key(&key) {
                     // UDP 路由：建中继会话前按目标应用
@@ -111,7 +112,7 @@ pub(crate) async fn handle_udp(
                     // 之后 dispatcher 派发成功写 access（`->`）与 `taking detour`。
                     crate::session::log_info(
                         sid,
-                        &format!("transport/internet/udp: establishing new connection for udp:{host}:{port}"),
+                        &format!("transport/internet/udp: establishing new connection for udp:{}", crate::logsink::fmt_host(&host, port)),
                     );
                     let rule_tag = ctx.route_hit_rule(
                         &host,
@@ -124,14 +125,14 @@ pub(crate) async fn handle_udp(
                     crate::logsink::write_access_detour(
                         &log_timestamp(),
                         &format!("udp:{peer}"),
-                        &format!("udp:{host}:{port}"),
+                        &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
                         Some(&udp_access_detour(inbound_tag, outbound_tag, hit)),
                         None,
                     );
                     crate::session::log_info(
                         sid,
                         &udp_dispatcher_line(
-                            &format!("udp:{host}:{port}"),
+                            &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
                             outbound_tag,
                             rule_tag.as_deref(),
                         ),
@@ -216,7 +217,7 @@ pub(crate) async fn handle_udp(
                         log_outbound_tcp_dial(sid, server, &ss);
                         let mut st = open_transport(server, &ss, via).await?;
                         trojan::write_request_udp(&mut st, pw, &host, port).await?;
-                        log_tunneling_request(sid, "proxy/trojan", &format!("udp:{host}:{port}"), server);
+                        log_tunneling_request(sid, "proxy/trojan", &format!("udp:{}", crate::logsink::fmt_host(&host, port)), server);
                         let (mut rd, mut wr) = tokio::io::split(st);
                         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                         let s2 = socket.clone();
@@ -264,7 +265,7 @@ pub(crate) async fn handle_udp(
                                 sid,
                             )
                             .await?;
-                            log_tunneling_request(sid, "proxy/vmess/outbound", &format!("udp:{host}:{port}"), server);
+                            log_tunneling_request(sid, "proxy/vmess/outbound", &format!("udp:{}", crate::logsink::fmt_host(&host, port)), server);
                             c
                         }
                         None => {
@@ -286,7 +287,7 @@ pub(crate) async fn handle_udp(
                                 st = Transport::Enc(plain);
                             }
                             vless::write_udp_request(&mut st, uuid, None, &host, port).await?;
-                            log_tunneling_request(sid, "proxy/vless/outbound", &format!("udp:{host}:{port}"), server);
+                            log_tunneling_request(sid, "proxy/vless/outbound", &format!("udp:{}", crate::logsink::fmt_host(&host, port)), server);
                             udp::spawn_client(
                                 st,
                                 socket.clone(),
@@ -921,7 +922,7 @@ pub(crate) fn spawn_dokodemo_udp(
                 // 官方 UDP 与 TCP 共用 `DokodemoDoor.Process`：每个来源（PacketConn）一次
                 // `processing connection from: <peer>` + `received request for <peer>`，同 ctx id。
                 let sid = crate::session::new_id();
-                let peer_text = format!("{}:{}", peer.ip(), peer.port());
+                let peer_text = crate::logsink::fmt_addr(peer.ip(), peer.port());
                 crate::log_line(
                     crate::LogLevel::Debug,
                     &format!("[{sid}] proxy/dokodemo: processing connection from: {peer_text}"),
@@ -974,7 +975,7 @@ pub(crate) fn spawn_dokodemo_udp(
                     crate::session::log_info(
                         sid,
                         &udp_dispatcher_line(
-                            &format!("udp:{}:{}", host, port),
+                            &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
                             &doko_out_tag,
                             rule_tag.as_deref(),
                         ),
@@ -985,7 +986,7 @@ pub(crate) fn spawn_dokodemo_udp(
                         &log_timestamp(),
                         // 官方 dokodemo UDP 的 access 源地址是裸 `<peer>`（socks UDP 才带 `udp:` 前缀）。
                         &peer_text,
-                        &format!("udp:{}:{}", host, port),
+                        &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
                         Some(&udp_access_detour(&inbound_tag, &out_tag, hit)),
                         None,
                     );
@@ -1032,8 +1033,8 @@ pub(crate) fn spawn_dokodemo_udp(
                     crate::log_line(
                         crate::LogLevel::Debug,
                         &format!(
-                            "[{sid}] transport/internet: dialing to udp:{}:{}",
-                            host, port
+                            "[{sid}] transport/internet: dialing to udp:{}",
+                            crate::logsink::fmt_host(&host, port)
                         ),
                     );
                     // 官方 freedom 的 UDP 走 `net.ListenUDP("udp", nil)`，local endpoint 是 `[::]:<port>`
@@ -1061,8 +1062,8 @@ pub(crate) fn spawn_dokodemo_udp(
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "proxy/freedom: connection opened to udp:{}:{}, local endpoint {local_ep}, remote endpoint {dest_addr}",
-                            host, port
+                            "proxy/freedom: connection opened to udp:{}, local endpoint {local_ep}, remote endpoint {dest_addr}",
+                            crate::logsink::fmt_host(&host, port)
                         ),
                     );
                     let sock = std::sync::Arc::new(sock);
@@ -1130,7 +1131,7 @@ pub(crate) fn spawn_dokodemo_udp(
                     Some(s) => format!("UDP:{s}"),
                     None => chosen.server.clone(),
                 };
-                log_tunneling_request(sid, pkg, &format!("udp:{}:{}", host, port), &via_text);
+                log_tunneling_request(sid, pkg, &format!("udp:{}", crate::logsink::fmt_host(&host, port)), &via_text);
                 let Some(local) = local else { continue };
                 let (tx, mut rx, _) = out.into_parts();
                 let sock = socket.clone();

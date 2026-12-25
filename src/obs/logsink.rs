@@ -608,6 +608,34 @@ pub fn fmt_addr(ip: std::net::IpAddr, port: u16) -> String {
     }
 }
 
+/// 日志目标 `host:port`：宿主是 IPv6 字面量时必须带方括号。
+///
+/// 官方 `net.Destination.String()` 拼的是 `Address.String()+":"+Port.String()`，而
+/// `common/net/address.go` 的 `ipv6Address.String()` 返回 `[<v6>]`，所以官方所有
+/// `tcp:`/`udp:` 日志串对 v6 目标都是 `tcp:[::1]:80`；域名与 IPv4 原样输出。
+pub fn fmt_host(host: &str, port: u16) -> String {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => fmt_addr(ip, port),
+        Err(_) => format!("{host}:{port}"),
+    }
+}
+
+/// 已经拼好的 `<host>:<port>` 串补方括号：裸 IPv6 前缀（`::1:80`）→ `[::1]:80`。
+///
+/// 给「变量里已经是 host:port」的日志点用（`dial_addr`、`vnext.server` 之类）；
+/// 已经带方括号或不是 IP 的一律原样返回，避免二次包裹。
+pub fn fmt_hp(hp: &str) -> String {
+    if hp.starts_with('[') {
+        return hp.to_string();
+    }
+    match hp.rsplit_once(':') {
+        Some((host, port)) if host.contains(':') && port.parse::<u16>().is_ok() => {
+            format!("[{host}]:{port}")
+        }
+        _ => hp.to_string(),
+    }
+}
+
 pub fn config_label() -> &'static str {
     "app/log: Logger started"
 }
@@ -615,6 +643,33 @@ pub fn config_label() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 官方 `net.Destination.String()` 对 v6 目标带方括号：
+    /// `ipv6Address.String()` 返回 `[<v6>]`，拼上 `":"+port` 得 `[::1]:80`。
+    /// 域名与 IPv4 保持 `host:port` 原样。
+    #[test]
+    fn fmt_host_brackets_ipv6() {
+        assert_eq!(fmt_host("example.com", 443), "example.com:443");
+        assert_eq!(fmt_host("127.0.0.1", 80), "127.0.0.1:80");
+        assert_eq!(fmt_host("::1", 80), "[::1]:80");
+        assert_eq!(fmt_host("fd00::2", 26621), "[fd00::2]:26621");
+        // 已经带方括号的输入不再重复加，避免出现 `[[::1]]`。
+        assert_eq!(fmt_host("[::1]", 80), "[::1]:80");
+        // 映射地址按 v6 输出，官方 `IPv6Address` 同样走方括号。
+        assert_eq!(fmt_host("::ffff:10.1.2.3", 80), "[::ffff:10.1.2.3]:80");
+    }
+
+    /// 已经拼好的 `host:port`：裸 IPv6 补方括号，其余原样。
+    #[test]
+    fn fmt_hp_brackets_bare_ipv6() {
+        assert_eq!(fmt_hp("example.com:443"), "example.com:443");
+        assert_eq!(fmt_hp("1.2.3.4:80"), "1.2.3.4:80");
+        assert_eq!(fmt_hp("::1:80"), "[::1]:80");
+        assert_eq!(fmt_hp("fd00::2:26621"), "[fd00::2]:26621");
+        assert_eq!(fmt_hp("[::1]:80"), "[::1]:80");
+        // 端口不是数字（例如 unix 路径或域名里带冒号）不做处理
+        assert_eq!(fmt_hp("a:b:c"), "a:b:c");
+    }
 
     #[test]
     fn batch365_classify_targets() {

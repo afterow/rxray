@@ -501,7 +501,7 @@ where
                 crate::logsink::write_access_full(
                     &crate::log_timestamp(),
                     &format!("tcp:{}", crate::logsink::fmt_addr(p.ip(), p.port())),
-                    &format!("udp:{}:{}", host, port),
+                    &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
                     Some((inbound_tag, out_tag.as_str())),
                     if email.is_empty() {
                         None

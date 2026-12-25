@@ -288,8 +288,8 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "transport/internet: replace destination with tcp:{}:{}",
-                            ip, req.port
+                            "transport/internet: replace destination with tcp:{}",
+                            crate::logsink::fmt_host(&ip.to_string(), req.port)
                         ),
                     );
                     dial_host = ip.to_string();
@@ -336,7 +336,7 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
                 .map_err(|e| {
                     io::Error::new(
                         e.kind(),
-                        format!("failed to open connection to tcp:{addr} > {e}"),
+                        format!("failed to open connection to tcp:{} > {e}", crate::logsink::fmt_hp(&addr)),
                     )
                 })?
             }
@@ -368,7 +368,7 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
                 .map_err(|e| {
                     io::Error::new(
                         e.kind(),
-                        format!("failed to open connection to tcp:{addr} > {e}"),
+                        format!("failed to open connection to tcp:{} > {e}", crate::logsink::fmt_hp(&addr)),
                     )
                 })?
             }
@@ -391,7 +391,7 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
                 .map_err(|e| {
                     io::Error::new(
                         e.kind(),
-                        format!("failed to open connection to tcp:{addr} > {e}"),
+                        format!("failed to open connection to tcp:{} > {e}", crate::logsink::fmt_hp(&addr)),
                     )
                 })?
             }
@@ -406,8 +406,9 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
             crate::log_line(
                 crate::LogLevel::Info,
                 &format!(
-                    "[{}] proxy/freedom: connection opened to tcp:{addr}, local endpoint {local}, remote endpoint {remote}",
-                    sid
+                    "[{}] proxy/freedom: connection opened to tcp:{}, local endpoint {local}, remote endpoint {remote}",
+                    sid,
+                    crate::logsink::fmt_hp(&addr)
                 ),
             );
         }

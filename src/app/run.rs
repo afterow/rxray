@@ -1645,11 +1645,11 @@ pub(crate) async fn spawn_inbound_listeners(
                                             };
                                             crate::session::log_info(
                                                 sid,
-                                                &format!("{pkg}: {verb} tcp:{host}:{port}{user_suffix}"),
+                                                &format!("{pkg}: {verb} tcp:{}{user_suffix}", crate::logsink::fmt_host(&host, port)),
                                             );
                                             let access = crate::AccessCtx {
                                                 from: crate::logsink::fmt_addr(ss_peer.ip(), ss_peer.port()),
-                                                to: format!("tcp:{host}:{port}"),
+                                                to: format!("tcp:{}", crate::logsink::fmt_host(&host, port)),
                                                 detour: true,
                                                 email: if email.is_empty() { None } else { Some(email.clone()) },
                                                 sid,
@@ -1992,7 +1992,7 @@ pub(crate) async fn spawn_inbound_listeners(
                                 let ctx = ctx.clone();
                                 let tag = tag.clone();
                                 async move {
-                                    let to = format!("tcp:{host}:{port}");
+                                    let to = format!("tcp:{}", crate::logsink::fmt_host(&host, port));
                                     dispatch_stream(
                                         ctx,
                                         s,

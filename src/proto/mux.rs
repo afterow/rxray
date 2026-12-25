@@ -471,8 +471,8 @@ where
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "common/mux: received request for udp:{}:{}",
-                            target.host, target.port
+                            "common/mux: received request for udp:{},",
+                            crate::logsink::fmt_host(&target.host, target.port)
                         ),
                     );
                     // 官方 xudp 子流也走 `routing`（`app/dispatcher` 的 UDP 分支）：
@@ -497,7 +497,7 @@ where
                             crate::logsink::write_access_full(
                                 &crate::log_timestamp(),
                                 &a.from,
-                                &format!("udp:{}:{}", target.host, target.port),
+                                &format!("udp:{}", crate::logsink::fmt_host(&target.host, target.port)),
                                 Some((a.in_tag.as_str(), out.as_str())),
                                 a.email.as_deref(),
                             );
@@ -767,8 +767,8 @@ where
                         crate::session::log_info(
                             sid,
                             &format!(
-                                "common/mux: received request for tcp:{}:{}",
-                                target.host, target.port
+                                "common/mux: received request for tcp:{},",
+                                crate::logsink::fmt_host(&target.host, target.port)
                             ),
                         );
                         // 子流同样过 dispatcher，管道容量按官方 `pipe.WithSizeLimit` 口径
@@ -808,7 +808,7 @@ where
                                     Some(p) => format!("tcp:{p}"),
                                     None => "tcp:".to_string(),
                                 },
-                                to: format!("tcp:{}:{}", req.host, req.port),
+                                to: format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port)),
                                 detour: true,
                                 email: None,
                                 sid,
@@ -868,8 +868,8 @@ where
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "common/mux: received request for tcp:{}:{}",
-                            target.host, target.port
+                            "common/mux: received request for tcp:{},",
+                            crate::logsink::fmt_host(&target.host, target.port)
                         ),
                     );
                     // 批次 473 C1：官方顺序为 received request 在前、access 在后
@@ -879,7 +879,7 @@ where
                         crate::logsink::write_access_full(
                             &crate::log_timestamp(),
                             &a.from,
-                            &format!("tcp:{}:{}", target.host, target.port),
+                            &format!("tcp:{}", crate::logsink::fmt_host(&target.host, target.port)),
                             Some((a.in_tag.as_str(), a.out_tag.as_str())),
                             a.email.as_deref(),
                         );
@@ -953,7 +953,8 @@ where
                             crate::session::log_info(
                                 sid,
                                 &format!(
-                                    "proxy/freedom: connection opened to tcp:{dest}, local endpoint {local}, remote endpoint {remote}"
+                                    "proxy/freedom: connection opened to tcp:{}, local endpoint {local}, remote endpoint {remote}",
+                                    crate::logsink::fmt_hp(&dest)
                                 ),
                             );
                         }

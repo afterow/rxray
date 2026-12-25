@@ -71,7 +71,7 @@ pub(crate) enum LogLevel {
 /// 官方 `proxy/socks/server.go:145`：`errors.LogInfo(ctx, "TCP Connect request to ", dest)`，
 /// `dest` 是 `net.Destination` 的 `tcp:<host>:<port>` 形式（批次 438）。
 pub(crate) fn socks_connect_line(host: &str, port: u16) -> String {
-    format!("proxy/socks: TCP Connect request to tcp:{host}:{port}")
+    format!("proxy/socks: TCP Connect request to tcp:{}", crate::logsink::fmt_host(host, port))
 }
 
 /// 官方 `infra/conf.LogConfig.Build` 的 level 映射（批次 437 实测）：

@@ -61,7 +61,10 @@ pub(crate) async fn dial_via_dialer_hop(
             socks_out_handshake(&mut tcp, &req, hop.user.as_deref(), hop.pass.as_deref()).await?;
         }
         crate::sockopt::DialerHopKind::Http => {
-            let mut head = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+            // 官方 `proxy/http/client.go:79` 用 `target.NetAddr()`：v6 目标是 `[<v6>]:<port>`。
+            let target_addr = crate::logsink::fmt_host(host, port);
+            let mut head =
+                format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n");
             if let Some(u) = hop.user.as_deref() {
                 let token = base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
@@ -491,16 +494,16 @@ pub(crate) async fn handle_socks_udp_outbound(
                 }
                 crate::log_line(
                     crate::LogLevel::Debug,
-                    &format!("[{sid}] proxy/socks: send packet to udp:{host}:{port} with {} bytes", payload.len()),
+                    &format!("[{sid}] proxy/socks: send packet to udp:{} with {} bytes", crate::logsink::fmt_host(&host, port), payload.len()),
                 );
                 crate::log_line(
                     crate::LogLevel::Debug,
-                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{host}:{port}"),
+                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{}", crate::logsink::fmt_host(&host, port)),
                 );
                 if !sessions.contains_key(&key) {
                     crate::session::log_info(
                         sid,
-                        &format!("transport/internet/udp: establishing new connection for udp:{host}:{port}"),
+                        &format!("transport/internet/udp: establishing new connection for udp:{}", crate::logsink::fmt_host(&host, port)),
                     );
                     let rule_tag = ctx.route_hit_rule(
                         &host,
@@ -513,14 +516,14 @@ pub(crate) async fn handle_socks_udp_outbound(
                     crate::logsink::write_access_detour(
                         &log_timestamp(),
                         &format!("udp:{peer}"),
-                        &format!("udp:{host}:{port}"),
+                        &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
                         Some(&udp_access_detour(inbound_tag, outbound_tag, hit)),
                         None,
                     );
                     crate::session::log_info(
                         sid,
                         &udp_dispatcher_line(
-                            &format!("udp:{host}:{port}"),
+                            &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
                             outbound_tag,
                             rule_tag.as_deref(),
                         ),

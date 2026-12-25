@@ -110,13 +110,8 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         crate::session::log_info(
             mux_id,
             &format!(
-                "common/mux: dispatching request to tcp:{}:{}",
-                if req.host.contains(':') {
-                    format!("[{}]", req.host)
-                } else {
-                    req.host.clone()
-                },
-                req.port
+                "common/mux: dispatching request to tcp:{}",
+                crate::logsink::fmt_host(&req.host, req.port)
             ),
         );
         let acquired = match vmess_security {
@@ -284,7 +279,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         log_tunneling_request(
             sid,
             "proxy/vmess/outbound",
-            &format!("tcp:{}:{}", req.host, req.port),
+            &format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port)),
             server,
         );
         // 出站统计包在 transport 上：vmess 的 header padding 与长度密文在 payload
@@ -419,7 +414,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         log_tunneling_request(
             sid,
             "proxy/shadowsocks",
-            &format!("tcp:{}:{}", req.host, req.port),
+            &format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port)),
             &format!("TCP:{dest}"),
         );
         match reply {
@@ -541,7 +536,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         log_tunneling_request(
             sid,
             "proxy/trojan",
-            &format!("tcp:{}:{}", req.host, req.port),
+            &format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port)),
             server,
         );
     } else {
@@ -549,7 +544,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         log_tunneling_request(
             sid,
             "proxy/vless/outbound",
-            &format!("tcp:{}:{}", req.host, req.port),
+            &format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port)),
             server,
         );
     }

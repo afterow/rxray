@@ -887,7 +887,7 @@ impl Ctx {
             let orig_to = if access_to_url {
                 format!("//{}:{}", req.host, req.port)
             } else {
-                format!("{network}:{}:{}", req.host, req.port)
+                format!("{network}:{}", crate::logsink::fmt_host(&req.host, req.port))
             };
             // 官方 `proxy/socks/server.go:145`：握手成功后、DispatchLink 之前，
             // `errors.LogInfo(ctx, "TCP Connect request to ", dest)`；UDP ASSOCIATE 分支没有这条。
@@ -903,7 +903,7 @@ impl Ctx {
             // `transport/internet: dialing to tcp:<dest>`（Debug）。
             let mut dispatcher_out: Option<String> = None;
             if req.cmd != 3 {
-                let dest = format!("tcp:{}:{}", req.host, req.port);
+                let dest = format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port));
                 // 官方 `outTag := route.GetOutboundTag()`：命中规则时取规则目标（balancer 取
                 // 成员、freedom 取自身 tag）；handler 不存在时只报 `non existing outTag`（批次 442）。
                 // 批次 465：与上面 `resolve_meta_summary` 同一次选择，不再二次 PickOutbound。
@@ -1021,29 +1021,31 @@ impl Ctx {
                         crate::session::log_info(
                             conn_sid,
                             &format!(
-                                "proxy/socks: client UDP connection from udp:{}:{}",
-                                peer.ip(),
-                                peer.port()
+                                "proxy/socks: client UDP connection from udp:{}",
+                                crate::logsink::fmt_addr(peer.ip(), peer.port())
                             ),
                         );
                         if let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) {
                             crate::log_line(
                                 crate::LogLevel::Debug,
                                 &format!(
-                                    "[{conn_sid}] proxy/socks: send packet to udp:{host}:{port} with {} bytes",
+                                    "[{conn_sid}] proxy/socks: send packet to udp:{} with {} bytes",
+                                    crate::logsink::fmt_host(&host, port),
                                     payload.len()
                                 ),
                             );
                             crate::log_line(
                                 crate::LogLevel::Debug,
                                 &format!(
-                                    "[{conn_sid}] transport/internet/udp: dispatch request to: udp:{host}:{port}"
+                                    "[{conn_sid}] transport/internet/udp: dispatch request to: udp:{}",
+                                    crate::logsink::fmt_host(&host, port)
                                 ),
                             );
                             crate::session::log_info(
                                 conn_sid,
                                 &format!(
-                                    "transport/internet/udp: establishing new connection for udp:{host}:{port}"
+                                    "transport/internet/udp: establishing new connection for udp:{}",
+                                    crate::logsink::fmt_host(&host, port)
                                 ),
                             );
                         }
@@ -1054,9 +1056,8 @@ impl Ctx {
                         crate::session::log_info(
                             conn_sid,
                             &format!(
-                                "app/proxyman/inbound: connection ends > read udp {}:{}: use of closed network connection",
-                                local.ip(),
-                                local.port()
+                                "app/proxyman/inbound: connection ends > read udp {}: use of closed network connection",
+                                crate::logsink::fmt_addr(local.ip(), local.port())
                             ),
                         );
                     }
@@ -1461,9 +1462,8 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 crate::session::log_info(
                     sid,
                     &format!(
-                        "proxy/hysteria: tunneling request to tcp:{}:{} via TCP:{}",
-                        req.host,
-                        req.port,
+                        "proxy/hysteria: tunneling request to tcp:{} via TCP:{}",
+                        crate::logsink::fmt_host(&req.host, req.port),
                         ob.server()
                     ),
                 );
@@ -1569,10 +1569,11 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 )
             })?;
             tcp.set_nodelay(true).ok();
+            // 官方 `proxy/http/client.go:79`：`targetAddr := target.NetAddr()`，v6 目标
+            // 在 CONNECT 行与 Host 头里都是 `[<v6>]:<port>`。
+            let target_addr = crate::logsink::fmt_host(&req.host, req.port);
             let mut head = format!(
-                "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\n",
-                host = req.host,
-                port = req.port
+                "CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\nProxy-Connection: keep-alive\r\n"
             );
             if let Some(u) = user.as_deref() {
                 let token = base64::engine::general_purpose::STANDARD.encode(format!(
