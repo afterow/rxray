@@ -1438,6 +1438,9 @@ infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\"
     }
     match o.protocol.as_str() {
         "shadowsocks" => {
+            // 官方 `ShadowsocksClientConfig.Build` 第一行就 `PrintNonRemovalDeprecatedFeatureWarning`，
+            // 早于 servers/address/port/password 检查，所以 handler 报错时这行 Warning 照样出现。
+            warn_protocol("shadowsocks");
             let servers = out_servers(&st);
             if servers.len() != 1 {
                 return Err(wrap(

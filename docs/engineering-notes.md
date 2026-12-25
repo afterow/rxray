@@ -669,6 +669,14 @@ python3 testenv/tools/dir_diff.py /tmp/samples --dump       # 比 -dump 输出
 两条在 `-dump` 下都不出现（dump 不走 logger 启动）。可见率这么低，稳定复刻反而会在多数
 情况下与官方不一致，所以本仓不打这两类运行期日志，只在 `config_diff.py` 里登记为 known。
 
+**协议弃用提示的位置（12-26 实测）**：官方 `ShadowsocksClientConfig.Build` /
+`TrojanClientConfig.Build` 第一行就 `PrintNonRemovalDeprecatedFeatureWarning`，早于
+`servers` 数量、address、port、password 的检查，所以 **handler 报错时这行 Warning 照样
+出现**（用例 `shadowsocks network 为数字` 原先只有官方打、本仓漏打，已补）。反过来，
+配置层构建通过、错误落到 `failed to create server`（如 ss2022 出站 PSK 不合法的
+`proxy/shadowsocks_2022: invalid key`）时，官方进程立刻退出，这行提示基本刷不出来；
+本仓是确定性输出，因此 `ss2022 出站 password *` 三条在 `config_diff.py` 里登记为 known。
+
 toml 数字越界的**文案**已按 go-toml 复刻（剥掉 `_` 与 `0x/0o/0b` 前缀后交给 strconv，
 负数 `ParseInt`、非负 `ParseUint`、前导 `+` 报 `invalid syntax`、浮点 `ParseFloat`，
 列号指向字面量首字节）。仍存的行为差异只有一类：**超过 int64 但不超过 uint64 的整数**

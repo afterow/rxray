@@ -300,10 +300,16 @@ def builtin_cases() -> list[dict]:
                                       "method": method, "password": password}]}}]}
 
     _ss_key = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="  # 32 字节
+    # 官方 `ShadowsocksClientConfig.Build` 开头就打弃用提示，但这三条都在 **建 server 期**
+    # （成功也是立刻 `-test` 退出），提示走异步 logger 基本刷不出来，本仓是确定性输出。
+    _ss2022_warn = "官方 SS 弃用告警走异步 logger，建 server 期失败/成功后立即退出时丢行"
     add("ss2022 出站 password 超长数字", _ss2022_out("2022-blake3-aes-256-gcm",
-                                                      "999999999999999999999"))
-    add("ss2022 出站 password 长度不符", _ss2022_out("2022-blake3-aes-256-gcm", "short"))
-    add("ss2022 出站 password 正确", _ss2022_out("2022-blake3-aes-256-gcm", _ss_key))
+                                                      "999999999999999999999"),
+        _ss2022_warn)
+    add("ss2022 出站 password 长度不符", _ss2022_out("2022-blake3-aes-256-gcm", "short"),
+        _ss2022_warn)
+    add("ss2022 出站 password 正确", _ss2022_out("2022-blake3-aes-256-gcm", _ss_key),
+        _ss2022_warn)
 
     # noise mask 的 `noise` 是 `[]conf.NoiseItem`，非数组按 encoding/json 原文报。
     def _udp_mask(mask):
