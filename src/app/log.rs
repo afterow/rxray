@@ -172,6 +172,34 @@ pub(crate) fn warn_freedom_strategy(o: &config::Outbound) {
     }
 }
 
+/// 官方 `REALITYConfig.Build`（服务端）：`serverNames` 里出现苹果/微软/云上自有域名时逐条告警。
+/// 匹配口径是**大小写不敏感的子串**（`pineapple.com`、`notmicrosoft.com` 同样命中），
+/// 文案里回显的是转小写后的那个 `serverNames` 元素。
+pub(crate) fn warn_reality_target(i: &config::Inbound) {
+    let Some(ss) = i.stream_settings.as_ref() else {
+        return;
+    };
+    let sec = ss.security.as_deref().unwrap_or("").to_ascii_lowercase();
+    if sec != "reality" {
+        return;
+    }
+    let Some(rs) = ss.reality_settings.as_ref() else {
+        return;
+    };
+    for name in &rs.server_names {
+        let lower = name.to_lowercase();
+        if ["apple", "microsoft", "icloud"]
+            .iter()
+            .any(|k| lower.contains(k))
+        {
+            warn_pending(format!(
+                "infra/conf: REALITY: Choosing \"{lower}\" as the target will increase the \
+likelihood of your server's IP being blocked by the GFW"
+            ));
+        }
+    }
+}
+
 /// 官方 `InboundDetourConfig.Build`：stream 建好后，REALITY 且端口不是唯一 443 时告警。
 pub(crate) fn warn_reality_port(i: &config::Inbound) {
     let Some(ss) = i.stream_settings.as_ref() else {
@@ -814,6 +842,45 @@ mod tests {
             warn_freedom_strategy(&outbound(json));
             assert!(warn_queue().is_empty(), "应无告警: {json}");
         }
+    }
+
+    #[test]
+    fn warn_reality_target_branches() {
+        let _g = WARN_TEST_LOCK.lock().unwrap();
+        let re = |sn: &str| {
+            format!(
+                r#"{{"protocol":"vless","port":443,"streamSettings":{{"security":"reality",\
+"realitySettings":{{"serverNames":{sn}}}}}}}"#
+            )
+        };
+        // 非 reality / 无 streamSettings / 无 serverNames → 不告警。
+        for json in [
+            r#"{"protocol":"vless","port":443}"#.to_string(),
+            r#"{"protocol":"vless","port":443,"streamSettings":{"security":"tls"}}"#.to_string(),
+            re(r#"["example.com"]"#),
+            re("[]"),
+        ] {
+            drain_warn_queues();
+            warn_reality_target(&inbound(&json));
+            assert!(warn_queue().is_empty(), "应无告警: {json}");
+        }
+
+        // 子串命中（大小写不敏感），显示小写后的原值；多条命中就多条告警。
+        drain_warn_queues();
+        warn_reality_target(&inbound(&re(
+            r#"["Microsoft.COM","apple.com","pineapple.com","example.com","icloud.com"]"#,
+        )));
+        let q = warn_queue();
+        assert_eq!(q.len(), 4, "{q:?}");
+        assert!(q[0].contains("Choosing \"microsoft.com\""), "{}", q[0]);
+        assert!(q[1].contains("Choosing \"apple.com\""), "{}", q[1]);
+        assert!(q[2].contains("Choosing \"pineapple.com\""), "{}", q[2]);
+        assert!(q[3].contains("Choosing \"icloud.com\""), "{}", q[3]);
+        assert!(
+            q[0].contains("as the target will increase the likelihood"),
+            "{}",
+            q[0]
+        );
     }
 
     #[test]

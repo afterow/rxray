@@ -1567,7 +1567,7 @@ infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\"
                     }
                 }
                 warn_pending(
-                    "infra/conf: This feature \"nonIPQuery\" and \"blockTypes\" is deprecated, will be removed soon and being migrated to \"rules\". Please update your config(s) according to release note and documentation before removal."
+                    "common/errors: This feature \"nonIPQuery\" and \"blockTypes\" is deprecated, will be removed soon and being migrated to \"rules\". Please update your config(s) according to release note and documentation before removal."
                         .to_string(),
                 );
             }
@@ -2799,6 +2799,7 @@ infra/conf: the xdrive transport can only listen on one port",
         // 官方 warning 走异步 buffered logger，`-test` 失败会 `os.Exit(23)` 丢掉未 flush 的
         // 尾部日志；所以 warning 必须等该实体全部校验通过后才入队。
         warn_transport(i.stream_settings.as_ref());
+        warn_reality_target(i);
         warn_reality_port(i);
         warn_protocol(&i.protocol);
     }
