@@ -634,15 +634,27 @@ def builtin_cases() -> list[dict]:
     # 同一个键出现两次时，官方 `PortList.UnmarshalJSON` 会被调用两次并**追加**，
     # 于是 `"port": 10800, "port": 10801` 变成 `"10800,10801"`；本仓解析成 Value 后
     # 重复键已被 serde 折叠成最后一个值，无法还原。
-    add_raw(
-        "重复 port 键（dump）",
-        {
-            "config.json": '{"inbounds": [{"port": 10800, "port": 10801, "protocol": "socks", '
-            '"settings": {}}], "outbounds": [{"protocol": "freedom"}]}'
-        },
-        ["-dump", "-c", "config.json"],
-        known="重复键+PortList 追加语义，Value 解析后已丢失重复键",
-    )
+    # `port` 是 `PortList`：官方对同名键逐个 append 区间，dump 逐段输出（同端口是数字，
+    # 否则 `a-b`），逗号连接；数字 0 不追加，空串 no-op。
+    for _n, _ports, _proto in [
+        ("重复 port 键（dump）", '"port": 10800, "port": 10801', "socks"),
+        ("重复 port 键：区间加单点", '"port": "100-200", "port": 10800', "socks"),
+        ("重复 port 键：0 不追加", '"port": 0, "port": 10801', "socks"),
+        ("重复 port 键：列表串再加", '"port": "10800,10801", "port": 10802', "socks"),
+        ("重复 port 键：三个", '"port": 1, "port": 2, "port": 3', "socks"),
+        ("重复 port 键：大小写混写", '"port": 10800, "Port": 10801', "socks"),
+        ("重复 port 键：两个空串", '"port": "", "port": ""', "socks"),
+        ("重复 port 键：空串加单点", '"port": "", "port": 10801', "socks"),
+        ("重复 port 键：同端口两次", '"port": 10800, "port": 10800', "socks"),
+    ]:
+        add_raw(
+            _n,
+            {
+                "config.json": '{"inbounds": [{%s, "protocol": "%s", "settings": {}}], '
+                '"outbounds": [{"protocol": "freedom"}]}' % (_ports, _proto)
+            },
+            ["-dump", "-c", "config.json"],
+        )
     # routing.rules 的元素是 json.RawMessage，官方 dump 原样回显，重复键两行都保留。
     add_raw(
         "routing rules 元素重复键（dump）",

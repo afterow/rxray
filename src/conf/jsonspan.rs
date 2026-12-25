@@ -1657,6 +1657,117 @@ fn write_node(raw: &str, node: &Node, indent: usize, out: &mut String) {
     }
 }
 
+/// `inbounds[]` 里重复 `port` 键的合并结果。官方 `PortList.UnmarshalJSON` 对每个同名键
+/// 依次 append 区间，所以 `"port": 10800, "port": 10801` 变成 `"10800,10801"`。
+/// 这里返回 (数组下标, 合并后的输出文本)；有任一段看不懂就跳过该元素（保守回退）。
+pub fn inbound_port_appends(raw: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let Some(root) = parse(raw) else {
+        return out;
+    };
+    let Kind::Object(fields) = &root.kind else {
+        return out;
+    };
+    let Some(inb) = fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("inbounds"))
+    else {
+        return out;
+    };
+    let Kind::Array(items) = &inb.value.kind else {
+        return out;
+    };
+    for (i, item) in items.iter().enumerate() {
+        let Kind::Object(fs) = &item.kind else {
+            continue;
+        };
+        let ports: Vec<&Field> = fs
+            .iter()
+            .filter(|f| f.key.eq_ignore_ascii_case("port"))
+            .collect();
+        // 只有一个 port 键时走原有的 `norm_port`（它已对齐单值语义）。
+        if ports.len() < 2 {
+            continue;
+        }
+        let mut segs: Vec<(u64, u64)> = Vec::new();
+        let mut ok = true;
+        for f in ports {
+            let text = raw.get(f.value.start..f.value.end).unwrap_or("");
+            if !append_port(text, &mut segs) {
+                ok = false;
+                break;
+            }
+        }
+        if ok && !segs.is_empty() {
+            out.push((i, render_port_segs(&segs)));
+        }
+    }
+    out
+}
+
+/// 把一处 `port` 原文按 `PortList` 语义追加到区间表。数字 `0` 不追加（官方按
+/// `number != 0` 判断）；字符串按逗号切分后逐段追加，`"null"` 解成 `{0,0}`。
+fn append_port(text: &str, segs: &mut Vec<(u64, u64)>) -> bool {
+    let t = text.trim();
+    if let Some(inner) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        if inner.trim().is_empty() {
+            return true;
+        }
+        for part in inner.split(',') {
+            if !append_port_one(part.trim(), segs) {
+                return false;
+            }
+        }
+        return true;
+    }
+    match t.parse::<u64>() {
+        Ok(n) => {
+            if n != 0 {
+                segs.push((n, n));
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn append_port_one(t: &str, segs: &mut Vec<(u64, u64)>) -> bool {
+    if t.is_empty() {
+        return true;
+    }
+    if t == "null" {
+        segs.push((0, 0));
+        return true;
+    }
+    if let Some((a, b)) = t.split_once('-') {
+        if let (Ok(x), Ok(y)) = (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
+            segs.push((x, y));
+            return true;
+        }
+    }
+    match t.parse::<u64>() {
+        Ok(n) => {
+            segs.push((n, n));
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// `PortList` 的输出形态：逐段输出（同端口就一个数字，否则 `a-b`），逗号连接。
+fn render_port_segs(segs: &[(u64, u64)]) -> String {
+    segs.iter()
+        .map(|(a, b)| {
+            if a == b {
+                a.to_string()
+            } else {
+                format!("{a}-{b}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// 取 `routing.rules` 每个元素的原文保真回显（元素首行前的 12 空格缩进由调用方拼）。
 /// 官方 `RoutingConfig.RuleList` 是 `[]json.RawMessage`，dump 时整段原样回显。
 pub fn routing_rules_reprint(raw: &str) -> Option<Vec<String>> {
@@ -9001,6 +9112,45 @@ pub fn policy_decode_error(raw: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbound_port_appends_merges_duplicate_keys() {
+        let f = |raw: &str| inbound_port_appends(raw);
+        // 两个同端口：逐段输出，不折叠。
+        assert_eq!(
+            f(r#"{"inbounds":[{"port":10800,"port":10801}]}"#),
+            vec![(0, "10800,10801".to_string())]
+        );
+        // 区间 + 单点。
+        assert_eq!(
+            f(r#"{"inbounds":[{"port":"100-200","port":10800}]}"#),
+            vec![(0, "100-200,10800".to_string())]
+        );
+        // 数字 0 不追加，剩下单段。
+        assert_eq!(
+            f(r#"{"inbounds":[{"port":0,"port":10801}]}"#),
+            vec![(0, "10801".to_string())]
+        );
+        // 列表串逐段展开后再接下一段。
+        assert_eq!(
+            f(r#"{"inbounds":[{"port":"10800,10801","port":10802}]}"#),
+            vec![(0, "10800,10801,10802".to_string())]
+        );
+        // 键名大小写不敏感。
+        assert_eq!(
+            f(r#"{"inbounds":[{"port":1,"Port":2}]}"#),
+            vec![(0, "1,2".to_string())]
+        );
+        // 两个空串都不追加 → 不产出合并结果（交给原有单值语义）。
+        assert!(f(r#"{"inbounds":[{"port":"","port":""}]}"#).is_empty());
+        // 单值走原逻辑，不进合并。
+        assert!(f(r#"{"inbounds":[{"port":10800}]}"#).is_empty());
+        // 下标按 inbounds 数组位置给出。
+        assert_eq!(
+            f(r#"{"inbounds":[{"port":1},{"port":2,"port":3}]}"#),
+            vec![(1, "2,3".to_string())]
+        );
+    }
 
     #[test]
     fn int_range_decode_error_covers_range_fields() {

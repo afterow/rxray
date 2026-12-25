@@ -261,7 +261,7 @@ fn load_merged_inner(
         // 预检已挡掉 >10000 层，放开 serde 的 128 层限制；深链走 serde_stacker 的堆栈，
         // 避免默认线程栈溢出（与 `Config::load_text` 一致）。
         de.disable_recursion_limit();
-        let v: Value =
+        let mut v: Value =
             <Value as serde::Deserialize>::deserialize(serde_stacker::Deserializer::new(&mut de))
                 .map_err(|e| {
                 // 与 `-test` 共用 Go `encoding/json` 的措辞（位置串按 findOffset 语义）。
@@ -288,6 +288,19 @@ fn load_merged_inner(
                 };
                 decode_error(p, fmt, &body)
             })?;
+        // `inbounds[].port` 是 `PortList`：官方按同名键逐个 append 区间，而 Value 解析会把
+        // 重复键折叠成最后一个值。这里按 AST 原文重新合并（`"port": 10800, "port": 10801`
+        // → `"10800,10801"`），保证 dump 回显一致。
+        if let Value::Object(m) = &mut v {
+            if let Some(Value::Array(items)) = m.get_mut("inbounds") {
+                for (idx, text) in crate::jsonspan::inbound_port_appends(&cleaned) {
+                    if let Some(Value::Object(el)) = items.get_mut(idx) {
+                        el.retain(|k, _| !k.eq_ignore_ascii_case("port"));
+                        el.insert("port".to_string(), port_value(&text));
+                    }
+                }
+            }
+        }
         // strict 走官方 `json.Unmarshal`：整个输入必须恰好是一个值，尾部多出的 token 报
         // `<前缀> > invalid character '/' after top-level value`，且不带位置串。
         if crate::configfmt::strict_json_enabled() {
@@ -482,6 +495,16 @@ pub fn dump_text(v: &Value, rules_raw: Option<&[String]>) -> String {
         s.push('\n');
     }
     s
+}
+
+/// `PortList` 合并结果的 Value 形态：无逗号且全数字时是数字，否则是 `"a-b,c"` 字符串。
+fn port_value(text: &str) -> Value {
+    if !text.contains(',') && text.bytes().all(|b| b.is_ascii_digit()) && !text.is_empty() {
+        if let Ok(n) = text.parse::<u64>() {
+            return Value::from(n);
+        }
+    }
+    Value::String(text.to_string())
 }
 
 /// `routing.rules` 数组的官方回显形态：元素前 12 空格缩进、闭括号 8 空格。

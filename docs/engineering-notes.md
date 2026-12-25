@@ -968,5 +968,11 @@ span 原样输出每个 token，4 空格一级缩进）与 `routing_rules_reprin
 加载时记住**最后一次**出现的 `routing.rules` 原文，`dump_text` 把该数组换成占位串，序列化后
 连同缩进替换回去。重复键、`1e999`、大写 `E`、字符串里的 `\u2028` 转义序列因此都能逐字符一致。
 
-剩余 4 条已知（`-dump` 侧）：重复 `port` 键（`PortList` 追加语义，Value 解析后已丢重复键），
-以及 3 条 toml 表语义（官方回显 Go 内部类型 `*toml.tomlValue`，不可移植）。
+`inbounds[].port` 的重复键（本轮）：`port` 是 `PortList`，官方 `UnmarshalJSON` 对同名键
+逐次 append 区间，而 Value 解析会把重复键折叠成最后一个值。`jsonspan::inbound_port_appends`
+按 AST 原文重新合并（数字 `0` 不追加、空串 no-op、字符串按逗号展开、键名大小写不敏感），
+`mergeconf` 在每份文件解码后把结果写回该入站元素。实测 9 组组合逐字符一致，包括
+`"10800,10801"`、`"100-200,10800"`、`0 + 10801 → 10801`、两个空串 → `""`。
+
+剩余 3 条已知（均在 `-dump` 侧）：toml 表语义（官方回显 Go 内部类型 `*toml.tomlValue`，
+措辞与位置均不可移植）。
