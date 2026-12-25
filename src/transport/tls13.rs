@@ -660,17 +660,19 @@ fn build_chrome_client_hello(
     _alpn: &[String],
 ) -> Vec<u8> {
     let mut rng = OsRng;
-    // utls 在同一条 hello 里复用同一个 GREASE 值：曲线表、versions、key_share
-    // 里必须是同一个组，否则服务端按「key_share 组不在 supported_groups」拒绝
-    // （OpenSSL 实测回 BAD_KEY_SHARE）。这里统一用同一个随机值。
-    let grease = next_grease(&mut rng);
-    let grease_suite = grease;
-    let grease_ext_a = grease;
-    let grease_ext_b = grease;
-    let grease_curve = grease;
-    let grease_ver = grease;
-    let grease_sig = grease;
-    let grease_ks = grease;
+    // 官方每条 hello 的 GREASE **每个位置独立随机**：实测同一条 hello 里套件、头/尾两个
+    // GREASE 扩展、supported_groups、supported_versions、signature_algorithms 各不相同
+    // （套件 0x3a3a、扩展 0x7a7a 与 0xdada、曲线 0x8a8a、版本 0xeaea、签名 0x4a4a）。
+    // 早期这里复用同一个值，等于少一个 GREASE 扩展类型，扩展集合就和官方对不上。
+    // 只有 key_share 的 GREASE 必须与 supported_groups 里那个同一个（RFC 8701 要求
+    // key_share 的组在 supported_groups 里），所以这两个共用一个值。
+    let grease_suite = next_grease(&mut rng);
+    let grease_ext_a = next_grease(&mut rng);
+    let grease_ext_b = next_grease(&mut rng);
+    let grease_curve = next_grease(&mut rng);
+    let grease_ver = next_grease(&mut rng);
+    let grease_sig = next_grease(&mut rng);
+    let grease_ks = grease_curve;
 
     // 与样本一致的套件顺序：GREASE + TLS1.3 三件 + ECDHE + RSA。
     const SUITES: [u16; 15] = [
@@ -1005,7 +1007,34 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
 /// 官方 pcs/vcn 语义（`transport/internet/tls` 的 `verifyPeerCert`）：非空时由
 /// `crate::peer_verify` 统一校验，pcs 命中叶证书即放行、命中链上证书当锚点、vcn 逐名验。
+/// 官方**所有** TLS 出站都走 uTLS 的 `HelloChrome_Auto`（抓包实测：不配 fingerprint、
+/// 不配 curvePreferences、pin 与否都一样，supported_groups = GREASE + X25519MLKEM768 +
+/// X25519 + P-256 + P-384，key_share 三段）。因此这条主路径也用 Chrome 指纹，
+/// 与官方默认形态一致；`connect_policy_plain` 保留标准 hello 给需要严格按
+/// `curvePreferences` 收窄组的场景。
 pub async fn connect_policy<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    sni: &str,
+    reality: Option<RealityClient>,
+    policy: &crate::peer_verify::TlsClientPolicy,
+    alpn: Vec<String>,
+) -> io::Result<Tls13Stream> {
+    handshake(
+        stream,
+        sni,
+        reality,
+        None,
+        false,
+        &alpn,
+        Some(policy),
+        true,
+        None,
+    )
+    .await
+}
+
+/// 标准 ClientHello（无 GREASE、组表随 `curvePreferences` 收窄）。
+pub async fn connect_policy_plain<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     sni: &str,
     reality: Option<RealityClient>,

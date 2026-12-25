@@ -1250,3 +1250,57 @@ CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256`，8m59s）后重跑，避免拿旧二�
 冷下来。这种状态下 0.96x / 1.02x 的差别都没有意义——**结论只取「同一量级」**：
 吞吐 0.96~1.02x、延迟持平、内存 0.32x、启动 0.53x，和 12-16 的结论一致，没有回退。
 要比细微差别就先 `sleep 60` 让机器静下来，再 `--interleave` 起跑。
+
+## 出站 TLS ClientHello：官方全是 uTLS `HelloChrome_Auto`（2026-12-26）
+
+`-test`/`-dump` 这套静态维度穷尽后（1496 条只剩 11 条已知不可移植），换到**运行时
+线形**上看握手：用裸 TCP 对端录下真实发出的 `ClientHello`，逐字段比对。这样抓出来的
+事实是静态对拍永远看不到的——配置全对，线上发出去的字节也可能不一样。
+
+抓包结论（官方 26.11.9，`vless`/`trojan` 的 tcp+tls 出站）：
+
+1. **所有出站都是 `HelloChrome_Auto`**。不配 `fingerprint`、不配 `curvePreferences`、
+   带不带 `pinnedPeerCertSha256`，发出来的 hello 一模一样：
+   `supported_groups = GREASE + 0x11ec + 0x001d + 0x0017 + 0x0018`，
+   `key_share = GREASE(1B) + 0x11ec(1216B) + 0x001d(32B)`，19 个扩展，套件表 15 项
+   外加一个 GREASE，`session_id` 32 字节，ALPN 固定 `h2`/`http/1.1`。
+2. **客户端完全忽略 `tlsSettings.curvePreferences`**：配 `["curvep521"]`、`["x25519"]`
+   之后组表一个字都没变。这个字段在官方只对**服务端**生效（服务端确实强制：P-384-only
+   服务端会拒掉 X25519-only 客户端，alert 40）。
+3. **每条 hello 的 GREASE 每个位置独立随机**：实测同一包里套件 GREASE 是 `0x3a3a`、
+   头尾两个扩展 GREASE 是 `0x7a7a` 和 `0xdada`、曲线 GREASE 是 `0x8a8a`、版本
+   `0xeaea`、签名算法 `0x4a4a`，互不相同。
+
+rxray 修了两处：
+
+- `src/transport/tls13.rs`：默认主路径（`connect_policy`）改为发 Chrome 形态 hello，
+  新增 `connect_policy_plain` 保留标准 hello，给「显式 `curvePreferences` 严格收窄」
+  这条有意保留的路径用。修前默认发的是标准 hello（组表只有 `0x11ec + 0x001d`、
+  `key_share` 两段、无 GREASE），链路上是可识别的指纹差异。
+- `build_chrome_client_hello`：七个 GREASE 位置原来复用同一个值（源头是注释里
+  「uTLS 同一条 hello 复用同一 GREASE」的错误推断，实测不成立），改成每处独立
+  `next_grease`；只有 `grease_ks = grease_curve` 例外——RFC 8701 要求 `key_share`
+  里的 GREASE 组必须出现在 `supported_groups` 里。
+
+改后归一化 GREASE（判据 `(v & 0x0f0f) == 0x0a0a`，比较时全替换成 `G`）逐字段对比：
+`sid / comp / cs / exts / groups / shares / sig / vers / alpn / ech` 全部一致。偶尔还
+会少一个扩展，那是两个位置的 GREASE 撞出同一个值导致类型重复被折叠，重抓即一致——
+所以 `outbound_tls_default_hello_e2e.py` 里专门断言「两个 GREASE 扩展是**两个不同**的
+值」。
+
+### 有意保留的差异
+
+- **显式 `curvePreferences` 时 rxray 严格收窄组表**，官方忽略。保留是因为这是和
+  P-521-only、`secp384r1mlkem1024`-only 服务端握手的唯一手段，纯增强能力、不影响
+  与官方互通。对应断言在 `outbound_tls_curve_preferences_e2e.py`（该文件 docstring
+  已同步改写，不再声称 P-384/P-521 未实现）。
+- **`fingerprint: firefox` 等非 chrome 指纹未实现**：官方会切 Firefox 组表（含
+  `0x0019`/`0x0100`/`0x0101`，`key_share` 带 P-256 65 字节）。当前一律按 chrome 形态发。
+- **masque h2 的 `connect_with_alpn_policy` 仍走标准 hello**：`build_chrome_client_hello`
+  的 ALPN 是写死 `h2`/`http/1.1`、没吃入参，切 chrome 前要先把 ALPN 参数化。
+
+新增 `testenv/e2e/outbound_tls_default_hello_e2e.py`（`E2E_PORTS: 12850-12854`，27 条
+断言）锁住上面前两条默认形态：组表、`key_share` 三段、套件表、扩展集合齐全、两个
+GREASE 扩展互不相同、`0xca34` 固定 186 字节、假 ECH 长度在官方的
+`{186,218,250,282}` 里、ALPS `0x44cd` 5 字节；覆盖默认 / 带 pin / `fingerprint: chrome`
+三种配置，断言完全相同。不需要官方二进制，可并行。

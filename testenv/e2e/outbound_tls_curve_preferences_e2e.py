@@ -2,9 +2,17 @@
 """出站 TLS `curvePreferences` 客户端接线（自研 tls13 握手）。
 
 官方 v26.11.9 的 `ParseCurveName` 词表为 `curvep256/curvep384/curvep521/x25519/
-x25519mlkem768/secp256r1mlkem768/secp384r1mlkem1024`（大小写不敏感）。rxray 自研握手
-当前实现 `curvep256`(0x0017, ring ECDH)、`x25519`(0x001d)、`x25519mlkem768`(0x11ec)，
-其余官方 token 在配置解析阶段快速报错。
+x25519mlkem768/secp256r1mlkem768/secp384r1mlkem1024`（大小写不敏感），rxray 自研握手
+已全部实现：`curvep256`(0x0017)/`curvep384`(0x0018)/`curvep521`(0x0019) 走 ring ECDH、
+`x25519`(0x001d)、`x25519mlkem768`(0x11ec)、`secp256r1mlkem768`(0x11eb)、
+`secp384r1mlkem1024`(0x11ed)。
+
+**这里断言的是 rxray 的有意保留差异**：抓包实测官方 26.11.9 的 TLS **客户端**完全忽略
+`tlsSettings.curvePreferences`（配 `curvep521` 后发出去的 `supported_groups` 与不配时
+一模一样，仍是 uTLS `HelloChrome_Auto` 的固定组表），只有**服务端**才真正强制该字段
+（见 `inbound_tls_curve_preferences_e2e.py`）。rxray 保留「显式配置即严格收窄」的语义，
+用来和 P-521-only / 混合组-only 的服务端完成握手；默认（不配）时的 Chrome 形态由
+`outbound_tls_default_hello_e2e.py` 锁定。
 
 本用例在 rxray 与一个**只记录 ClientHello 的裸 TCP 对端**之间触发一次 vless+tls 出站，
 把真实发出的 ClientHello 解出来核对 supported_groups(ext 10) 与 key_share(ext 51)：
