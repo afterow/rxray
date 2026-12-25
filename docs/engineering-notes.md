@@ -1102,3 +1102,17 @@ cacheline=64 tpc=2` → 种子串 `"2517816642"` → FNV-1 `15607874731656162549
 
 副产品：`rawjson` 的表是全局的，同一份紧凑文本对应多种缩进时以后登记者为准，
 与官方「后文件覆盖前文件」的合并语义一致。
+
+## 反向维度：`convert json`（pb → JSON）对拍（2026-12-25）
+
+`convert pb` 绿了之后补反向链：脚本 `testenv/tools/convert_json_diff.py`，把一份 pb
+包成 typedMessage（`{"type":"xray.core.Config","value":<base64>}`）喂给两边
+`convert json`，比 stdout 字节。为了让差异只可能出在反序列化侧，**pb 统一由官方生成**。
+
+现状：**一致 672 / 不一致 0**（336 条配置 × 不带 `-t` / 带 `-t` 各一遍；2 条故意非法的
+配置在生成阶段就失败，两边一致）。这条链一次覆盖了 `pb2conf` 里所有字段的读回语义，
+比原来 e2e 里手写的十几对 `.b64`/`.json` 素材宽得多。
+
+两条链都进了 CI：`testenv/e2e/convert_pbjson_e2e.py`（`[cv-pb-bytes]` / `[cv-json-bytes]`）。
+CI 里 `convert json` 只跑不带 `-t` 的一遍——`-t` 只是多注入 type 字段，反序列化主体相同，
+两遍会把用例顶到 2.5 分钟；本地要连 `-t` 一起查就加 `--types both`。
