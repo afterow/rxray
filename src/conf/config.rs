@@ -5315,9 +5315,12 @@ mod json_position_tests {
             let e = err(text);
             assert_eq!(e, format!("parse 0.json: {want}"), "{text}");
         }
-        // `0` 后面的 `.` 能继续这个数字，属于合法输入，不能被上面这条规则误伤。
-        let e = err(r#"{"a":0.01}"#);
-        assert!(!e.contains("invalid character"), "{e}");
+        // `0` 后面的 `.` 能继续这个数字，属于合法输入，不能被上面这条规则误伤
+        // （`Config::load_text` 对未知字段是宽松的，所以这里是 Ok 而不是某个错误文案）。
+        assert!(
+            Config::load_text(r#"{"a":0.01}"#.to_string(), "0.json").is_ok(),
+            "`{{\"a\":0.01}}` 是合法 JSON，不应报错"
+        );
     }
 
     #[test]
