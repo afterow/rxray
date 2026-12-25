@@ -39,6 +39,7 @@ WG_PORT = 12441  # UDP
 ECHO_PORT = 12442
 SOCKS_PORT = 12443
 UDP_ECHO_PORT = 12444
+INNER_SRC = "10.0.0.2"
 INNER_DST = "1.2.3.4"  # 内层目的地址是「看起来是公网」即可，真正落点由本机 socks 决定
 PAYLOAD = b"wg-in-ok"
 UDP_COUNT = 3  # 同一五元组连发几包：验证服务端复用同一条 UDP 会话
@@ -293,143 +294,175 @@ def wait_udp(port, timeout=10):
     return False
 
 
-def run_side(binary, label, secret, server_pub, echo, proto="tcp", dport=ECHO_PORT):
-    """用同一个 binary 当 WG 服务端跑一遍客户端探针，返回四条结论。
+class Probe:
+    """一条 wireguard-go 客户端探针（主动发起一侧）。
 
-    proto="tcp" 走 CONNECT + 回显；proto="udp" 走 UDP ASSOCIATE + 一个数据报。
+    多 peer 场景要同时起好几条，所以把「起进程 / 等就绪 / 收结论」拆成对象，
+    每条探针各自带自己的内层源 IP 与负载，回显串线时断言能看出来。
     """
-    probe = subprocess.Popen(
-        [
-            GO_PEER,
-            f"-mode={'client' if proto == 'tcp' else 'udp'}",
-            f"-peer={server_pub}",
-            f"-addr=127.0.0.1:{WG_PORT}",
-            "-port=0",
-            f"-dst={INNER_DST}",
-            f"-dport={dport}",
-            f"-payload={PAYLOAD.decode().strip()}",
-            f"-udpcount={UDP_COUNT}",
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        bufsize=1,
-    )
-    client_pub = None
-    ready = False
-    seen = []
-    end = time.time() + 15
-    while time.time() < end and not (client_pub and ready):
-        line = probe.stdout.readline()
-        if not line:
-            break
-        t = line.strip()
-        seen.append(t)
-        if t.startswith("PUB "):
-            client_pub = t[4:].strip()
-        elif t.startswith("READY "):
-            ready = True
-    if not (client_pub and ready):
-        probe.kill()
-        return {"error": f"probe 未就绪：{seen}"}
 
-    cfg = {
-        "log": {"loglevel": "warning"},
-        "inbounds": [
-            {
-                "tag": "wg-in",
-                "listen": "127.0.0.1",
-                "port": WG_PORT,
-                "protocol": "wireguard",
-                "settings": {
-                    "secretKey": secret,
-                    "noKernelTun": True,
-                    "mtu": 1420,
-                    "peers": [{"publicKey": client_pub, "allowedIPs": ["10.0.0.2/32"]}],
-                },
-            }
-        ],
-        "outbounds": [
-            {
-                "tag": "via-socks",
-                "protocol": "socks",
-                "settings": {"servers": [{"address": "127.0.0.1", "port": SOCKS_PORT}]},
-            }
-        ],
-    }
-    workdir = tempfile.mkdtemp(prefix="wg-in-")
-    path = os.path.join(workdir, "wireguard_inbound.json")
-    with open(path, "w") as f:
-        json.dump(cfg, f, indent=2)
+    def __init__(self, server_pub, src_ip, payload, proto, dport):
+        self.src = src_ip
+        self.payload = payload
+        self.pub = None
+        self.ready = False
+        self.lines = []
+        self.proc = subprocess.Popen(
+            [
+                GO_PEER,
+                f"-mode={'client' if proto == 'tcp' else 'udp'}",
+                f"-peer={server_pub}",
+                f"-addr=127.0.0.1:{WG_PORT}",
+                "-port=0",
+                f"-src={src_ip}",
+                f"-dst={INNER_DST}",
+                f"-dport={dport}",
+                f"-payload={payload.decode().strip()}",
+                f"-udpcount={UDP_COUNT}",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        end = time.time() + 15
+        while time.time() < end and not (self.pub and self.ready):
+            line = self.proc.stdout.readline()
+            if not line:
+                break
+            t = line.strip()
+            self.lines.append(t)
+            if t.startswith("PUB "):
+                self.pub = t[4:].strip()
+            elif t.startswith("READY "):
+                self.ready = True
+        self.ready = bool(self.pub and self.ready)
 
-    test = subprocess.run([binary, "run", "-test", "-c", path], capture_output=True, text=True)
-    log_path = os.path.join(ROOT, "logs", f"wireguard-inbound-{proto}-{label}.log")
-    log = open(log_path, "w")
-    proc = subprocess.Popen([binary, "run", "-c", path], stdout=log, stderr=subprocess.STDOUT)
-    try:
-        listening = wait_udp(WG_PORT)
-        if not listening:
-            return {"error": "WG UDP 没监听", "test_ok": test.returncode == 0}
-        probe.stdin.write("GO\n")
-        probe.stdin.flush()
-        established = False
-        echoed = False
-        closed = False
-        udp_echoes = 0
+    def go(self):
+        self.proc.stdin.write("GO\n")
+        self.proc.stdin.flush()
+
+    def collect(self, proto):
+        """读完一条探针的输出，给出与该探针自身负载比对的结论。"""
+        res = {
+            "established": False,
+            "echoed": False,
+            "closed": False,
+            "udp_echoes": 0,
+            "got": b"",
+            "rc": None,
+        }
         end = time.time() + 25
-        got = b""
         while time.time() < end:
-            line = probe.stdout.readline()
+            line = self.proc.stdout.readline()
             if not line:
                 break
             t = line.strip()
             if proto == "udp":
                 if t.startswith("UDP DATA "):
-                    got += bytes.fromhex(t[9:])
+                    res["got"] += bytes.fromhex(t[9:])
                 elif t.startswith("UDP ECHO "):
-                    udp_echoes += 1
-                    if udp_echoes == UDP_COUNT:
-                        echoed = bytes.fromhex(t[9:]) == PAYLOAD
-                        closed = True  # UDP 没有挥手：收齐回显就算正常收尾
+                    res["udp_echoes"] += 1
+                    if res["udp_echoes"] == UDP_COUNT:
+                        res["echoed"] = bytes.fromhex(t[9:]) == self.payload
+                        res["closed"] = True  # UDP 没有挥手：收齐回显就算正常收尾
                         break
                 elif t.startswith("UDP TIMEOUT"):
                     break
                 continue
             if t.startswith("TCP ESTABLISHED"):
-                established = True
+                res["established"] = True
             elif t.startswith("TCP DATA "):
-                got += bytes.fromhex(t[9:])
+                res["got"] += bytes.fromhex(t[9:])
             elif t.startswith("TCP ECHO "):
-                echoed = bytes.fromhex(t[9:]) == PAYLOAD
+                res["echoed"] = bytes.fromhex(t[9:]) == self.payload
             elif t.startswith("TCP CLOSED"):
-                closed = True
+                res["closed"] = True
                 break
             elif t.startswith("TCP TIMEOUT") or t.startswith("TCP RST"):
                 break
         try:
-            rc = probe.wait(timeout=10)
+            res["rc"] = self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            probe.kill()
-            rc = -9
-        return {
-            "test_ok": test.returncode == 0,
-            "established": established,
-            "echoed": echoed,
-            "closed": closed,
-            "rc": rc,
-            "got": got,
-            "udp_echoes": udp_echoes,
+            self.proc.kill()
+            res["rc"] = -9
+        return res
 
-        }
-    finally:
-        probe.kill()
-        proc.terminate()
+    def kill(self):
         try:
-            proc.wait(timeout=6)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        log.close()
+            self.proc.kill()
+        except OSError:
+            pass
+
+
+def run_side(binary, label, secret, server_pub, clients, proto="tcp", dport=ECHO_PORT):
+    """用同一个 binary 当 WG 服务端，同时跑 `clients` 里每条客户端探针。
+
+    clients 形如 [(内层源 IP, 负载 bytes), ...]：一条就是单 peer，两条以上就是
+    多 peer 隔离（每个 peer 的 allowedIPs 只放自己的内层 IP）。
+    """
+    probes = [Probe(server_pub, src, payload, proto, dport) for src, payload in clients]
+    try:
+        bad = [p for p in probes if not p.ready]
+        if bad:
+            return {"error": f"probe 未就绪：{[p.lines for p in bad]}"}
+
+        cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [
+                {
+                    "tag": "wg-in",
+                    "listen": "127.0.0.1",
+                    "port": WG_PORT,
+                    "protocol": "wireguard",
+                    "settings": {
+                        "secretKey": secret,
+                        "noKernelTun": True,
+                        "mtu": 1420,
+                        "peers": [
+                            {"publicKey": p.pub, "allowedIPs": [f"{p.src}/32"]} for p in probes
+                        ],
+                    },
+                }
+            ],
+            "outbounds": [
+                {
+                    "tag": "via-socks",
+                    "protocol": "socks",
+                    "settings": {"servers": [{"address": "127.0.0.1", "port": SOCKS_PORT}]},
+                }
+            ],
+        }
+        workdir = tempfile.mkdtemp(prefix="wg-in-")
+        path = os.path.join(workdir, "wireguard_inbound.json")
+        with open(path, "w") as f:
+            json.dump(cfg, f, indent=2)
+
+        test = subprocess.run(
+            [binary, "run", "-test", "-c", path], capture_output=True, text=True
+        )
+        log_path = os.path.join(ROOT, "logs", f"wireguard-inbound-{proto}-{label}.log")
+        log = open(log_path, "w")
+        proc = subprocess.Popen([binary, "run", "-c", path], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            if not wait_udp(WG_PORT):
+                return {"error": "WG UDP 没监听", "test_ok": test.returncode == 0}
+            for p in probes:
+                p.go()
+            results = [p.collect(proto) for p in probes]
+            return {"test_ok": test.returncode == 0, "results": results}
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            log.close()
+    finally:
+        for p in probes:
+            p.kill()
+
 
 
 def main():
@@ -456,14 +489,15 @@ def main():
     socks = Socks5Server(SOCKS_PORT, ("127.0.0.1", ECHO_PORT), ("127.0.0.1", UDP_ECHO_PORT))
     try:
         print(f"[2] 本机回显目标 127.0.0.1:{ECHO_PORT} 就绪")
-        res = run_side(BIN, "rxray", secret, server_pub, echo)
+        res = run_side(BIN, "rxray", secret, server_pub, [(INNER_SRC, PAYLOAD)])
         if "error" in res:
             check("rxray 起服务", False, res["error"])
             return 1
+        t1 = res["results"][0]
         check("rxray 接受该入站配置", res["test_ok"])
-        check("rxray NoiseIK 应答侧握手完成", res["established"], str(res))
-        check("rxray 内层 TCP 负载原样回显", res["echoed"], f"got={res['got']!r}")
-        check("rxray 会话正常收尾", res["closed"] and res["rc"] == 0, f"rc={res['rc']}")
+        check("rxray NoiseIK 应答侧握手完成", t1["established"], str(t1))
+        check("rxray 内层 TCP 负载原样回显", t1["echoed"], f"got={t1['got']!r}")
+        check("rxray 会话正常收尾", t1["closed"] and t1["rc"] == 0, f"rc={t1['rc']}")
         check("rxray 侧回显目标确实被连上", echo.accepts >= 1, f"accepts={echo.accepts}")
         check("socks 出站这一段被走到", socks.conns >= 1, f"conns={socks.conns}")
 
@@ -471,25 +505,29 @@ def main():
             print(f"[3] 跳过官方 parity：缺 {OFFICIAL}")
         else:
             print("[3] 同一份配置跑官方 xray 做 parity")
-            off = run_side(OFFICIAL, "official", secret, server_pub, echo)
+            off = run_side(OFFICIAL, "official", secret, server_pub, [(INNER_SRC, PAYLOAD)])
             if "error" in off:
                 check("官方起服务", False, off["error"])
             else:
+                o1 = off["results"][0]
                 check(
                     "官方与 rxray 结论一致",
-                    (off["test_ok"], off["established"], off["echoed"], off["closed"], off["rc"])
+                    (off["test_ok"], o1["established"], o1["echoed"], o1["closed"], o1["rc"])
                     == (True, True, True, True, 0),
-                    str(off),
+                    str(o1),
                 )
         print("[4] UDP 数据面：socks5 UDP ASSOCIATE + 一个数据报")
-        u1 = run_side(BIN, "rxray", secret, server_pub, echo, proto="udp", dport=UDP_ECHO_PORT)
+        u1 = run_side(
+            BIN, "rxray", secret, server_pub, [(INNER_SRC, PAYLOAD)], proto="udp", dport=UDP_ECHO_PORT
+        )
         if "error" in u1:
             check("rxray UDP 起服务", False, u1["error"])
         else:
+            ur = u1["results"][0]
             check(
                 "rxray 内层 UDP 报文原样回显（同会话连发 3 包）",
-                u1["test_ok"] and u1["echoed"] and u1["udp_echoes"] == UDP_COUNT and u1["rc"] == 0,
-                f"echoes={u1['udp_echoes']} got={u1['got']!r} rc={u1['rc']}",
+                u1["test_ok"] and ur["echoed"] and ur["udp_echoes"] == UDP_COUNT and ur["rc"] == 0,
+                f"echoes={ur['udp_echoes']} got={ur['got']!r} rc={ur['rc']}",
             )
             check("UDP 回显服务确实收到报文", uecho.msgs >= 1, f"msgs={uecho.msgs}")
             check("socks UDP relay 被走到", socks.udp_msgs >= 1, f"udp_msgs={socks.udp_msgs}")
@@ -497,16 +535,52 @@ def main():
             print("[5] 跳过官方 UDP parity：缺官方二进制")
         else:
             print("[5] 同一份配置跑官方 xray 做 UDP parity")
-            u2 = run_side(OFFICIAL, "official", secret, server_pub, echo, proto="udp", dport=UDP_ECHO_PORT)
+            u2 = run_side(
+                OFFICIAL,
+                "official",
+                secret,
+                server_pub,
+                [(INNER_SRC, PAYLOAD)],
+                proto="udp",
+                dport=UDP_ECHO_PORT,
+            )
             if "error" in u2:
                 check("官方 UDP 起服务", False, u2["error"])
             else:
+                o2 = u2["results"][0]
                 check(
                     "官方与 rxray 的 UDP 结论一致",
-                    (u2["test_ok"], u2["echoed"], u2["udp_echoes"], u2["rc"])
+                    (u2["test_ok"], o2["echoed"], o2["udp_echoes"], o2["rc"])
                     == (True, True, UDP_COUNT, 0),
-                    str(u2),
+                    str(o2),
                 )
+        print("[6] 双 peer 隔离：两条客户端各自 allowedIPs 只放自己的内层 IP")
+        multi = [(INNER_SRC, b"peer-a"), ("10.0.0.3", b"peer-b")]
+        m1 = run_side(BIN, "rxray-multi", secret, server_pub, multi)
+        if "error" in m1:
+            check("rxray 双 peer 起服务", False, m1["error"])
+        else:
+            a, b = m1["results"]
+            check("两个 peer 都完成握手", a["established"] and b["established"], str(m1["results"]))
+            check(
+                "两个 peer 各收到自己的回显（不串线）",
+                a["echoed"] and b["echoed"],
+                str(m1["results"]),
+            )
+            if not os.path.exists(OFFICIAL):
+                print("[7] 跳过官方双 peer parity：缺官方二进制")
+            else:
+                print("[7] 同一份双 peer 配置跑官方 xray 做 parity")
+                m2 = run_side(OFFICIAL, "official-multi", secret, server_pub, multi)
+                if "error" in m2:
+                    check("官方双 peer 起服务", False, m2["error"])
+                else:
+                    oa, ob = m2["results"]
+                    check(
+                        "官方与 rxray 的双 peer 结论一致",
+                        oa["established"] and ob["established"] and oa["echoed"] and ob["echoed"],
+                        str(m2["results"]),
+                    )
     finally:
         socks.close()
         echo.close()
