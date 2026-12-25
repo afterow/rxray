@@ -1371,6 +1371,35 @@ def builtin_cases() -> list[dict]:
             _args += ["-c", _f]
         add_raw(_n, _files, _args)
 
+    # ---- 多配置合并的 dump 输出：数组追加、标量后者覆盖、rules 整段替换 ----
+    _m_two_in = {"inbounds": [{"tag": "i2", "port": 10801, "protocol": "http", "settings": {}}]}
+    _m_rules_a = {
+        "routing": {"rules": [{"type": "field", "outboundTag": "direct", "domain": ["a.com"]}]}
+    }
+    _m_rules_b = {"routing": {"rules": [{"type": "field", "outboundTag": "direct", "ip": ["1.1.1.1"]}]}}
+    _m_log_acc = {"log": {"access": "/tmp/rxray-cfgdiff-access.log"}}
+    for _n, _files, _order in [
+        ("合并 dump：入站追加", {"a.json": _socks_m, "b.json": _m_two_in}, ["a.json", "b.json"]),
+        ("合并 dump：入站追加反序", {"a.json": _socks_m, "b.json": _m_two_in}, ["b.json", "a.json"]),
+        (
+            "合并 dump：rules 后者整段覆盖",
+            {"a.json": _m_rules_a, "b.json": _m_rules_b},
+            ["a.json", "b.json"],
+        ),
+        (
+            "合并 dump：rules 前者整段覆盖",
+            {"a.json": _m_rules_a, "b.json": _m_rules_b},
+            ["b.json", "a.json"],
+        ),
+        ("合并 dump：log 逐键合并", {"a.json": _log_warn, "b.json": _m_log_acc}, ["a.json", "b.json"]),
+        ("合并 dump：三份", {"a.json": _socks_m, "b.json": _log_warn, "c.json": _free_m},
+         ["a.json", "b.json", "c.json"]),
+    ]:
+        _args = []
+        for _f in _order:
+            _args += ["-c", _f]
+        add_raw(_n, _files, ["-dump"] + _args)
+
     # ---- 语法错的位置串：官方 `findOffset` 只在 `Offset >= len` 时返回 nil ----
     # 闭符恰是文件最后一个字节（`{"a":1,}`、`[1,]`、`{"inbounds": [}`）时报错不带
     # `at line L char C`；闭符后面还有内容时照常带，位置与该字符的 1 起字节偏移一致。
@@ -3387,6 +3416,11 @@ protocol = "freedom"
         ("dump 转义 U+2029", "a\u2029b"),
         ("dump 不转义控制字符与 DEL", "c\x01d\x7fe"),
         ("dump 不转义 HTML 字符", "a<b>&c"),
+        ("dump 保留 emoji", "a\U0001F600b"),
+        ("dump 保留 BMP 边界字符", "a\uffffb"),
+        ("dump 保留 BOM 内容", "a\ufeffb"),
+        ("dump 转义制表换行回车", "a\tb\nc\rd"),
+        ("dump 保留反斜杠与引号", 'a\\b"c'),
     ]:
         _body = json.dumps({"outbounds": [{"protocol": "freedom", "tag": _tag}]}).encode()
         add_raw(_n, {"a.json": _body}, ["-dump", "-c", "a.json"])
