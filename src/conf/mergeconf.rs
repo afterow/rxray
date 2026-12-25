@@ -303,9 +303,30 @@ fn load_merged_inner(
             })?;
         }
         // 语法合法后再判解码期的 Go 类型错误（解码期检查批次 236/245/279/318）。
-        if let Some(msg) = crate::config::decode_span_error(&cleaned, p) {
+        // 官方按 JSON 键序解码：observatory duration 字段若出现在出错的字段之前，
+        // `invalid duration` 先报（与 `Config::load_text` 同一套先后规则）。
+        let dur_span = crate::config::observatory_duration_span(&cleaned);
+        if let Some((pos, msg)) = crate::config::decode_span_error_pos(&cleaned, p) {
+            if let Some((dpos, dmsg)) = &dur_span {
+                if *dpos < pos {
+                    return Err(crate::config::observatory_decode_chain(dmsg.clone(), p));
+                }
+            }
             return Err(msg);
         }
+        if let Some((_dpos, dmsg)) = dur_span {
+            return Err(crate::config::observatory_decode_chain(dmsg, p));
+        }
+        // 官方 dump 与 `-test` 共用 `serial.DecodeJSONConfig`：`Int32Range` 字段在解码期
+        // 就校验（本仓 `-test` 靠 typed 解码撞上，dump 只解 Value，这里定点补）。
+        if let Some(msg) = crate::jsonspan::int_range_decode_error(&cleaned) {
+            let body = format!("{} > {msg}", crate::configfmt::json_error_prefix());
+            return Err(decode_error(p, fmt, &body));
+        }
+        // 注意：不能用 `serde_json::from_value::<Config>` 补齐字段级校验——本仓 Config 是
+        // 严格 typed 结构，而官方 dump 解码对绝大多数字段宽容（`json.RawMessage` /
+        // `interface{}`），整体 typed 解析会让 161 条官方 dump 通过的配置变成本仓报错。
+        // `Int32Range` 这类需要定点校验的字段另走 `jsonspan::int_range_decode_error`。
         // 顶层不是对象（`conf.Config` 是 struct）：官方 dump 与 `-test` 共用同一解码链，
         // 错误串是 `failed to read config file[ at line L char C] > json: cannot unmarshal …`。
         if let Some(msg) = crate::config::go_json_top_type_error(&cleaned, &v) {

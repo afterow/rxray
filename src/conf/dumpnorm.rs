@@ -98,11 +98,12 @@ fn norm_range(v: &Value) -> Value {
         if let Some((a, b)) = t.split_once('-') {
             // 负数的 split 会切错，退化为「原样字符串」
             if let (Some(x), Some(y)) = (parse_int(a), parse_int(b)) {
-                let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
-                if lo == hi {
-                    return Value::from(lo);
+                // 官方 `Int32Range.MarshalJSON` 按 `Left-Right` 原序输出，**不摆正**：
+                // 输入 `"200-100"` 的 dump 就是 `"200-100"`（实测 26.11.9）。
+                if x == y {
+                    return Value::from(x);
                 }
-                return Value::String(format!("{lo}-{hi}"));
+                return Value::String(format!("{x}-{y}"));
             }
         }
     }
@@ -951,7 +952,7 @@ static DNS_SERVER: &[Field] = &[
     },
     Field {
         name: "expectedIPs",
-        kind: Kind::StrList,
+        kind: Kind::StrListCsv,
     },
     Field {
         name: "expectIPs",
@@ -2340,14 +2341,14 @@ mod norm_util_tests {
     }
 
     #[test]
-    fn norm_range_normalizes_numbers_and_sorts_bounds() {
+    fn norm_range_normalizes_numbers_and_keeps_bounds_order() {
         assert_eq!(norm_range(&json!(10)), json!(10));
         assert_eq!(norm_range(&json!("10")), json!(10));
         assert_eq!(norm_range(&json!(" 5 ")), json!(5));
         assert_eq!(norm_range(&json!("")), json!(0));
         assert_eq!(norm_range(&json!("10-20")), json!("10-20"));
-        // 倒序范围被摆正。
-        assert_eq!(norm_range(&json!("20-10")), json!("10-20"));
+        // 倒序范围原样保留（官方 dump 不摆正）。
+        assert_eq!(norm_range(&json!("20-10")), json!("20-10"));
         // 上下界相等输出数字。
         assert_eq!(norm_range(&json!("5-5")), json!(5));
         // 非范围非数字原样保留。

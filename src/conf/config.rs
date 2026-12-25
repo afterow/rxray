@@ -2783,7 +2783,7 @@ pub struct TlsCertificate {
 }
 
 /// 观测器 duration 错在 `serial.LoadConfig` 阶段的完整错误链。
-fn observatory_decode_chain(err: String, path: &str) -> String {
+pub(crate) fn observatory_decode_chain(err: String, path: &str) -> String {
     let format = {
         let f = crate::pbjson::format_of(path);
         if f.is_empty() {

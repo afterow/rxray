@@ -921,13 +921,21 @@ infra/conf: invalid port: {"a": 1} > json: cannot unmarshal object into Go value
 两个反直觉点：`mux.concurrency` 写字符串（`"x"`）或负数都**不报错**（该字段不做类型/范围校验）；
 `port: 70000` 同样接受。16 条样本实测与官方逐字一致（含 `char` 位置），已固化进 `config_diff`。
 
-## `-dump` 路径与 12 条待修的解码期差异
+## `-dump` 路径的解码期差异（已清零）
 
 `config_diff.py --dump` 会给每条用例都带上 `-dump`（官方可同时给 `-test -dump`），
-把「配置能过」和「回显结构」两层一起比。按此口径全量 1477 条：一致 1458 / 不一致 12 / 已知 7。
-（不带 `--dump` 时是 1463 / 0 / 14，所以这 12 条都是纯 `-dump` 侧差异。）
+把「配置能过」和「回显结构」两层一起比。按此口径全量 1477 条：**一致 1470 / 不一致 0 / 已知 7**。
+（不带 `--dump` 时是 1463 / 0 / 14，所以剩余的 7 条已知差异都落在 `-dump` 侧的 RawMessage 保真与
+toml 内部类型上。）
 
-已修的三类：
+关键前提：官方 dump 与 `-test` 共用 `serial.DecodeJSONConfig`，**字段级自定义 `UnmarshalJSON`
+在解码期就会报错**，dump 不是「宽松地只解 Value」。但反过来也不能在 dump 路径对整份配置做
+typed 反序列化——本仓 `Config` 是严格 typed 结构，官方绝大多数字段是 `json.RawMessage` / `interface{}`，
+试过 `serde_json::from_value::<Config>` 会让全量 dump 从 12 条差异炸成 161 条反向误报
+（`routing rules` 元素为数字、`tcp fragment`、`udp noise`、顶层 `null` 等本仓 rc=23 而官方 rc=0）。
+结论：**按字段定点补校验**，不做整体 typed 解析。
+
+已修：
 
 - **嵌套深度**：`-dump` 走 `mergeconf` 自己的 `serde_json::Deserializer`，过去没放开 serde 的
   128 层限制，200 层就报 `recursion limit exceeded`。现在与 `Config::load_text` 同口径：先按官方
@@ -936,16 +944,24 @@ infra/conf: invalid port: {"a": 1} > json: cannot unmarshal object into Go value
 - **yaml / toml 文件头的 UTF-8 BOM**：过去没剥，`outbounds: []` 的键变成 `\u{feff}outbounds`，
   `-test` 看不出来（未知键本就被忽略），`-dump` 却因未知键被丢成 `{}`。现在两个转换器入口都先
   `strip_prefix('\u{feff}')`，与官方 `{"outbounds": []}` 一致。
+- **`Int32Range` 字段的解码期校验**（6 条）：`jsonspan::int_range_decode_error` 按 8 个键
+  （`xPaddingBytes` / `scMaxEachPostBytes` / `scMinPostsIntervalMs` / `cMaxReuseTimes` /
+  `maxConcurrency` / `maxConnections` / `hMaxRequestTimes` / `hMaxReusableSecs`，大小写不敏感）
+  走 AST walk 取原文值校验：字符串交 `parse_range_string`、数字判 i32 范围、对象/数组/布尔/浮点
+  一律不合法，`null` 跳过。错误体与 `-test` 同文案，外层按 `failed to read config file > infra/conf: ...`
+  包装（dump 错误链没有位置串）。15 个取值（数字/数字串/空串/区间/反序区间/null/i32 边界/超界/布尔/数组/对象/浮点）
+  与官方逐字符一致。
+- **observatory duration 与类型错的先后**：dump 路径补 `observatory_duration_span` 与
+  `decode_span_error_pos` 的键序比较，保证 `burstObservatory timeout` 先于 `destination` 类型错报
+  `invalid duration: ...`。
+- **`Int32Range` 反序不再摆正**（1 条）：官方 `MarshalJSON` 按 `Left-Right` 原序输出，`"200-100"`
+  的 dump 就是 `"200-100"`。`dumpnorm::norm_range` 去掉排序分支（上下界相等仍输出数字）。
+- **超 float64 数字的原文与位置**（2 条）：随上面的 duration/解码期校验一起对齐（`1e999` 原文、
+  `char 5`）。
+- **`dns.servers[].expectedIPs` 逗号串**（1 条）：该字段是 `*StringList`，不是 `[]string`。
+  `dumpnorm` 的 `DNS_SERVER` 表里把 `expectedIPs` 从 `Kind::StrList` 改成 `Kind::StrListCsv`，
+  `"geoip:cn,geoip:us"` 现在 dump 成 `["geoip:cn","geoip:us"]`。
 
-剩余 12 条（下一轮处理）：
-
-1. **`-dump` 不做字段级解码校验**（6 条）：官方 dump 路径同样执行字段的自定义 `UnmarshalJSON`，
-   `xPaddingBytes` / `scMaxEachPostBytes` / `scMinPostsIntervalMs` / `cMaxReuseTimes` 超界报
-   `infra/conf: Invalid integer range, expected either string of form "1-2" or plain integer.`，
-   `pingConfig.timeout` 类型错报 `invalid duration: map[]`、`interval` 报 `invalid duration: 123`；
-   本仓 dump 只做通用 `Value` 解码，rc=0 直接输出。
-2. **`Int32Range` 反序被规范化**（1 条）：`"200-100"` 官方原样回显，本仓排成 `"100-200"`。
-3. **超 float64 数字的原文与位置**（2 条）：官方回显 `1e999`（不带 `+`）且位置是 `char 5`，
-   本仓给 `1e+999`、`char 6`。
-4. **`dns.servers[].expectedIPs` 逗号串**（1 条）：官方 dump 出 `["geoip:cn","geoip:us"]`，
-   本仓丢了这个字段。
+剩余 7 条已知（`-dump` 侧，均需 RawMessage 原文保真，暂不追）：重复 `port` 键、`routing.rules`
+元素重复键、`routing.rules` 数字指数补 `+` / `E` 归一为 `e`，以及 3 条 toml 表语义（官方回显
+Go 内部类型 `*toml.tomlValue`，不可移植）。

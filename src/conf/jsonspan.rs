@@ -1594,6 +1594,64 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
     out
 }
 
+/// 官方指针形态的 `Int32Range` 字段在解码期就校验，`-test` 与 `-dump` 共用
+/// `serial.DecodeJSONConfig`。本仓 `-test` 走 typed `Config` 解码能撞上，`-dump` 只解
+/// `Value`，所以按这些键名定点补一次（键名大小写不敏感，与 `encoding/json` 一致）。
+///
+/// 合法形态：数字（i32 范围内）或字符串（`"114"`、`""`、`"-114-514"`、`"1-2"`、
+/// 反序的 `"200-100"` 也合法——官方 `ensureOrder` 会自己排）。其余报
+/// `infra/conf: Invalid integer range, expected either string of form "1-2" or plain integer.`
+pub fn int_range_decode_error(raw: &str) -> Option<String> {
+    const KEYS: [&str; 8] = [
+        "xPaddingBytes",
+        "scMaxEachPostBytes",
+        "scMinPostsIntervalMs",
+        "cMaxReuseTimes",
+        "maxConcurrency",
+        "maxConnections",
+        "hMaxRequestTimes",
+        "hMaxReusableSecs",
+    ];
+    let root = parse(raw)?;
+    fn walk(n: &Node, keys: &[&str], raw: &str) -> Option<String> {
+        match &n.kind {
+            Kind::Object(entries) => {
+                for f in entries {
+                    let hit = keys.iter().any(|k| f.key.eq_ignore_ascii_case(k));
+                    if hit && !matches!(f.value.kind, Kind::Leaf("null")) {
+                        let text = raw.get(f.value.start..f.value.end).unwrap_or("");
+                        let ok = match &f.value.kind {
+                            Kind::Leaf("string") => {
+                                let inner = text
+                                    .strip_prefix('"')
+                                    .and_then(|t| t.strip_suffix('"'))
+                                    .unwrap_or(text);
+                                crate::config::parse_range_string(inner).is_some()
+                            }
+                            Kind::Leaf("number") => text
+                                .parse::<i64>()
+                                .map(|v| (i32::MIN as i64..=i32::MAX as i64).contains(&v))
+                                .unwrap_or(false),
+                            // 对象 / 数组 / 布尔：官方先试 string 再试 int32，都失败。
+                            _ => false,
+                        };
+                        if !ok {
+                            return Some(crate::config::INVALID_INT_RANGE.to_string());
+                        }
+                    }
+                    if let Some(e) = walk(&f.value, keys, raw) {
+                        return Some(e);
+                    }
+                }
+                None
+            }
+            Kind::Array(items) => items.iter().find_map(|i| walk(i, keys, raw)),
+            Kind::Leaf(_) => None,
+        }
+    }
+    walk(&root, &KEYS, raw)
+}
+
 /// `Config` 顶层与常见子字段的解码期类型错误（官方 `serial.DecodeJSONConfig` 的
 /// `json.UnmarshalTypeError`）。前缀口径与实测一致：
 /// - 顶层/嵌套 struct 字段：`Go struct field Config.<path>`；
@@ -8869,6 +8927,47 @@ pub fn policy_decode_error(raw: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn int_range_decode_error_covers_range_fields() {
+        let bad = crate::config::INVALID_INT_RANGE;
+        // 合法：数字（i32 内）、数字串、空串、区间串、反序区间串、null。
+        for ok in [
+            r#"{"xhttpSettings":{"xPaddingBytes":114}}"#,
+            r#"{"xhttpSettings":{"xPaddingBytes":"114"}}"#,
+            r#"{"xhttpSettings":{"xPaddingBytes":""}}"#,
+            r#"{"xhttpSettings":{"xPaddingBytes":"1-2"}}"#,
+            r#"{"xhttpSettings":{"xPaddingBytes":"200-100"}}"#,
+            r#"{"xhttpSettings":{"xPaddingBytes":null}}"#,
+            r#"{"xhttpSettings":{"xPaddingBytes":"-114-514"}}"#,
+            r#"{"xhttpSettings":{"xPaddingBytes":2147483647}}"#,
+            r#"{"xhttpSettings":{"xPaddingBytes":-2147483648}}"#,
+            r#"{"streamSettings":{"network":"xhttp"}}"#,
+        ] {
+            assert_eq!(int_range_decode_error(ok), None, "{ok}");
+        }
+        // 非法：非数字串、超 i32、布尔、数组、对象、浮点。
+        for (case, raw) in [
+            ("非数字串", r#"{"xhttpSettings":{"xPaddingBytes":"abc"}}"#),
+            (
+                "超 i32 上界",
+                r#"{"xhttpSettings":{"xPaddingBytes":2147483648}}"#,
+            ),
+            (
+                "超 i32 下界",
+                r#"{"xhttpSettings":{"xPaddingBytes":-2147483649}}"#,
+            ),
+            ("布尔", r#"{"xhttpSettings":{"xPaddingBytes":true}}"#),
+            ("数组", r#"{"xhttpSettings":{"xPaddingBytes":[]}}"#),
+            ("对象", r#"{"xhttpSettings":{"xPaddingBytes":{}}}"#),
+            ("浮点", r#"{"xhttpSettings":{"xPaddingBytes":1.5}}"#),
+            ("xmux 键", r#"{"xmux":{"cMaxReuseTimes":"x"}}"#),
+            ("大小写不敏感", r#"{"xpaddingbytes":"x"}"#),
+            ("深层嵌套", r#"{"a":[{"b":{"maxConnections":"x"}}]}"#),
+        ] {
+            assert_eq!(int_range_decode_error(raw), Some(bad.to_string()), "{case}");
+        }
+    }
 
     #[test]
     fn offsets_match_official_sample() {
