@@ -1308,9 +1308,13 @@ rxray 修了两处：
   与官方互通。对应断言在 `outbound_tls_curve_preferences_e2e.py`（该文件 docstring
   已同步改写，不再声称 P-384/P-521 未实现）。
 - **除 `chrome`/`firefox`/`safari`/`edge`/`qq`/`ios`/`hellogolang` 以外的指纹仍未实现**
-  （`android`/`360`/
-  `qq`/`random`/`randomized`/`hellogolang`/`unsafe` 等）：官方各自有独立 spec，目前一律
-  按 chrome 形态发；配置期只校验名字合法性（这一点与官方一致）。
+  （`android`/`360`/`random`/`randomized`/`unsafe` 等）：官方各自有独立 spec，目前一律
+  按 chrome 形态发；配置期只校验名字合法性（这一点与官方一致）。`android` 与 `360` 已
+  抓包确认属于 TLS 1.2 时代的 hello（`android` 186B、12 套件、7 扩展
+  `0x0,0x17,0xff01,0xa,0xb,0x5,0xd`，无 `key_share`/`supported_versions`/ALPN；`360` 246B、
+  20 套件、10 扩展、ALPN 为 `spdy/2,spdy/3,spdy/3.1,http/1.1`、组表 `0017 0018 0019`），
+  本仓只有 TLS 1.3 握手路径，要复刻得先补一条 TLS 1.2 hello 构造通路，成本远高于其余
+  指纹，暂不做。
 - **配置了 `alpn` 时 rxray 照配置发**，官方指纹形态会覆盖成 `h2`+`http/1.1`
   （见「指纹形态的 ALPN 只在能自适应协议时才能覆盖」一节）。
 - 已补齐的例外：**masque h2 出站也走 Chrome 形态**（见下节），原先它发的是 6 个扩展的
