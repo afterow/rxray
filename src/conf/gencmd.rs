@@ -7,7 +7,26 @@
 
 use crate::app::cli::{flag_err, undefined_flag, unknown_command_err, usage_error, with_usage};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine as _;
+
+/// Go 的 `base64` 解码器**不检查**最后一个字符的多余填充位，本仓 `base64` crate 的预设引擎
+/// 默认严格拒绝（`"a"*43`、`"-"*43` 这类长度合法但末字符低位非零的输入）。生成器命令要与
+/// 官方逐字一致，所以解码统一走这两个宽容引擎；编码仍用原预设（padding 形态不变）。
+const LENIENT_RAWURL: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+        .with_decode_allow_trailing_bits(true),
+);
+const LENIENT_STD: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical)
+        .with_decode_allow_trailing_bits(true),
+);
 use sha1::Digest as _;
 
 /// 官方 `common/uuid` 的 nil 命名空间：UUIDv5 用它和输入串做 SHA-1。
@@ -101,6 +120,15 @@ fn curve25519_pair(private: [u8; 32]) -> (x25519_dalek::StaticSecret, [u8; 32], 
     (secret, public.to_bytes(), hash)
 }
 
+/// 与 `curve25519_encoding` 同口径的宽容解码器（Go 不校验末尾填充位）。
+fn curve25519_decoder(std: bool) -> &'static GeneralPurpose {
+    if std {
+        &LENIENT_STD
+    } else {
+        &LENIENT_RAWURL
+    }
+}
+
 fn curve25519_encoding(std: bool) -> &'static base64::engine::GeneralPurpose {
     // 官方：`--std-encoding`（或 `wg` 固定）用 StdEncoding，其余 RawURLEncoding。
     if std {
@@ -116,7 +144,7 @@ pub fn cmd_x25519(std_encoding: bool, input: &str) -> String {
     let private = if input.is_empty() {
         rand::random::<[u8; 32]>()
     } else {
-        match enc.decode(input) {
+        match curve25519_decoder(std_encoding).decode(input) {
             Ok(v) if v.len() == 32 => {
                 let mut p = [0u8; 32];
                 p.copy_from_slice(&v);
@@ -156,7 +184,7 @@ pub fn cmd_mlkem768(input: &str) -> String {
     let seed = if input.is_empty() {
         random64()
     } else {
-        match URL_SAFE_NO_PAD.decode(input) {
+        match LENIENT_RAWURL.decode(input) {
             Ok(v) if v.len() == 64 => {
                 let mut s = [0u8; 64];
                 s.copy_from_slice(&v);
@@ -181,7 +209,7 @@ pub fn cmd_mldsa65(input: &str) -> String {
     let seed = if input.is_empty() {
         rand::random::<[u8; 32]>()
     } else {
-        match URL_SAFE_NO_PAD.decode(input) {
+        match LENIENT_RAWURL.decode(input) {
             Ok(v) if v.len() == 32 => {
                 let mut s = [0u8; 32];
                 s.copy_from_slice(&v);
@@ -293,7 +321,7 @@ pub fn cmd_base64_decode(value: &str, gzip: bool) -> Result<Vec<u8>, String> {
         }
         gzip
     };
-    let raw = match STANDARD.decode(&text) {
+    let raw = match LENIENT_STD.decode(&text) {
         Ok(v) => v,
         Err(_) => {
             // 官方 `base64.StdEncoding.DecodeString` 失败时由 `common/base64.Decode`
@@ -472,6 +500,38 @@ mod tests {
             "PrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEA=\n\
              Password (PublicKey): L+V9o0fNYkMVKNqsX7spBzD/9oSvxM/C7ZCZX1jLO3Q=\n\
              Hash32: 6nB1sbaVXtdUHujY77u5oLQyfgaYwZjur4N+Wog1ifk="
+        );
+    }
+
+    /// Go 的 `base64` 解码器不校验最后一个字符的多余填充位，官方因此接受
+    /// `"a"*43` / `"-"*43` 这类末字符低位非零的私钥；本仓曾因预设引擎严格而误报。
+    #[test]
+    fn base64_decoders_allow_trailing_bits_like_go() {
+        for last in ["a", "-", "_", "A"] {
+            let key = last.repeat(43);
+            assert_eq!(
+                curve25519_decoder(false).decode(&key).map(|v| v.len()),
+                Ok(32),
+                "{key} 应能被 RawURL 宽容引擎解出 32 字节"
+            );
+        }
+        // 长度不足仍然解不出来，错误文案保持官方口径。
+        assert_eq!(
+            cmd_x25519(false, "a"),
+            "Invalid length of X25519 private key."
+        );
+        // 语义等价的官方真值：`"a"*43` 的这个私钥/KEX 输出必须逐字一致。
+        assert_eq!(
+            cmd_x25519(false, &"a".repeat(43)),
+            "PrivateKey: aKaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaWY\n\
+             Password (PublicKey): HKY7yrf0fuomux1C1f18CuL9BsHbzwe7LcHB-zuwRCE\n\
+             Hash32: bFlRXFdN5PRR7HzCmF60MNuWu5Jt-8BDjYMTXsg4YJQ"
+        );
+        assert_eq!(
+            cmd_x25519(false, &"-".repeat(43)),
+            "PrivateKey: -O---------------------------------------28\n\
+             Password (PublicKey): EY3iC3EHuBTiOjdG5XrmnVaH6Jp_vWZzjpvAM-p8XmQ\n\
+             Hash32: D_6SgiKwJgsLQxJeUP3ap5fF2rEJcEG_d4_MTA6Vkt8"
         );
     }
 

@@ -1000,3 +1000,54 @@ span 原样输出每个 token，4 空格一级缩进）与 `routing_rules_reprin
 
 剩余 3 条已知（均在 `-dump` 侧）：toml 表语义（官方回显 Go 内部类型 `*toml.tomlValue`，
 措辞与位置均不可移植）。
+
+## 生成器命令的 base64 口径：Go 不校验末尾多余填充位（2026-12-25）
+
+对拍 `x25519` / `wg` / `mlkem768` / `mldsa65` 的确定性输出时发现一个真实差异：
+
+```
+xray x25519 -i "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"   # 43 个 a
+# 官方：PrivateKey: aKaaaa…
+# 本仓（修前）：Invalid length of X25519 private key.
+```
+
+根因是编解码库的口径不同，不是长度判断写错：
+
+- Go 的 `base64.RawURLEncoding.DecodeString` / `StdEncoding.DecodeString` **只校验字母表与
+  长度**，最后一个字符的多余填充位（高位凑不满一个字节的部分）一律忽略。43 个 `a` 解出来
+  就是 32 字节，末字符低位非零也无所谓。
+- Rust `base64` crate 的预设引擎（`URL_SAFE_NO_PAD` / `STANDARD`）默认
+  `decode_allow_trailing_bits = false`，同样的输入直接报 `InvalidLastSymbol`。
+
+修法是给生成器命令单独配宽容引擎，而不是放松全局：
+
+```rust
+const LENIENT_RAWURL: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+        .with_decode_allow_trailing_bits(true),
+);
+```
+
+`LENIENT_STD` 同理，但 `decode_padding_mode` 用 `RequireCanonical`——Go 的 `StdEncoding`
+**要求** padding，所以 `x25519 --std-encoding -i <43 字符无 padding>` 两边都报
+`Invalid length of X25519 private key.`，这一条本来就一致。
+
+坑点：只写 `with_encode_padding(false)` 不够。`encode_padding(false)` 不会连带改
+`decode_padding_mode`，默认仍是 `RequireCanonical`，43 字符输入会变成 `InvalidPadding`；
+必须显式设 `RequireNone`。这个细节先写进探针（`examples/b64probe.rs` 临时验证）才确认。
+
+覆盖范围（都是 `curve25519_decoder` / `LENIENT_*` 走的口子）：
+
+- `x25519`（RawURL / `--std-encoding` 走 Std）、`wg`（固定 Std）
+- `mlkem768`（64 字节种子 → 86 字符）、`mldsa65`（32 字节种子 → 43 字符）
+- `base64 decode` 的 `common/base64.Decode` 那条链也换成了 `LENIENT_STD`，
+  所以 `aGFiY2RlZmdoaWox`（末尾填充位非零）与官方的解码结果一致
+
+编码侧保持原预设，padding 形态不变（`x25519` 输出无 padding、`wg` 输出带 `=`）。
+
+回归：`cli_parity_e2e.py` 从 64 条加到 82 条，新增的 18 条是**不做归一化**的确定性用例
+（`run_raw`，直接逐字比 stdout+stderr），因为原有用例的正则会把 32 字符以上的密钥长串
+统一替换成 `<rand>`，正好把这类差异吃掉。

@@ -56,6 +56,19 @@ def normalize(text):
     return "\n".join(lines).strip()
 
 
+def run_raw(binary, args, cwd):
+    """不做归一化的原始输出：用于输入固定的确定性用例（密钥长串必须逐字比）。"""
+    proc = subprocess.run(
+        [binary] + args,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        env={**os.environ, "XRAY_LOCATION_ASSET": os.path.join(TESTENV, "bin")},
+    )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
 def run(binary, args, cwd):
     proc = subprocess.run(
         [binary] + args,
@@ -139,6 +152,34 @@ CASES += [
 ]
 
 
+# 确定性输出：输入固定，输出必须逐字一致（密钥长串不做 `<rand>` 归一化）。
+# 覆盖 Go base64 解码「不校验末尾多余填充位」这一口径差异：`"a"*43`、`"-"*43`
+# 在 RawURLEncoding 下都是合法私钥，本仓曾误报 `Invalid length of ...`。
+_RAW32 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+_STD32 = _RAW32 + "="
+_RAW64 = _RAW32 + "gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-Pw"
+EXACT_CASES = [
+    ("x25519 -i 43 字符 a（末尾填充位非零）", ["x25519", "-i", "a" * 43]),
+    ("x25519 -i 43 字符 -", ["x25519", "-i", "-" * 43]),
+    ("x25519 -i 33 字节（长度错）", ["x25519", "-i", "a" * 44]),
+    ("x25519 -i 有序 32 字节 rawurl", ["x25519", "-i", _RAW32]),
+    ("x25519 --std-encoding -i 有序 32 字节 std", ["x25519", "--std-encoding", "-i", _STD32]),
+    ("x25519 --std-encoding -i rawurl（缺 padding）", ["x25519", "--std-encoding", "-i", _RAW32]),
+    ("x25519 -i 含非法字符", ["x25519", "-i", "*" * 43]),
+    ("wg -i 有序 32 字节 std", ["wg", "-i", _STD32]),
+    ("wg -i rawurl（缺 padding）", ["wg", "-i", _RAW32]),
+    ("mlkem768 -i 86 字符 a", ["mlkem768", "-i", "a" * 86]),
+    ("mlkem768 -i 43 字符 a（长度错）", ["mlkem768", "-i", "a" * 43]),
+    ("mlkem768 -i 有序 64 字节 rawurl", ["mlkem768", "-i", _RAW64]),
+    ("mldsa65 -i 43 字符 a", ["mldsa65", "-i", "a" * 43]),
+    ("mldsa65 -i 86 字符 a（长度错）", ["mldsa65", "-i", "a" * 86]),
+    ("mldsa65 -i 有序 32 字节 rawurl", ["mldsa65", "-i", _RAW32]),
+    ("base64 decode 末尾填充位非零", ["base64", "decode", "aGFiY2RlZmdoaWox"]),
+    ("base64 decode 缺 padding", ["base64", "decode", "aGFiY2RlZmdoaWoxMg"]),
+    ("base64 decode 非法字符", ["base64", "decode", "aGFiY2RlZmdoaW*j"]),
+]
+
+
 def main():
     if not os.path.exists(BIN):
         print(f"缺少被测二进制：{BIN}（先 cargo build --profile dev）")
@@ -153,6 +194,22 @@ def main():
     for name, args in CASES:
         orc, oout = run(OFFICIAL, args, workdir)
         rrc, rout = run(BIN, args, workdir)
+        if orc != rrc:
+            check(name, False, f"rc {rrc} != 官方 {orc}")
+            continue
+        if rout != oout:
+            diff = [
+                f"rxray={r!r} 官方={o!r}"
+                for r, o in zip(rout.splitlines(), oout.splitlines())
+                if r != o
+            ][:2]
+            check(name, False, "；".join(diff) or "行数不同")
+            continue
+        check(name, True)
+
+    for name, args in EXACT_CASES:
+        orc, oout = run_raw(OFFICIAL, args, workdir)
+        rrc, rout = run_raw(BIN, args, workdir)
         if orc != rrc:
             check(name, False, f"rc {rrc} != 官方 {orc}")
             continue
