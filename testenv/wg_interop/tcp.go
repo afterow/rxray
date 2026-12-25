@@ -1,12 +1,16 @@
 package main
 
-// 极简 TCP 应答端：只服务一条连接，够验证 rxray 的 smoltcp 客户端是不是协议正确。
+// 极简 TCP/UDP 应答端：只服务一条连接，够验证 rxray 的 smoltcp 客户端是不是协议正确。
 // 收到 SYN -> SYN-ACK；收到 ACK -> 发一段数据 + FIN；收到 FIN -> ACK。
+//
+// 同时支持 IPv4 与 IPv6 内层：v6 的回包必须按伪首部算 TCP/UDP 校验和
+// （gVisor / smoltcp 都会校验，留 0 直接被丢）。
 
 import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"net"
 )
 
 type tcpFlow struct {
@@ -24,20 +28,52 @@ var (
 	peerIP = ip4(10, 0, 0, 2)
 )
 
+// `-v6` 时切换到 IPv6 内层地址（rxray 侧 `address: fd00::2/128`）。
+var (
+	srvIP6  = net.ParseIP("fd00::1").To16()
+	peerIP6 = net.ParseIP("fd00::2").To16()
+)
+
+func useV6() {
+	srvIP = append([]byte(nil), srvIP6...)
+	peerIP = append([]byte(nil), peerIP6...)
+}
+
+// splitIP 解析 IPv4/IPv6 头，返回协议号、源、目的与 L4 起点（不处理扩展头）。
+func splitIP(pkt []byte) (proto byte, src, dst, l4 []byte, ok bool) {
+	if len(pkt) < 1 {
+		return 0, nil, nil, nil, false
+	}
+	switch pkt[0] >> 4 {
+	case 4:
+		if len(pkt) < 20 {
+			return 0, nil, nil, nil, false
+		}
+		ihl := int(pkt[0]&0x0f) * 4
+		if ihl < 20 || len(pkt) < ihl {
+			return 0, nil, nil, nil, false
+		}
+		return pkt[9], pkt[12:16], pkt[16:20], pkt[ihl:], true
+	case 6:
+		if len(pkt) < 40 {
+			return 0, nil, nil, nil, false
+		}
+		return pkt[6], pkt[8:24], pkt[24:40], pkt[40:], true
+	}
+	return 0, nil, nil, nil, false
+}
+
 // 返回需要回给 rxray 的 IP 包。
 func tcpRespond(pkt []byte) [][]byte {
-	if len(pkt) < 40 || pkt[0]>>4 != 4 || pkt[9] != 6 {
+	proto, src, dst, tcp, ok := splitIP(pkt)
+	if !ok || proto != 6 || len(tcp) < 20 {
 		return nil
 	}
-	ihl := int(pkt[0]&0x0f) * 4
-	tcp := pkt[ihl:]
 	srcPort := binary.BigEndian.Uint16(tcp[0:2])
 	dstPort := binary.BigEndian.Uint16(tcp[2:4])
 	seq := binary.BigEndian.Uint32(tcp[4:8])
 	ack := binary.BigEndian.Uint32(tcp[8:12])
 	flags := tcp[13]
-	src := pkt[12:16]
-	dst := pkt[16:20]
 	if srcPort == 0 || dstPort == 0 {
 		return nil
 	}
@@ -72,11 +108,13 @@ func tcpRespond(pkt []byte) [][]byte {
 
 var cur *tcpFlow
 
+// sameIP 逐字节比较整条地址：v6 的 `fd00::1` 与 `fd00::2` 前 4 字节相同，
+// 只比前缀会把两个地址判成同一个。
 func sameIP(a, b []byte) bool {
-	if len(a) < 4 || len(b) < 4 {
+	if len(a) != len(b) || len(a) == 0 {
 		return false
 	}
-	for i := 0; i < 4; i++ {
+	for i := range a {
 		if a[i] != b[i] {
 			return false
 		}
@@ -85,6 +123,9 @@ func sameIP(a, b []byte) bool {
 }
 
 func buildTcp(src, dst []byte, sport, dport uint16, seq, ack uint32, flags byte, payload []byte) []byte {
+	if len(src) == 16 {
+		return buildTcp6(src, dst, sport, dport, seq, ack, flags, payload)
+	}
 	tlen := 20 + len(payload)
 	pkt := make([]byte, 20+tlen)
 	// IPv4
@@ -118,33 +159,48 @@ func buildTcp(src, dst []byte, sport, dport uint16, seq, ack uint32, flags byte,
 	return pkt
 }
 
-// 极简 UDP 应答端：10.0.0.1:9999 原样回显（校验和留 0，IPv4 允许）。
+// 极简 UDP 应答端：内层 `srvIP:9999` 原样回显（IPv4 校验和留 0 允许，IPv6 必须算）。
 func udpRespond(pkt []byte) [][]byte {
-	if len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+	proto, src, dst, udp, ok := splitIP(pkt)
+	if !ok || proto != 17 || len(udp) < 8 {
 		return nil
 	}
-	ihl := int(pkt[0]&0x0f) * 4
-	udp := pkt[ihl:]
 	dstPort := binary.BigEndian.Uint16(udp[2:4])
-	src := pkt[12:16]
-	dst := pkt[16:20]
+	srcPort := binary.BigEndian.Uint16(udp[0:2])
 	if dstPort != 9999 || !sameIP(dst, srvIP) || !sameIP(src, peerIP) {
 		return nil
 	}
-	payload := udp[8:]
-	total := 20 + len(udp)
-	out := make([]byte, total)
-	out[0] = 0x45
-	binary.BigEndian.PutUint16(out[2:4], uint16(total))
-	out[8] = 64
-	out[9] = 17
-	copy(out[12:16], dst)
-	copy(out[16:20], src)
-	binary.BigEndian.PutUint16(out[20:22], binary.BigEndian.Uint16(udp[2:4]))
-	binary.BigEndian.PutUint16(out[22:24], binary.BigEndian.Uint16(udp[0:2]))
-	binary.BigEndian.PutUint16(out[24:26], uint16(8+len(payload)))
-	copy(out[28:], payload)
-	binary.BigEndian.PutUint16(out[10:12], checksum(out[:20]))
-	fmt.Printf("UDPOUT %s\n", hex.EncodeToString(out))
-	return [][]byte{out}
+	// buildUdp 按源地址长度分 v4/v6，v6 会按伪首部算校验和。
+	return [][]byte{buildUdp(dst, src, dstPort, srcPort, udp[8:])}
+}
+
+// buildTcp6 组 IPv6 + TCP 报文：TCP 校验和覆盖伪首部（src/dst 各 16 字节 +
+// 32 位长度 + 3 字节零 + next header）。
+func buildTcp6(src, dst []byte, sport, dport uint16, seq, ack uint32, flags byte, payload []byte) []byte {
+	tlen := 20 + len(payload)
+	pkt := make([]byte, 40+tlen)
+	pkt[0] = 0x60
+	binary.BigEndian.PutUint16(pkt[4:6], uint16(tlen))
+	pkt[6] = 6
+	pkt[7] = 64
+	copy(pkt[8:24], src)
+	copy(pkt[24:40], dst)
+	t := pkt[40:]
+	binary.BigEndian.PutUint16(t[0:2], sport)
+	binary.BigEndian.PutUint16(t[2:4], dport)
+	binary.BigEndian.PutUint32(t[4:8], seq)
+	binary.BigEndian.PutUint32(t[8:12], ack)
+	t[12] = 5 << 4
+	t[13] = flags
+	binary.BigEndian.PutUint16(t[14:16], 8192)
+	copy(t[20:], payload)
+	ph := make([]byte, 40+tlen)
+	copy(ph[0:16], src)
+	copy(ph[16:32], dst)
+	binary.BigEndian.PutUint32(ph[32:36], uint32(tlen))
+	ph[39] = 6
+	copy(ph[40:], t)
+	binary.BigEndian.PutUint16(t[16:18], checksum(ph))
+	fmt.Printf("TCPOUT %s\n", hex.EncodeToString(pkt))
+	return pkt
 }

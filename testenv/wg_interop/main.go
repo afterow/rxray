@@ -138,11 +138,16 @@ func main() {
 	udpCount := flag.Int("udpcount", 1, "udp 模式下发几个报文（>1 验证同一会话复用）")
 	port := flag.Int("port", 0, "监听端口，0 表示随机")
 	verbose := flag.Bool("v", false, "wireguard-go 详细日志")
+	v6 := flag.Bool("v6", false, "服务端模式用 IPv6 内层地址（fd00::1 / fd00::2）")
 	flag.Parse()
 	tcpDebug = *tcpd
 
 	priv, privHex := newPrivate()
 	pubHex := pubHexOf(priv)
+
+	if *v6 {
+		useV6()
+	}
 
 	level := device.LogLevelError
 	if *verbose {
@@ -155,6 +160,9 @@ func main() {
 	// 注意 UAPI 顺序：`public_key` 之后的键全部属于「当前 peer」，
 	// 所以 `listen_port` 必须写在 `public_key` 之前，否则报 invalid UAPI peer key。
 	allowed := "10.0.0.2/32"
+	if *v6 {
+		allowed = "fd00::2/128"
+	}
 	if *mode == "client" || *mode == "udp" {
 		// 客户端是「把内层任意目的都发给这个 peer」，不能只放行 10.0.0.2。
 		allowed = "0.0.0.0/0"

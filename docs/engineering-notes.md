@@ -1523,6 +1523,25 @@ rxray ios 客户端取回 `CURVE-OK`。回归：`outbound_tls_default_hello_e2e.
 `CURVE-OK`。`outbound_tls_default_hello_e2e.py` 增加 firefox 断言（套件表 17 项无
 GREASE、组表 7 项、`key_share` 三段含 65B、扩展顺序固定 15 项、ECH 281B），共 33 条。
 
+## wireguard 出站的 IPv6 内层（2026-12-26）
+
+入站那套 v6 用例覆盖的是 `src/proto/l3stack.rs`（`wginbound` / `tun` 共用），而
+**出站是另一份接线**（`src/proto/wireguard_out.rs` 自己带一套 smoltcp 客户端），
+它的 v6 分支此前没有任何用例——`address: ["10.0.0.2/32"]` 写死在用例里，`::/0`
+的 `allowedIPs` 也没被走过。
+
+`testenv/e2e/wireguard_outbound_v6_e2e.py` 补上这一维：`address: fd00::2/128`、
+`allowedIPs: ["::/0"]`，内层目标 `[fd00::1]:80`（TCP）与 `[fd00::1]:9999`（UDP），
+先确认 rxray 通，再拿官方 xray 跑同一份配置做 parity（参照物本身通才算数，
+不能只比「两边一致」——两边同时失败也会一致）。
+
+探针（`testenv/wg_interop`）为此补了服务端 v6：`-v6` 把内层地址切成
+`fd00::1`/`fd00::2`，`tcp.go` 用 `splitIP` 统一剥 v4/v6 头，回包走 `buildTcp6`
+按伪首部算 TCP 校验和，UDP 回显直接复用 `buildUdp`（v6 强制校验和）。
+
+顺带修掉探针里的一个隐患：`sameIP` 原先只比前 4 个字节，`fd00::1` 与 `fd00::2`
+前缀完全相同，判不出两个地址的差别；改成整条地址逐字节比较。
+
 ## `-format` 是「覆盖每个文件的扩展名」，取值先过别名表（2026-12-26）
 
 查 CLI 维度时顺手比了 `-format`，发现本仓把它当成了「只影响 `-confdir` 收哪些后缀」，
