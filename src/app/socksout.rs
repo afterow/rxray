@@ -63,8 +63,7 @@ pub(crate) async fn dial_via_dialer_hop(
         crate::sockopt::DialerHopKind::Http => {
             // 官方 `proxy/http/client.go:79` 用 `target.NetAddr()`：v6 目标是 `[<v6>]:<port>`。
             let target_addr = crate::logsink::fmt_host(host, port);
-            let mut head =
-                format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n");
+            let mut head = format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n");
             if let Some(u) = hop.user.as_deref() {
                 let token = base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,

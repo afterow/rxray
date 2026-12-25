@@ -627,7 +627,8 @@ pub(crate) async fn open_socks_udp_stream(
     host: &str,
     port: u16,
 ) -> io::Result<OutUdp> {
-    let (mut tcp, bnd) = crate::app::socksout::socks_udp_associate_endpoint(server, user, pass).await?;
+    let (mut tcp, bnd) =
+        crate::app::socksout::socks_udp_associate_endpoint(server, user, pass).await?;
     // BND 可能是 IPv6：本地 socket 的族要跟它一致，否则 connect 必失败。
     let bind_addr = if bnd.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let udp = tokio::net::UdpSocket::bind(bind_addr).await?;
@@ -1131,7 +1132,12 @@ pub(crate) fn spawn_dokodemo_udp(
                     Some(s) => format!("UDP:{s}"),
                     None => chosen.server.clone(),
                 };
-                log_tunneling_request(sid, pkg, &format!("udp:{}", crate::logsink::fmt_host(&host, port)), &via_text);
+                log_tunneling_request(
+                    sid,
+                    pkg,
+                    &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
+                    &via_text,
+                );
                 let Some(local) = local else { continue };
                 let (tx, mut rx, _) = out.into_parts();
                 let sock = socket.clone();

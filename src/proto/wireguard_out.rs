@@ -700,9 +700,9 @@ pub enum WgUdp {
 impl WgUdp {
     pub async fn send(&self, data: &[u8]) -> io::Result<()> {
         match self {
-            WgUdp::Live { out, .. } => out.send(data.to_vec()).map_err(|_| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "wireguard UDP 会话已关闭")
-            }),
+            WgUdp::Live { out, .. } => out
+                .send(data.to_vec())
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wireguard UDP 会话已关闭")),
             WgUdp::Dead => Ok(()),
         }
     }
@@ -1416,9 +1416,10 @@ mod tests {
         assert!(s.allows("2001:db8::1".parse().unwrap()));
 
         // 显式空数组才是「一条路由都没有」，什么都不放行。
-        let s: WgSettings =
-            serde_json::from_str(r#"{"secretKey":"a","peers":[{"publicKey":"b","allowedIPs":[]}]}"#)
-                .unwrap();
+        let s: WgSettings = serde_json::from_str(
+            r#"{"secretKey":"a","peers":[{"publicKey":"b","allowedIPs":[]}]}"#,
+        )
+        .unwrap();
         assert!(!s.allows("10.0.0.1".parse().unwrap()));
         assert!(!s.allows("2001:db8::1".parse().unwrap()));
     }

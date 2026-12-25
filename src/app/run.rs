@@ -1987,42 +1987,43 @@ pub(crate) async fn spawn_inbound_listeners(
                     let tag = tag_tcp.clone();
                     tokio::spawn(async move {
                         let sid = crate::session::new_id();
-                        let dispatch =
-                            move |s: hysteria_server::QuicStream, host: String, port: u16| {
-                                let ctx = ctx.clone();
-                                let tag = tag.clone();
-                                async move {
-                                    let to = format!("tcp:{}", crate::logsink::fmt_host(&host, port));
-                                    dispatch_stream(
-                                        ctx,
-                                        s,
-                                        socks::Request {
-                                            host,
-                                            port,
-                                            cmd: 1,
-                                            socks4: false,
-                                        },
-                                        tag,
-                                        // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
-                                        // `origin` 在这种入站上退化为不绑源地址。
-                                        (None, Some(peer.ip())),
-                                        0,
-                                        None,
-                                        Some(crate::AccessCtx {
-                                            from: crate::logsink::fmt_addr(peer.ip(), peer.port()),
-                                            to,
-                                            email: email.clone(),
-                                            sid,
-                                            // 官方 hysteria 入站同样写 access 行，且带 `[hy-in >> <out>]`
-                                            // （批次 436 用 access 文件取证；出站无 tag 时只剩 `email: u1`）。
-                                            detour: true,
-                                        }),
-                                        // hysteria 走 QUIC/UDP，无 TCP 语义的客户端 socket，传 None。
-                                        None,
-                                    )
-                                    .await;
-                                }
-                            };
+                        let dispatch = move |s: hysteria_server::QuicStream,
+                                             host: String,
+                                             port: u16| {
+                            let ctx = ctx.clone();
+                            let tag = tag.clone();
+                            async move {
+                                let to = format!("tcp:{}", crate::logsink::fmt_host(&host, port));
+                                dispatch_stream(
+                                    ctx,
+                                    s,
+                                    socks::Request {
+                                        host,
+                                        port,
+                                        cmd: 1,
+                                        socks4: false,
+                                    },
+                                    tag,
+                                    // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
+                                    // `origin` 在这种入站上退化为不绑源地址。
+                                    (None, Some(peer.ip())),
+                                    0,
+                                    None,
+                                    Some(crate::AccessCtx {
+                                        from: crate::logsink::fmt_addr(peer.ip(), peer.port()),
+                                        to,
+                                        email: email.clone(),
+                                        sid,
+                                        // 官方 hysteria 入站同样写 access 行，且带 `[hy-in >> <out>]`
+                                        // （批次 436 用 access 文件取证；出站无 tag 时只剩 `email: u1`）。
+                                        detour: true,
+                                    }),
+                                    // hysteria 走 QUIC/UDP，无 TCP 语义的客户端 socket，传 None。
+                                    None,
+                                )
+                                .await;
+                            }
+                        };
                         if let Err(e) =
                             hysteria_proxy::serve_tcp_session(stream, Some(peer), sid, dispatch)
                                 .await

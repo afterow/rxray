@@ -887,7 +887,10 @@ impl Ctx {
             let orig_to = if access_to_url {
                 format!("//{}:{}", req.host, req.port)
             } else {
-                format!("{network}:{}", crate::logsink::fmt_host(&req.host, req.port))
+                format!(
+                    "{network}:{}",
+                    crate::logsink::fmt_host(&req.host, req.port)
+                )
             };
             // 官方 `proxy/socks/server.go:145`：握手成功后、DispatchLink 之前，
             // `errors.LogInfo(ctx, "TCP Connect request to ", dest)`；UDP ASSOCIATE 分支没有这条。

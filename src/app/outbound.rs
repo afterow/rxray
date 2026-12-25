@@ -336,7 +336,10 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
                 .map_err(|e| {
                     io::Error::new(
                         e.kind(),
-                        format!("failed to open connection to tcp:{} > {e}", crate::logsink::fmt_hp(&addr)),
+                        format!(
+                            "failed to open connection to tcp:{} > {e}",
+                            crate::logsink::fmt_hp(&addr)
+                        ),
                     )
                 })?
             }
@@ -368,7 +371,10 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
                 .map_err(|e| {
                     io::Error::new(
                         e.kind(),
-                        format!("failed to open connection to tcp:{} > {e}", crate::logsink::fmt_hp(&addr)),
+                        format!(
+                            "failed to open connection to tcp:{} > {e}",
+                            crate::logsink::fmt_hp(&addr)
+                        ),
                     )
                 })?
             }
@@ -391,7 +397,10 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
                 .map_err(|e| {
                     io::Error::new(
                         e.kind(),
-                        format!("failed to open connection to tcp:{} > {e}", crate::logsink::fmt_hp(&addr)),
+                        format!(
+                            "failed to open connection to tcp:{} > {e}",
+                            crate::logsink::fmt_hp(&addr)
+                        ),
                     )
                 })?
             }

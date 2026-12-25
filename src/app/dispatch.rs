@@ -903,12 +903,18 @@ pub(crate) async fn dial_through_dispatcher(
             if let Some(server) = p.vnexts.first().map(|v| v.server.clone()) {
                 crate::log_line(
                     crate::LogLevel::Info,
-                    &format!("transport/internet/tcp: dialing TCP to tcp:{}", crate::logsink::fmt_hp(&server)),
+                    &format!(
+                        "transport/internet/tcp: dialing TCP to tcp:{}",
+                        crate::logsink::fmt_hp(&server)
+                    ),
                 );
             } else if let Some((addr, _, _)) = p.ss_server.as_ref() {
                 crate::log_line(
                     crate::LogLevel::Info,
-                    &format!("transport/internet/tcp: dialing TCP to tcp:{}", crate::logsink::fmt_hp(addr)),
+                    &format!(
+                        "transport/internet/tcp: dialing TCP to tcp:{}",
+                        crate::logsink::fmt_hp(addr)
+                    ),
                 );
             }
         }
@@ -916,7 +922,10 @@ pub(crate) async fn dial_through_dispatcher(
         | Target::Misc(crate::app::router::MiscOutbound::Http { addr, .. }, _) => {
             crate::log_line(
                 crate::LogLevel::Info,
-                &format!("transport/internet/tcp: dialing TCP to tcp:{}", crate::logsink::fmt_hp(addr)),
+                &format!(
+                    "transport/internet/tcp: dialing TCP to tcp:{}",
+                    crate::logsink::fmt_hp(addr)
+                ),
             );
         }
         _ => {}

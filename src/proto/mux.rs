@@ -497,7 +497,10 @@ where
                             crate::logsink::write_access_full(
                                 &crate::log_timestamp(),
                                 &a.from,
-                                &format!("udp:{}", crate::logsink::fmt_host(&target.host, target.port)),
+                                &format!(
+                                    "udp:{}",
+                                    crate::logsink::fmt_host(&target.host, target.port)
+                                ),
                                 Some((a.in_tag.as_str(), out.as_str())),
                                 a.email.as_deref(),
                             );
@@ -808,7 +811,10 @@ where
                                     Some(p) => format!("tcp:{p}"),
                                     None => "tcp:".to_string(),
                                 },
-                                to: format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port)),
+                                to: format!(
+                                    "tcp:{}",
+                                    crate::logsink::fmt_host(&req.host, req.port)
+                                ),
                                 detour: true,
                                 email: None,
                                 sid,
@@ -879,7 +885,10 @@ where
                         crate::logsink::write_access_full(
                             &crate::log_timestamp(),
                             &a.from,
-                            &format!("tcp:{}", crate::logsink::fmt_host(&target.host, target.port)),
+                            &format!(
+                                "tcp:{}",
+                                crate::logsink::fmt_host(&target.host, target.port)
+                            ),
                             Some((a.in_tag.as_str(), a.out_tag.as_str())),
                             a.email.as_deref(),
                         );
