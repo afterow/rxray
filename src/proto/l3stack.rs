@@ -1000,6 +1000,39 @@ fn to_std_ip(ip: smoltcp::wire::IpAddress) -> IpAddr {
 // UDP 解析 / 构造
 // ---------------------------------------------------------------------------
 
+/// UDP 校验和校验：`total` 是 IP 头里声明的报文总长。
+fn udp_checksum_ok(pkt: &[u8], l4: usize, src: IpAddr, dst: IpAddr, total: usize) -> bool {
+    if total > pkt.len() || total < l4 + 8 {
+        return false;
+    }
+    let csum = u16::from_be_bytes([pkt[l4 + 6], pkt[l4 + 7]]);
+    let seg = &pkt[l4..total];
+    let mut buf = Vec::with_capacity(40 + seg.len());
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            // IPv4：0 表示发送端不做校验（RFC 768 允许）。
+            if csum == 0 {
+                return true;
+            }
+            buf.extend_from_slice(&s.octets());
+            buf.extend_from_slice(&d.octets());
+            buf.push(0);
+            buf.push(17);
+            buf.extend_from_slice(&(seg.len() as u16).to_be_bytes());
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            // IPv6：校验和强制，0 就是错。
+            buf.extend_from_slice(&s.octets());
+            buf.extend_from_slice(&d.octets());
+            buf.extend_from_slice(&(seg.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&[0, 0, 0, 17]);
+        }
+        _ => return false,
+    }
+    buf.extend_from_slice(seg);
+    inet_csum(&buf) == 0
+}
+
 fn udp_parts(pkt: &[u8]) -> Option<(IpAddr, u16, IpAddr, u16, usize, usize)> {
     let (l4, src_ip, dst_ip) = match pkt.first().map(|b| b >> 4) {
         Some(4) if pkt.len() >= 28 && pkt[9] == 17 => {
@@ -1037,6 +1070,12 @@ fn udp_parts(pkt: &[u8]) -> Option<(IpAddr, u16, IpAddr, u16, usize, usize)> {
     // payload，调用方按 `pkt[payload..total]` 取载荷会直接 panic 打死整个
     // L3 栈任务。这种包本身就不合法，直接丢弃。
     if total < payload {
+        return None;
+    }
+    // 校验和：官方入站走 gVisor netstack，IPv4 的 UDP 校验和为 0 视为「不校验」，
+    // 非 0 则必须算对；IPv6 的 UDP 校验和是强制的，0 同样非法。这里与官方一致，
+    // 校验失败直接丢包（否则会把伪造/损坏的报文当正常数据转发出去）。
+    if !udp_checksum_ok(pkt, l4, src_ip, dst_ip, total) {
         return None;
     }
     Some((src_ip, sport, dst_ip, dport, payload, total))
@@ -1265,7 +1304,35 @@ mod tests {
         assert_eq!(&reply[rp_off..r_total], b"dns-resp");
     }
 
-    /// IP 头 total length 与 UDP 头不一致（total < l4+8）时必须丢弃，
+    /// UDP 校验和：IPv4 的 0 表示不校验、非 0 必须算对；IPv6 强制校验。
+    #[test]
+    fn udp_checksum_v4_and_v6() {
+        let src4 = Ipv4Addr::new(10, 0, 0, 2);
+        let dst4 = Ipv4Addr::new(10, 0, 0, 1);
+        let good = build_ipv4_udp(src4, 50000, dst4, 53, b"payload");
+        assert!(udp_parts(&good).is_some());
+
+        // 校验和清 0：IPv4 允许，仍应通过。
+        let mut zero = good.clone();
+        zero[26..28].copy_from_slice(&[0, 0]);
+        assert!(udp_parts(&zero).is_some());
+
+        // 校验和错（改一个载荷字节）：必须丢。
+        let mut bad = good.clone();
+        bad[28] ^= 0xff;
+        assert!(udp_parts(&bad).is_none());
+
+        // IPv6：正常包通过，校验和置 0 必须丢。
+        let src6: Ipv6Addr = "fd00::2".parse().unwrap();
+        let dst6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let v6 = build_ipv6_udp(src6, 50000, dst6, 53, b"payload");
+        assert!(udp_parts(&v6).is_some());
+        let mut v6zero = v6.clone();
+        v6zero[46..48].copy_from_slice(&[0, 0]);
+        assert!(udp_parts(&v6zero).is_none());
+    }
+
+    /// IP 头 total length 与 UDP 头不一致时必须丢弃，
     /// 不能让调用方按 `pkt[payload..total]` 切片而 panic。
     #[test]
     fn udp_parts_rejects_inconsistent_total_len() {

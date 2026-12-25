@@ -12,6 +12,7 @@
 package main
 
 import (
+	"net"
 	"bufio"
 	"crypto/rand"
 	"encoding/binary"
@@ -157,6 +158,9 @@ func main() {
 	if *mode == "client" || *mode == "udp" {
 		// 客户端是「把内层任意目的都发给这个 peer」，不能只放行 10.0.0.2。
 		allowed = "0.0.0.0/0"
+		if ip := net.ParseIP(*srcIP); ip != nil && ip.To4() == nil {
+			allowed = "::/0"
+		}
 	}
 	cfg := fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\nallowed_ip=%s\nendpoint=%s\n",
 		privHex, *port, *peerHex, allowed, *addr)

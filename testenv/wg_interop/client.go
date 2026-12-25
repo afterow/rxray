@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"net"
 )
 
 // tcpDebug 打开后逐包打印收到的 TCP 头，用来定位半关闭/重传这类只有抓包才看得清的分歧。
@@ -28,8 +29,8 @@ type tcpClient struct {
 
 func startTcpClient(inject chan []byte, srcIP, dstIP string, sport, dport uint16, want []byte) *tcpClient {
 	c := &tcpClient{
-		src:    parseIPv4(srcIP),
-		dst:    parseIPv4(dstIP),
+		src:    parseIP(srcIP),
+		dst:    parseIP(dstIP),
 		sport:  sport,
 		dport:  dport,
 		sndNxt: 1000,
@@ -116,6 +117,17 @@ func (c *tcpClient) handle(pkt []byte) {
 	}
 }
 
+// parseIP 同时支持 v4 与 v6：v4 返回 4 字节，v6 返回 16 字节。
+func parseIP(s string) []byte {
+	if ip := net.ParseIP(s); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			return append([]byte(nil), v4...)
+		}
+		return append([]byte(nil), ip.To16()...)
+	}
+	return parseIPv4(s)
+}
+
 func parseIPv4(s string) []byte {
 	var a, b, cc, d byte
 	fmt.Sscanf(s, "%d.%d.%d.%d", &a, &b, &cc, &d)
@@ -141,8 +153,8 @@ type udpClient struct {
 
 func startUdpClient(inject chan []byte, srcIP, dstIP string, sport, dport uint16, want []byte, count int) *udpClient {
 	c := &udpClient{
-		src:    parseIPv4(srcIP),
-		dst:    parseIPv4(dstIP),
+		src:    parseIP(srcIP),
+		dst:    parseIP(dstIP),
 		sport:  sport,
 		dport:  dport,
 		want:   want,
@@ -163,17 +175,24 @@ func (c *udpClient) close() {
 }
 
 func (c *udpClient) handle(pkt []byte) {
-	if len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+	var u []byte
+	switch {
+	case len(pkt) >= 28 && pkt[0]>>4 == 4 && pkt[9] == 17:
+		u = pkt[int(pkt[0]&0x0f)*4:]
+		if !sameIP(pkt[12:16], c.dst) || !sameIP(pkt[16:20], c.src) {
+			return
+		}
+	case len(pkt) >= 48 && pkt[0]>>4 == 6 && pkt[6] == 17:
+		u = pkt[40:]
+		if !sameIP(pkt[8:24], c.dst) || !sameIP(pkt[24:40], c.src) {
+			return
+		}
+	default:
 		return
 	}
-	ihl := int(pkt[0]&0x0f) * 4
-	u := pkt[ihl:]
 	sport := binary.BigEndian.Uint16(u[0:2])
 	dport := binary.BigEndian.Uint16(u[2:4])
 	if sport != c.dport || dport != c.sport {
-		return
-	}
-	if !sameIP(pkt[12:16], c.dst) || !sameIP(pkt[16:20], c.src) {
 		return
 	}
 	payload := u[8:]
@@ -192,8 +211,13 @@ func (c *udpClient) handle(pkt []byte) {
 	c.inject <- buildUdp(c.src, c.dst, c.sport, c.dport, c.want)
 }
 
-// buildUdp 组 IPv4 + UDP 报文，校验和留 0（IPv4 允许）。
+// buildUdp 组 IP + UDP 报文。src/dst 长度决定 v4/v6；校验和留 0
+// （IPv4 允许 0 表示不校验；IPv6 严格来说不能为 0，这里只为打通链路，
+//  对端 netstack 不做校验和验证时才可用）。
 func buildUdp(src, dst []byte, sport, dport uint16, payload []byte) []byte {
+	if len(src) == 16 {
+		return buildUdp6(src, dst, sport, dport, payload)
+	}
 	total := 20 + 8 + len(payload)
 	pkt := make([]byte, total)
 	pkt[0] = 0x45
@@ -207,6 +231,37 @@ func buildUdp(src, dst []byte, sport, dport uint16, payload []byte) []byte {
 	binary.BigEndian.PutUint16(pkt[22:24], dport)
 	binary.BigEndian.PutUint16(pkt[24:26], uint16(8+len(payload)))
 	copy(pkt[28:], payload)
+	fmt.Printf("UDPOUT %s\n", hex.EncodeToString(pkt))
+	return pkt
+}
+
+// buildUdp6 组 IPv6 + UDP 报文。IPv6 的 UDP 校验和不能为 0（gVisor 会校验并丢弃），
+// 所以这里按伪首部算出来。
+func buildUdp6(src, dst []byte, sport, dport uint16, payload []byte) []byte {
+	total := 40 + 8 + len(payload)
+	pkt := make([]byte, total)
+	pkt[0] = 0x60
+	binary.BigEndian.PutUint16(pkt[4:6], uint16(8+len(payload)))
+	pkt[6] = 17
+	pkt[7] = 64
+	copy(pkt[8:24], src)
+	copy(pkt[24:40], dst)
+	binary.BigEndian.PutUint16(pkt[40:42], sport)
+	binary.BigEndian.PutUint16(pkt[42:44], dport)
+	binary.BigEndian.PutUint16(pkt[44:46], uint16(8+len(payload)))
+	copy(pkt[48:], payload)
+	// 伪首部：src(16) + dst(16) + len(4) + 零(3) + next header(1)
+	ph := make([]byte, 40+8+len(payload))
+	copy(ph[0:16], src)
+	copy(ph[16:32], dst)
+	binary.BigEndian.PutUint32(ph[32:36], uint32(8+len(payload)))
+	ph[39] = 17
+	copy(ph[40:], pkt[40:])
+	sum := checksum(ph)
+	if sum == 0 {
+		sum = 0xffff
+	}
+	binary.BigEndian.PutUint16(pkt[46:48], sum)
 	fmt.Printf("UDPOUT %s\n", hex.EncodeToString(pkt))
 	return pkt
 }

@@ -40,6 +40,8 @@ ECHO_PORT = 12442
 SOCKS_PORT = 12443
 UDP_ECHO_PORT = 12444
 INNER_SRC = "10.0.0.2"
+INNER_SRC6 = "fd00::2"       # 内层 IPv6 源（要落在 peer 的 allowedIPs 里）
+INNER_DST6 = "2001:db8::1"   # 内层 IPv6 目的（走 socks 出站，真实落点仍是本机回显）
 INNER_DST = "1.2.3.4"  # 内层目的地址是「看起来是公网」即可，真正落点由本机 socks 决定
 PAYLOAD = b"wg-in-ok"
 UDP_COUNT = 3  # 同一五元组连发几包：验证服务端复用同一条 UDP 会话
@@ -301,7 +303,7 @@ class Probe:
     每条探针各自带自己的内层源 IP 与负载，回显串线时断言能看出来。
     """
 
-    def __init__(self, server_pub, src_ip, payload, proto, dport):
+    def __init__(self, server_pub, src_ip, payload, proto, dport, dst_ip=INNER_DST):
         self.src = src_ip
         self.payload = payload
         self.pub = None
@@ -315,7 +317,7 @@ class Probe:
                 f"-addr=127.0.0.1:{WG_PORT}",
                 "-port=0",
                 f"-src={src_ip}",
-                f"-dst={INNER_DST}",
+                f"-dst={dst_ip}",
                 f"-dport={dport}",
                 f"-payload={payload.decode().strip()}",
                 f"-udpcount={UDP_COUNT}",
@@ -396,13 +398,15 @@ class Probe:
             pass
 
 
-def run_side(binary, label, secret, server_pub, clients, proto="tcp", dport=ECHO_PORT):
+def run_side(
+    binary, label, secret, server_pub, clients, proto="tcp", dport=ECHO_PORT, dst=INNER_DST
+):
     """用同一个 binary 当 WG 服务端，同时跑 `clients` 里每条客户端探针。
 
     clients 形如 [(内层源 IP, 负载 bytes), ...]：一条就是单 peer，两条以上就是
     多 peer 隔离（每个 peer 的 allowedIPs 只放自己的内层 IP）。
     """
-    probes = [Probe(server_pub, src, payload, proto, dport) for src, payload in clients]
+    probes = [Probe(server_pub, src, payload, proto, dport, dst) for src, payload in clients]
     try:
         bad = [p for p in probes if not p.ready]
         if bad:
@@ -421,7 +425,11 @@ def run_side(binary, label, secret, server_pub, clients, proto="tcp", dport=ECHO
                         "noKernelTun": True,
                         "mtu": 1420,
                         "peers": [
-                            {"publicKey": p.pub, "allowedIPs": [f"{p.src}/32"]} for p in probes
+                            {
+                                "publicKey": p.pub,
+                                "allowedIPs": [f"{p.src}/{'128' if ':' in p.src else '32'}"],
+                            }
+                            for p in probes
                         ],
                     },
                 }
@@ -581,6 +589,50 @@ def main():
                         oa["established"] and ob["established"] and oa["echoed"] and ob["echoed"],
                         str(m2["results"]),
                     )
+        print("[8] 内层 IPv6 的 UDP 报文（三层栈 v6 旁路）")
+        v6payload = b"wg-v6-ok"
+        v1 = run_side(
+            BIN,
+            "rxray-v6",
+            secret,
+            server_pub,
+            [(INNER_SRC6, v6payload)],
+            proto="udp",
+            dport=UDP_ECHO_PORT,
+            dst=INNER_DST6,
+        )
+        if "error" in v1:
+            check("rxray IPv6 UDP 起服务", False, v1["error"])
+        else:
+            vr = v1["results"][0]
+            check(
+                "rxray 内层 IPv6 UDP 报文原样回显",
+                v1["test_ok"] and vr["echoed"] and vr["rc"] == 0,
+                str(vr),
+            )
+            if os.path.exists(OFFICIAL):
+                print("[9] 同一份 IPv6 配置跑官方 xray 做 parity")
+                v2 = run_side(
+                    OFFICIAL,
+                    "official-v6",
+                    secret,
+                    server_pub,
+                    [(INNER_SRC6, v6payload)],
+                    proto="udp",
+                    dport=UDP_ECHO_PORT,
+                    dst=INNER_DST6,
+                )
+                if "error" in v2:
+                    check("官方 IPv6 UDP 起服务", False, v2["error"])
+                else:
+                    orr = v2["results"][0]
+                    check(
+                        "官方与 rxray 的 IPv6 UDP 结论一致",
+                        (v2["test_ok"], orr["echoed"], orr["rc"]) == (True, True, 0),
+                        str(orr),
+                    )
+            else:
+                print("[9] 跳过官方 IPv6 parity：缺官方二进制")
     finally:
         socks.close()
         echo.close()
