@@ -845,3 +845,39 @@ dns ×4），全量 1388 条。
 
 `masque` 的 `password` 还有个 dump 细节：既然官方不解析，`-dump` 就**原样回显**
 （`"password": 1` / `{}` / `["x"]` 都照抄），本仓 `settings` 走 `Kind::Raw` 直接输出原始值，天然一致。
+
+## 入站 `settings` 的未声明键与 wireguard 密钥长度
+
+入站侧和出站侧是反过来的：`settings` 先按 `jsontext.Value` 收下，再按协议二次解码到各自的结构体，
+所以**结构体里没有的键一律忽略**（`socks` 的 `{"udp":true,"bone":1}`、`dokodemo-door`、`vless`、
+`vmess`、`trojan`、`shadowsocks`、`wireguard`、`hysteria` 都一样），但**已声明字段的类型错照旧报**
+（`socks.auth` / `socks.udp` / `http.timeout` / `dokodemo-door.port` / `shadowsocks.method` /
+`vless.decryption` 写错类型都报解码期类型错）。16 条样本实测与官方逐字一致，已固化进 `config_diff`。
+
+`wireguard` 入站有个官方崩溃点：`secretKey` 解码后**不足 32 字节**时，官方在
+`proxy/wireguard.NewServer` 里走 `common.Must2` 直接 panic（rc=2，`panic: proxy/wireguard: len(slice) != 32`），
+本仓不复刻崩溃、按配置接受，登记为 KNOWN。正好 32 字节正常通过；空串 / 非法 base64 / 缺字段 / 超过两侧
+长度都会先报 `invalid WireGuard secret key` + `illegal base64 data`，这几种与官方一致。
+
+## 性能与内存基线（本机回环，2026-12）
+
+`throughput_bench.py --both --interleave 3 --size-mb 128 --rounds 3`（交替 3 轮、每版 9 个样本）：
+
+| 指标 | rxray | 官方 26.11.9 | 比值 |
+| --- | --- | --- | --- |
+| 吞吐中位 | 2012.9 MB/s | 1291.3 MB/s | 1.56x |
+| 延迟中位 | 1.61 ms | 1.51 ms | 1.07x |
+| p95 延迟 | 2.44 ms | 2.22 ms | 1.10x |
+
+`mem_bench.py --concurrency 64 --size-mb 32 --rounds 2`（socks→freedom 明文链）：
+
+| 指标 | rxray | 官方 | 比值 |
+| --- | --- | --- | --- |
+| 空闲 RSS | 9.6 MB | 28.5 MB | 0.34x |
+| 峰值 VmHWM | 9.6 MB | 28.5 MB | 0.34x |
+| 回落 RSS | 9.6 MB | 28.5 MB | 0.34x |
+| 启动到可连 | 53.8 ms | 106.4 ms | 0.51x |
+
+二进制体积 43.1 MB vs 33.8 MB，但本地为省内存用
+`CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256` 构建（脚本推荐口径），
+`Cargo.toml` 里 `lto = "thin"` + `strip = "symbols"` 的正式发布构建产物更小，这一项不作为结论。

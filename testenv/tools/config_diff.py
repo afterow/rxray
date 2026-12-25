@@ -23,6 +23,7 @@
 """
 
 import argparse
+import base64
 import copy
 import json
 import os
@@ -339,6 +340,18 @@ def builtin_cases() -> list[dict]:
     add("trojan servers 元素为 null", {
         "outbounds": [{"protocol": "trojan", "settings": {"servers": [None]}}]},
         known="官方对 null 元素 nil 解引用 panic，本仓按解码错误处理")
+
+    # wireguard 入站：secretKey 解码后不足 32 字节时，官方在 `common.Must2` 上 panic（rc=2，
+    # 输出 `panic: proxy/wireguard: len(slice) != 32`），本仓不复刻崩溃，按配置接受。
+    _wg_in = lambda st: {"inbounds": [{"port": 10800, "protocol": "wireguard", "settings": st}],
+                         "outbounds": [{"protocol": "freedom", "settings": {}}]}
+    add("wireguard 入站 secretKey 32 字节",
+        _wg_in({"secretKey": base64.b64encode(b"A" * 32).decode(),
+                "address": ["10.0.0.1/32"]}))
+    add("wireguard 入站 secretKey 解码后不足 32 字节",
+        _wg_in({"secretKey": base64.b64encode(b"A" * 5).decode(),
+                "address": ["10.0.0.1/32"]}),
+        known="官方在 proxy/wireguard.NewServer 的 common.Must2 panic（len(slice) != 32），本仓不复刻崩溃")
 
     # vless/vmess 用户对象：`level`/`email` 属于 User 层，`flow`/`encryption`/`security`
     # 属于 account 层（官方把整个 clients 解完才报后者）。
