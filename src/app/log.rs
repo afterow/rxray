@@ -581,10 +581,20 @@ mod tests {
             socks_connect_line("1.2.3.4", 8080),
             "proxy/socks: TCP Connect request to tcp:1.2.3.4:8080"
         );
-        // 主机名与 IPv6 不做括号化，直接拼接（固化当前行为）。
+        // IPv6 必须带方括号：官方 `ipv6Address.String()` 返回 `[<v6>]`，
+        // 于是 `Destination.String()` 在 v6 目标上就是 `tcp:[::1]:443`。
         assert_eq!(
             socks_connect_line("::1", 443),
-            "proxy/socks: TCP Connect request to tcp:::1:443"
+            "proxy/socks: TCP Connect request to tcp:[::1]:443"
+        );
+        assert_eq!(
+            socks_connect_line("fd00::2", 26621),
+            "proxy/socks: TCP Connect request to tcp:[fd00::2]:26621"
+        );
+        // 域名原样，不加括号。
+        assert_eq!(
+            socks_connect_line("example.com", 443),
+            "proxy/socks: TCP Connect request to tcp:example.com:443"
         );
     }
 
