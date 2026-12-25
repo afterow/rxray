@@ -133,17 +133,22 @@ type udpClient struct {
 	src, dst     []byte
 	sport, dport uint16
 	want         []byte
+	inject       chan []byte
+	left         int // 还要收几个回显（>1 用来验证同一条五元组会话被复用）
+	echoes       int
 	done         chan struct{}
 }
 
-func startUdpClient(inject chan []byte, srcIP, dstIP string, sport, dport uint16, want []byte) *udpClient {
+func startUdpClient(inject chan []byte, srcIP, dstIP string, sport, dport uint16, want []byte, count int) *udpClient {
 	c := &udpClient{
-		src:   parseIPv4(srcIP),
-		dst:   parseIPv4(dstIP),
-		sport: sport,
-		dport: dport,
-		want:  want,
-		done:  make(chan struct{}),
+		src:    parseIPv4(srcIP),
+		dst:    parseIPv4(dstIP),
+		sport:  sport,
+		dport:  dport,
+		want:   want,
+		inject: inject,
+		left:   count,
+		done:   make(chan struct{}),
 	}
 	inject <- buildUdp(c.src, c.dst, c.sport, c.dport, want)
 	return c
@@ -173,10 +178,18 @@ func (c *udpClient) handle(pkt []byte) {
 	}
 	payload := u[8:]
 	fmt.Printf("UDP DATA %s\n", hex.EncodeToString(payload))
-	if string(payload) == string(c.want) {
-		fmt.Printf("UDP ECHO %s\n", hex.EncodeToString(payload))
+	if string(payload) != string(c.want) {
+		return
 	}
-	c.close()
+	c.echoes++
+	fmt.Printf("UDP ECHO %s\n", hex.EncodeToString(payload))
+	c.left--
+	if c.left <= 0 {
+		c.close()
+		return
+	}
+	// 同一条会话再发一包：验证服务端按五元组复用同一条 UDP 会话。
+	c.inject <- buildUdp(c.src, c.dst, c.sport, c.dport, c.want)
 }
 
 // buildUdp 组 IPv4 + UDP 报文，校验和留 0（IPv4 允许）。

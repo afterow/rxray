@@ -134,6 +134,7 @@ func main() {
 	dport := flag.Int("dport", 80, "client 模式下内层目的端口")
 	payload := flag.String("payload", "wg-tcp-ok", "client 模式下发给目的端的负载")
 	tcpd := flag.Bool("tcpd", false, "client 模式下逐包打印收到的 TCP 头")
+	udpCount := flag.Int("udpcount", 1, "udp 模式下发几个报文（>1 验证同一会话复用）")
 	port := flag.Int("port", 0, "监听端口，0 表示随机")
 	verbose := flag.Bool("v", false, "wireguard-go 详细日志")
 	flag.Parse()
@@ -188,7 +189,7 @@ func main() {
 			fmt.Println("UDP ABORT")
 			os.Exit(1)
 		}
-		runUdpClient(tun0, *srcIP, *dstIP, uint16(*dport), []byte(*payload))
+		runUdpClient(tun0, *srcIP, *dstIP, uint16(*dport), []byte(*payload), *udpCount)
 	}
 
 	select {}
@@ -207,8 +208,11 @@ func runTcpClient(t *fakeTUN, srcIP, dstIP string, dport uint16, payload []byte)
 }
 
 // runUdpClient 发一个内层 UDP 报文并等回显，超时退出码 1。
-func runUdpClient(t *fakeTUN, srcIP, dstIP string, dport uint16, payload []byte) {
-	uc = startUdpClient(t.in, srcIP, dstIP, 40001, dport, payload)
+func runUdpClient(t *fakeTUN, srcIP, dstIP string, dport uint16, payload []byte, count int) {
+	if count < 1 {
+		count = 1
+	}
+	uc = startUdpClient(t.in, srcIP, dstIP, 40001, dport, payload, count)
 	select {
 	case <-uc.done:
 		os.Exit(0)

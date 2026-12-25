@@ -1543,6 +1543,8 @@ GREASE、组表 7 项、`key_share` 三段含 65B、扩展顺序固定 15 项、
 UDP 数据面同一套探针也能测：`-mode=udp` 直接发一个内层 UDP 报文，Python 侧给 socks
 出站补了 UDP ASSOCIATE（回一个本机随机 UDP 端口当 relay，剥掉 SOCKS5 UDP 头后转发给
 本机 UDP 回显），断言「报文原样回显 + 回显服务收到 + relay 被走到 + 官方结论一致」。
+探针的 `-udpcount=3` 会拿**同一个源端口**连发三包，顺带验证服务端按五元组复用
+`l3stack` 里那条 UDP 会话（而不是每包新建一条）。
 
 这一步查出一个真实缺口：三层栈的 UDP 旁路（`l3stack::run_udp_flow`）在 `resolve` 拿到
 `Target::Misc(MiscOutbound::Socks)` 时落进了「直连」兜底分支，于是内层报文被**直接**

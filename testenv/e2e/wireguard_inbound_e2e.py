@@ -41,6 +41,7 @@ SOCKS_PORT = 12443
 UDP_ECHO_PORT = 12444
 INNER_DST = "1.2.3.4"  # 内层目的地址是「看起来是公网」即可，真正落点由本机 socks 决定
 PAYLOAD = b"wg-in-ok"
+UDP_COUNT = 3  # 同一五元组连发几包：验证服务端复用同一条 UDP 会话
 
 ok = 0
 fail = 0
@@ -307,6 +308,7 @@ def run_side(binary, label, secret, server_pub, echo, proto="tcp", dport=ECHO_PO
             f"-dst={INNER_DST}",
             f"-dport={dport}",
             f"-payload={PAYLOAD.decode().strip()}",
+            f"-udpcount={UDP_COUNT}",
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -374,6 +376,7 @@ def run_side(binary, label, secret, server_pub, echo, proto="tcp", dport=ECHO_PO
         established = False
         echoed = False
         closed = False
+        udp_echoes = 0
         end = time.time() + 25
         got = b""
         while time.time() < end:
@@ -385,9 +388,11 @@ def run_side(binary, label, secret, server_pub, echo, proto="tcp", dport=ECHO_PO
                 if t.startswith("UDP DATA "):
                     got += bytes.fromhex(t[9:])
                 elif t.startswith("UDP ECHO "):
-                    echoed = bytes.fromhex(t[9:]) == PAYLOAD
-                    closed = True  # UDP 没有挥手：收到回显就算正常收尾
-                    break
+                    udp_echoes += 1
+                    if udp_echoes == UDP_COUNT:
+                        echoed = bytes.fromhex(t[9:]) == PAYLOAD
+                        closed = True  # UDP 没有挥手：收齐回显就算正常收尾
+                        break
                 elif t.startswith("UDP TIMEOUT"):
                     break
                 continue
@@ -414,6 +419,8 @@ def run_side(binary, label, secret, server_pub, echo, proto="tcp", dport=ECHO_PO
             "closed": closed,
             "rc": rc,
             "got": got,
+            "udp_echoes": udp_echoes,
+
         }
     finally:
         probe.kill()
@@ -480,9 +487,9 @@ def main():
             check("rxray UDP 起服务", False, u1["error"])
         else:
             check(
-                "rxray 内层 UDP 报文原样回显",
-                u1["test_ok"] and u1["echoed"] and u1["rc"] == 0,
-                f"got={u1['got']!r} rc={u1['rc']}",
+                "rxray 内层 UDP 报文原样回显（同会话连发 3 包）",
+                u1["test_ok"] and u1["echoed"] and u1["udp_echoes"] == UDP_COUNT and u1["rc"] == 0,
+                f"echoes={u1['udp_echoes']} got={u1['got']!r} rc={u1['rc']}",
             )
             check("UDP 回显服务确实收到报文", uecho.msgs >= 1, f"msgs={uecho.msgs}")
             check("socks UDP relay 被走到", socks.udp_msgs >= 1, f"udp_msgs={socks.udp_msgs}")
@@ -496,7 +503,8 @@ def main():
             else:
                 check(
                     "官方与 rxray 的 UDP 结论一致",
-                    (u2["test_ok"], u2["echoed"], u2["rc"]) == (True, True, 0),
+                    (u2["test_ok"], u2["echoed"], u2["udp_echoes"], u2["rc"])
+                    == (True, True, UDP_COUNT, 0),
                     str(u2),
                 )
     finally:
