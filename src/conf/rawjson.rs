@@ -9,19 +9,34 @@
 //! 与官方「后文件覆盖前文件」的合并语义一致。
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+#[cfg(not(test))]
+use std::sync::OnceLock;
 
 /// 需要保留源文件原文的字段名（比较时忽略大小写，与 Go 的字段匹配一致）。
 pub const RAW_MESSAGE_KEYS: [&str; 2] = ["h2Params", "template"];
 
-fn table() -> &'static Mutex<HashMap<String, String>> {
+/// 表在进程内只有一张（生产语义：后加载的配置覆盖先加载的）。
+#[cfg(not(test))]
+fn with_table<R>(f: impl FnOnce(&mut HashMap<String, String>) -> R) -> Option<R> {
     static TABLE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
+    table.lock().ok().map(|mut guard| f(&mut guard))
+}
+
+/// 单测里每个线程一张表：`cargo test` 并行跑，配置加载类用例会顺带往全局表里登记原文，
+/// 全局单表会让这些断言互相看见对方的条目（CI 上就是这么挂的）。生产代码不受影响。
+#[cfg(test)]
+fn with_table<R>(f: impl FnOnce(&mut HashMap<String, String>) -> R) -> Option<R> {
+    thread_local! {
+        static TABLE: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
+    }
+    TABLE.with(|t| t.lock().ok().map(|mut guard| f(&mut guard)))
 }
 
 /// 构建 pb 时回查：`compact` 是 `serde_json::to_string` 的结果，命中则返回源文件原文。
 pub fn lookup(compact: &str) -> Option<String> {
-    table().lock().ok()?.get(compact).cloned()
+    with_table(|t| t.get(compact).cloned()).flatten()
 }
 
 /// 加载期登记单个字段的原文（原文解析失败就跳过，真正的报错留给解码链）。
@@ -39,17 +54,15 @@ pub fn record(raw: &str) {
     if compact == trimmed {
         return; // 原文已是紧凑形态，无需登记
     }
-    if let Ok(mut t) = table().lock() {
+    with_table(|t| {
         t.insert(compact, trimmed.to_string());
-    }
+    });
 }
 
 /// 清空登记表。只有单测用得到（并行跑的单测会互相污染全局表）。
 #[cfg(test)]
 pub fn clear() {
-    if let Ok(mut t) = table().lock() {
-        t.clear();
-    }
+    with_table(|t| t.clear());
 }
 
 /// 从一份配置源文本里收集所有 RawMessage 字段的原文。
@@ -70,18 +83,14 @@ pub fn record_from_source(raw: &str) {
 mod tests {
     use super::*;
 
-    /// 登记表是进程级全局表，单测并行跑会互相看见对方的条目，所以每个用例先拿锁再清表。
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn fresh() -> std::sync::MutexGuard<'static, ()> {
-        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    /// 每个用例先清掉本线程的表，断言只看自己登记的条目。
+    fn fresh() {
         clear();
-        guard
     }
 
     #[test]
     fn record_skips_compact_text() {
-        let _guard = fresh();
+        fresh();
         // 紧凑原文不登记，避免表里堆积同义项。
         record(r#"{"a":1}"#);
         assert!(lookup(r#"{"a":1}"#).is_none());
@@ -89,7 +98,7 @@ mod tests {
 
     #[test]
     fn record_keeps_indented_source() {
-        let _guard = fresh();
+        fresh();
         record("{\n  \"maxConcurrentStreams\": 7\n}");
         assert_eq!(
             lookup(r#"{"maxConcurrentStreams":7}"#).as_deref(),
@@ -99,7 +108,7 @@ mod tests {
 
     #[test]
     fn record_ignores_scalars_and_broken_json() {
-        let _guard = fresh();
+        fresh();
         record("7");
         record("{oops");
         assert!(lookup("7").is_none());
@@ -108,7 +117,7 @@ mod tests {
 
     #[test]
     fn record_from_source_finds_nested_h2params() {
-        let _guard = fresh();
+        fresh();
         let src = r#"{
   "xhttpSettings": {
     "h2Params": {
