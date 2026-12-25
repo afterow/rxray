@@ -19,7 +19,8 @@ rxray 早期默认发的是「标准 hello」：`supported_groups` 只有
   5. **头尾两个 GREASE 扩展是两个不同的值**（官方每处独立随机，早期这里复用同一个
      值，等于少一个 GREASE 扩展类型）。
 
-另外锁定 `fingerprint: firefox` 切到的 Firefox 形态（官方会换整套组表与 key_share）：
+还会锁定 `fingerprint: firefox` 与 `fingerprint: safari` 两套形态（官方会换整套套件表、
+组表与 key_share，扩展顺序也不再打乱）：
 
   6. 17 个套件、无 GREASE；组表 `11ec 001d 0017 0018 0019 0100 0101`；
   7. `key_share` 三段且带 P-256：1216B + 32B + 65B，总长 1327B；
@@ -259,6 +260,39 @@ def assert_firefox(tag, parsed):
     check(f"{tag} key_share 扩展体 1327 字节 {ks}", ks == [1327], f"got={ks}")
 
 
+SAFARI_SUITES = [0x1302, 0x1303, 0x1301, 0xC02C, 0xC02B, 0xCCA9, 0xC030, 0xC02F, 0xCCA8,
+                 0xC00A, 0xC009, 0xC014, 0xC013, 0x009D, 0x009C, 0x0035, 0x002F, 0xC008,
+                 0xC012, 0x000A]
+SAFARI_EXTS = [0x0000, 0x0017, 0xFF01, 0x000A, 0x000B, 0x0010, 0x0005, 0x000D, 0x0012,
+               0x0033, 0x002D, 0x002B, 0x001B]
+
+
+def assert_safari(tag, parsed):
+    suites, groups, shares, exts = parsed
+    check(f"{tag} 套件 21 项（GREASE + 20 且 1.3 三件 1302 在前）",
+          len(suites) == 21 and is_grease(suites[0]) and suites[1:] == SAFARI_SUITES,
+          f"got={[hex(s) for s in suites]}")
+    check(f"{tag} supported_groups={[hex(g) for g in groups]}",
+          len(groups) == 6 and groups[1:] == [0x11EC, 0x001D, 0x0017, 0x0018, 0x0019]
+          and is_grease(groups[0]), f"got={[hex(g) for g in groups]}")
+    got = [("grease" if is_grease(g) else g, n) for g, n in shares]
+    check(f"{tag} key_share={got}（无 P-256 份额）",
+          got == [("grease", 1), (0x11EC, 1216), (0x001D, 32)], f"got={got}")
+    ks = [ln for t, ln in exts if t == 0x0033]
+    check(f"{tag} key_share 扩展体 1263 字节 {ks}", ks == [1263], f"got={ks}")
+    types = [t for t, _ in exts]
+    check(f"{tag} 扩展 15 项、顺序固定、中间不打乱",
+          len(types) == 15 and is_grease(types[0]) and is_grease(types[-1])
+          and types[1:-1] == SAFARI_EXTS, f"got={[hex(t) for t in types]}")
+    check(f"{tag} 无假 ECH / 无 ALPS / 无 0xca34",
+          not [t for t in types if t in (0xFE0D, 0x44CD, 0xCA34)],
+          f"got={[hex(t) for t in types]}")
+    sig = [ln for t, ln in exts if t == 0x000D]
+    check(f"{tag} signature_algorithms 22 字节（10 项含连续两个 0805）{sig}", sig == [22])
+    ver = [ln for t, ln in exts if t == 0x002B]
+    check(f"{tag} supported_versions 7 字节 {ver}", ver == [7])
+
+
 def main():
     if not os.path.exists(RXRAY):
         print(f"  FAIL 找不到 rxray 二进制: {RXRAY}")
@@ -285,6 +319,11 @@ def main():
     p = capture_hello("firefox", {"serverName": "example.com", "fingerprint": "firefox"})
     if p:
         assert_firefox("firefox", p)
+
+    print("[fingerprint=safari]")
+    p = capture_hello("safari", {"serverName": "example.com", "fingerprint": "safari"})
+    if p:
+        assert_safari("safari", p)
 
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1

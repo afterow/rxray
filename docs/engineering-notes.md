@@ -1294,9 +1294,11 @@ rxray 修了两处：
   P-521-only、`secp384r1mlkem1024`-only 服务端握手的唯一手段，纯增强能力、不影响
   与官方互通。对应断言在 `outbound_tls_curve_preferences_e2e.py`（该文件 docstring
   已同步改写，不再声称 P-384/P-521 未实现）。
-- **除 `chrome`/`firefox` 以外的指纹仍未实现**（`safari`/`ios`/`android`/`edge`/`360`/
+- **除 `chrome`/`firefox`/`safari` 以外的指纹仍未实现**（`ios`/`android`/`edge`/`360`/
   `qq`/`random`/`randomized`/`hellogolang`/`unsafe` 等）：官方各自有独立 spec，目前一律
   按 chrome 形态发；配置期只校验名字合法性（这一点与官方一致）。
+- **配置了 `alpn` 时 rxray 照配置发**，官方指纹形态会覆盖成 `h2`+`http/1.1`
+  （见「指纹形态的 ALPN 只在能自适应协议时才能覆盖」一节）。
 - 已补齐的例外：**masque h2 出站也走 Chrome 形态**（见下节），原先它发的是 6 个扩展的
   标准 hello、ALPN 只有 `h2`。
 
@@ -1372,6 +1374,31 @@ GREASE 扩展互不相同、`0xca34` 固定 186 字节、假 ECH 长度在官方
 `outbound_tls_default_hello` 33 条、`outbound_tls_curve_preferences` 6 条、
 `masque_path` 11 / `masque_config` 22 / `masque_tcp_target_close` 2 /
 `masque_udp_v6_h2` 4 / `masque_official_interop` 7 全绿。
+
+### `fingerprint: safari` 的 Safari 形态（2026-12-26）
+
+同一套抓包手法测 `fingerprint: safari`（uTLS `HelloSafari_Auto`）。连抓多次长度恒为
+**1534**，与 Firefox 一样是「除 random / session_id / GREASE / 密钥份额外逐字节确定」：
+
+| 项 | Safari | Chrome（对照） |
+|---|---|---|
+| 套件 | **21**：GREASE + `1302 1303 1301 c02c c02b cca9 c030 c02f cca8 c00a c009 c014 c013 009d 009c 0035 002f c008 c012 000a` | 16：GREASE + `1301 1302 1303 …`（1.3 三件顺序不同） |
+| 组表 | GREASE + `11ec 001d 0017 0018 0019`（多了 P-521） | GREASE + `11ec 001d 0017 0018` |
+| `key_share` | 1263B：GREASE 1B + 混合 1216B + x25519 32B，**没有 P-256 份额** | 同左但组表无 0x19 |
+| 扩展 | 15 项、**中间 13 项顺序固定不打乱** | 19 项、每次乱序 |
+| 假 ECH / ALPS / `0xca34` | **都没有** | 都有 |
+| 签名算法 | 10 项、`0805` 连续出现两次（uTLS spec 原样） | 12 项含 3 个 ML-DSA |
+| `supported_versions` | GREASE + `0304 0303` | 同 |
+
+有个反直觉点：组表里有 `0x0017`（P-256）但 `key_share` 不提供它的份额——客户端可以只
+为部分组预先发份额，服务端若不选它就不用回。所以 Safari 形态不需要像 Firefox 那样额外
+生成 P-256 临时密钥。
+
+实现在 `src/transport/tls13.rs` 的 `build_safari_client_hello`，扩展按固定顺序拼、不做
+乱序。归一化比对：官方 1534 = rxray 1534，15 个扩展的类型与长度逐项一致，差异只在
+random / session_id / GREASE 值 / 密钥份额。回归：`outbound_tls_default_hello_e2e.py`
+扩到 **41 条断言全过**（新增 8 条 safari 断言）；官方服务端 + rxray safari 客户端数据面
+取回 `CURVE-OK`。
 
 ### `fingerprint: firefox` 的 Firefox 形态（2026-12-26）
 
