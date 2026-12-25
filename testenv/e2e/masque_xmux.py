@@ -125,9 +125,16 @@ def socks_connect(socks_port, host, port, timeout=20):
     return s
 
 
+# 每条重试都会新开一条 socks/masque 连接，会真实抬高探针的 accept 次数；
+# 计数断言要把它加上，否则 CI 上偶发一次重试就会把「复用次数」判成失败。
+RETRIES = {"n": 0}
+
+
 def fetch(socks_port, needle, tries=3, timeout=20):
     last = b""
-    for _ in range(tries):
+    for attempt in range(tries):
+        if attempt:
+            RETRIES["n"] += 1
         try:
             s = socks_connect(socks_port, HOST, WEB, timeout)
             s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -212,6 +219,7 @@ def run_case(label, ports, xmux, steps, expect):
             check(f"[{label}] 起监听", False, srv_log)
             return None
         time.sleep(0.6)
+        RETRIES["n"] = 0
         for wait, n in steps:
             if wait:
                 time.sleep(wait)
@@ -220,11 +228,15 @@ def run_case(label, ports, xmux, steps, expect):
                 check(f"[{label}] 请求成功", b"200 OK" in got, f"data={got[:120]!r}")
         time.sleep(0.5)
         got_count = probe.accepts
+        retries = RETRIES["n"]
         if isinstance(expect, tuple):
-            check(f"[{label}] h2 连接数 {expect[0]}–{expect[1]}", expect[0] <= got_count <= expect[1],
-                  f"accepts={got_count}")
+            lo, hi = expect[0], expect[1] + retries
+            check(f"[{label}] h2 连接数 {lo}–{hi}", lo <= got_count <= hi,
+                  f"accepts={got_count} retries={retries}")
         else:
-            check(f"[{label}] h2 连接数 {expect}", got_count == expect, f"accepts={got_count}")
+            want = expect + retries
+            check(f"[{label}] h2 连接数 {want}", got_count == want,
+                  f"accepts={got_count} retries={retries}")
         return got_count
     finally:
         for p in (cli, srv):
@@ -259,6 +271,7 @@ def run_cfg_case(label, ports, xmux, expect_conns=None, expect_start=True, steps
             return
         if steps is None:
             steps = [(0.0, 3)]
+        RETRIES["n"] = 0
         for wait, n in steps:
             if wait:
                 time.sleep(wait)
@@ -267,8 +280,9 @@ def run_cfg_case(label, ports, xmux, expect_conns=None, expect_start=True, steps
                 check(f"[{label}] 请求成功", b"200 OK" in got, f"data={got[:120]!r}")
         time.sleep(0.5)
         # 官方 26.11.9 与 rxray 逐项对照（两边跑的是同一份脚本，二进制由 RXRAY_BIN 指定）。
-        check(f"[{label}] h2 连接数 {expect_conns}", probe.accepts == expect_conns,
-              f"accepts={probe.accepts}")
+        expect_total = expect_conns + RETRIES["n"]
+        check(f"[{label}] h2 连接数 {expect_total}", probe.accepts == expect_total,
+              f"accepts={probe.accepts} retries={RETRIES['n']}")
     finally:
         for p in (cli, srv):
             p.terminate()
