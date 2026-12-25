@@ -1294,7 +1294,7 @@ rxray 修了两处：
   P-521-only、`secp384r1mlkem1024`-only 服务端握手的唯一手段，纯增强能力、不影响
   与官方互通。对应断言在 `outbound_tls_curve_preferences_e2e.py`（该文件 docstring
   已同步改写，不再声称 P-384/P-521 未实现）。
-- **除 `chrome`/`firefox`/`safari`/`edge`/`qq` 以外的指纹仍未实现**（`ios`/`android`/`360`/
+- **除 `chrome`/`firefox`/`safari`/`edge`/`qq`/`ios` 以外的指纹仍未实现**（`android`/`360`/
   `qq`/`random`/`randomized`/`hellogolang`/`unsafe` 等）：官方各自有独立 spec，目前一律
   按 chrome 形态发；配置期只校验名字合法性（这一点与官方一致）。
 - **配置了 `alpn` 时 rxray 照配置发**，官方指纹形态会覆盖成 `h2`+`http/1.1`
@@ -1432,6 +1432,25 @@ random / session_id / GREASE 值 / 密钥份额。回归：`outbound_tls_default
 517 = 517，18 个扩展逐项一致（差异只在 GREASE 值 / 随机数 / X25519 份额）；官方服务端
 + rxray qq 客户端取回 `CURVE-OK`。回归：`outbound_tls_default_hello_e2e.py` 扩到
 **55 条断言全过**，edge 那 8 条也仍然全绿（参数化没有破坏原形态）。
+
+### `fingerprint: ios` 的 iOS 形态（2026-12-26）
+
+长度也是 **517**（与 Edge/QQ 撞长度纯属巧合，组成完全不同）：
+
+- 27 个套件：GREASE + `1301 1302 1303 c02c c02b cca9 c030 c02f cca8 c024 c023 c00a c009
+  c028 c027 c014 c013 009d 009c 003d 003c 0035 002f c008 c012 000a`——比 Safari 多一整套
+  `c024/c023/c028/c027`（ECDHE-ECDSA/RSA + SHA384）；
+- 组表 5 项：GREASE + `001d 0017 0018 0019`，**没有 11ec**；
+- `key_share` 43 字节（GREASE + X25519），与组表里列出的 P-256/P-521 都不发份额；
+- 15 个扩展、顺序固定：`GREASE, SNI, 0x17, 0xff01, 0x0a, 0x0b, 0x10, 0x05, 0x0d, 0x12,
+  0x33, 0x2d, 0x2b, GREASE, 0x15`——**没有** `0x23`、`0x1b`、ALPS、假 ECH；
+- 签名算法 11 项（同样带连续两个 `0805`）；
+- 尾部 **190 字节**全零 padding。
+
+三种「短形态」的 padding 长度各不相同，可以当指纹用：Edge 209 / QQ 200 / iOS 190。
+实现在 `build_ios_client_hello`。归一化比对 517 = 517、15 个扩展逐项一致；官方服务端 +
+rxray ios 客户端取回 `CURVE-OK`。回归：`outbound_tls_default_hello_e2e.py` 扩到
+**62 条断言全过**。
 
 ### `fingerprint: firefox` 的 Firefox 形态（2026-12-26）
 

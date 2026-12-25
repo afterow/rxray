@@ -19,7 +19,7 @@ rxray 早期默认发的是「标准 hello」：`supported_groups` 只有
   5. **头尾两个 GREASE 扩展是两个不同的值**（官方每处独立随机，早期这里复用同一个
      值，等于少一个 GREASE 扩展类型）。
 
-还会锁定 `fingerprint: firefox`／`safari`／`edge`／`qq` 四套形态（官方会换整套套件表、组表
+还会锁定 `fingerprint: firefox`／`safari`／`edge`／`qq`／`ios` 五套形态（官方会换整套套件表、组表
 与 key_share，扩展顺序也不再打乱）：
 
   6. 17 个套件、无 GREASE；组表 `11ec 001d 0017 0018 0019 0100 0101`；
@@ -351,6 +351,38 @@ def assert_qq(tag, parsed):
     check(f"{tag} 尾部 padding 固定 200 字节（edge 是 209）{pad}", pad == [200], f"got={pad}")
 
 
+IOS_SUITES = [0x1301, 0x1302, 0x1303, 0xC02C, 0xC02B, 0xCCA9, 0xC030, 0xC02F, 0xCCA8,
+              0xC024, 0xC023, 0xC00A, 0xC009, 0xC028, 0xC027, 0xC014, 0xC013, 0x009D,
+              0x009C, 0x003D, 0x003C, 0x0035, 0x002F, 0xC008, 0xC012, 0x000A]
+IOS_EXTS = [0x0000, 0x0017, 0xFF01, 0x000A, 0x000B, 0x0010, 0x0005, 0x000D, 0x0012,
+            0x0033, 0x002D, 0x002B]
+
+
+def assert_ios(tag, parsed):
+    suites, groups, shares, exts = parsed
+    check(f"{tag} 套件 27 项（GREASE + 26）",
+          len(suites) == 27 and is_grease(suites[0]) and suites[1:] == IOS_SUITES,
+          f"got={[hex(s) for s in suites]}")
+    check(f"{tag} supported_groups 5 项（GREASE + 1d/17/18/19，无 11ec）{len(groups)}",
+          len(groups) == 5 and groups[1:] == [0x001D, 0x0017, 0x0018, 0x0019]
+          and is_grease(groups[0]), f"got={[hex(g) for g in groups]}")
+    got = [("grease" if is_grease(g) else g, n) for g, n in shares]
+    check(f"{tag} key_share={got}", got == [("grease", 1), (0x001D, 32)], f"got={got}")
+    types = [t for t, _ in exts]
+    check(f"{tag} 扩展 15 项、顺序固定",
+          len(types) == 15 and is_grease(types[0]) and is_grease(types[-2])
+          and types[1:-2] == IOS_EXTS and types[-1] == 0x0015,
+          f"got={[hex(t) for t in types]}")
+    check(f"{tag} 没有 0x23 / 0x1b / ALPS / 假 ECH",
+          not [t for t in types if t in (0x0023, 0x001B, 0x44CD, 0x4469, 0xFE0D, 0xCA34)],
+          f"got={[hex(t) for t in types]}")
+    sig = [ln for t, ln in exts if t == 0x000D]
+    check(f"{tag} signature_algorithms 24 字节（11 项）{sig}", sig == [24], f"got={sig}")
+    pad = [ln for t, ln in exts if t == 0x0015]
+    check(f"{tag} 尾部 padding 固定 190 字节（edge 209 / qq 200）{pad}", pad == [190],
+          f"got={pad}")
+
+
 def main():
     if not os.path.exists(RXRAY):
         print(f"  FAIL 找不到 rxray 二进制: {RXRAY}")
@@ -392,6 +424,11 @@ def main():
     p = capture_hello("qq", {"serverName": "example.com", "fingerprint": "qq"})
     if p:
         assert_qq("qq", p)
+
+    print("[fingerprint=ios]")
+    p = capture_hello("ios", {"serverName": "example.com", "fingerprint": "ios"})
+    if p:
+        assert_ios("ios", p)
 
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1
