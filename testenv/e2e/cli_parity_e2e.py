@@ -119,6 +119,9 @@ CASES = [
     ("convert json 未知参数", ["convert", "json", "--bogus"]),
     ("convert pb 缺参", ["convert", "pb"]),
     ("convert json 缺参", ["convert", "json"]),
+    # 官方 `convert` 层没有 help flag 特判：`--help` / `-h` 与 `bogus` 一样算未知子命令。
+    ("convert --help 当未知子命令", ["convert", "--help"]),
+    ("convert -h 当未知子命令", ["convert", "-h"]),
     ("api 未知子命令", ["api", "bogus"]),
 ]
 

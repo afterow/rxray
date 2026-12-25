@@ -1153,7 +1153,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     };
     let res = match sub.as_str() {
         // 官方：裸 `xray convert` 把完整 usage 打到 stderr，rc=2。
-        "" | "-h" | "--help" | "help" => Err(CONVERT_USAGE.to_string()),
+        // 只有裸调用与内建 `help` 子命令走这条；`-h` / `--help` 在官方
+        // `convert` 层并没有特判，会和 `bogus` 一样落到 unknown command。
+        "" | "help" => Err(CONVERT_USAGE.to_string()),
         "json" => run_convert_json(&args[1..]),
         "pb" => run_convert_pb(&args[1..]),
         other => Err(crate::app::cli::unknown_command_err(
@@ -1305,6 +1307,26 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn convert_rejects_help_flag_as_unknown_command() {
+        // 官方 `xray convert --help` 不是 usage，而是 unknown command（rc=2）：
+        // `convert` 层没有 help flag 特判，只有裸调用与内建 `help` 子命令印 usage。
+        for tok in ["--help", "-h"] {
+            let err = run_cli(&[tok.to_string()]).expect_err("应当报错");
+            assert_eq!(
+                err,
+                format!("xray convert {tok}: unknown command\nRun 'xray help convert' for usage.")
+            );
+            assert_eq!(crate::app::cli::cli_err_code(&err), 2);
+        }
+        // 裸调用与 `help` 子命令仍然是 usage。
+        for args in [vec![], vec!["help".to_string()]] {
+            let err = run_cli(&args).expect_err("应当报错");
+            assert!(err.starts_with("xray convert provides tools to convert config."));
+            assert_eq!(crate::app::cli::cli_err_code(&err), 2);
+        }
+    }
+
     #[test]
     fn oneof_encodes_by_go_group_name() {
         let v: Value = serde_json::from_str(r#"{"TargetTag":{"Tag":"direct"}}"#).unwrap();
