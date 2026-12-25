@@ -1172,3 +1172,32 @@ dns `qType` 口径），1.5 秒跑完，正好钉住这次修的分支。
 
 注意：`-dump` 对 pb 输入没有意义——官方与两边都输出 `{}`（pb 没有 JSON 原文可回显），
 所以这条维度的有效模式是 `-test`。
+
+## 客户端浏览器指纹：运行时生成，不写死版本号
+
+官方 `common/utils/browser.go` 的 `TryDefaultHeadersWith` 是所有出站传输的默认头来源，
+指纹由「CPU 指纹种子 + 当天日期」算出来（2026-12-25：Chrome/150、CH 品牌
+`"Not;A=Brand";v="8"`）。本仓原来在 `ws`/`httpupgrade`/`xhttp` 三处写死 `Chrome/152`，
+且 httpupgrade 干脆只发 Host/Upgrade/Connection —— 与官方抓包完全不同。
+
+现在 `util::browser::apply_masqueraded_headers` / `try_default_headers_with` 照抄官方语义：
+
+- 配置没写 UA → 按 Chrome 铺全套（`Sec-CH-UA` 三件套、DNT、Accept-Language、`Sec-Fetch-*`）；
+- UA 写成 `chrome`/`firefox`/`safari`/`edge`/`curl`/`golang` 这类特殊值 → 按对应浏览器铺；
+  `golang` 是「删掉 UA 交给 net/http」（= `Go-http-client/1.1`），`curl` 直接提前返回不再补场景头；
+- 写具体 UA 串 → 一个字都不加。
+
+三个传输的实测口径（本机回环抓包，与官方逐行相同）：
+
+| 传输 | variant | Host 兜底 | 备注 |
+|---|---|---|---|
+| ws | `ws` | `wsSettings.host` → `serverName` → 目标地址（不带端口） | gorilla 写法：`Sec-WebSocket-Key` |
+| httpupgrade | `ws` | 同上 | net/http 写法：`Sec-Websocket-Key`（textproto 规范化） |
+| xhttp | `fetch` | `xhttpSettings.host` → 目标地址 | 带 `Priority: u=1, i` + `x-padding` Referer |
+
+写头顺序是 Go `Request.Write` 的固定顺序：请求行、`Host`、`User-Agent`、其余字典序，
+`Accept-Encoding`/`Connection` 收尾——UA 插在字典序里就会与服务端抓包错位。
+
+顺带修掉一个真 bug：`firefox_version` 漏了官方的 `/30 + 128`，运行时算出 `rv:842.0`。
+这个错误只有 `cargo test` 能发现（本地 OOM 跑不了，CI 上才炸出来），所以 UA 相关的
+单测都改成「固定种子 + 固定日期」再断言，KAT 字节用例优先现场调官方二进制取真值。

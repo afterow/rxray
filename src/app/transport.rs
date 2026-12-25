@@ -1034,10 +1034,26 @@ pub(crate) async fn open_transport_inner(
 
         let mut stream: Transport = stream;
         if network == "ws" {
-            let wcfg = ws_cfg_from(ss.ws_settings.as_ref());
+            let mut wcfg = ws_cfg_from(ss.ws_settings.as_ref());
+            // 官方 `dialer.go`：握手 Host 取 `wsSettings.Host` → `tlsSettings.serverName`
+            // → 目标地址（不带端口）。原来兜底写死 `localhost`，与官方抓包不一致。
+            if wcfg.host.is_none() {
+                wcfg.host = Some(if server_name.is_empty() {
+                    host_part.to_string()
+                } else {
+                    server_name.clone()
+                });
+            }
             stream = Transport::Ws(Box::new(ws::connect(stream, &wcfg).await?));
         } else if network == "httpupgrade" {
-            let wcfg = ws_cfg_from(ss.httpupgrade_settings.as_ref());
+            let mut wcfg = ws_cfg_from(ss.httpupgrade_settings.as_ref());
+            if wcfg.host.is_none() {
+                wcfg.host = Some(if server_name.is_empty() {
+                    host_part.to_string()
+                } else {
+                    server_name.clone()
+                });
+            }
             // 官方 #7511：握手时多读进来的字节要留在读侧，包一层 `Prefixed`。
             stream = Transport::Hung(Box::new(
                 ws::connect_httpupgrade(stream, &wcfg, None).await?,

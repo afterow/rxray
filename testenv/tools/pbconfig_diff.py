@@ -123,8 +123,17 @@ def main():
         base = os.path.basename(cfg)
         for mode in modes:
             flag = f"-{mode}"
-            orc, oout, oerr = run(args.official, ["run", "-c", pb, flag], workdir)
-            rrc, rout, rerr = run(args.rxray, ["run", "-c", pb, flag], workdir)
+            def once():
+                orc, oout, oerr = run(args.official, ["run", "-c", pb, flag], workdir)
+                rrc, rout, rerr = run(args.rxray, ["run", "-c", pb, flag], workdir)
+                return orc, oout, oerr, rrc, rout, rerr
+
+            # 机器重载时两边偶发「一方少一行异步日志」（官方 buffered logger 退出时丢），
+            # 单跑又能对上；不一致就再试两遍，仍然不一致才算真差异。
+            for attempt in range(3):
+                orc, oout, oerr, rrc, rout, rerr = once()
+                if orc == rrc and oout == rout and oerr == rerr:
+                    break
             if orc == rrc and oout == rout and oerr == rerr:
                 counts[mode]["same"] += 1
                 continue

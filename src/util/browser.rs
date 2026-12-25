@@ -95,7 +95,9 @@ fn curl_version(day: i64, r: f64) -> String {
 
 /// 官方 `FirefoxVersion()`：`128 + timeDiff/30`。
 fn firefox_version(day: i64, r: f64) -> i64 {
-    day - FIREFOX_START_DAY - 25 - (r * r * 50.0).floor() as i64
+    // 官方 `int(timeDiff/30) + 128`：漏掉这两步会得到天数（800 多）而不是版本号，
+    // 2026-12-25 的 CI 就是这么炸出来的。
+    (day - FIREFOX_START_DAY - 25 - (r * r * 50.0).floor() as i64) / 30 + 128
 }
 
 /// 官方 `SafariVersion()`：年份锚在 9 月 23 日再加 0~74 天的延迟，次版本号按 15 天一段查表。
@@ -240,6 +242,185 @@ pub fn default_chrome_uach() -> &'static str {
 /// 官方 `ChromeVersion()`。
 pub fn default_chrome_version() -> i64 {
     defaults().chrome_version
+}
+
+/// 按官方 `applyMasqueradedHeaders` 往头表里补浏览器指纹。
+///
+/// 语义要点（照抄官方，顺序也照抄）：
+/// 1. 先按 `browser` 铺浏览器固定头（chrome/edge 会铺 `Sec-CH-UA` 三件套 + DNT）；
+/// 2. `golang` 是「删掉 UA、让 net/http 自己加」，`curl` 只换 UA 就 **提前返回**，
+///    不再走 variant 分支——这两条都是官方的原样行为；
+/// 3. 再按 `variant`（`nav`/`ws`/`fetch`）补上下文头，凡是「已存在就不覆盖」的键
+///    （`Accept`/`Cache-Control`/`Pragma`/`Priority`）都必须先判空。
+pub fn apply_masqueraded_headers(
+    h: &mut std::collections::BTreeMap<String, String>,
+    browser: &str,
+    variant: &str,
+) {
+    let d = defaults();
+    // 浏览器相关。
+    match browser {
+        "chrome" => {
+            h.insert("Sec-CH-UA".into(), d.chrome_uach.clone());
+            h.insert("Sec-CH-UA-Mobile".into(), "?0".into());
+            h.insert("Sec-CH-UA-Platform".into(), "\"Windows\"".into());
+            h.insert("DNT".into(), "1".into());
+            h.insert("User-Agent".into(), d.chrome_ua.clone());
+            h.insert("Accept-Language".into(), "en-US,en;q=0.9".into());
+        }
+        "edge" => {
+            h.insert("Sec-CH-UA".into(), d.edge_uach.clone());
+            h.insert("Sec-CH-UA-Mobile".into(), "?0".into());
+            h.insert("Sec-CH-UA-Platform".into(), "\"Windows\"".into());
+            h.insert("DNT".into(), "1".into());
+            h.insert("User-Agent".into(), d.edge_ua.clone());
+            h.insert("Accept-Language".into(), "en-US,en;q=0.9".into());
+        }
+        "firefox" => {
+            h.insert("User-Agent".into(), d.firefox_ua.clone());
+            h.insert("DNT".into(), "1".into());
+            h.insert("Accept-Language".into(), "en-US,en;q=0.5".into());
+        }
+        "safari" => {
+            h.insert("User-Agent".into(), d.safari_ua.clone());
+            h.insert("Accept-Language".into(), "en-US,en;q=0.9".into());
+        }
+        "golang" => {
+            // 官方：交给 net/http 自己发默认 UA，variant 也不再补。
+            h.remove("User-Agent");
+            return;
+        }
+        "curl" => {
+            h.insert("User-Agent".into(), d.curl_ua.clone());
+            return;
+        }
+        _ => {}
+    }
+    // 场景相关。
+    match variant {
+        "nav" => {
+            if h.get("Cache-Control")
+                .map(String::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
+                match browser {
+                    "chrome" | "edge" => {
+                        h.insert("Cache-Control".into(), "max-age=0".into());
+                    }
+                    _ => {}
+                }
+            }
+            h.insert("Upgrade-Insecure-Requests".into(), "1".into());
+            if h.get("Accept").map(String::as_str).unwrap_or("").is_empty() {
+                match browser {
+                    "chrome" | "edge" => {
+                        h.insert(
+                            "Accept".into(),
+                            "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+                                .into(),
+                        );
+                    }
+                    "firefox" | "safari" => {
+                        h.insert(
+                            "Accept".into(),
+                            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                                .into(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            h.insert("Sec-Fetch-Site".into(), "none".into());
+            h.insert("Sec-Fetch-Mode".into(), "navigate".into());
+            if browser != "safari" {
+                h.insert("Sec-Fetch-User".into(), "?1".into());
+            }
+            h.insert("Sec-Fetch-Dest".into(), "document".into());
+            h.insert("Priority".into(), "u=0, i".into());
+        }
+        "ws" => {
+            h.insert("Sec-Fetch-Mode".into(), "websocket".into());
+            // 官方注释：Safari 这里不符合 web 规范，dest 仍写 websocket。
+            h.insert(
+                "Sec-Fetch-Dest".into(),
+                if browser == "safari" {
+                    "websocket"
+                } else {
+                    "empty"
+                }
+                .into(),
+            );
+            h.insert("Sec-Fetch-Site".into(), "same-origin".into());
+            if h.get("Cache-Control")
+                .map(String::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
+                h.insert("Cache-Control".into(), "no-cache".into());
+            }
+            if h.get("Pragma").map(String::as_str).unwrap_or("").is_empty() {
+                h.insert("Pragma".into(), "no-cache".into());
+            }
+            if h.get("Accept").map(String::as_str).unwrap_or("").is_empty() {
+                h.insert("Accept".into(), "*/*".into());
+            }
+        }
+        "fetch" => {
+            h.insert("Sec-Fetch-Mode".into(), "cors".into());
+            h.insert("Sec-Fetch-Dest".into(), "empty".into());
+            h.insert("Sec-Fetch-Site".into(), "same-origin".into());
+            if h.get("Priority")
+                .map(String::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
+                let p = match browser {
+                    "chrome" | "edge" => "u=1, i",
+                    "firefox" => "u=4",
+                    "safari" => "u=3, i",
+                    _ => "",
+                };
+                if !p.is_empty() {
+                    h.insert("Priority".into(), p.into());
+                }
+            }
+            if h.get("Cache-Control")
+                .map(String::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
+                h.insert("Cache-Control".into(), "no-cache".into());
+            }
+            if h.get("Pragma").map(String::as_str).unwrap_or("").is_empty() {
+                h.insert("Pragma".into(), "no-cache".into());
+            }
+            if h.get("Accept").map(String::as_str).unwrap_or("").is_empty() {
+                h.insert("Accept".into(), "*/*".into());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 官方 `TryDefaultHeadersWith`：没有 UA 就用 chrome 指纹补全；UA 恰好是
+/// `chrome`/`firefox`/`safari`/`edge`/`curl`/`golang` 这类「特殊值」时按对应浏览器补；
+/// 其余（用户写了具体 UA 串）一律不动——这是配置里 `"User-Agent": "chrome"` 的语义。
+pub fn try_default_headers_with(h: &mut std::collections::BTreeMap<String, String>, variant: &str) {
+    let browser: Option<&'static str> = match h.get("User-Agent").map(String::as_str) {
+        None | Some("") => Some("chrome"),
+        Some("chrome") => Some("chrome"),
+        Some("firefox") => Some("firefox"),
+        Some("safari") => Some("safari"),
+        Some("edge") => Some("edge"),
+        Some("curl") => Some("curl"),
+        Some("golang") => Some("golang"),
+        // 用户写的是具体 UA 串：官方一个字都不加。
+        Some(_) => None,
+    };
+    if let Some(browser) = browser {
+        apply_masqueraded_headers(h, browser, variant);
+    }
 }
 
 /// `days_from_civil`：Howard Hinnant 的民用历转 unix day（1970-01-01 为 0）。

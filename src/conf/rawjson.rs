@@ -44,6 +44,14 @@ pub fn record(raw: &str) {
     }
 }
 
+/// 清空登记表。只有单测用得到（并行跑的单测会互相污染全局表）。
+#[cfg(test)]
+pub fn clear() {
+    if let Ok(mut t) = table().lock() {
+        t.clear();
+    }
+}
+
 /// 从一份配置源文本里收集所有 RawMessage 字段的原文。
 pub fn record_from_source(raw: &str) {
     // 绝大多数配置里没有这两个键，先做子串预检，省掉一次完整 AST 解析。
@@ -62,8 +70,18 @@ pub fn record_from_source(raw: &str) {
 mod tests {
     use super::*;
 
+    /// 登记表是进程级全局表，单测并行跑会互相看见对方的条目，所以每个用例先拿锁再清表。
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn fresh() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        guard
+    }
+
     #[test]
     fn record_skips_compact_text() {
+        let _guard = fresh();
         // 紧凑原文不登记，避免表里堆积同义项。
         record(r#"{"a":1}"#);
         assert!(lookup(r#"{"a":1}"#).is_none());
@@ -71,6 +89,7 @@ mod tests {
 
     #[test]
     fn record_keeps_indented_source() {
+        let _guard = fresh();
         record("{\n  \"maxConcurrentStreams\": 7\n}");
         assert_eq!(
             lookup(r#"{"maxConcurrentStreams":7}"#).as_deref(),
@@ -80,6 +99,7 @@ mod tests {
 
     #[test]
     fn record_ignores_scalars_and_broken_json() {
+        let _guard = fresh();
         record("7");
         record("{oops");
         assert!(lookup("7").is_none());
@@ -88,6 +108,7 @@ mod tests {
 
     #[test]
     fn record_from_source_finds_nested_h2params() {
+        let _guard = fresh();
         let src = r#"{
   "xhttpSettings": {
     "h2Params": {

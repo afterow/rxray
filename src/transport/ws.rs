@@ -349,40 +349,50 @@ pub async fn accept_httpupgrade_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
     Ok((Prefixed::new(stream, leftover), peer))
 }
 
-/// 官方 26.11.9 的浏览器指纹头模板（ws / httpupgrade / xhttp 共用，批次 266 抓包）。
-/// `mode` 是 `Sec-Fetch-Mode` 的值：ws 用 `websocket`、xhttp 用 `cors`。
-pub fn browser_fingerprint_headers(mode: &str, key: &str) -> Vec<(&'static str, String)> {
-    vec![
-        ("Accept", "*/*".to_string()),
-        ("Accept-Language", "en-US,en;q=0.9".to_string()),
-        ("Cache-Control", "no-cache".to_string()),
-        ("DNT", "1".to_string()),
-        ("Pragma", "no-cache".to_string()),
-        (
-            "Sec-CH-UA",
-            "\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\""
-                .to_string(),
-        ),
-        ("Sec-CH-UA-Mobile", "?0".to_string()),
-        ("Sec-CH-UA-Platform", "\"Windows\"".to_string()),
-        ("Sec-Fetch-Dest", "empty".to_string()),
-        ("Sec-Fetch-Mode", mode.to_string()),
-        ("Sec-Fetch-Site", "same-origin".to_string()),
-        ("Sec-WebSocket-Key", key.to_string()),
-        ("Sec-WebSocket-Version", "13".to_string()),
-    ]
+/// 按 Go `textproto.CanonicalMIMEHeaderKey` 规范化头名：首字母与每个 `-` 后的字母大写、
+/// 其余小写。Go 的 `http.Header.Add/Set/Get` 都走这层，所以配置里写 `user-agent` 与
+/// `User-Agent` 在官方是同一个键；我们不规范化就会出现两条 UA。
+pub fn canonical_header_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut upper = true;
+    for c in raw.chars() {
+        if c == '-' {
+            out.push('-');
+            upper = true;
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+/// 客户端握手用的浏览器指纹头：走官方 `common/utils.TryDefaultHeadersWith`，
+/// 也就是「配置没写 UA 就像 Chrome 一样铺全套指纹；写了 `chrome`/`firefox`/`safari`/
+/// `edge`/`curl`/`golang` 这类特殊值就按对应浏览器铺；写了具体 UA 串则一个字都不加」。
+///
+/// `variant` 只取官方那两个值：`ws`（websocket / httpupgrade）与 `fetch`（xhttp）。
+/// 版本号、CH 品牌顺序都来自 `util::browser` 的运行时指纹，**不要**在这里写死版本——
+/// 官方是 `ChromeUA`/`ChromeUACH` 常量，会随 CPU 指纹与日期变。
+pub fn browser_fingerprint_headers(variant: &str, key: &str) -> Vec<(String, String)> {
+    let mut map = std::collections::BTreeMap::new();
+    crate::util::browser::try_default_headers_with(&mut map, variant);
+    if !key.is_empty() {
+        map.insert("Sec-WebSocket-Key".to_string(), key.to_string());
+    }
+    map.insert("Sec-WebSocket-Version".to_string(), "13".to_string());
+    map.into_iter().collect()
 }
 
 /// 按 Go `http.Header` 的字典序写下这些头（Host 单独一行，不参与排序）。
 pub fn write_sorted_headers(
     buf: &mut String,
-    headers: &[(&'static str, String)],
+    headers: &[(String, String)],
     overrides: &std::collections::BTreeMap<String, String>,
 ) {
-    let mut map: std::collections::BTreeMap<String, String> = headers
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), v.clone()))
-        .collect();
+    let mut map: std::collections::BTreeMap<String, String> = headers.iter().cloned().collect();
     for (k, v) in overrides {
         map.insert(k.clone(), v.clone());
     }
@@ -397,24 +407,38 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     cfg: &WsConfig,
 ) -> io::Result<WsStream<S>> {
     let key = rand_key();
-    let mut overrides: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
+    // 官方 httpupgrade/websocket 拨号的顺序：先铺配置里的头 → `TryDefaultHeadersWith("ws")`
+    // → Connection/Upgrade → 缺 Sec-WebSocket-Key/Version 才补。顺序不能换，否则配置里
+    // 写的 `User-Agent: chrome` 之类特殊值不会被展开成指纹。
+    let mut headers: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for (k, v) in &cfg.headers {
-        overrides.insert(k.clone(), v.clone());
+        headers.insert(canonical_header_key(k), v.clone());
     }
-    let host = overrides
+    let host = headers
         .remove("Host")
         .or_else(|| cfg.host.clone())
         .unwrap_or_else(|| "localhost".to_string());
-    overrides.insert("Connection".into(), "Upgrade".into());
-    overrides.insert("Upgrade".into(), "websocket".into());
+    crate::util::browser::try_default_headers_with(&mut headers, "ws");
+    headers.insert("Connection".into(), "Upgrade".into());
+    headers.insert("Upgrade".into(), "websocket".into());
+    headers
+        .entry("Sec-WebSocket-Key".to_string())
+        .or_insert_with(|| key.clone());
+    headers
+        .entry("Sec-WebSocket-Version".to_string())
+        .or_insert_with(|| "13".to_string());
+    // Go `Request.Write` 的固定顺序：请求行、Host、User-Agent，其余按字典序。
+    let ua = headers.remove("User-Agent");
     let mut req = String::new();
     req.push_str(&format!("GET {} HTTP/1.1\r\n", cfg.path_or_default()));
     req.push_str(&format!("Host: {host}\r\n"));
+    if let Some(ua) = ua {
+        req.push_str(&format!("User-Agent: {ua}\r\n"));
+    }
     write_sorted_headers(
         &mut req,
-        &browser_fingerprint_headers("websocket", &key),
-        &overrides,
+        &headers.into_iter().collect::<Vec<_>>(),
+        &Default::default(),
     );
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
@@ -475,22 +499,65 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// `network: "httpupgrade"`：Upgrade 握手与 ws 相同，但之后是
 /// 纯字节流（无帧），因此只在 101 之后返回。
+/// 16 字节随机原串再 base64，用作 `Sec-Websocket-Key`（官方 `rand.Read` + StdEncoding）。
+fn rand_key_bytes() -> Vec<u8> {
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        if f.read_exact(&mut buf).is_ok() {
+            return buf.to_vec();
+        }
+    }
+    // 拿不到 /dev/urandom 时退化：时间 + 计数器撑出 16 字节。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = ((nanos >> ((i % 8) * 8)) & 0xff) as u8 ^ (i as u8).wrapping_mul(31);
+    }
+    buf.to_vec()
+}
+
 pub async fn connect_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     cfg: &WsConfig,
     early_data: Option<&[u8]>,
 ) -> io::Result<Prefixed<S>> {
     let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
+    // 官方 `httpupgrade/dialer.go` 走的是 net/http 的 `Request.Write`，所以：
+    // 1. 头名是 `textproto` 规范化后的形态（`Sec-Websocket-Key`，不是 gorilla 那种写法）；
+    // 2. 同样先铺配置头、再 `TryDefaultHeadersWith("ws")`，浏览器指纹一个都不能少
+    //    （旧实现只发了 Host/Upgrade/Connection，与服务端抓包长期不一致）；
+    // 3. `Sec-Websocket-Key` / `-Version` 缺失才补。
+    let mut headers: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (k, v) in &cfg.headers {
+        headers.insert(canonical_header_key(k), v.clone());
+    }
+    crate::util::browser::try_default_headers_with(&mut headers, "ws");
+    headers.insert("Connection".into(), "Upgrade".into());
+    headers.insert("Upgrade".into(), "websocket".into());
+    if early_data.is_some() && !headers.contains_key("Sec-Websocket-Protocol") {
+        // 早期数据由下面单独写，这里只保证不重复。
+    }
+    headers
+        .entry("Sec-Websocket-Key".to_string())
+        .or_insert_with(|| base64(&rand_key_bytes()));
+    headers
+        .entry("Sec-Websocket-Version".to_string())
+        .or_insert_with(|| "13".to_string());
+    if let Some(ed) = early_data {
+        // xray 把早期数据以 base64url 编进 Sec-WebSocket-Protocol。
+        headers.insert("Sec-Websocket-Protocol".into(), base64url(ed));
+    }
+    let ua = headers.remove("User-Agent");
     let mut req = String::new();
     req.push_str(&format!("GET {} HTTP/1.1\r\n", cfg.path_or_default()));
     req.push_str(&format!("Host: {host}\r\n"));
-    req.push_str("Upgrade: websocket\r\n");
-    req.push_str("Connection: Upgrade\r\n");
-    if let Some(ed) = early_data {
-        // xray 把早期数据以 base64url 编进 Sec-WebSocket-Protocol。
-        req.push_str(&format!("Sec-WebSocket-Protocol: {}\r\n", base64url(ed)));
+    if let Some(ua) = ua {
+        req.push_str(&format!("User-Agent: {ua}\r\n"));
     }
-    for (k, v) in &cfg.headers {
+    for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
@@ -1071,30 +1138,47 @@ mod tests {
 
     #[test]
     fn browser_fingerprint_headers_inject_mode_and_key() {
-        let h = browser_fingerprint_headers("websocket", "KEY123");
+        let h = browser_fingerprint_headers("ws", "KEY123");
         let map: std::collections::BTreeMap<&str, &str> =
-            h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(map.get("Sec-Fetch-Mode"), Some(&"websocket"));
         assert_eq!(map.get("Sec-WebSocket-Key"), Some(&"KEY123"));
         assert_eq!(map.get("Sec-WebSocket-Version"), Some(&"13"));
         assert_eq!(map.get("Sec-Fetch-Dest"), Some(&"empty"));
         assert_eq!(map.get("Accept"), Some(&"*/*"));
-        assert_eq!(h.len(), 13);
-        // xhttp 场景 mode 用 cors。
-        let h2 = browser_fingerprint_headers("cors", "K");
-        let mode = h2
-            .iter()
-            .find(|(k, _)| *k == "Sec-Fetch-Mode")
-            .expect("应有 Sec-Fetch-Mode");
-        assert_eq!(mode.1, "cors");
+        // 原来这里少发 UA：官方 ws 拨号一定带 `utils.ChromeUA`。
+        assert_eq!(
+            map.get("User-Agent"),
+            Some(&crate::util::browser::default_chrome_ua())
+        );
+        assert_eq!(
+            map.get("Sec-CH-UA"),
+            Some(&crate::util::browser::default_chrome_uach())
+        );
+        assert_eq!(h.len(), 14);
+        // xhttp 用 fetch 变体：mode 是 cors，且带 `Priority: u=1, i`。
+        let h2 = browser_fingerprint_headers("fetch", "");
+        let get = |k: &str| h2.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("Sec-Fetch-Mode"), Some("cors"));
+        assert_eq!(get("Sec-Fetch-Dest"), Some("empty"));
+        assert_eq!(get("Priority"), Some("u=1, i"));
+        assert_eq!(get("Sec-WebSocket-Key"), None);
+    }
+
+    #[test]
+    fn canonical_header_key_matches_go_textproto() {
+        assert_eq!(canonical_header_key("user-agent"), "User-Agent");
+        assert_eq!(canonical_header_key("SEC-CH-UA"), "Sec-Ch-Ua");
+        assert_eq!(canonical_header_key("x_padding"), "X_padding");
+        assert_eq!(canonical_header_key(""), "");
     }
 
     #[test]
     fn write_sorted_headers_lexicographic_and_override() {
-        let base: Vec<(&'static str, String)> = vec![
-            ("Zeta", "z".to_string()),
-            ("Alpha", "a".to_string()),
-            ("Mid", "m".to_string()),
+        let base: Vec<(String, String)> = vec![
+            ("Zeta".into(), "z".to_string()),
+            ("Alpha".into(), "a".to_string()),
+            ("Mid".into(), "m".to_string()),
         ];
         let mut overrides = std::collections::BTreeMap::new();
         overrides.insert("Alpha".to_string(), "overridden".to_string());

@@ -1060,20 +1060,29 @@ fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str
         head.push_str(&t.query_string());
     }
     head.push_str(" HTTP/1.1\r\n");
-    // 官方 26.11.9 的 xhttp 请求头是一套浏览器指纹（与 ws 同源），批次 266 抓包；
-    // 顺序遵循 Go `Request.Write`：Host、User-Agent、Transfer-Encoding 在前，
-    // 其余按字典序，`Accept-Encoding` / `Connection` 收尾。
-    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
-    head.push_str(&format!("Host: {host}\r\nUser-Agent: {ua}\r\n"));
+    // 官方 `splithttp.Config.GetRequestHeader`：先铺配置里的头，再 `TryDefaultHeadersWith("fetch")`。
+    // 顺序照 Go `Request.Write`：Host、User-Agent、Transfer-Encoding 在前，其余按字典序，
+    // `Accept-Encoding` / `Connection` 收尾。UA 不再是写死的版本号，而是运行时指纹。
     let mut sorted: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    let mut transfer: Option<String> = None;
-    for (k, v) in crate::ws::browser_fingerprint_headers("cors", "") {
-        if k.starts_with("Sec-WebSocket") {
-            continue;
-        }
-        sorted.insert(k.to_string(), v);
+    for (k, v) in &cfg.extra_headers {
+        sorted.insert(crate::ws::canonical_header_key(k), v.clone());
     }
-    sorted.insert("Priority".into(), "u=1, i".into());
+    crate::util::browser::try_default_headers_with(&mut sorted, "fetch");
+    // `golang` 变体是「删掉 UA 交给 net/http 发默认值」，等于 `Go-http-client/1.1`；
+    // 显式写空串在 Go 里则是整行不发。
+    let ua = match sorted.remove("User-Agent") {
+        None => Some("Go-http-client/1.1".to_string()),
+        Some(v) if v.is_empty() => None,
+        Some(v) => Some(v),
+    };
+    head.push_str(&format!("Host: {host}\r\n"));
+    if let Some(ua) = &ua {
+        head.push_str(&format!("User-Agent: {ua}\r\n"));
+    }
+    let mut transfer: Option<String> = None;
+    sorted
+        .entry("Priority".into())
+        .or_insert_with(|| "u=1, i".into());
     let pad = 100 + (rand_u32() % 901) as usize;
     let referer_path = format!(
         "{}{}",
@@ -1088,9 +1097,7 @@ fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str
         "Referer".into(),
         format!("http://{host}{referer_path}?x_padding={}", "X".repeat(pad)),
     );
-    for (k, v) in &cfg.extra_headers {
-        sorted.insert(k.clone(), v.clone());
-    }
+    // 配置头已在上方铺过并参与了指纹展开，这里不再重复插入（否则会覆盖展开结果）。
     for (k, v) in extra {
         if k.eq_ignore_ascii_case("transfer-encoding") {
             transfer = Some((*v).to_string());

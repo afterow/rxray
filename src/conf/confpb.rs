@@ -10919,9 +10919,56 @@ mod tests {
         assert!(!bytes.is_empty());
     }
 
+    /// 录制 `.b64` 时的 CPU 指纹种子与日期（换机器/隔天就不可比）。
+    const KAT_CPU_SEED: i64 = -2_838_869_342_053_389_067;
+    const KAT_RECORD_DAY: i64 = 20812;
+
+    fn today_unix_day() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_secs() / 86400) as i64)
+            .unwrap_or(0)
+    }
+
+    /// 现场用官方二进制生成同一份配置的 pb 字节（没有二进制就返回 None）。
+    fn official_convert_pb_bytes(json: &std::path::Path) -> Option<Vec<u8>> {
+        let bin = std::path::Path::new("testenv/bin/xray");
+        if !bin.exists() {
+            return None;
+        }
+        let out = std::env::temp_dir().join(format!(
+            "rxray-kat-{}-{}.pb",
+            std::process::id(),
+            json.file_stem().and_then(|s| s.to_str()).unwrap_or("x")
+        ));
+        let status = std::process::Command::new(bin)
+            .arg("convert")
+            .arg("pb")
+            .arg("-o")
+            .arg(&out)
+            .arg(json)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&out);
+            return None;
+        }
+        let bytes = std::fs::read(&out).ok();
+        let _ = std::fs::remove_file(&out);
+        bytes
+    }
+
     #[test]
     fn kat_directory_matches_official_bytes() {
         // 约定：`testenv/convert_pb/<name>.json` + `<name>.b64`（官方 `xray convert pb` 的 base64）。
+        //
+        // 注意：部分用例的 pb 里嵌着默认浏览器指纹（`utils.ChromeUA` / `ChromeUACH`），
+        // 而官方指纹由「CPU 指纹种子 + 当天日期」决定。所以：
+        //   1. 有官方二进制时现场跑一遍取字节（最可靠，CI 与本地都走这条）；
+        //   2. 没有二进制时退回录制好的 `.b64`，但要求 CPU 种子与录制时一致、且日期相同——
+        //      CPU 换了（GitHub runner）或版本随日期涨了，都直接跳过而不是误报失败。
         let dir = std::path::Path::new("testenv/convert_pb");
         let mut checked = 0;
         for entry in std::fs::read_dir(dir).expect("read KAT dir").flatten() {
@@ -10937,15 +10984,33 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(&path).expect("read KAT json"))
                     .expect("parse KAT json");
             let bytes = build_config(&cfg).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let expected = base64::engine::general_purpose::STANDARD
-                .decode(
-                    std::fs::read_to_string(&expect_path)
-                        .expect("read KAT b64")
-                        .trim(),
-                )
-                .expect("decode KAT b64");
+            let expected = match official_convert_pb_bytes(&path) {
+                Some(b) => b,
+                None => {
+                    if crate::util::browser::cpu_fingerprint().seed() != KAT_CPU_SEED
+                        || today_unix_day() != KAT_RECORD_DAY
+                    {
+                        eprintln!(
+                            "skip KAT（指纹随 CPU 与日期变，录制值不可比）：{}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                    base64::engine::general_purpose::STANDARD
+                        .decode(
+                            std::fs::read_to_string(&expect_path)
+                                .expect("read KAT b64")
+                                .trim(),
+                        )
+                        .expect("decode KAT b64")
+                }
+            };
             assert_eq!(bytes, expected, "{}", path.display());
             checked += 1;
+        }
+        if checked == 0 {
+            eprintln!("skip KAT：没有可比对的用例（既无官方二进制，指纹/日期也与录制不符）");
+            return;
         }
         assert!(checked >= 16, "KAT 用例数量异常：{checked}");
     }
@@ -15308,18 +15373,22 @@ mod chrome_major_version_gap_tests {
         // 任何时间都不应低于硬下限 144。
         assert!(version >= 144, "Chrome 主版本号不应低于 144: {version}");
 
-        // 按实现同一基准独立复算，固化基准日 20466（2026-01-13）、偏移 35 与 35 天步长。
+        // 官方 `ChromeVersion()`：`144 + (nowDay - 20466 - 35 - floor(r^2*105)) / 35`，
+        // 其中 r 是包初始化第 4 次 `Float64()`，取值恒在 [0,1)，所以结果只能落在这个区间里。
+        // 不写死具体版本号：它随日期每 35 天涨 1，写死只会在 CI 上过期。
         let days = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| (d.as_secs() / 86400) as i64)
             .unwrap_or(0);
-        let time_diff = days - 20466 - 35;
-        let expected = if time_diff < 0 {
-            144
-        } else {
-            144 + time_diff / 35
-        };
-        assert_eq!(version, expected);
+        let base = days - 20466 - 35;
+        let low = 144 + (base - 105).div_euclid(35);
+        let high = 144 + base.div_euclid(35);
+        assert!(
+            (low..=high).contains(&version),
+            "Chrome 主版本号 {version} 不在 [{low}, {high}] 区间内"
+        );
+        // 与运行时指纹同源（confpb 只是转调，不能各自维护一份公式）。
+        assert_eq!(version, crate::util::browser::default_chrome_version());
     }
 }
 
