@@ -920,3 +920,32 @@ infra/conf: invalid port: {"a": 1} > json: cannot unmarshal object into Go value
 
 两个反直觉点：`mux.concurrency` 写字符串（`"x"`）或负数都**不报错**（该字段不做类型/范围校验）；
 `port: 70000` 同样接受。16 条样本实测与官方逐字一致（含 `char` 位置），已固化进 `config_diff`。
+
+## `-dump` 路径与 12 条待修的解码期差异
+
+`config_diff.py --dump` 会给每条用例都带上 `-dump`（官方可同时给 `-test -dump`），
+把「配置能过」和「回显结构」两层一起比。按此口径全量 1477 条：一致 1458 / 不一致 12 / 已知 7。
+（不带 `--dump` 时是 1463 / 0 / 14，所以这 12 条都是纯 `-dump` 侧差异。）
+
+已修的三类：
+
+- **嵌套深度**：`-dump` 走 `mergeconf` 自己的 `serde_json::Deserializer`，过去没放开 serde 的
+  128 层限制，200 层就报 `recursion limit exceeded`。现在与 `Config::load_text` 同口径：先按官方
+  `maxNestingDepth = 10000` 预检（报 `failed to read config file at line L char C > exceeded max depth`），
+  再 `disable_recursion_limit()` + `serde_stacker` 深链。200 / 9999 层通过、10000 层与官方同文案。
+- **yaml / toml 文件头的 UTF-8 BOM**：过去没剥，`outbounds: []` 的键变成 `\u{feff}outbounds`，
+  `-test` 看不出来（未知键本就被忽略），`-dump` 却因未知键被丢成 `{}`。现在两个转换器入口都先
+  `strip_prefix('\u{feff}')`，与官方 `{"outbounds": []}` 一致。
+
+剩余 12 条（下一轮处理）：
+
+1. **`-dump` 不做字段级解码校验**（6 条）：官方 dump 路径同样执行字段的自定义 `UnmarshalJSON`，
+   `xPaddingBytes` / `scMaxEachPostBytes` / `scMinPostsIntervalMs` / `cMaxReuseTimes` 超界报
+   `infra/conf: Invalid integer range, expected either string of form "1-2" or plain integer.`，
+   `pingConfig.timeout` 类型错报 `invalid duration: map[]`、`interval` 报 `invalid duration: 123`；
+   本仓 dump 只做通用 `Value` 解码，rc=0 直接输出。
+2. **`Int32Range` 反序被规范化**（1 条）：`"200-100"` 官方原样回显，本仓排成 `"100-200"`。
+3. **超 float64 数字的原文与位置**（2 条）：官方回显 `1e999`（不带 `+`）且位置是 `char 5`，
+   本仓给 `1e+999`、`char 6`。
+4. **`dns.servers[].expectedIPs` 逗号串**（1 条）：官方 dump 出 `["geoip:cn","geoip:us"]`，
+   本仓丢了这个字段。

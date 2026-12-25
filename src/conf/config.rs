@@ -3274,7 +3274,7 @@ fn inbound_port_build_only(text: &str) -> Option<String> {
 
 /// 按官方 `encoding/json` 的 `maxNestingDepth` 扫嵌套深度：`{`/`[` 计数、`}`/`]` 减少，
 /// 超过 `limit` 立即返回 (行, 1-based 字节列)；字符串内的括号与转义不计。
-fn json_depth_overflow(text: &str, limit: usize) -> Option<(usize, usize)> {
+pub(crate) fn json_depth_overflow(text: &str, limit: usize) -> Option<(usize, usize)> {
     let b = text.as_bytes();
     let mut depth = 0usize;
     let mut line = 1usize;

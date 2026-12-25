@@ -2463,6 +2463,9 @@ fn yaml_complex_key_error(lines: &[YLine]) -> Option<String> {
 }
 
 pub fn yaml_to_json(text: &str) -> Result<Value, String> {
+    // go-yaml 在扫描前吃掉开头的 UTF-8 BOM；不剥会让首行的键变成 `\u{feff}outbounds`，
+    // `-test` 下看不出来（未知键本就被忽略），但 `-dump` 会把它当未知键丢掉、只剩 `{}`。
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // 块值位置上的「引号串后还有内容」按 go-yaml 报错。
     if let Some(e) = yaml_quoted_tail_error(text) {
         return Err(e);
@@ -5157,6 +5160,8 @@ fn toml_split_header_line(src: &str) -> Option<String> {
 }
 
 pub fn toml_to_json(text: &str) -> Result<Value, String> {
+    // 官方 `toml.Decode` 前会吃掉开头的 UTF-8 BOM（`\ufeffoutbounds = []` 能正常解析）。
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // 字符串转义：go-toml v1 的措辞与列号与 toml_edit 不同。
     if let Some(e) = toml_string_escape_error(text) {
         return Err(e);

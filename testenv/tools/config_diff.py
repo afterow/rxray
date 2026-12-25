@@ -66,10 +66,15 @@ def normalize(text: str, tmpdir: str, dirs: list[str] = []) -> list[str]:
     return out
 
 
+DUMP_MODE = False
+
+
 def run(binary: str, config_path: str, extra: list[str], tmpdir: str) -> tuple[int, list[str]]:
     exedir = os.path.dirname(os.path.abspath(binary))
     asset = os.path.join(ROOT, "bin")
-    cmd = [binary, "-test", *extra]
+    # `-test -dump` 可同时给：官方先按 `-test` 构建校验、再回显归一化后的配置。
+    # 加上 `-dump` 就把「配置能过」与「回显结构/默认值/键序」两层一起比了。
+    cmd = [binary, "-test", *(["-dump"] if DUMP_MODE else []), *extra]
     # 两边资产目录必须一致：官方默认在可执行文件旁找 geoip.dat，rxray 在 target/debug
     # 旁没有，geo 规则用例会变成「找不到文件」的假差异。
     env = dict(os.environ)
@@ -3631,8 +3636,13 @@ def main() -> int:
     ap.add_argument("-k", "--keyword", default="", help="只跑名字含该关键词的用例")
     ap.add_argument("--rxray", default=DEFAULT_RXRAY)
     ap.add_argument("--official", default=DEFAULT_OFFICIAL)
+    ap.add_argument("--dump", action="store_true",
+                    help="每条用例都额外带 -dump，连回显结构一起比")
     ap.add_argument("--show-ok", action="store_true", help="也打印一致的用例")
     args = ap.parse_args()
+
+    global DUMP_MODE
+    DUMP_MODE = args.dump
 
     for p in (args.rxray, args.official):
         if not os.path.exists(p):
