@@ -847,10 +847,11 @@ mod tests {
     #[test]
     fn warn_reality_target_branches() {
         let _g = WARN_TEST_LOCK.lock().unwrap();
+        // 注意：`format!` 里用 raw string 时反斜杠不是续行符，必须一行写完，
+        // 否则 JSON 里会混入 `\` 与换行而反序列化失败。
         let re = |sn: &str| {
             format!(
-                r#"{{"protocol":"vless","port":443,"streamSettings":{{"security":"reality",\
-"realitySettings":{{"serverNames":{sn}}}}}}}"#
+                r#"{{"protocol":"vless","port":443,"streamSettings":{{"security":"reality","realitySettings":{{"serverNames":{sn}}}}}}}}}"#
             )
         };
         // 非 reality / 无 streamSettings / 无 serverNames → 不告警。
