@@ -3482,6 +3482,47 @@ protocol = "freedom"
     ]:
         _ext = "yaml" if _n.startswith("yaml") else ("toml" if _n.startswith("toml") else "json")
         add_raw(_n, {f"a.{_ext}": _body}, ["-test", "-c", f"a.{_ext}"])
+
+    # 各层结构体都忽略「未声明的键」（官方 `json.Unmarshal` 默认行为），深到 sockopt/tls/tcp。
+    for _n, _c in [
+        ("未声明键 顶层", {"inbounds": [socks_in], "outbounds": [freedom], "bone": 1}),
+        ("未声明键 顶层为对象",
+         {"bone": {"a": 1}, "inbounds": [socks_in], "outbounds": [freedom]}),
+        ("未声明键 streamSettings",
+         {"inbounds": [dict(socks_in, streamSettings={"network": "tcp", "bone": 1})],
+          "outbounds": [freedom]}),
+        ("未声明键 sockopt",
+         {"inbounds": [dict(socks_in,
+                              streamSettings={"network": "tcp", "sockopt": {"bone": 1}})],
+          "outbounds": [freedom]}),
+        ("未声明键 tcpSettings",
+         {"inbounds": [dict(socks_in,
+                              streamSettings={"network": "tcp", "tcpSettings": {"bone": 1}})],
+          "outbounds": [freedom]}),
+        ("未声明键 tlsSettings",
+         {"inbounds": [dict(socks_in,
+                              streamSettings={"network": "tcp", "security": "tls",
+                                              "tlsSettings": {"bone": 1}})],
+          "outbounds": [freedom]}),
+        ("未声明键 mux",
+         {"inbounds": [dict(socks_in, mux={"enabled": True, "bone": 1})],
+          "outbounds": [freedom]}),
+        ("未声明键 出站顶层",
+         {"inbounds": [socks_in], "outbounds": [dict(freedom, bone=1)]}),
+        ("未声明键 routing",
+         {"inbounds": [socks_in], "outbounds": [freedom], "routing": {"bone": 1}}),
+        ("未声明键 dns",
+         {"inbounds": [socks_in], "outbounds": [freedom], "dns": {"bone": 1}}),
+        ("未声明键 log",
+         {"inbounds": [socks_in], "outbounds": [freedom], "log": {"bone": 1}}),
+        ("未声明键 policy",
+         {"inbounds": [socks_in], "outbounds": [freedom], "policy": {"bone": 1}}),
+        ("未声明键 api",
+         {"inbounds": [socks_in], "outbounds": [freedom], "api": {"tag": "a", "bone": 1}}),
+        ("未声明键 stats",
+         {"inbounds": [socks_in], "outbounds": [freedom], "stats": {"bone": 1}}),
+    ]:
+        add(_n, _c)
     return cases
 
 
