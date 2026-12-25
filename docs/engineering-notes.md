@@ -1296,11 +1296,43 @@ rxray 修了两处：
   已同步改写，不再声称 P-384/P-521 未实现）。
 - **`fingerprint: firefox` 等非 chrome 指纹未实现**：官方会切 Firefox 组表（含
   `0x0019`/`0x0100`/`0x0101`，`key_share` 带 P-256 65 字节）。当前一律按 chrome 形态发。
-- **masque h2 的 `connect_with_alpn_policy` 仍走标准 hello**：`build_chrome_client_hello`
-  的 ALPN 是写死 `h2`/`http/1.1`、没吃入参，切 chrome 前要先把 ALPN 参数化。
+- 已补齐的例外：**masque h2 出站也走 Chrome 形态**（见下节），原先它发的是 6 个扩展的
+  标准 hello、ALPN 只有 `h2`。
 
 新增 `testenv/e2e/outbound_tls_default_hello_e2e.py`（`E2E_PORTS: 12850-12854`，27 条
 断言）锁住上面前两条默认形态：组表、`key_share` 三段、套件表、扩展集合齐全、两个
 GREASE 扩展互不相同、`0xca34` 固定 186 字节、假 ECH 长度在官方的
 `{186,218,250,282}` 里、ALPS `0x44cd` 5 字节；覆盖默认 / 带 pin / `fingerprint: chrome`
 三种配置，断言完全相同。不需要官方二进制，可并行。
+
+### masque h2 出站：同一个 Chrome hello，且 ALPN 被指纹覆盖
+
+紧接上节用同一套抓包手法看 masque 的 HTTP/2 出站（`outbound.protocol = masque` +
+`alpn = ["h2"]`）。官方源码里这段有两条分支（`transport/internet/masque/dialer.go`
+的 `dialHTTP2`）：配了 `fingerprint` 走 `utls.UClient`，否则走 `tls.Client`。看代码
+像是「默认标准 hello」，**实测仍然是 Chrome 形态**：
+
+| | 官方 26.11.9 | rxray（修前） |
+|---|---|---|
+| 字节数 | 1949 | 1410 |
+| `supported_groups` | GREASE + 0x11ec + 0x1d + 0x17 + 0x18 | 0x11ec + 0x1d |
+| `key_share` | GREASE(1B) + 0x11ec(1216B) + 0x1d(32B) | 0x11ec + 0x1d |
+| 扩展数 | 19（含 GREASE 头尾、ALPS、假 ECH、0xca34） | 6 |
+| ALPN 扩展内容 | `h2` + `http/1.1`（14 字节） | 只有 `h2`（5 字节） |
+
+最后一行是这节最值得记的事：**配置里写 `alpn = ["h2"]`，官方发出去的 ALPN 仍然是
+`h2` + `http/1.1`**。原因是 uTLS 应用指纹时按 spec 重建扩展，`ALPNExtension` 被指纹
+自带的协议表覆盖（官方只在 websocket 握手那条路上显式把 ALPN 改回去，见
+`transport/internet/tls/tls.go` 的 `WebsocketHandshakeContext`；masque h2 没改）。
+所以「严格按照配置下发 ALPN」反而与官方不一致。
+
+改法是给 ALPN 那三个握手入口各加一个 Chrome 版（`connect_with_alpn_chrome`、
+`connect_with_alpn_policy_chrome`、`connect_with_alpn_policy_auth_chrome`），
+`masque_h2.rs` 的三条拨号分支（WARP 认证 / pin+自签 / pcs·vcn policy）全部切过去。
+`build_chrome_client_hello` 的 ALPN 本来就是写死 `h2`/`http/1.1`，正好和官方实测一致，
+不需要再参数化——它的 `alpn` 入参保持不用，注释里已说明这一点。
+
+改后重抓：字节数 1917（差额来自 GREASE 值与假 ECH 长度随机），组表、`key_share`、
+19 个扩展、ALPN `h2`+`http/1.1` 与官方逐项一致。回归：`masque_path` 11、`masque_config`
+22、`masque_tcp_target_close` 2、`masque_udp_v6_h2` 4、`masque_official_interop` 7
+（官方服务端 + rxray 客户端、反方向都通），全绿。

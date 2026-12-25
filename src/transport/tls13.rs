@@ -1140,6 +1140,69 @@ pub async fn connect_with_alpn_policy_auth<S: AsyncRead + AsyncWrite + Unpin + S
     .await
 }
 
+/// 同 [`connect_with_alpn`]，但 ClientHello 用 Chrome（uTLS `HelloChrome_Auto`）指纹。
+/// 官方 masque 的 h2 出站（`transport/internet/masque/dialer.go` 的 `dialHTTP2`）抓包实测
+/// 发的就是 Chrome 形态：19 个扩展、GREASE 套件与曲线、组表含 0x11ec/0x1d/0x17/0x18，
+/// 且 ALPN 扩展里是 Chrome 自带的 `h2` + `http/1.1`（配置里的 `alpn` 被指纹覆盖，
+/// 官方也一样）。
+pub async fn connect_with_alpn_chrome<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    sni: &str,
+    reality: Option<RealityClient>,
+    pin: Option<[u8; 32]>,
+    insecure: bool,
+    alpn: Vec<String>,
+) -> io::Result<Tls13Stream> {
+    handshake(stream, sni, reality, pin, insecure, &alpn, None, true, None).await
+}
+
+/// 同 [`connect_with_alpn_policy`] 的 Chrome 指纹版（masque h2 主路径）。
+pub async fn connect_with_alpn_policy_chrome<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    sni: &str,
+    reality: Option<RealityClient>,
+    policy: &crate::peer_verify::TlsClientPolicy,
+    alpn: Vec<String>,
+) -> io::Result<Tls13Stream> {
+    handshake(
+        stream,
+        sni,
+        reality,
+        None,
+        false,
+        &alpn,
+        Some(policy),
+        true,
+        None,
+    )
+    .await
+}
+
+/// 同 [`connect_with_alpn_policy_auth`] 的 Chrome 指纹版（masque h2 + WARP 客户端认证）。
+pub async fn connect_with_alpn_policy_auth_chrome<
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+>(
+    stream: S,
+    sni: &str,
+    reality: Option<RealityClient>,
+    policy: &crate::peer_verify::TlsClientPolicy,
+    alpn: Vec<String>,
+    auth: ClientAuth<'_>,
+) -> io::Result<Tls13Stream> {
+    handshake(
+        stream,
+        sni,
+        reality,
+        None,
+        false,
+        &alpn,
+        Some(policy),
+        true,
+        Some(auth),
+    )
+    .await
+}
+
 /// `insecure` 完全跳过证书认证（对应官方 `allowInsecure`，
 /// 对自签的 trojan/tls 服务端有用）。
 pub async fn connect_insecure<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(

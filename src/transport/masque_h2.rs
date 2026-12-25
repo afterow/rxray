@@ -188,7 +188,7 @@ impl MasqueH2 {
             _ => None,
         };
         let tls = if let Some(auth) = warp_auth {
-            crate::tls13::connect_with_alpn_policy_auth(
+            crate::tls13::connect_with_alpn_policy_auth_chrome(
                 tcp,
                 &sni,
                 None,
@@ -198,7 +198,7 @@ impl MasqueH2 {
             )
             .await?
         } else if !use_policy {
-            crate::tls13::connect_with_alpn(
+            crate::tls13::connect_with_alpn_chrome(
                 tcp,
                 &sni,
                 None,
@@ -208,7 +208,7 @@ impl MasqueH2 {
             )
             .await?
         } else {
-            crate::tls13::connect_with_alpn_policy(
+            crate::tls13::connect_with_alpn_policy_chrome(
                 tcp,
                 &sni,
                 None,
