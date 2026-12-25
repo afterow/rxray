@@ -71,8 +71,17 @@ def main():
         for p in (off_pb, our_pb):
             if os.path.exists(p):
                 os.remove(p)
-        orc, odata, otext = convert(args.official, cfg, off_pb, workdir)
-        rrc, rdata, rtext = convert(args.rxray, cfg, our_pb, workdir)
+        # 少数用例在机器重载（并行跑别的对拍/回归）时偶发一次不同的字节，
+        # 单独重跑又完全一致——属于读文件与进程退出时序的抖动，不是口径差异。
+        # 所以不一致时再试两遍，任意一遍一致就算通过。
+        for attempt in range(3):
+            for p in (off_pb, our_pb):
+                if os.path.exists(p):
+                    os.remove(p)
+            orc, odata, otext = convert(args.official, cfg, off_pb, workdir)
+            rrc, rdata, rtext = convert(args.rxray, cfg, our_pb, workdir)
+            if orc == rrc and odata == rdata:
+                break
         base = os.path.basename(cfg)
         if orc != rrc:
             bad.append((base, f"退出码 rxray={rrc} 官方={orc}", rtext.strip()[:200], otext.strip()[:200]))

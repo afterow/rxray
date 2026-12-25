@@ -1707,6 +1707,10 @@ fn from_dns_out(obj: &Map<String, Value>) -> Result<Value, String> {
             if let Some(q) = rb.get("qType").and_then(|x| x.as_array()) {
                 let nums: Vec<u64> = q.iter().filter_map(|v| v.as_u64()).collect();
                 if !nums.is_empty() {
+                    // JSON 侧的 `qType` 是官方 `PortList`：逗号串（`"28,65"`）合法，
+                    // 整数数组反而会被 Go 当成 `unmarshal array into uint32` 拒掉。
+                    // 所以这里按逗号串写回，与 `build_dns_outbound_rule` 的
+                    // `port_list_ranges` 解析口径一致。
                     let text = nums
                         .iter()
                         .map(|n| n.to_string())
@@ -4379,6 +4383,19 @@ fn from_xhttp(obj: &Map<String, Value>) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dns 出站规则的 `qType` 写回**逗号串**：官方 JSON 侧是 `PortList`，
+    /// 整数数组会被当成 `unmarshal array into uint32` 拒掉。
+    #[test]
+    fn dns_out_qtype_written_as_comma_string() {
+        let obj = serde_json::json!({
+            "rule": [{"action": "Reject", "qType": [28, 65], "rCode": 0}]
+        });
+        let out = from_dns_out(obj.as_object().unwrap()).unwrap();
+        let rule = &out["rules"][0];
+        assert_eq!(rule["qType"], serde_json::json!("28,65"));
+        assert_eq!(rule["action"], serde_json::json!("reject"));
+    }
 
     /// `.pb` 运行期转换的对照测试：`testenv/configs/*.json` 先按正向转换（JSON → pb）
     /// 生成字节，再走本模块反向翻译，最后把结果正向重编码，与原始字节逐字节比对。

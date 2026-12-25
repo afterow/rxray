@@ -7352,18 +7352,15 @@ infra/conf: failed to build outbound handler for protocol dns > {inner}"
                                         }
                                     }
                                     Kind::Leaf("string") => {
-                                        // 官方 `PortList.UnmarshalJSON`：先按单个数字解，
-                                        // 失败再按 `from-to` 的 PortRange 解，都不成才报
-                                        // json 的语法错。
+                                        // 官方 `PortList.UnmarshalJSON`：按逗号切分，每段
+                                        // trim 后是空（跳过）、单个 uint32、或 `a-b` 的
+                                        // `common/net.PortRange`。失败文案三种形态，见
+                                        // `dns_qtype_string_error`。
                                         let text = node_str(raw, &g.value).unwrap_or_default();
-                                        if dns_qtype_string_ok(&text) {
-                                            continue;
+                                        if let Some(err) = dns_qtype_string_error(&text) {
+                                            return Some(load(&err));
                                         }
-                                        return Some(load(&format!(
-                                            "infra/conf: invalid port: {text} > invalid character '{}' {}",
-                                            dns_qtype_bad_char(&text).0,
-                                            dns_qtype_bad_char(&text).1
-                                        )));
+                                        continue;
                                     }
                                     _ => {
                                         return Some(load(&format!(
@@ -7451,14 +7448,83 @@ infra/conf: failed to build outbound handler for protocol dns > {inner}"
 
 /// 官方 `dns` 出站 `rules[].qType` 的类型是 `*PortList`，字符串写法既可以是单个数
 /// 字（`"28"`），也可以是 `from-to`（`"1-2"`）。
-fn dns_qtype_string_ok(text: &str) -> bool {
-    if text.parse::<i64>().is_ok() {
-        return true;
+/// 官方 dns 规则 `qType` 是 `PortList`：按逗号切分，每段 **trim 后**处理——
+/// 空段直接跳过（`""`、`" "`、`"1,,2"` 都算合法），非空段依次尝试
+/// 「单个 uint32 → `common/net.PortRange`」两种解析。返回 `None` 表示整串合法，
+/// 否则给出与 Go 逐字一致的 `infra/conf: invalid port…` / `invalid port range…` 消息。
+fn dns_qtype_string_error(text: &str) -> Option<String> {
+    for item in text.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(err) = dns_qtype_item_error(item) {
+            return Some(err);
+        }
     }
-    match text.split_once('-') {
-        Some((a, b)) => a.parse::<i64>().is_ok() && b.parse::<i64>().is_ok(),
-        None => false,
+    None
+}
+
+/// 单段 `qType` 的解析失败文案。实测口径（`xray run -test`，2026-12-25）：
+///
+/// | 输入 | 官方输出 |
+/// |---|---|
+/// | `1.5` / `1e3` / `4294967296` | `invalid port: <原串> > json: cannot unmarshal number <原串> into Go value of type uint32` |
+/// | `65536` | `invalid port: 65536 > common/net: invalid port range: 65536` |
+/// | `abc` | `invalid port: abc > invalid character 'a' looking for beginning of value` |
+/// | `2x` | `invalid port: 2x > invalid character 'x' after top-level value` |
+/// | `1-70000` | `invalid port range: 1-70000 > common/net: invalid port range: 70000` |
+/// | `1-2-3` | `invalid port range: 1-2-3 > common/net: invalid port range: 2-3` |
+/// | `-5` / `1-` | `invalid port range: <原串> > common/net: invalid port range: `（末尾带空格） |
+/// | `1 - 2` | `invalid port range: 1 - 2 > common/net: invalid port range: 1 `（区间端点**不** trim） |
+fn dns_qtype_item_error(item: &str) -> Option<String> {
+    if let Some((from, to)) = item.split_once('-') {
+        let bad = match (port_range_end(from), port_range_end(to)) {
+            (Some(_), Some(_)) => return None,
+            (None, _) => from,
+            (Some(_), None) => to,
+        };
+        return Some(format!(
+            "infra/conf: invalid port range: {item} > common/net: invalid port range: {bad}"
+        ));
     }
+    if let Ok(n) = item.parse::<u32>() {
+        if n <= 65535 {
+            return None;
+        }
+        return Some(format!(
+            "infra/conf: invalid port: {item} > common/net: invalid port range: {item}"
+        ));
+    }
+    // 看起来是 JSON 数字字面量（小数点、指数、超出 uint32）时走 `json.Unmarshal` 的文案。
+    if is_json_number_text(item) {
+        return Some(format!(
+            "infra/conf: invalid port: {item} > json: cannot unmarshal number {item} into Go value of type uint32"
+        ));
+    }
+    let (c, stage) = dns_qtype_bad_char(item);
+    Some(format!(
+        "infra/conf: invalid port: {item} > invalid character '{c}' {stage}"
+    ))
+}
+
+/// 区间端点：十进制整数且落在 0..=65535，超出或非数字都算坏（`common/net.PortRange`）。
+fn port_range_end(text: &str) -> Option<u32> {
+    let n: u32 = text.parse().ok()?;
+    (n <= 65535).then_some(n)
+}
+
+/// 形如 JSON 数字的字面量（可能带符号、小数点、指数），用于区分「数字但越界/带小数」
+/// 与「根本不是数字」两类报错。
+fn is_json_number_text(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_digit() || c == '-' => {}
+        _ => return false,
+    }
+    text.chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
+        && text.chars().any(|c| c.is_ascii_digit())
 }
 
 /// 复刻 Go `encoding/json` 对非法数字字面量的报错：非数字首字符是
@@ -12475,21 +12541,62 @@ mod misc_helpers_tests {
     }
 
     #[test]
-    fn dns_qtype_string_ok_accepts_int_and_range() {
-        assert!(dns_qtype_string_ok("123"));
-        assert!(dns_qtype_string_ok("0"));
-        assert!(dns_qtype_string_ok("-5"));
-        assert!(dns_qtype_string_ok("1-100"));
-        assert!(dns_qtype_string_ok("0-65535"));
-        // 非法形态。
-        assert!(!dns_qtype_string_ok(""));
-        assert!(!dns_qtype_string_ok("abc"));
-        assert!(!dns_qtype_string_ok("1.5"));
-        assert!(!dns_qtype_string_ok("1e3"));
-        assert!(!dns_qtype_string_ok("1-"));
-        assert!(!dns_qtype_string_ok("-"));
-        assert!(!dns_qtype_string_ok("1-2-3"));
-        assert!(!dns_qtype_string_ok("99999999999999999999"));
+    fn dns_qtype_string_accepts_list_and_ranges() {
+        // 合法：空串、纯空白、单个 uint32、区间、逗号列表（段间 trim）。
+        for ok in [
+            "", " ", "123", "0", "1-100", "0-65535", "1-0", "28,65", "1, 2", "1,,2",
+        ] {
+            assert_eq!(dns_qtype_string_error(ok), None, "{ok}");
+        }
+        // 非法形态的文案逐字对齐官方（见 `dns_qtype_item_error` 的表格）。
+        let cases = [
+            ("1.5", "infra/conf: invalid port: 1.5 > json: cannot unmarshal number 1.5 into Go value of type uint32"),
+            ("1e3", "infra/conf: invalid port: 1e3 > json: cannot unmarshal number 1e3 into Go value of type uint32"),
+            (
+                "4294967296",
+                "infra/conf: invalid port: 4294967296 > json: cannot unmarshal number 4294967296 into Go value of type uint32",
+            ),
+            ("65536", "infra/conf: invalid port: 65536 > common/net: invalid port range: 65536"),
+            (
+                "abc",
+                "infra/conf: invalid port: abc > invalid character 'a' looking for beginning of value",
+            ),
+            (
+                "2x",
+                "infra/conf: invalid port: 2x > invalid character 'x' after top-level value",
+            ),
+            (
+                "1-70000",
+                "infra/conf: invalid port range: 1-70000 > common/net: invalid port range: 70000",
+            ),
+            (
+                "1-2-3",
+                "infra/conf: invalid port range: 1-2-3 > common/net: invalid port range: 2-3",
+            ),
+            (
+                "-5",
+                "infra/conf: invalid port range: -5 > common/net: invalid port range: ",
+            ),
+            (
+                "1-",
+                "infra/conf: invalid port range: 1- > common/net: invalid port range: ",
+            ),
+            (
+                "1 - 2",
+                "infra/conf: invalid port range: 1 - 2 > common/net: invalid port range: 1 ",
+            ),
+            (
+                "1,2x",
+                "infra/conf: invalid port: 2x > invalid character 'x' after top-level value",
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(
+                dns_qtype_string_error(text).as_deref(),
+                Some(want),
+                "{text}"
+            );
+        }
     }
 
     #[test]

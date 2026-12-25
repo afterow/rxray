@@ -1116,3 +1116,55 @@ cacheline=64 tpc=2` → 种子串 `"2517816642"` → FNV-1 `15607874731656162549
 两条链都进了 CI：`testenv/e2e/convert_pbjson_e2e.py`（`[cv-pb-bytes]` / `[cv-json-bytes]`）。
 CI 里 `convert json` 只跑不带 `-t` 的一遍——`-t` 只是多注入 type 字段，反序列化主体相同，
 两遍会把用例顶到 2.5 分钟；本地要连 `-t` 一起查就加 `--types both`。
+
+## 第三个维度：protobuf 配置直读（`run -c x.pb -test`）对拍（2026-12-25）
+
+脚本 `testenv/tools/pbconfig_diff.py`：把 `testenv/configs/*` 先用官方 `convert pb` 转成
+pb，再让两边跑 `run -c x.pb -test`（`--modes dump` 可选）。这条链走的是
+「pb → 官方 conf 结构体 → `core.New` 建 feature」，与 JSON 入口完全两套。
+
+现状：**-test 297 一致 / 0 不一致 / 2 跳过**（跳过的是故意非法的配置，生成 pb 阶段就失败）。
+
+它抓到的三件事：
+
+### 1. `-test` 的 pb 分支原来只做两步检查，漏了整个创建期
+
+原实现只复刻「wire 解码失败」与「类型 id 查不到」两类错误。实测官方 pb 通路的
+创建期错误与 JSON 通路**文案逐字相同**（`proxy/hysteria: not hysteria transport`、
+`app/dns: … first parse segment in URL cannot contain colon`），所以现在 pb 分支把
+pb 翻译成同一份内部结构后，复用 JSON 通路的 `create_phase_checks`
+（log mask → masque → dns → router，顺序与 `core.New` 一致）。`CREATE*` 标记的错误
+要走 `wrap_validate_err` 落成 `main: failed to create server > …`，不能套 load 前缀。
+
+### 2. DNS 规则 `qType` 的口径错了（JSON 侧的真实 bug）
+
+官方 `qType` 是 `PortList`：逗号串合法，**整数数组反而被拒**（`cannot unmarshal array
+into Go value of type uint32`）。我们原来的 `dns_qtype_string_ok` 只认单值与 `a-b`，
+于是 `"qType": "28,65"` 本仓报错、官方 `Configuration OK`。
+
+实测口径（`xray run -test`，18 组输入逐个对拍）：
+
+| 输入 | 官方输出 |
+|---|---|
+| `""` / `" "` / `"1,,2"` | 合法（空段跳过） |
+| `"28,65"` / `"1, 2"` | 合法（段间 trim） |
+| `"1.5"` / `"1e3"` / `"4294967296"` | `invalid port: <原串> > json: cannot unmarshal number <原串> into Go value of type uint32` |
+| `"65536"` | `invalid port: 65536 > common/net: invalid port range: 65536` |
+| `"abc"` / `"2x"` | `invalid port: … > invalid character 'a' looking for beginning of value` / `… 'x' after top-level value` |
+| `"1-70000"` | `invalid port range: 1-70000 > common/net: invalid port range: 70000` |
+| `"1-2-3"` | `invalid port range: 1-2-3 > common/net: invalid port range: 2-3` |
+| `"-5"` / `"1-"` | `invalid port range: … > common/net: invalid port range: `（末尾带空格） |
+| `"1 - 2"` | `invalid port range: 1 - 2 > common/net: invalid port range: 1 `（区间端点**不** trim） |
+
+对应实现换成 `jsonspan::dns_qtype_string_error`（逗号切分 + 三类失败文案），
+`pb2conf` 的 dns 出站规则也把 pb 里的整数列表写回逗号串（数组会被自己拒掉）。
+
+### 3. 官方 `[Debug]` 与 burst observatory 告警是观测噪声
+
+官方 `[Debug] app/log: Logger started`、`[Debug] app/proxyman/inbound: creating stream
+worker on …` 走异步 buffered logger，进程退出时可能来不及刷；`[Warning] app/observatory/burst:
+health check interval is too small` 由创建期 goroutine 打，同一份配置两次结果不同。
+脚本默认过滤（`--keep-debug` 才比），与 `dir_diff.py` 同口径。
+
+注意：`-dump` 对 pb 输入没有意义——官方与两边都输出 `{}`（pb 没有 JSON 原文可回显），
+所以这条维度的有效模式是 `-test`。

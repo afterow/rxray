@@ -203,14 +203,54 @@ pub(crate) fn pb_test(paths: &[String]) -> Result<(), String> {
         )
     })?;
     match crate::pbconfig::check(&bytes) {
-        Ok(()) => Ok(()),
+        Ok(()) => {}
         Err(crate::pbconfig::PbError::Decode) => {
-            Err(load_err(crate::pbconfig::WIRE_ERROR.to_string()))
+            return Err(load_err(crate::pbconfig::WIRE_ERROR.to_string()))
         }
         Err(crate::pbconfig::PbError::Create(inner)) => {
-            Err(format!("main: failed to create server > {inner}"))
+            return Err(format!("main: failed to create server > {inner}"))
         }
     }
+    // 官方 pb 通路不做 `infra/conf.Build`，但 `-test` 仍会 `core.New` 把各 feature 建起来；
+    // 建的过程中撞上的错误与 JSON 通路**文案一致**（实测 `proxy/hysteria: not hysteria
+    // transport`、`app/dns: … first path segment in URL cannot contain colon` 两边逐字相同）。
+    // 所以这里把 pb 翻译成同一份内部结构后，复用 JSON 通路的创建期检查，而不是只停在
+    // wire 解码与类型 id 两步——否则「官方报错、本仓 OK」会被漏掉。
+    // 翻译/校验期的错误走 `wrap_validate_err`：`CREATE*` 标记要落成官方的
+    // `main: failed to create server > …`，不能被套上 load config 前缀。
+    let cfg = translate_pb_config(&bytes, p).map_err(|e| wrap_validate_err(e, &label))?;
+    create_phase_checks(&cfg)
+}
+
+/// pb → 内部 `Config`：与运行期加载同一套翻译与校验。
+fn translate_pb_config(bytes: &[u8], path: &str) -> Result<Config, String> {
+    let value = crate::pb2conf::config_from_pb(bytes)?;
+    let text = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+    let cfg = Config::load_text(text, path)?;
+    validate_config(&cfg)?;
+    Ok(cfg)
+}
+
+/// `-test` 的「创建 feature」阶段检查：官方 `core.New` 会依次建 log / dns / router 等，
+/// 顺序决定谁先报错，所以这里的顺序要与 `Command::Test` 的 JSON 分支保持一致。
+fn create_phase_checks(cfg: &Config) -> Result<(), String> {
+    if let Some(e) = crate::app::validate::log_mask_create_error(cfg) {
+        flush_pending_warnings();
+        return Err(e);
+    }
+    flush_create_phase_warnings();
+    crate::app::validate::check_masque_servers(cfg)?;
+    if let Some(e) = crate::app::dnsconf::dns_servers_startup_error(cfg) {
+        return Err(e);
+    }
+    if let Some(e) = crate::app::dnsconf::dns_script_prepare_error(cfg) {
+        return Err(e);
+    }
+    if let Some(e) = crate::app::validate::router_create_error(cfg) {
+        return Err(e);
+    }
+    let _ = crate::net::route::Router::from_config(cfg);
+    Ok(())
 }
 
 /// `.pb` 的运行期加载：wire 解码 → JSON 值 → 复用 JSON 通路的 `Config` 构建与校验。
