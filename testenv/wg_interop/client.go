@@ -121,3 +121,79 @@ func parseIPv4(s string) []byte {
 	fmt.Sscanf(s, "%d.%d.%d.%d", &a, &b, &cc, &d)
 	return []byte{a, b, cc, d}
 }
+
+// ---------------------------------------------------------------------------
+// UDP 客户端：从假 TUN 主动发一个报文，等服务端把回显送回来。
+//
+// 覆盖 wireguard 入站 + 三层栈的 UDP 旁路（`l3stack` 里 `run_udp_flow`）：
+// UDP 没有握手可看，所以只能靠「原样回显」证明地址/端口/载荷在栈里没被改坏。
+// ---------------------------------------------------------------------------
+
+type udpClient struct {
+	src, dst     []byte
+	sport, dport uint16
+	want         []byte
+	done         chan struct{}
+}
+
+func startUdpClient(inject chan []byte, srcIP, dstIP string, sport, dport uint16, want []byte) *udpClient {
+	c := &udpClient{
+		src:   parseIPv4(srcIP),
+		dst:   parseIPv4(dstIP),
+		sport: sport,
+		dport: dport,
+		want:  want,
+		done:  make(chan struct{}),
+	}
+	inject <- buildUdp(c.src, c.dst, c.sport, c.dport, want)
+	return c
+}
+
+func (c *udpClient) close() {
+	select {
+	case <-c.done:
+	default:
+		close(c.done)
+	}
+}
+
+func (c *udpClient) handle(pkt []byte) {
+	if len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+		return
+	}
+	ihl := int(pkt[0]&0x0f) * 4
+	u := pkt[ihl:]
+	sport := binary.BigEndian.Uint16(u[0:2])
+	dport := binary.BigEndian.Uint16(u[2:4])
+	if sport != c.dport || dport != c.sport {
+		return
+	}
+	if !sameIP(pkt[12:16], c.dst) || !sameIP(pkt[16:20], c.src) {
+		return
+	}
+	payload := u[8:]
+	fmt.Printf("UDP DATA %s\n", hex.EncodeToString(payload))
+	if string(payload) == string(c.want) {
+		fmt.Printf("UDP ECHO %s\n", hex.EncodeToString(payload))
+	}
+	c.close()
+}
+
+// buildUdp 组 IPv4 + UDP 报文，校验和留 0（IPv4 允许）。
+func buildUdp(src, dst []byte, sport, dport uint16, payload []byte) []byte {
+	total := 20 + 8 + len(payload)
+	pkt := make([]byte, total)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(total))
+	pkt[8] = 64
+	pkt[9] = 17
+	copy(pkt[12:16], src)
+	copy(pkt[16:20], dst)
+	binary.BigEndian.PutUint16(pkt[10:12], checksum(pkt[:20]))
+	binary.BigEndian.PutUint16(pkt[20:22], sport)
+	binary.BigEndian.PutUint16(pkt[22:24], dport)
+	binary.BigEndian.PutUint16(pkt[24:26], uint16(8+len(payload)))
+	copy(pkt[28:], payload)
+	fmt.Printf("UDPOUT %s\n", hex.EncodeToString(pkt))
+	return pkt
+}

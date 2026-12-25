@@ -38,6 +38,7 @@ GO_PEER = os.environ.get("WG_GO_PEER", os.path.join(ROOT, "bin", "wg_go_peer"))
 WG_PORT = 12441  # UDP
 ECHO_PORT = 12442
 SOCKS_PORT = 12443
+UDP_ECHO_PORT = 12444
 INNER_DST = "1.2.3.4"  # 内层目的地址是「看起来是公网」即可，真正落点由本机 socks 决定
 PAYLOAD = b"wg-in-ok"
 
@@ -77,11 +78,17 @@ def gen_key():
 
 
 class Socks5Server:
-    """极简 SOCKS5：不解析请求里的目的，一律连本机回显端口，只用于打通链路。"""
+    """极简 SOCKS5：不解析请求里的目的，一律连本机回显端口，只用于打通链路。
 
-    def __init__(self, port, target):
+    同时支持 CONNECT 与 UDP ASSOCIATE：后者回一个本机随机 UDP 端口当 relay，
+    收到报文就剥掉 SOCKS5 UDP 头转发给本机 UDP 回显，再把回包按头包回去。
+    """
+
+    def __init__(self, port, target, target_udp=None):
         self.target = target
+        self.target_udp = target_udp
         self.conns = 0
+        self.udp_msgs = 0
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", port))
@@ -109,6 +116,9 @@ class Socks5Server:
                 c.recv(c.recv(1)[0] + 2)
             elif head[3] == 4:
                 c.recv(18)
+            if head[1] == 3 and self.target_udp:
+                self._udp_associate(c)
+                return
             self.conns += 1
             u = socket.create_connection(self.target)
             c.sendall(b"\x05\x00\x00\x01" + b"\x00" * 4 + b"\x00\x00")
@@ -135,6 +145,88 @@ class Socks5Server:
                 c.close()
             except OSError:
                 pass
+
+    def _udp_associate(self, c):
+        relay = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        relay.bind(("127.0.0.1", 0))
+        rport = relay.getsockname()[1]
+        c.sendall(b"\x05\x00\x00\x01" + bytes([127, 0, 0, 1]) + rport.to_bytes(2, "big"))
+
+        def relay_loop():
+            up = None
+            try:
+                while True:
+                    data, addr = relay.recvfrom(65536)
+                    up = addr
+                    if len(data) < 10:
+                        continue
+                    atyp = data[3]
+                    if atyp == 1:
+                        off = 4 + 4
+                    elif atyp == 3:
+                        off = 4 + 1 + data[4]
+                    elif atyp == 4:
+                        off = 4 + 16
+                    else:
+                        continue
+                    off += 2  # 目的端口
+                    # 回包的头**必须原样用请求里的目的地址**：SOCKS5 UDP 回包的头
+                    # 表示「这个报文从哪来」，客户端（官方/rxray 出站）会拿它当
+                    # 内层源地址写回给 wireguard 客户端。写成 relay 自己的地址，
+                    # 探针看到的源就不是内层目的地址了。
+                    hdr = data[:off]
+                    self.udp_msgs += 1
+                    relay.sendto(data[off:], self.target_udp)
+                    try:
+                        reply, _ = relay.recvfrom(65536)
+                    except OSError:
+                        return
+                    relay.sendto(hdr + reply, up)
+            except OSError:
+                pass
+            finally:
+                relay.close()
+
+        threading.Thread(target=relay_loop, daemon=True).start()
+        # 控制连接要一直挂着：客户端关了就是会话结束。
+        try:
+            while c.recv(1024):
+                pass
+        except OSError:
+            pass
+        finally:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self.sock.close()
+
+
+class UdpEchoServer:
+    """本机 UDP 回显：收到什么原样回什么，记收到次数。"""
+
+    def __init__(self, port):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.msgs = 0
+        self.data = b""
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                d, addr = self.sock.recvfrom(65536)
+            except OSError:
+                return
+            self.msgs += 1
+            self.data += d
+            try:
+                self.sock.sendto(d, addr)
+            except OSError:
+                return
 
     def close(self):
         self.sock.close()
@@ -200,17 +292,20 @@ def wait_udp(port, timeout=10):
     return False
 
 
-def run_side(binary, label, secret, server_pub, echo):
-    """用同一个 binary 当 WG 服务端跑一遍客户端探针，返回四条结论。"""
+def run_side(binary, label, secret, server_pub, echo, proto="tcp", dport=ECHO_PORT):
+    """用同一个 binary 当 WG 服务端跑一遍客户端探针，返回四条结论。
+
+    proto="tcp" 走 CONNECT + 回显；proto="udp" 走 UDP ASSOCIATE + 一个数据报。
+    """
     probe = subprocess.Popen(
         [
             GO_PEER,
-            f"-mode=client",
+            f"-mode={'client' if proto == 'tcp' else 'udp'}",
             f"-peer={server_pub}",
             f"-addr=127.0.0.1:{WG_PORT}",
             "-port=0",
             f"-dst={INNER_DST}",
-            f"-dport={ECHO_PORT}",
+            f"-dport={dport}",
             f"-payload={PAYLOAD.decode().strip()}",
         ],
         stdin=subprocess.PIPE,
@@ -267,7 +362,7 @@ def run_side(binary, label, secret, server_pub, echo):
         json.dump(cfg, f, indent=2)
 
     test = subprocess.run([binary, "run", "-test", "-c", path], capture_output=True, text=True)
-    log_path = os.path.join(ROOT, "logs", f"wireguard-inbound-{label}.log")
+    log_path = os.path.join(ROOT, "logs", f"wireguard-inbound-{proto}-{label}.log")
     log = open(log_path, "w")
     proc = subprocess.Popen([binary, "run", "-c", path], stdout=log, stderr=subprocess.STDOUT)
     try:
@@ -286,6 +381,16 @@ def run_side(binary, label, secret, server_pub, echo):
             if not line:
                 break
             t = line.strip()
+            if proto == "udp":
+                if t.startswith("UDP DATA "):
+                    got += bytes.fromhex(t[9:])
+                elif t.startswith("UDP ECHO "):
+                    echoed = bytes.fromhex(t[9:]) == PAYLOAD
+                    closed = True  # UDP 没有挥手：收到回显就算正常收尾
+                    break
+                elif t.startswith("UDP TIMEOUT"):
+                    break
+                continue
             if t.startswith("TCP ESTABLISHED"):
                 established = True
             elif t.startswith("TCP DATA "):
@@ -340,7 +445,8 @@ def main():
     secret, server_pub = gen_key()
     print(f"[1] WG 服务端密钥：pub {server_pub[:16]}…")
     echo = EchoServer(ECHO_PORT)
-    socks = Socks5Server(SOCKS_PORT, ("127.0.0.1", ECHO_PORT))
+    uecho = UdpEchoServer(UDP_ECHO_PORT)
+    socks = Socks5Server(SOCKS_PORT, ("127.0.0.1", ECHO_PORT), ("127.0.0.1", UDP_ECHO_PORT))
     try:
         print(f"[2] 本机回显目标 127.0.0.1:{ECHO_PORT} 就绪")
         res = run_side(BIN, "rxray", secret, server_pub, echo)
@@ -368,9 +474,35 @@ def main():
                     == (True, True, True, True, 0),
                     str(off),
                 )
+        print("[4] UDP 数据面：socks5 UDP ASSOCIATE + 一个数据报")
+        u1 = run_side(BIN, "rxray", secret, server_pub, echo, proto="udp", dport=UDP_ECHO_PORT)
+        if "error" in u1:
+            check("rxray UDP 起服务", False, u1["error"])
+        else:
+            check(
+                "rxray 内层 UDP 报文原样回显",
+                u1["test_ok"] and u1["echoed"] and u1["rc"] == 0,
+                f"got={u1['got']!r} rc={u1['rc']}",
+            )
+            check("UDP 回显服务确实收到报文", uecho.msgs >= 1, f"msgs={uecho.msgs}")
+            check("socks UDP relay 被走到", socks.udp_msgs >= 1, f"udp_msgs={socks.udp_msgs}")
+        if not os.path.exists(OFFICIAL):
+            print("[5] 跳过官方 UDP parity：缺官方二进制")
+        else:
+            print("[5] 同一份配置跑官方 xray 做 UDP parity")
+            u2 = run_side(OFFICIAL, "official", secret, server_pub, echo, proto="udp", dport=UDP_ECHO_PORT)
+            if "error" in u2:
+                check("官方 UDP 起服务", False, u2["error"])
+            else:
+                check(
+                    "官方与 rxray 的 UDP 结论一致",
+                    (u2["test_ok"], u2["echoed"], u2["rc"]) == (True, True, 0),
+                    str(u2),
+                )
     finally:
         socks.close()
         echo.close()
+        uecho.close()
 
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 and ok > 0 else 1

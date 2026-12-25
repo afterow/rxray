@@ -1540,12 +1540,27 @@ GREASE、组表 7 项、`key_share` 三段含 65B、扩展顺序固定 15 项、
 配置被接受、NoiseIK 应答侧握手完成、内层负载原样回显、会话正常收尾（客户端看到
 `TCP CLOSED`）、回显目标确实被连上、socks 出站这一段被走到、官方与 rxray 结论一致。
 
+UDP 数据面同一套探针也能测：`-mode=udp` 直接发一个内层 UDP 报文，Python 侧给 socks
+出站补了 UDP ASSOCIATE（回一个本机随机 UDP 端口当 relay，剥掉 SOCKS5 UDP 头后转发给
+本机 UDP 回显），断言「报文原样回显 + 回显服务收到 + relay 被走到 + 官方结论一致」。
+
+这一步查出一个真实缺口：三层栈的 UDP 旁路（`l3stack::run_udp_flow`）在 `resolve` 拿到
+`Target::Misc(MiscOutbound::Socks)` 时落进了「直连」兜底分支，于是内层报文被**直接**
+UDP 发往目标地址，等于绕过出站——表现为 wireguard 入站打公网目标时无回包、无任何日志
+（官方同一份配置走 socks 出站正常）。修法：把 socks 出站的 UDP 数据面从
+`open_udp_outbound` 里抽成 `udp::open_socks_udp_stream`，两处（代理出站、三层栈旁路）
+共用；同时把兜底分支收紧成只对 `Direct`/`DirectTag` 直连，`http` 出站与其它 misc 一律
+按「不支持 UDP」丢包（官方 `proxy/http` 同样没有 UDP 数据面）。
+
 两个踩过的坑：
 
 - **不能用 `freedom` 出站**。官方 `proxy/freedom/freedom.go` 的 `getDefaultFinalRule`
   对 `inbound.Name` 属于 `vless/vmess/trojan/hysteria/wireguard/masque`（以及
   `shadowsocks*`）的一律返回 `defaultBlockPrivateRule`，内层打私有/环回目标会被
   blackhole，两侧日志都出现「target blocked by a finalrule」。改走 socks 出站绕开。
+- **SOCKS5 UDP 回包的头必须原样回填请求里的目的地址**。客户端（官方与 rxray 的 socks
+  出站都一样）把回包头里的地址当「报文从哪来」，直接写进送回内层客户端的 IP 包头。
+  写成 relay 自己的地址，探针看到的源地址就不是内层目的地址，断言必然失败。
 - **回显必须「回完就关」**，否则测的不是同一件事。官方 WG 入站走 gVisor forwarder，
   收到客户端 FIN 会**整条连接关掉**并回 FIN；本仓 `l3stack` 走的是半关闭语义
   （先 `shutdown()` 写侧，等目标也 EOF 才 `close_socket()` 回 FIN）。目标端不关时，

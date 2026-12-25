@@ -29,6 +29,7 @@ import (
 
 // 客户端模式下由 tcpClient 接管从隧道收到的内层包；服务端模式仍走下面的自动应答。
 var tc *tcpClient
+var uc *udpClient
 
 type fakeTUN struct {
 	in     chan []byte
@@ -61,6 +62,10 @@ func (t *fakeTUN) Write(bufs [][]byte, offset int) (int, error) {
 	for _, b := range bufs {
 		pkt := append([]byte(nil), b[offset:]...)
 		fmt.Printf("IN %s\n", hex.EncodeToString(pkt))
+		if uc != nil {
+			uc.handle(pkt)
+			continue
+		}
 		if tc != nil {
 			tc.handle(pkt)
 			continue
@@ -123,7 +128,7 @@ func checksum(b []byte) uint16 {
 func main() {
 	peerHex := flag.String("peer", "", "对端（WG 服务端）静态公钥（hex）")
 	addr := flag.String("addr", "127.0.0.1:0", "对端 UDP 地址")
-	mode := flag.String("mode", "server", "server=当被连的对端；client=主动连 WG 服务端并发 TCP")
+	mode := flag.String("mode", "server", "server=当被连的对端；client=主动连 WG 服务端并发 TCP；udp=同上但发一个 UDP 报文")
 	srcIP := flag.String("src", "10.0.0.2", "client 模式下内层源 IP")
 	dstIP := flag.String("dst", "10.0.0.1", "client 模式下内层目的 IP")
 	dport := flag.Int("dport", 80, "client 模式下内层目的端口")
@@ -148,7 +153,7 @@ func main() {
 	// 注意 UAPI 顺序：`public_key` 之后的键全部属于「当前 peer」，
 	// 所以 `listen_port` 必须写在 `public_key` 之前，否则报 invalid UAPI peer key。
 	allowed := "10.0.0.2/32"
-	if *mode == "client" {
+	if *mode == "client" || *mode == "udp" {
 		// 客户端是「把内层任意目的都发给这个 peer」，不能只放行 10.0.0.2。
 		allowed = "0.0.0.0/0"
 	}
@@ -176,6 +181,15 @@ func main() {
 		}
 		runTcpClient(tun0, *srcIP, *dstIP, uint16(*dport), []byte(*payload))
 	}
+	if *mode == "udp" {
+		fmt.Println("CLIENT-IDLE")
+		os.Stdout.Sync()
+		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+			fmt.Println("UDP ABORT")
+			os.Exit(1)
+		}
+		runUdpClient(tun0, *srcIP, *dstIP, uint16(*dport), []byte(*payload))
+	}
 
 	select {}
 }
@@ -188,6 +202,18 @@ func runTcpClient(t *fakeTUN, srcIP, dstIP string, dport uint16, payload []byte)
 		os.Exit(0)
 	case <-time.After(20 * time.Second):
 		fmt.Println("TCP TIMEOUT")
+		os.Exit(1)
+	}
+}
+
+// runUdpClient 发一个内层 UDP 报文并等回显，超时退出码 1。
+func runUdpClient(t *fakeTUN, srcIP, dstIP string, dport uint16, payload []byte) {
+	uc = startUdpClient(t.in, srcIP, dstIP, 40001, dport, payload)
+	select {
+	case <-uc.done:
+		os.Exit(0)
+	case <-time.After(20 * time.Second):
+		fmt.Println("UDP TIMEOUT")
 		os.Exit(1)
 	}
 }

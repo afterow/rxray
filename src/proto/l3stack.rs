@@ -494,9 +494,41 @@ async fn run_udp_flow(
                 _ => None,
             }
         }
-        Target::Block | Target::BlockDelay(_) | Target::MissingTag(_) => None,
-        Target::Misc(MiscOutbound::Blackhole { .. }, _) => None,
-        _ => {
+        // socks 出站承载 UDP 目标：官方 `proxy/socks/client.go` 对 UDP 自动切
+        // `cmd=3`（UDP ASSOCIATE）。走与代理出站同一条 `open_socks_udp_stream`，
+        // 避免以前落到下面的「直连」兜底：那会把内层报文直接 UDP 发往目标地址，
+        // 等于绕过出站（wireguard 入站打公网目标时表现为无回包、无任何日志）。
+        Target::Misc(MiscOutbound::Socks { addr, user, pass }, _) => {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::app::udp::open_socks_udp_stream(
+                    &addr,
+                    user.as_deref(),
+                    pass.as_deref(),
+                    &host,
+                    dst_port,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(o)) => {
+                    let (tx, rx, _) = o.into_parts();
+                    Some(UdpOutbound {
+                        direct: None,
+                        proxy_tx: Some(tx),
+                        proxy_rx: Some(rx),
+                    })
+                }
+                _ => None,
+            }
+        }
+        Target::Block
+        | Target::BlockDelay(_)
+        | Target::MissingTag(_)
+        | Target::Misc(MiscOutbound::Blackhole { .. }, _)
+        // http 出站没有 UDP 数据面（官方 `proxy/http` 同样不支持）。
+        | Target::Misc(MiscOutbound::Http { .. }, _) => None,
+        Target::Direct | Target::DirectTag(_) | Target::Misc(..) => {
             // 直连：按目标族绑定本地 socket 并 connect。
             let bind = if dst_ip.is_ipv6() {
                 "[::]:0"
