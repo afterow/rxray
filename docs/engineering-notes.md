@@ -1294,16 +1294,18 @@ rxray 修了两处：
   P-521-only、`secp384r1mlkem1024`-only 服务端握手的唯一手段，纯增强能力、不影响
   与官方互通。对应断言在 `outbound_tls_curve_preferences_e2e.py`（该文件 docstring
   已同步改写，不再声称 P-384/P-521 未实现）。
-- **`fingerprint: firefox` 等非 chrome 指纹未实现**：官方会切 Firefox 组表（含
-  `0x0019`/`0x0100`/`0x0101`，`key_share` 带 P-256 65 字节）。当前一律按 chrome 形态发。
+- **除 `chrome`/`firefox` 以外的指纹仍未实现**（`safari`/`ios`/`android`/`edge`/`360`/
+  `qq`/`random`/`randomized`/`hellogolang`/`unsafe` 等）：官方各自有独立 spec，目前一律
+  按 chrome 形态发；配置期只校验名字合法性（这一点与官方一致）。
 - 已补齐的例外：**masque h2 出站也走 Chrome 形态**（见下节），原先它发的是 6 个扩展的
   标准 hello、ALPN 只有 `h2`。
 
-新增 `testenv/e2e/outbound_tls_default_hello_e2e.py`（`E2E_PORTS: 12850-12854`，27 条
+新增 `testenv/e2e/outbound_tls_default_hello_e2e.py`（`E2E_PORTS: 12850-12854`，33 条
 断言）锁住上面前两条默认形态：组表、`key_share` 三段、套件表、扩展集合齐全、两个
 GREASE 扩展互不相同、`0xca34` 固定 186 字节、假 ECH 长度在官方的
 `{186,218,250,282}` 里、ALPS `0x44cd` 5 字节；覆盖默认 / 带 pin / `fingerprint: chrome`
-三种配置，断言完全相同。不需要官方二进制，可并行。
+三种配置，断言完全相同。另外还锁 `fingerprint: firefox` 的 Firefox 形态（见下节）。
+不需要官方二进制，可并行。
 
 ### masque h2 出站：同一个 Chrome hello，且 ALPN 被指纹覆盖
 
@@ -1336,3 +1338,37 @@ GREASE 扩展互不相同、`0xca34` 固定 186 字节、假 ECH 长度在官方
 19 个扩展、ALPN `h2`+`http/1.1` 与官方逐项一致。回归：`masque_path` 11、`masque_config`
 22、`masque_tcp_target_close` 2、`masque_udp_v6_h2` 4、`masque_official_interop` 7
 （官方服务端 + rxray 客户端、反方向都通），全绿。
+
+### `fingerprint: firefox` 的 Firefox 形态（2026-12-26）
+
+同一个抓包手法测 `fingerprint: firefox`。官方这个指纹是 uTLS `HelloFirefox_Auto`，
+形状与 Chrome 完全不同，而且**除 random / session_id / 密钥份额 / 假 ECH 的随机负载外
+逐字节确定**（连续抓 4 次，长度都是 1886，扩展顺序与各扩展长度完全一致）：
+
+| 项 | Firefox | Chrome（对照） |
+|---|---|---|
+| 套件 | 17 项，无 GREASE | 15 项 + GREASE |
+| 组表 | `11ec 001d 0017 0018 0019 0100 0101`（7 项） | GREASE + `11ec 001d 0017 0018`（5 项） |
+| `key_share` | `11ec` 1216B + `1d` 32B + **`17` 65B**（总 1327B） | GREASE 1B + `11ec` 1216B + `1d` 32B |
+| 扩展数 | 15，顺序固定不洗牌 | 19，首尾 GREASE + 中间乱序 |
+| 特有扩展 | `0x0022` delegated_credentials、`0x001c` record_size_limit=16385、`0x001b` compress_certificate | `0xca34`(186B)、`0x002d` psk_key_exchange_modes、`0x44cd` ALPS |
+| `supported_versions` | `0304 0303`（无 GREASE） | GREASE + 1.3 + 1.2 |
+| 假 ECH | 固定 281 字节 | 186/218/250/282 随机四选一 |
+
+实现要点：
+
+- `TlsClientPolicy` 新增 `fingerprint: Option<String>`（`from_settings` 里小写化、空串
+  归一成 `None`），握手层据它选形态；`firefox` 且没有显式 `curvePreferences` 时走
+  `build_firefox_client_hello`。
+- Firefox 的 `key_share` 里那段 P-256（65B 未压缩点）需要真私钥：握手前额外生成一把
+  `ring` 的 P-256 临时密钥塞进 `nist_privs`，ServerHello 选中 `0x0017` 时按现有分支做
+  ECDH。组表里多出的 `0x0018/0x0019/0x0100/0x0101` 只通告不发份额，走 HelloRetryRequest
+  的组本仓同样不支持（和以前一致）。
+- 假 ECH 的 `aead` 字段 Firefox 也是 `0001`：第一次实现时错写成 `0003`，归一化对比
+  只剩这两个字节不同（`aead` + 紧随的随机 `config_id`），改成 `0001` 后差异归零。
+
+验证：把官方与 rxray 的 firefox hello 都抓下来，归一化「random / session_id / 各份额
+密钥 / ECH enc+payload+config_id」后**逐字节完全相同（1886 = 1886，差异 0 处）**；
+数据面用官方 26.11.9 服务端 + rxray `fingerprint: firefox` 客户端跑通取回
+`CURVE-OK`。`outbound_tls_default_hello_e2e.py` 增加 firefox 断言（套件表 17 项无
+GREASE、组表 7 项、`key_share` 三段含 65B、扩展顺序固定 15 项、ECH 281B），共 33 条。

@@ -4291,6 +4291,7 @@ mod e2e_tests {
             pcs: vec![pin],
             vcn: Vec::new(),
             server_name: "example.com".to_string(),
+            fingerprint: None,
             system_roots: None,
             curve_groups: Vec::new(),
         };

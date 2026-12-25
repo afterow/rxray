@@ -19,6 +19,13 @@ rxray 早期默认发的是「标准 hello」：`supported_groups` 只有
   5. **头尾两个 GREASE 扩展是两个不同的值**（官方每处独立随机，早期这里复用同一个
      值，等于少一个 GREASE 扩展类型）。
 
+另外锁定 `fingerprint: firefox` 切到的 Firefox 形态（官方会换整套组表与 key_share）：
+
+  6. 17 个套件、无 GREASE；组表 `11ec 001d 0017 0018 0019 0100 0101`；
+  7. `key_share` 三段且带 P-256：1216B + 32B + 65B，总长 1327B；
+  8. 15 个扩展、顺序固定（不打乱），含 `0x0022`/`0x001c`/`0x001b`，无 `0x002d`；
+  9. 假 ECH 固定 281 字节。
+
 只依赖 rxray 与一个记录 hello 的裸 TCP 对端，不需要官方二进制，可并行。
 
 # E2E_PORTS: 12850-12854
@@ -126,7 +133,8 @@ def grab_hello(port, captured, evt):
         evt.set()
 
 
-def run_case(name, tls_settings, want_groups):
+def capture_hello(tag, tls_settings):
+    """跑一个 vless+tls 出站穿过裸 TCP 对端，返回解出来的 ClientHello 各部分。"""
     rec_port, in_port = free_port(), free_port()
     captured, evt = {}, threading.Event()
     threading.Thread(target=grab_hello, args=(rec_port, captured, evt), daemon=True).start()
@@ -155,8 +163,8 @@ def run_case(name, tls_settings, want_groups):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         if not wait_tcp_listen(in_port, timeout=20.0):
-            check(f"{name} 入站监听", False, "inbound not listening")
-            return
+            check(f"{tag} 入站监听", False, "inbound not listening")
+            return None
         try:
             s = socket.create_connection(("127.0.0.1", in_port), timeout=4)
             s.sendall(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
@@ -171,47 +179,9 @@ def run_case(name, tls_settings, want_groups):
         evt.wait(timeout=15)
         raw = captured.get("raw", b"")
         if not raw:
-            check(f"{name} 抓到 ClientHello", False, captured.get("err", "no bytes"))
-            return
-        suites, groups, shares, exts = parse_hello(raw)
-
-        check(f"{name} supported_groups={[hex(g) for g in groups]}",
-              len(groups) == len(want_groups)
-              and groups[1:] == want_groups[1:]
-              and is_grease(groups[0]),
-              f"want={[hex(g) for g in want_groups]}")
-
-        # key_share：GREASE(1B) + 混合(1216B) + 裸 x25519(32B)，GREASE 组号与组表一致。
-        want_shares = [("grease", 1), (0x11EC, 1216), (0x001D, 32)]
-        got = [("grease" if is_grease(g) else g, n) for g, n in shares]
-        check(f"{name} key_share={got}", got == want_shares, f"want={want_shares}")
-        check(f"{name} key_share 的 GREASE 与 supported_groups 同一个组",
-              shares and is_grease(shares[0][0]) and shares[0][0] == groups[0])
-
-        # 套件表：GREASE + 官方 15 项固定顺序（去掉 GREASE 值后逐项相同）。
-        want_suites = [0x1301, 0x1302, 0x1303, 0xC02B, 0xC02F, 0xC02C, 0xC030,
-                       0xCCA9, 0xCCA8, 0xC013, 0xC014, 0x009C, 0x009D, 0x002F, 0x0035]
-        check(f"{name} 套件表（去 GREASE）", is_grease(suites[0]) and suites[1:] == want_suites,
-              f"got={[hex(s) for s in suites]}")
-
-        types = [t for t, _ in exts]
-        need = [0x0000, 0x000A, 0x000B, 0x000D, 0x0010, 0x0012, 0x0017, 0x001B, 0x0023,
-                0x002B, 0x002D, 0x0033, 0x44CD, 0xCA34, 0xFE0D, 0xFF01]
-        missing = [hex(t) for t in need if t not in types]
-        check(f"{name} 扩展集合齐全（缺 {missing}）", not missing, f"got={[hex(t) for t in types]}")
-
-        grease_exts = [t for t in types if is_grease(t)]
-        check(f"{name} 两个 GREASE 扩展是两个不同的值 greased={[hex(t) for t in grease_exts]}",
-              len(grease_exts) == 2 and grease_exts[0] != grease_exts[1],
-              f"got={[hex(t) for t in grease_exts]}")
-
-        ca34 = [ln for t, ln in exts if t == 0xCA34]
-        check(f"{name} 0xca34 扩展 186 字节", ca34 == [186], f"got={ca34}")
-        ech = [ln for t, ln in exts if t == 0xFE0D]
-        check(f"{name} 假 ECH 长度在官方四个取值里 {ech}", ech and ech[0] in (186, 218, 250, 282),
-              f"got={ech}")
-        alps = [ln for t, ln in exts if t == 0x44CD]
-        check(f"{name} ALPS(0x44cd) 5 字节", alps == [5], f"got={alps}")
+            check(f"{tag} 抓到 ClientHello", False, captured.get("err", "no bytes"))
+            return None
+        return parse_hello(raw)
     finally:
         proc.terminate()
         try:
@@ -225,26 +195,96 @@ def run_case(name, tls_settings, want_groups):
             pass
 
 
+CHROME_SUITES = [0x1301, 0x1302, 0x1303, 0xC02B, 0xC02F, 0xC02C, 0xC030,
+                 0xCCA9, 0xCCA8, 0xC013, 0xC014, 0x009C, 0x009D, 0x002F, 0x0035]
+CHROME_EXTS = [0x0000, 0x000A, 0x000B, 0x000D, 0x0010, 0x0012, 0x0017, 0x001B, 0x0023,
+               0x002B, 0x002D, 0x0033, 0x44CD, 0xCA34, 0xFE0D, 0xFF01]
+
+
+def assert_chrome(tag, parsed):
+    suites, groups, shares, exts = parsed
+    check(f"{tag} supported_groups={[hex(g) for g in groups]}",
+          len(groups) == 5 and groups[1:] == [0x11EC, 0x001D, 0x0017, 0x0018]
+          and is_grease(groups[0]), f"got={[hex(g) for g in groups]}")
+
+    want_shares = [("grease", 1), (0x11EC, 1216), (0x001D, 32)]
+    got = [("grease" if is_grease(g) else g, n) for g, n in shares]
+    check(f"{tag} key_share={got}", got == want_shares, f"want={want_shares}")
+    check(f"{tag} key_share 的 GREASE 与 supported_groups 同一个组",
+          shares and is_grease(shares[0][0]) and shares[0][0] == groups[0])
+
+    check(f"{tag} 套件表（去 GREASE）", is_grease(suites[0]) and suites[1:] == CHROME_SUITES,
+          f"got={[hex(s) for s in suites]}")
+
+    types = [t for t, _ in exts]
+    missing = [hex(t) for t in CHROME_EXTS if t not in types]
+    check(f"{tag} 扩展集合齐全（缺 {missing}）", not missing, f"got={[hex(t) for t in types]}")
+
+    grease_exts = [t for t in types if is_grease(t)]
+    check(f"{tag} 两个 GREASE 扩展是两个不同的值 greased={[hex(t) for t in grease_exts]}",
+          len(grease_exts) == 2 and grease_exts[0] != grease_exts[1],
+          f"got={[hex(t) for t in grease_exts]}")
+
+    ca34 = [ln for t, ln in exts if t == 0xCA34]
+    check(f"{tag} 0xca34 扩展 186 字节", ca34 == [186], f"got={ca34}")
+    ech = [ln for t, ln in exts if t == 0xFE0D]
+    check(f"{tag} 假 ECH 长度在官方四个取值里 {ech}", ech and ech[0] in (186, 218, 250, 282),
+          f"got={ech}")
+    alps = [ln for t, ln in exts if t == 0x44CD]
+    check(f"{tag} ALPS(0x44cd) 5 字节", alps == [5], f"got={alps}")
+
+
+FIREFOX_SUITES = [0x1301, 0x1303, 0x1302, 0xC02B, 0xC02F, 0xCCA9, 0xCCA8, 0xC02C, 0xC030,
+                  0xC00A, 0xC009, 0xC013, 0xC014, 0x009C, 0x009D, 0x002F, 0x0035]
+FIREFOX_EXTS = [0x0000, 0x0017, 0xFF01, 0x000A, 0x000B, 0x0010, 0x0005, 0x0022, 0x0012,
+                0x0033, 0x002B, 0x000D, 0x001C, 0x001B, 0xFE0D]
+
+
+def assert_firefox(tag, parsed):
+    suites, groups, shares, exts = parsed
+    check(f"{tag} 套件表 17 项无 GREASE", suites == FIREFOX_SUITES,
+          f"got={[hex(s) for s in suites]}")
+    check(f"{tag} supported_groups={[hex(g) for g in groups]}",
+          groups == [0x11EC, 0x001D, 0x0017, 0x0018, 0x0019, 0x0100, 0x0101],
+          f"got={[hex(g) for g in groups]}")
+    check(f"{tag} key_share=[{[(hex(g), n) for g, n in shares]}]",
+          shares == [(0x11EC, 1216), (0x001D, 32), (0x0017, 65)],
+          f"got={[(hex(g), n) for g, n in shares]}")
+    types = [t for t, _ in exts]
+    check(f"{tag} 扩展顺序固定（15 项）", types == FIREFOX_EXTS,
+          f"got={[hex(t) for t in types]}")
+    ech = [ln for t, ln in exts if t == 0xFE0D]
+    check(f"{tag} 假 ECH 固定 281 字节 {ech}", ech == [281], f"got={ech}")
+    ks = [ln for t, ln in exts if t == 0x0033]
+    check(f"{tag} key_share 扩展体 1327 字节 {ks}", ks == [1327], f"got={ks}")
+
+
 def main():
     if not os.path.exists(RXRAY):
         print(f"  FAIL 找不到 rxray 二进制: {RXRAY}")
         return 1
 
-    # 默认形态：不配 fingerprint、不配 curvePreferences。
     print("[默认 tlsSettings]")
-    run_case("默认", {"serverName": "example.com"}, [0x0A0A, 0x11EC, 0x001D, 0x0017, 0x0018])
+    p = capture_hello("默认", {"serverName": "example.com"})
+    if p:
+        assert_chrome("默认", p)
 
-    # 带 pin（pinnedPeerCertSha256）也是同一形态：官方 pin 与否不改变 hello。
     print("[pinnedPeerCertSha256]")
-    run_case("pin", {"serverName": "example.com",
-                     "pinnedPeerCertSha256":
-                     "0e36d0801f367733eb36c072c43e81c645e1ac8b273d253162766e7038d2b58a"},
-             [0x0A0A, 0x11EC, 0x001D, 0x0017, 0x0018])
+    p = capture_hello("pin", {"serverName": "example.com",
+                              "pinnedPeerCertSha256":
+                              "0e36d0801f367733eb36c072c43e81c645e1ac8b273d253162766e7038d2b58a"})
+    if p:
+        assert_chrome("pin", p)
 
-    # fingerprint 显式写 chrome 只改 UA 类参数，组表不变。
     print("[fingerprint=chrome]")
-    run_case("chrome", {"serverName": "example.com", "fingerprint": "chrome"},
-             [0x0A0A, 0x11EC, 0x001D, 0x0017, 0x0018])
+    p = capture_hello("chrome", {"serverName": "example.com", "fingerprint": "chrome"})
+    if p:
+        assert_chrome("chrome", p)
+
+    print("[fingerprint=firefox]")
+    p = capture_hello("firefox", {"serverName": "example.com", "fingerprint": "firefox"})
+    if p:
+        assert_firefox("firefox", p)
 
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1

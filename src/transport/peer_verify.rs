@@ -183,6 +183,9 @@ pub struct TlsClientPolicy {
     /// 系统根证书池：官方 `TLSConfig.Build` 的 `RootCAs` 始终是系统根，pcs/vcn 都为空时
     /// 用它走标准校验，vcn 没 pin 时拿它当 CAs。`with_system_roots*` 供测试注入。
     pub system_roots: Option<RootCertStore>,
+    /// 官方 `fingerprint`（uTLS 指纹名，已转小写）。空/缺省表示不指定，
+    /// 出站握手按官方默认发 Chrome 形态 ClientHello；`firefox` 会切 Firefox 形态。
+    pub fingerprint: Option<String>,
     /// 解析后的 TLS 密钥交换组 ID（IANA 命名组）。空表示不覆盖默认组合
     /// （X25519MLKEM768 + X25519）。当前握手层显式支持 `curvep256`(0x0017)、
     /// `x25519`(0x001d) 与 `x25519mlkem768`(0x11ec)。
@@ -275,10 +278,16 @@ impl TlsClientPolicy {
         // vcn 没有 pin 时也拿它当 CAs 验链。
         let system_roots = Some(system_roots());
         let curve_groups = resolve_curve_names(&ts.curve_preferences)?;
+        let fingerprint = ts
+            .fingerprint
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         Ok(Self {
             pcs,
             vcn,
             server_name,
+            fingerprint,
             system_roots,
             curve_groups,
         })
@@ -300,6 +309,7 @@ impl TlsClientPolicy {
             pcs: Vec::new(),
             vcn: Vec::new(),
             server_name: server_name.to_string(),
+            fingerprint: None,
             system_roots: Some(system_roots()),
             curve_groups: Vec::new(),
         }
@@ -311,6 +321,7 @@ impl TlsClientPolicy {
             pcs: Vec::new(),
             vcn: Vec::new(),
             server_name: server_name.to_string(),
+            fingerprint: None,
             system_roots: Some(roots),
             curve_groups: Vec::new(),
         }

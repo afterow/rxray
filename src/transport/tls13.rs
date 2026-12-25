@@ -829,6 +829,151 @@ fn build_chrome_client_hello(
     msg
 }
 
+/// Firefox（uTLS `HelloFirefox_Auto`）形态的 ClientHello。
+///
+/// 抓包实测官方 26.11.9 `fingerprint: firefox` 的固定形状（多次抓取逐字节可比，
+/// 除 random/session_id/密钥份额与假 ECH 的随机负载外无随机成分）：
+/// - 17 个套件、**无 GREASE**、顺序固定（`1301 1303 1302 c02b c02f cca9 cca8 c02c
+///   c030 c00a c009 c013 c014 9c 9d 2f 35`）；
+/// - 组表 7 项：`11ec 001d 0017 0018 0019 0100 0101`（比 Chrome 多出 P-521 与
+///   两个 FFDHE 组）；
+/// - `key_share` **三段且带 P-256**：混合份额 1216B + X25519 32B + P-256 未压缩点 65B，
+///   总长 1327B；
+/// - 15 个扩展、顺序固定、**不打乱**，比 Chrome 少 `psk_key_exchange_modes`/`0xca34`
+///   之类的 GREASE 味道扩展，多 `delegated_credentials(0x0022)` 与
+///   `record_size_limit(0x001c = 16385)`；
+/// - `supported_versions` 只有 `0304 0303`（无 GREASE）；
+/// - 假 ECH 固定 281 字节（Chrome 那套是 186/218/250/282 随机四选一）。
+///
+/// `p256_pub` 是调用方提前生成的 P-256 临时公钥（未压缩点 65B），私钥留在
+/// `nist_privs` 里等 ServerHello 选中 0x0017 时做 ECDH。
+fn build_firefox_client_hello(
+    sni: &str,
+    random: &[u8; 32],
+    eph_pub: &[u8; 32],
+    mlkem_ek: Option<&[u8]>,
+    p256_pub: &[u8],
+) -> Vec<u8> {
+    let mut rng = OsRng;
+    const SUITES: [u16; 17] = [
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
+        0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+    ];
+
+    let mut exts: Vec<(u16, Vec<u8>)> = Vec::new();
+    if !sni.is_empty() {
+        let name = sni.as_bytes();
+        let mut body = Vec::with_capacity(name.len() + 5);
+        body.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        body.extend_from_slice(name);
+        exts.push((0, body));
+    }
+    exts.push((0x0017, Vec::new())); // extended_master_secret
+    exts.push((0xff01, vec![0])); // renegotiation_info
+                                  // supported_groups：11ec 001d 0017 0018 0019 0100 0101（无 GREASE）
+    {
+        let groups = [0x11ecu16, 0x001d, 0x0017, 0x0018, 0x0019, 0x0100, 0x0101];
+        let mut b = Vec::with_capacity(groups.len() * 2 + 2);
+        b.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
+        for g in groups {
+            b.extend_from_slice(&g.to_be_bytes());
+        }
+        exts.push((10, b));
+    }
+    exts.push((11, vec![1, 0])); // ec_point_formats: uncompressed
+                                 // ALPN：Firefox 指纹自带的 h2 / http/1.1（配置里的 alpn 同样被指纹覆盖）
+    {
+        let protos = [b"h2".as_slice(), b"http/1.1".as_slice()];
+        let mut list = Vec::new();
+        for p in protos {
+            list.push(p.len() as u8);
+            list.extend_from_slice(p);
+        }
+        let mut b = Vec::with_capacity(list.len() + 2);
+        b.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        b.extend_from_slice(&list);
+        exts.push((16, b));
+    }
+    exts.push((5, vec![1, 0, 0, 0, 0])); // status_request
+    exts.push((0x0022, vec![0, 8, 4, 3, 5, 3, 6, 3, 2, 3])); // delegated_credentials
+    exts.push((0x0012, Vec::new())); // signed_certificate_timestamp
+                                     // key_share：混合（1216B）+ X25519（32B）+ P-256（65B）
+    {
+        let mut list = Vec::new();
+        if let Some(ek) = mlkem_ek {
+            list.extend_from_slice(&0x11ecu16.to_be_bytes());
+            list.extend_from_slice(&((ek.len() + 32) as u16).to_be_bytes());
+            list.extend_from_slice(ek);
+            list.extend_from_slice(eph_pub);
+        }
+        list.extend_from_slice(&0x001du16.to_be_bytes());
+        list.extend_from_slice(&32u16.to_be_bytes());
+        list.extend_from_slice(eph_pub);
+        list.extend_from_slice(&0x0017u16.to_be_bytes());
+        list.extend_from_slice(&(p256_pub.len() as u16).to_be_bytes());
+        list.extend_from_slice(p256_pub);
+        let mut b = Vec::with_capacity(list.len() + 2);
+        b.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        b.extend_from_slice(&list);
+        exts.push((51, b));
+    }
+    exts.push((43, vec![4, 3, 4, 3, 3])); // supported_versions: TLS1.3 + TLS1.2
+    exts.push((
+        13,
+        vec![
+            0x00, 0x16, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06,
+            0x04, 0x01, 0x05, 0x01, 0x06, 0x01, 0x02, 0x03, 0x02, 0x01,
+        ],
+    )); // signature_algorithms
+    exts.push((0x001c, vec![0x40, 0x01])); // record_size_limit 16385
+    exts.push((0x001b, vec![6, 0, 1, 0, 2, 0, 3])); // compress_certificate
+                                                    // 假 ECH：Firefox 形态固定 281 字节（46 + 235 payload）。
+    {
+        let mut body = Vec::with_capacity(281);
+        body.push(0); // outer client hello
+        body.extend_from_slice(&1u16.to_be_bytes()); // HKDF-SHA256
+        body.extend_from_slice(&1u16.to_be_bytes()); // AES-128-GCM
+        body.push(rand_bytes(&mut rng, 1)[0]); // config id
+        body.extend_from_slice(&32u16.to_be_bytes());
+        body.extend_from_slice(&rand_bytes(&mut rng, 32));
+        // 前缀 42 字节（1+2+2+1+2+32+2），payload 239 → 扩展体共 281 字节。
+        let plen = 239usize;
+        body.extend_from_slice(&(plen as u16).to_be_bytes());
+        body.extend_from_slice(&rand_bytes(&mut rng, plen));
+        exts.push((0xfe0d, body));
+    }
+
+    let mut ext_bytes = Vec::new();
+    for (id, body) in &exts {
+        ext_bytes.extend_from_slice(&id.to_be_bytes());
+        ext_bytes.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        ext_bytes.extend_from_slice(body);
+    }
+
+    let mut msg = Vec::with_capacity(ext_bytes.len() + 128);
+    msg.push(1u8);
+    msg.extend_from_slice(&[0, 0, 0]);
+    msg.extend_from_slice(&0x0303u16.to_be_bytes());
+    msg.extend_from_slice(random);
+    msg.push(32);
+    msg.extend_from_slice(&[0u8; 32]); // session id：调用方随后覆盖
+    msg.extend_from_slice(&((SUITES.len() * 2) as u16).to_be_bytes());
+    for s in SUITES {
+        msg.extend_from_slice(&s.to_be_bytes());
+    }
+    msg.push(1);
+    msg.push(0);
+    msg.extend_from_slice(&(ext_bytes.len() as u16).to_be_bytes());
+    msg.extend_from_slice(&ext_bytes);
+    let len = msg.len() - 4;
+    msg[1] = (len >> 16) as u8;
+    msg[2] = (len >> 8) as u8;
+    msg[3] = (len & 0xff) as u8;
+    msg
+}
+
 fn seal_reality_session_id(
     reality: &RealityClient,
     random: &[u8; 32],
@@ -1352,7 +1497,27 @@ where
     };
     // Chrome 指纹形态只在默认组合下使用；显式曲线偏好时回退标准 ClientHello，
     // 避免指纹构造器里写死的 GREASE/组与配置不一致。
-    let mut hello = if chrome_fingerprint && explicit_shares.is_none() {
+    // `fingerprint: firefox` 切 Firefox 形态（官方会切组表/key_share，见
+    // `build_firefox_client_hello` 的注释）；同样只在默认组合下生效。
+    let firefox_pub: Option<Vec<u8>> = if explicit_shares.is_none()
+        && policy.and_then(|p| p.fingerprint.as_deref()) == Some("firefox")
+    {
+        let rng = ring::rand::SystemRandom::new();
+        let priv_key =
+            ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+                .map_err(|_| io::Error::other("tls: generate p-256 key failed"))?;
+        let pub_key = priv_key
+            .compute_public_key()
+            .map_err(|_| io::Error::other("tls: p-256 public key failed"))?;
+        let bytes = pub_key.as_ref().to_vec();
+        nist_privs.push((0x0017, priv_key));
+        Some(bytes)
+    } else {
+        None
+    };
+    let mut hello = if let Some(ref p256_pub) = firefox_pub {
+        build_firefox_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, p256_pub)
+    } else if chrome_fingerprint && explicit_shares.is_none() {
         build_chrome_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, alpn)
     } else {
         build_client_hello(
