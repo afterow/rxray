@@ -882,6 +882,30 @@ dns ×4），全量 1388 条。
 `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256` 构建（脚本推荐口径），
 `Cargo.toml` 里 `lto = "thin"` + `strip = "symbols"` 的正式发布构建产物更小，这一项不作为结论。
 
+### 复测（2026-12-25，与上面同口径）
+
+`throughput_bench.py --both --interleave 3 --size-mb 128 --rounds 3`：吞吐中位
+**856.6 / 836.1 MB/s = 1.02x**，延迟 1.92 / 1.72 ms，p95 2.40 / 2.34 ms。
+绝对值远低于上面那轮是因为本次机器上还有别的负载（2 核 4GB），但**比值口径稳定在 1.0x 附近**。
+
+`mem_bench.py --concurrency 64 --size-mb 32 --rounds 2`：空闲 / 峰值 / 回落 RSS 均
+**9.2 MB vs 28.9 / 29.0 / 28.9 MB = 0.32x**，启动到可连 55.0 vs 55.4 ms。
+
+### 第三方交叉验证：iperf3（`iperf3_bench.py`）
+
+自研脚本量的是「代理 + Python HTTP 服务端」的整体，容易被自身开销掩盖差异。另加
+`testenv/tools/iperf3_bench.py`：用 `dokodemo-door` 做 TCP 端口转发（iperf3 不支持 socks），
+客户端直连代理端口，rxray 与官方跑同一份配置、交替多轮取中位。
+
+```
+sudo apt-get install -y iperf3
+python3 testenv/tools/iperf3_bench.py --rounds 3 --duration 8 --interleave 1
+```
+
+实测（3 轮 × 8s）：rxray **1017.3 MB/s** vs 官方 **995.7 MB/s** = **1.02x**，与上面自研脚本
+的 1.02x 吻合。注意单次样本方差很大（441 ~ 1078 MB/s，本机 2 核抢 CPU），所以只认中位与
+「多轮交替」的结果，不看单次。
+
 ## 对拍口径：`null` 字段与官方运行期 Debug 日志
 
 **`null` 字段**：官方 `json.Unmarshal` 把 `null` 写进结构体指针/切片/map 字段等于留零值，因此
