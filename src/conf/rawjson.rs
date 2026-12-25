@@ -100,9 +100,10 @@ mod tests {
     fn record_keeps_indented_source() {
         fresh();
         record("{\n  \"maxConcurrentStreams\": 7\n}");
+        // 原文一个字节都不改：`trim()` 只去整串两端的空白，`\n}` 属于内容。
         assert_eq!(
             lookup(r#"{"maxConcurrentStreams":7}"#).as_deref(),
-            Some("{\n  \"maxConcurrentStreams\": 7}")
+            Some("{\n  \"maxConcurrentStreams\": 7\n}")
         );
     }
 
@@ -135,7 +136,10 @@ mod tests {
             lookup(r#"{"maxConcurrentStreams":9}"#).as_deref(),
             Some("{\n      \"maxConcurrentStreams\": 9\n    }")
         );
-        // 单行源本身就是紧凑文本，不登记。
-        assert!(lookup(r#"{"maxConcurrentStreams":3}"#).is_none());
+        // 单行源里带空格，就不是「紧凑文本」，照样按原文登记（官方写 pb 用的就是这几个字节）。
+        assert_eq!(
+            lookup(r#"{"maxConcurrentStreams":3}"#).as_deref(),
+            Some(r#"{"maxConcurrentStreams": 3}"#)
+        );
     }
 }
