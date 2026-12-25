@@ -639,6 +639,22 @@ fn next_grease(rng: &mut OsRng) -> u16 {
     (v << 12) | (v << 4) | 0x0a0a
 }
 
+/// 同一条 hello 里的多个 GREASE 要互不相同。
+///
+/// 官方 uTLS 每个位置独立取一次随机，实测样本里套件/两个 GREASE 扩展/曲线/版本/签名
+/// 六处各不相同；纯随机有 1/16 概率撞成同一个值，撞上时扩展集合就和官方样本对不上，
+/// 也会让 `outbound_tls_default_hello` 的「两个 GREASE 扩展是不同值」偶发失败。
+/// 这里显式去重：取到用过的值就重抽。
+fn next_grease_unique(rng: &mut OsRng, used: &mut Vec<u16>) -> u16 {
+    loop {
+        let v = next_grease(rng);
+        if !used.contains(&v) {
+            used.push(v);
+            return v;
+        }
+    }
+}
+
 fn rand_bytes(rng: &mut OsRng, n: usize) -> Vec<u8> {
     let mut v = vec![0u8; n];
     rng.fill_bytes(&mut v);
@@ -666,12 +682,13 @@ fn build_chrome_client_hello(
     // 早期这里复用同一个值，等于少一个 GREASE 扩展类型，扩展集合就和官方对不上。
     // 只有 key_share 的 GREASE 必须与 supported_groups 里那个同一个（RFC 8701 要求
     // key_share 的组在 supported_groups 里），所以这两个共用一个值。
-    let grease_suite = next_grease(&mut rng);
-    let grease_ext_a = next_grease(&mut rng);
-    let grease_ext_b = next_grease(&mut rng);
-    let grease_curve = next_grease(&mut rng);
-    let grease_ver = next_grease(&mut rng);
-    let grease_sig = next_grease(&mut rng);
+    let mut used_grease: Vec<u16> = Vec::new();
+    let grease_suite = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ext_a = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ext_b = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_curve = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ver = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_sig = next_grease_unique(&mut rng, &mut used_grease);
     let grease_ks = grease_curve;
 
     // 与样本一致的套件顺序：GREASE + TLS1.3 三件 + ECDHE + RSA。
@@ -862,11 +879,12 @@ fn build_safari_client_hello(
     alpn: &[String],
 ) -> Vec<u8> {
     let mut rng = OsRng;
-    let grease_suite = next_grease(&mut rng);
-    let grease_ext_a = next_grease(&mut rng);
-    let grease_ext_b = next_grease(&mut rng);
-    let grease_curve = next_grease(&mut rng);
-    let grease_ver = next_grease(&mut rng);
+    let mut used_grease: Vec<u16> = Vec::new();
+    let grease_suite = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ext_a = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ext_b = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_curve = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ver = next_grease_unique(&mut rng, &mut used_grease);
     // key_share 里的 GREASE 必须与 supported_groups 里那个同一个（RFC 8701）。
     let grease_ks = grease_curve;
 
@@ -1012,11 +1030,12 @@ fn build_edge_client_hello(
     padding: usize,
 ) -> Vec<u8> {
     let mut rng = OsRng;
-    let grease_suite = next_grease(&mut rng);
-    let grease_ext_a = next_grease(&mut rng);
-    let grease_ext_b = next_grease(&mut rng);
-    let grease_curve = next_grease(&mut rng);
-    let grease_ver = next_grease(&mut rng);
+    let mut used_grease: Vec<u16> = Vec::new();
+    let grease_suite = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ext_a = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ext_b = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_curve = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ver = next_grease_unique(&mut rng, &mut used_grease);
     let grease_ks = grease_curve;
 
     const SUITES: [u16; 15] = [
@@ -1169,11 +1188,12 @@ fn build_ios_client_hello(
     alpn: &[String],
 ) -> Vec<u8> {
     let mut rng = OsRng;
-    let grease_suite = next_grease(&mut rng);
-    let grease_ext_a = next_grease(&mut rng);
-    let grease_ext_b = next_grease(&mut rng);
-    let grease_curve = next_grease(&mut rng);
-    let grease_ver = next_grease(&mut rng);
+    let mut used_grease: Vec<u16> = Vec::new();
+    let grease_suite = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ext_a = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ext_b = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_curve = next_grease_unique(&mut rng, &mut used_grease);
+    let grease_ver = next_grease_unique(&mut rng, &mut used_grease);
     let grease_ks = grease_curve;
 
     const SUITES: [u16; 26] = [
