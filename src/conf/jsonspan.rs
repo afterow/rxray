@@ -8710,7 +8710,7 @@ cannot be used with domains, skipFallback or finalQuery in server {i}"
     // `clientIp` 这个拼写在批次 343 补上（官方 JSON 键名大小写不敏感）。
     if let Some(f) = field(dns, "clientIP").or_else(|| field(dns, "clientIp")) {
         if let Kind::Leaf("string") = f.kind {
-            let ip = node_address_text(raw, &f);
+            let ip = node_address_text(raw, f);
             if ip.parse::<std::net::IpAddr>().is_err() {
                 return Some(format!(
                     "infra/conf: failed to build DNS configuration > infra/conf: not an IP address:{ip}"
