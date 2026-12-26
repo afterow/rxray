@@ -106,6 +106,14 @@ JSON_CASES = [
     ('json-缺 type', '{"val":1}', None),
 ]
 
+# `-o` 目标不可写时走 `os.WriteFile` 的 `open <path>: <reason>`。
+# (名字, 目标, 已知原因)
+OUT_CASES = [
+    ("输出到目录", "@dir", None),
+    ("输出到不存在的目录", "@nodir", None),
+    ("输出到只读文件", "@readonly", None),
+]
+
 
 def run(binary, sub, path, out, workdir, strict=False):
     env = {**os.environ, "XRAY_LOCATION_ASSET": os.path.join(TESTENV, "bin")}
@@ -130,12 +138,13 @@ def main():
     same = diff = known = 0
     bad = []
 
-    def cmp(name, sub, path, known_reason, strict=False):
+    def cmp(name, sub, path, known_reason, strict=False, out=None):
         nonlocal same, diff, known
         # 两侧用同一个输出文件名，避免 `Output ProtoBuf file is …` 这行本身不同。
-        out = os.path.join(workdir, "out.pb")
+        if out is None:
+            out = os.path.join(workdir, "out.pb")
         for target in ("official", "rxray"):
-            if os.path.exists(out):
+            if os.path.isfile(out):
                 os.remove(out)
             binary = args.official if target == "official" else args.rxray
             rc, text = run(binary, sub, path, out, workdir, strict)
@@ -202,6 +211,24 @@ def main():
             with open(path, "w") as fh:
                 fh.write(body)
         cmp(name, "json", path, known_reason)
+
+    out_cfg = os.path.join(workdir, "outcfg.json")
+    with open(out_cfg, "w") as fh:
+        fh.write(json.dumps(SOCKS))
+    for name, target, known_reason in OUT_CASES:
+        if args.keyword and args.keyword not in name:
+            continue
+        if target == "@dir":
+            out = os.path.join(workdir, "outdir")
+            os.makedirs(out, exist_ok=True)
+        elif target == "@nodir":
+            out = os.path.join(workdir, "nodir", "out.pb")
+        else:
+            out = os.path.join(workdir, "ro.pb")
+            with open(out, "w") as fh:
+                fh.write("")
+            os.chmod(out, 0o400)
+        cmp(name, "pb", out_cfg, known_reason, out=out)
 
     for name, orc, otext, rrc, rtext in bad:
         print(f"DIFF {name}: rc 官方={orc} rxray={rrc}")

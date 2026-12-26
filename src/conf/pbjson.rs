@@ -1168,6 +1168,27 @@ fn go_json_kind(v: &Value) -> &'static str {
     }
 }
 
+/// 复刻 Go `os` 包的错误文案（`open <path>: permission denied`）。
+///
+/// Rust 的 `io::Error` display 是 `Permission denied (os error 13)`，Go 是小写短语，
+/// 且带系统调用动词与路径。这里按 errno 映射，未覆盖的 errno 退回原样描述。
+fn go_os_error(verb: &str, path: &str, e: &std::io::Error) -> String {
+    let reason = match e.raw_os_error() {
+        Some(2) => "no such file or directory",
+        Some(13) => "permission denied",
+        Some(17) => "file exists",
+        Some(20) => "not a directory",
+        Some(21) => "is a directory",
+        Some(24) => "too many open files",
+        Some(28) => "no space left on device",
+        Some(30) => "read-only file system",
+        Some(36) => "file name too long",
+        Some(40) => "too many levels of symbolic links",
+        _ => return format!("{verb} {path}: {e}"),
+    };
+    format!("{verb} {path}: {reason}")
+}
+
 /// 复刻 Go `base64.StdEncoding.DecodeString` 的接受集与错误定位
 /// （`illegal base64 data at input byte N`，N 是原文里的字节偏移；`\r`/`\n` 会被跳过）。
 fn go_std_base64_decode(s: &str) -> Result<Vec<u8>, usize> {
@@ -1475,7 +1496,23 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
             None => return Err("failed to marshal proto config to json.".to_string()),
         }
     }
-    std::fs::write(&outpbfile, &bytes).map_err(|e| format!("failed to create proto file: {e}"))?;
+    // 官方这里是 `os.WriteFile`：打开阶段失败报 `open <path>: <reason>`，写入阶段才报
+    // `write <path>: …`。分开两步才能和官方逐字对齐（如输出到目录/只读文件）。
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&outpbfile).map_err(|e| {
+            format!(
+                "failed to create proto file: {}",
+                go_os_error("open", &outpbfile, &e)
+            )
+        })?;
+        f.write_all(&bytes).map_err(|e| {
+            format!(
+                "failed to create proto file: {}",
+                go_os_error("write", &outpbfile, &e)
+            )
+        })?;
+    }
     Ok(())
 }
 
