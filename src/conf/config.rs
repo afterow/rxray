@@ -3597,9 +3597,13 @@ impl Config {
         }
         let mut de = serde_json::Deserializer::from_str(&text);
         de.disable_recursion_limit();
-        let mut value = <serde_json::Value as serde::Deserialize>::deserialize(
+        // 走「保留重复键」的解码器再合并成 `Value`：官方 `json.NewDecoder().Decode(&Config)`
+        // 遇到重复键是把后值**解码进已有字段**（struct 逐字段合并、slice 按下标合并+截断），
+        // 不是整体覆盖；直接 `Value::deserialize` 会把前值丢掉。
+        let mut value = <crate::configfmt::GoNode as serde::Deserialize>::deserialize(
             serde_stacker::Deserializer::new(&mut de),
         )
+        .map(|node| node.into_value())
         .map_err(|e| {
             let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
             let detail = if strict_json {

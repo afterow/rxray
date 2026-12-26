@@ -6346,6 +6346,250 @@ fn read_config_json_with(
     Ok((json_text, fmt))
 }
 
+// --------------------------------------------- Go `encoding/json` 重复键合并
+
+/// 同一个 JSON 对象里出现重复键时，Go `encoding/json` 不是「后者整体替换」，而是把
+/// 后一个值**解码进已经存在的目标**：
+/// - 目标是 struct / map：逐字段合并，后者没提到的字段保留前值；
+/// - 目标是 slice：按下标就地解码（元素再逐字段合并），多出来的追加，不足则截断；
+/// - 其他情况（标量覆盖、`null` 清零、类型不同）才由后者决定。
+///
+/// 官方 `serial.DecodeJSONConfig` 直接 `json.NewDecoder(...).Decode(&conf.Config)`，所以
+/// 用户漏改重复键时配置是「合并」生效，而不是后者覆盖。这里用一个保留重复键的中间树
+/// 复刻这套语义，最后仍还原成 `serde_json::Value` 走原流程。
+#[derive(Debug, Clone)]
+pub(crate) enum GoNode {
+    Null,
+    Bool(bool),
+    Num(serde_json::Number),
+    Str(String),
+    Arr(Vec<GoNode>),
+    Obj(Vec<(String, GoNode)>),
+}
+
+impl GoNode {
+    /// 复刻「后值解码进已有目标」：对象逐键递归、数组按下标递归、其余覆盖。
+    fn merge(&mut self, other: GoNode) {
+        match (self, other) {
+            (GoNode::Obj(base), GoNode::Obj(more)) => {
+                for (k, v) in more {
+                    match base.iter_mut().find(|(bk, _)| *bk == k) {
+                        Some(slot) => slot.1.merge(v),
+                        None => base.push((k, v)),
+                    }
+                }
+            }
+            (GoNode::Arr(base), GoNode::Arr(more)) => {
+                let len = more.len();
+                for (i, v) in more.into_iter().enumerate() {
+                    match base.get_mut(i) {
+                        Some(slot) => slot.merge(v),
+                        None => base.push(v),
+                    }
+                }
+                // `encoding/json` 解完数组后 `SetLen(len)`：短数组会把长数组截断。
+                base.truncate(len);
+            }
+            (slot, other) => *slot = other,
+        }
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        match self {
+            GoNode::Null => Value::Null,
+            GoNode::Bool(b) => Value::Bool(b),
+            GoNode::Num(n) => Value::Number(n),
+            GoNode::Str(s) => Value::String(s),
+            GoNode::Arr(items) => Value::Array(items.into_iter().map(GoNode::into_value).collect()),
+            GoNode::Obj(entries) => {
+                let mut map = Map::new();
+                for (k, v) in entries {
+                    map.insert(k, v.into_value());
+                }
+                Value::Object(map)
+            }
+        }
+    }
+}
+
+struct GoNodeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for GoNodeVisitor {
+    type Value = GoNode;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<GoNode, E> {
+        Ok(GoNode::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<GoNode, E> {
+        Ok(GoNode::Num(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<GoNode, E> {
+        Ok(GoNode::Num(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<GoNode, E> {
+        Ok(GoNode::Num(
+            serde_json::Number::from_f64(v).unwrap_or_else(|| 0.into()),
+        ))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<GoNode, E> {
+        Ok(GoNode::Str(v.to_string()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<GoNode, E> {
+        Ok(GoNode::Str(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<GoNode, E> {
+        Ok(GoNode::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<GoNode, E> {
+        Ok(GoNode::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<GoNode, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(v) = seq.next_element::<GoNode>()? {
+            items.push(v);
+        }
+        Ok(GoNode::Arr(items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<GoNode, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut entries: Vec<(String, GoNode)> = Vec::new();
+        while let Some((k, v)) = map.next_entry::<String, GoNode>()? {
+            match entries.iter_mut().find(|(bk, _)| *bk == k) {
+                Some(slot) => slot.1.merge(v),
+                None => entries.push((k, v)),
+            }
+        }
+        // 开了 `arbitrary_precision` 后，serde_json 把「带小数点/指数」的数字原样包成
+        // `{"$serde_json::private::Number": "1.5"}` 结构体交给 visitor，这里还原成数字，
+        // 否则浮点会被当成对象（顶层 `1.5` 会被误判为合法配置）。
+        if let [(key, GoNode::Str(raw))] = entries.as_slice() {
+            if key == "$serde_json::private::Number" {
+                if let Ok(n) = raw.parse::<serde_json::Number>() {
+                    return Ok(GoNode::Num(n));
+                }
+            }
+        }
+        Ok(GoNode::Obj(entries))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for GoNode {
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        d.deserialize_any(GoNodeVisitor)
+    }
+}
+
+/// 带重复键合并语义的 JSON 解析。语法错时不在这里定文案，交回 `serde_json` 报原有错误。
+fn parse_json_go_merge(text: &str) -> Result<Value, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_str(text);
+    let node = <GoNode as serde::Deserialize>::deserialize(&mut de)?;
+    de.end()?;
+    Ok(node.into_value())
+}
+
+#[cfg(test)]
+mod configfmt_json_dup_key_tests {
+    use super::*;
+
+    fn p(s: &str) -> Value {
+        parse_json_go_merge(s).expect("应解析成功")
+    }
+
+    #[test]
+    fn duplicate_object_keys_merge_field_wise() {
+        // 官方：`{"log":{"loglevel":"warning"},"log":{"access":"none"}}` 两段都保留
+        let v = p(r#"{"log":{"loglevel":"warning"},"log":{"access":"none"}}"#);
+        assert_eq!(v["log"]["loglevel"], Value::String("warning".into()));
+        assert_eq!(v["log"]["access"], Value::String("none".into()));
+    }
+
+    #[test]
+    fn duplicate_array_merges_by_index_and_truncates() {
+        // 官方：下标就地合并（tag 保留前值、protocol 被后值覆盖），长度取后值
+        let v = p(concat!(
+            r#"{"outbounds":[{"tag":"a","protocol":"freedom"},{"tag":"b","protocol":"blackhole"}],"#,
+            r#""outbounds":[{"protocol":"socks"}]}"#
+        ));
+        let arr = v["outbounds"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["tag"], Value::String("a".into()));
+        assert_eq!(arr[0]["protocol"], Value::String("socks".into()));
+    }
+
+    #[test]
+    fn duplicate_array_appends_extra_elements() {
+        let v = p(r#"{"a":[1],"a":[2,3]}"#);
+        assert_eq!(v["a"], serde_json::json!([2, 3]));
+    }
+
+    #[test]
+    fn duplicate_null_resets_and_scalar_overwrites() {
+        // 官方：后值 `null` 把字段清零；标量直接覆盖
+        let v = p(r#"{"log":{"loglevel":"warning"},"log":null,"n":1,"n":2}"#);
+        assert_eq!(v["log"], Value::Null);
+        assert_eq!(v["n"], serde_json::json!(2));
+    }
+
+    #[test]
+    fn nested_duplicate_keys_inside_array_elements_merge() {
+        let v = p(concat!(
+            r#"{"outbounds":[{"settings":{"servers":[{"address":"1.1.1.1","port":1},{"address":"2.2.2.2"}]}}],"#,
+            r#""outbounds":[{"settings":{"servers":[{"port":9}]}}]}"#
+        ));
+        let sv = &v["outbounds"][0]["settings"]["servers"];
+        assert_eq!(sv.as_array().unwrap().len(), 1);
+        assert_eq!(sv[0]["address"], Value::String("1.1.1.1".into()));
+        assert_eq!(sv[0]["port"], serde_json::json!(9));
+    }
+
+    #[test]
+    fn no_duplicates_keeps_document_order_and_values() {
+        let v = p(r#"{"b":1,"a":{"y":2,"x":3}}"#);
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert_eq!(keys, vec!["b", "a"]);
+        let inner: Vec<&String> = v["a"].as_object().unwrap().keys().collect();
+        assert_eq!(inner, vec!["y", "x"]);
+    }
+
+    #[test]
+    fn numbers_with_fraction_or_exponent_stay_numbers() {
+        // `arbitrary_precision` 下 serde_json 把带小数点/指数的数字包成
+        // `{"$serde_json::private::Number": …}` 交给 visitor，必须还原成数字，
+        // 否则顶层 `1.5` 会被当成合法对象配置（官方报 `cannot unmarshal number`）。
+        let v = p(r#"{"a":1.5,"b":1e3,"c":1,"d":-0.25}"#);
+        for k in ["a", "b", "c", "d"] {
+            assert!(v[k].is_number(), "{k} 应是数字，实际 {:?}", v[k]);
+        }
+    }
+
+    #[test]
+    fn invalid_json_still_errors() {
+        assert!(parse_json_go_merge(r#"{"a":}"#).is_err());
+        assert!(parse_json_go_merge(r#"{"a":1} {"b":2}"#).is_err());
+    }
+}
+
 /// 按扩展名加载配置为 JSON AST：json/jsonc 走注释剥离，yaml/toml 先转 JSON。
 pub fn load_config_value(path: &str) -> Result<Value, String> {
     let raw = read_input(path)?;
@@ -6382,8 +6626,11 @@ pub fn load_config_value(path: &str) -> Result<Value, String> {
         Ok(c) => c,
         Err(e) => return Err(format!("failed to decode config: {e}")),
     };
-    let parsed: Value = serde_json::from_str(&cleaned)
-        .map_err(|e| format!("failed to decode config: failed to read config file: {}", e))?;
+    let parsed: Value = match parse_json_go_merge(&cleaned) {
+        Ok(v) => v,
+        Err(_) => serde_json::from_str(&cleaned)
+            .map_err(|e| format!("failed to decode config: failed to read config file: {}", e))?,
+    };
     // `convert pb` 这条链也走这里：`h2Params` / xdrive `template` 在官方是
     // `json.RawMessage`，pb 里存源文件原文，先登记再构建。
     crate::conf::rawjson::record_from_source(&cleaned);

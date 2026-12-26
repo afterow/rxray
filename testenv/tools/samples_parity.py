@@ -14,6 +14,7 @@
 - `sections.json`：官方在 `Config.Build` 打 geodata `.dat` 资源地址弃用提示，
   本仓内部 `Config` 不建 geodata 段（该段只在 pb 侧），`-test` 走不到。
 - `ss2022-relay.json`：官方 ss 弃用提示走异步 logger，以 23 退出时偶尔丢（实测 8 次丢 1 次）。
+- `dns-outbound.json`：官方 nonIPQuery/blockTypes 弃用提示走异步 logger（实测 8 次只出现 1 次）。
 """
 
 import argparse
@@ -28,6 +29,7 @@ KNOWN = {
     "routing.json": "官方 localIP warning 异步丢日志（本仓确定性可见）",
     "sections.json": "官方 geodata .dat 地址弃用提示，本仓 -test 无 geodata 段",
     "ss2022-relay.json": "官方 ss 弃用提示走异步 logger，退出码 23 时 8 次里约 1 次丢",
+    "dns-outbound.json": "官方 nonIPQuery/blockTypes 弃用提示走异步 logger，实测 8 次只出现 1 次",
 }
 
 # 官方 banner / 启动横幅与时间戳前缀都不参与比较。

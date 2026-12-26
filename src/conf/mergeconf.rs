@@ -261,33 +261,36 @@ fn load_merged_inner(
         // 预检已挡掉 >10000 层，放开 serde 的 128 层限制；深链走 serde_stacker 的堆栈，
         // 避免默认线程栈溢出（与 `Config::load_text` 一致）。
         de.disable_recursion_limit();
-        let mut v: Value =
-            <Value as serde::Deserialize>::deserialize(serde_stacker::Deserializer::new(&mut de))
-                .map_err(|e| {
-                // 与 `-test` 共用 Go `encoding/json` 的措辞（位置串按 findOffset 语义）。
-                let detail = crate::config::go_json_syntax_error(&cleaned, &e)
-                    .unwrap_or_else(|| e.to_string());
-                // Go 的位置串直接拼在 `failed to read config file` 之后（`… file at line 1 char 2 > …`），
-                // 无位置信息时才用 `> ` 分隔。
-                let prefix = crate::configfmt::json_error_prefix();
-                // strict 走官方 `json.Unmarshal`：错误文案本身**不带**位置串，前缀也不同。
-                let strict = prefix.ends_with("failed to parse remote JSON config");
-                let body = if strict {
-                    let tail = detail
-                        .split_once(" > ")
-                        .map(|(_, t)| t.to_string())
-                        .unwrap_or(detail);
-                    format!("{prefix} > {tail}")
-                } else {
-                    match detail.strip_prefix("at line ") {
-                        Some(_) => {
-                            format!("infra/conf/serial: failed to read config file {detail}")
-                        }
-                        None => format!("{prefix} > {detail}"),
+        // 同 `Config::load_text`：保留重复键并按 Go `encoding/json` 的合并语义还原。
+        let mut v: Value = <crate::configfmt::GoNode as serde::Deserialize>::deserialize(
+            serde_stacker::Deserializer::new(&mut de),
+        )
+        .map(|node| node.into_value())
+        .map_err(|e| {
+            // 与 `-test` 共用 Go `encoding/json` 的措辞（位置串按 findOffset 语义）。
+            let detail =
+                crate::config::go_json_syntax_error(&cleaned, &e).unwrap_or_else(|| e.to_string());
+            // Go 的位置串直接拼在 `failed to read config file` 之后（`… file at line 1 char 2 > …`），
+            // 无位置信息时才用 `> ` 分隔。
+            let prefix = crate::configfmt::json_error_prefix();
+            // strict 走官方 `json.Unmarshal`：错误文案本身**不带**位置串，前缀也不同。
+            let strict = prefix.ends_with("failed to parse remote JSON config");
+            let body = if strict {
+                let tail = detail
+                    .split_once(" > ")
+                    .map(|(_, t)| t.to_string())
+                    .unwrap_or(detail);
+                format!("{prefix} > {tail}")
+            } else {
+                match detail.strip_prefix("at line ") {
+                    Some(_) => {
+                        format!("infra/conf/serial: failed to read config file {detail}")
                     }
-                };
-                decode_error(p, fmt, &body)
-            })?;
+                    None => format!("{prefix} > {detail}"),
+                }
+            };
+            decode_error(p, fmt, &body)
+        })?;
         // `inbounds[].port` 是 `PortList`：官方按同名键逐个 append 区间，而 Value 解析会把
         // 重复键折叠成最后一个值。这里按 AST 原文重新合并（`"port": 10800, "port": 10801`
         // → `"10800,10801"`），保证 dump 回显一致。

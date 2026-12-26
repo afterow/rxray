@@ -3358,6 +3358,75 @@ protocol = "freedom"
     # 本仓不打这两类运行期日志，稳定状态与官方「没打出来」的多数情况一致，登记 known。
     add_raw('burst pingConfig interval 小于 10s', {'a.json': '{"inbounds":[{"port":10800,"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"protocol":"freedom","tag":"direct"}],"burstObservatory":{"subjectSelector":["direct"],"pingConfig":{"destination":"http://example.com","interval":"1s","timeout":"1s","sampling":3}}}'}, ["-c", "a.json"], known='官方 Warning 行受异步 logger 竞态影响，约 2/10 可见')
     add_raw('log loglevel 为 debug', {'a.json': '{"inbounds":[{"port":10800,"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"protocol":"freedom"}],"log":{"loglevel":"debug"}}'}, ["-c", "a.json"], known='官方 [Debug] app/log: Logger started 受异步 logger 竞态影响，约 6/8 可见')
+    # ---- JSON 重复键：官方 `json.NewDecoder().Decode(&Config)` 是「后值解码进已有目标」 ----
+    # struct 逐字段合并、slice 按下标就地合并并在后值更短时截断、标量覆盖、`null` 清零；
+    # 不是「后者整体替换」。下面几条全部与官方一致，作为回归固定住。
+    add_raw(
+        "重复键：顶层 log 两段合并（dump）",
+        {"c.json": '{"log":{"loglevel":"warning"},"log":{"access":"none"}}'},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "重复键：outbounds 按下标合并且后值更短时截断（dump）",
+        {"c.json": '{"outbounds":[{"tag":"a","protocol":"freedom"},{"tag":"b","protocol":"blackhole"}],"outbounds":[{"protocol":"socks"}]}'},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "重复键：settings.servers 元素是指针，官方整段替换（dump）",
+        {"c.json": '{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"1.1.1.1","port":1},{"address":"2.2.2.2","port":2}]},"settings":{"servers":[{"port":9}]}}]}'},
+        ["-dump", "-c", "c.json"],
+        known="官方 `[]*ServerTarget` 的元素是指针，后值整段新建；本仓按通用规则按下标合并保留了 address",
+    )
+    add_raw(
+        "重复键：标量后值覆盖（dump）",
+        {"c.json": '{"log":{"loglevel":"warning","loglevel":"debug"}}'},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "重复键：后值为 null 把字段清零（dump）",
+        {"c.json": '{"log":{"loglevel":"warning"},"log":null}'},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "重复键：入站 port 出现两次（dump）",
+        {"c.json": '{"inbounds":[{"protocol":"dokodemo-door","port":10800,"port":10801,"settings":{"address":"1.1.1.1"}}],"outbounds":[{"protocol":"freedom"}]}'},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "重复键：ws headers 两段按键合并（dump）",
+        {"c.json": '{"inbounds":[{"protocol":"vless","port":1080,"settings":{"clients":[{"id":"27848739-7e62-4138-9fd3-098a63964b6b"}]},"streamSettings":{"network":"ws","wsSettings":{"path":"/a","headers":{"a":"1"},"headers":{"b":"2"}}}}],"outbounds":[{"protocol":"freedom"}]}'},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "重复键：policy.levels 不同键两段并存（dump）",
+        {"c.json": '{"policy":{"levels":{"0":{"statsUserUplink":true}},"levels":{"1":{"statsUserDownlink":true}}},"outbounds":[{"protocol":"freedom"}]}'},
+        ["-dump", "-c", "c.json"],
+    )
+    add_raw(
+        "重复键：policy.levels 同名键时官方整段重建（dump）",
+        {"c.json": '{"policy":{"levels":{"0":{"statsUserUplink":true}},"levels":{"0":{"statsUserDownlink":true}}},"outbounds":[{"protocol":"freedom"}]}'},
+        ["-dump", "-c", "c.json"],
+        known="官方 map 元素的指针类型每次新建，同名键整段替换；本仓按通用合并保留了上一段字段",
+    )
+    add_raw(
+        "重复键：dns.hosts 两段时官方重建 map（dump）",
+        {"c.json": '{"dns":{"hosts":{"a.com":"1.1.1.1"},"hosts":{"b.com":"2.2.2.2"}},"outbounds":[{"protocol":"freedom"}]}'},
+        ["-dump", "-c", "c.json"],
+        known="官方该 struct 的 UnmarshalJSON 每次重建 hosts map；本仓按通用合并保留了 a.com",
+    )
+    add_raw(
+        "重复键：dokodemo portMap 两段时官方重建 map（dump）",
+        {"c.json": '{"inbounds":[{"protocol":"dokodemo-door","port":1080,"settings":{"address":"1.1.1.1","portMap":{"80":"1.1.1.1:8080"},"portMap":{"443":"1.1.1.1:8443"}}}],"outbounds":[{"protocol":"freedom"}]}'},
+        ["-dump", "-c", "c.json"],
+        known="官方 DokodemoConfig.UnmarshalJSON 每次重建 portMap；本仓按通用合并保留两个键",
+    )
+    add_raw(
+        "重复键：后值为数组且类型不匹配时报 UnmarshalTypeError",
+        {"c.json": '{"log":{"loglevel":"warning"},"log":[]}'},
+        ["-dump", "-c", "c.json"],
+        known="官方在这里报 json: cannot unmarshal array into Go struct field Config.log；本仓合并层不做类型校验",
+    )
+
     # ---- JSONC 注释：纯注释只报 EOF；注释内非法字节被剥掉；位置串按剥注释后字节 ----
     for _name, _body in [
         ("jsonc 只有行注释", b"// c\n"),
