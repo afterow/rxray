@@ -189,11 +189,17 @@ pub(crate) fn warn_reality_target(i: &config::Inbound) {
     let Some(rs) = ss.reality_settings.as_ref() else {
         return;
     };
+    // 官方这段告警只在服务端分支（`dest`/`target` 非 nil）里；客户端分支走 fingerprint 校验。
+    if rs.dest.is_none() && rs.target.is_none() {
+        return;
+    }
     for name in &rs.server_names {
         let lower = name.to_lowercase();
-        if ["apple", "microsoft", "icloud"]
-            .iter()
-            .any(|k| lower.contains(k))
+        // 官方口径：`.ru`/`.ir`/`.cn` 后缀，或含 apple/icloud/microsoft 子串。
+        if [".ru", ".ir", ".cn"].iter().any(|sfx| lower.ends_with(sfx))
+            || ["apple", "microsoft", "icloud"]
+                .iter()
+                .any(|k| lower.contains(k))
         {
             warn_pending(format!(
                 "infra/conf: REALITY: Choosing \"{lower}\" as the target will increase the \
@@ -857,9 +863,10 @@ mod tests {
         let _g = WARN_TEST_LOCK.lock().unwrap();
         // 注意：`format!` 里用 raw string 时反斜杠不是续行符，必须一行写完，
         // 否则 JSON 里会混入 `\` 与换行而反序列化失败。
+        // 服务端分支（有 `dest`）才会告警。
         let re = |sn: &str| {
             format!(
-                r#"{{"protocol":"vless","port":443,"streamSettings":{{"security":"reality","realitySettings":{{"serverNames":{sn}}}}}}}"#
+                r#"{{"protocol":"vless","port":443,"streamSettings":{{"security":"reality","realitySettings":{{"dest":"443","serverNames":{sn}}}}}}}"#
             )
         };
         // 非 reality / 无 streamSettings / 无 serverNames → 不告警。
@@ -890,6 +897,22 @@ mod tests {
             "{}",
             q[0]
         );
+
+        // 国家后缀 `.ru`/`.ir`/`.cn` 同样命中。
+        drain_warn_queues();
+        warn_reality_target(&inbound(&re(r#"["a.cn","b.RU","c.ir","d.com"]"#)));
+        let q = warn_queue();
+        assert_eq!(q.len(), 3, "{q:?}");
+        assert!(q[0].contains("Choosing \"a.cn\""), "{}", q[0]);
+        assert!(q[1].contains("Choosing \"b.ru\""), "{}", q[1]);
+        assert!(q[2].contains("Choosing \"c.ir\""), "{}", q[2]);
+
+        // 客户端分支（没有 dest/target）官方不打这段告警。
+        drain_warn_queues();
+        warn_reality_target(&inbound(
+            r#"{"protocol":"vless","port":443,"streamSettings":{"security":"reality","realitySettings":{"serverNames":["a.cn"]}}}"#,
+        ));
+        assert!(warn_queue().is_empty());
     }
 
     #[test]

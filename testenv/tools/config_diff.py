@@ -157,6 +157,18 @@ def builtin_cases() -> list[dict]:
     add("集合字段写 null http accounts", {"inbounds": [{
         "port": 8080, "protocol": "http", "settings": {"accounts": None}}],
         "outbounds": [freedom]})
+    # REALITY 的 Choosing 告警：官方口径是 `.ru`/`.ir`/`.cn` 后缀或含
+    # apple/icloud/microsoft 子串，且只在服务端分支（有 dest/target）里打。
+    _rk = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+    add("reality serverNames 命中 .cn 打告警", {"inbounds": [{
+        "port": 443, "protocol": "vless",
+        "settings": {"decryption": "none",
+                     "clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]},
+        "streamSettings": {"network": "tcp", "security": "reality",
+                           "realitySettings": {"dest": "8443", "serverNames": ["a.cn"],
+                                               "privateKey": _rk,
+                                               "shortIds": ["0123abcd"]}}}],
+        "outbounds": [freedom]})
     add("集合字段写 null noise packet", {"outbounds": [{
         "protocol": "freedom", "tag": "f",
         "streamSettings": {"network": "udp", "finalmask": {"udp": [
