@@ -3424,6 +3424,26 @@ protocol = "freedom"
         ("json 正常代理对", b'{"a":"\\ud83d\\ude00"}'),
     ]:
         add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"])
+    # ---- 弃用告警条数：官方每个 handler 只打一次（ss 出站成功路径曾经打两遍）----
+    for _name, _body in [
+        ("ss 出站成功只打一次弃用告警",
+         b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+         b'"outbounds":[{"protocol":"shadowsocks","settings":{"servers":[{"address":"1.2.3.4",'
+         b'"port":8388,"method":"aes-256-gcm","password":"p"}]}}]}'),
+        ("ss 入站成功只打一次弃用告警",
+         b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"shadowsocks",'
+         b'"settings":{"method":"aes-256-gcm","password":"p"}}],'
+         b'"outbounds":[{"protocol":"freedom","settings":{}}]}'),
+        ("trojan 出站成功只打一次弃用告警",
+         b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+         b'"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"1.2.3.4",'
+         b'"port":443,"password":"p"}]}}]}'),
+        ("vmess 出站成功只打一次弃用告警",
+         b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+         b'"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,'
+         b'"users":[{"id":"11111111-1111-1111-1111-111111111111","security":"auto"}]}]}}]}'),
+    ]:
+        add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"])
     # 孤代理落进有效字段：`-dump` 要打出替换后的字符（U+FFFD）
     add_raw("json 孤代理在 tag 内（dump）",
             {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"tag":"x\\ud800y","port":1080,'

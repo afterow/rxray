@@ -3044,9 +3044,9 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
             ));
         }
         warn_transport(o.stream_settings.as_ref());
-        // trojan 出站的弃用告警已在 handler 分支开头打（要早于 handler 自己的报错），
-        // 这里跳过避免重复。
-        if o.protocol != "trojan" {
+        // trojan / shadowsocks 出站的弃用告警已在 handler 分支开头打（要早于 handler 自己的
+        // 报错），这里跳过避免重复（实测 ss 出站成功时原本会打两遍）。
+        if !matches!(o.protocol.as_str(), "trojan" | "shadowsocks") {
             warn_protocol(&o.protocol);
         }
         warn_freedom_strategy(o);
