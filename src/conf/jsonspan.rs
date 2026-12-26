@@ -5181,6 +5181,28 @@ infra/conf: Failed to unmarshal \"extra\". > "
     None
 }
 
+/// 官方 `net.ParseAddress` 的入参规范化，用于 `clientIp` 这类 `*Address` 字段的报错回显：
+/// 先按 JSON 规则解转义，再去 `[v6]` 方括号；首尾不是字母数字时 `TrimSpace`。
+fn node_address_text(raw: &str, n: &Node) -> String {
+    let text = serde_json::from_str::<String>(&raw[n.start..n.end])
+        .unwrap_or_else(|_| raw[n.start + 1..n.end.saturating_sub(1)].to_string());
+    normalize_address_text(&text)
+}
+
+fn normalize_address_text(text: &str) -> String {
+    let mut addr = text;
+    if addr.len() > 1 && addr.starts_with('[') && addr.ends_with(']') {
+        addr = &addr[1..addr.len() - 1];
+    }
+    let alnum = |c: char| c.is_ascii_alphanumeric();
+    let head_ok = addr.chars().next().map(alnum).unwrap_or(false);
+    let tail_ok = addr.chars().last().map(alnum).unwrap_or(false);
+    if !head_ok || !tail_ok {
+        return addr.trim().to_string();
+    }
+    addr.to_string()
+}
+
 /// 官方 `StringList`：字符串、`null` 或字符串数组。
 fn string_list_ok(raw: &str, n: &Node) -> bool {
     let _ = raw;
@@ -8683,7 +8705,7 @@ cannot be used with domains, skipFallback or finalQuery in server {i}"
     // `clientIp` 这个拼写在批次 343 补上（官方 JSON 键名大小写不敏感）。
     if let Some(f) = field(dns, "clientIP").or_else(|| field(dns, "clientIp")) {
         if let Kind::Leaf("string") = f.kind {
-            let ip = raw[f.start + 1..f.end - 1].to_string();
+            let ip = node_address_text(raw, &f);
             if ip.parse::<std::net::IpAddr>().is_err() {
                 return Some(format!(
                     "infra/conf: failed to build DNS configuration > infra/conf: not an IP address:{ip}"
@@ -8797,7 +8819,7 @@ common/geodata: {err}"
         let Kind::Leaf("string") = f.value.kind else {
             continue;
         };
-        let ip = raw[f.value.start + 1..f.value.end - 1].to_string();
+        let ip = node_address_text(raw, &f.value);
         if ip.parse::<std::net::IpAddr>().is_err() {
             return Some(format!(
                 "infra/conf: failed to build DNS configuration > \

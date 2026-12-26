@@ -2466,6 +2466,22 @@ def builtin_cases() -> list[dict]:
     add("dns 空 servers", {"inbounds": [socks_in], "outbounds": [freedom], "dns": {"servers": []}})
     add("dns clientIp 非法", {"inbounds": [socks_in], "outbounds": [freedom],
                              "dns": {"servers": ["8.8.8.8"], "clientIp": "x"}})
+    add("dns clientIp 域名", {"inbounds": [socks_in], "outbounds": [freedom],
+                             "dns": {"servers": ["8.8.8.8"], "clientIp": "example.com"}})
+    add("dns clientIp 控制字符转义", {"inbounds": [socks_in], "outbounds": [freedom],
+                                     "dns": {"servers": ["8.8.8.8"], "clientIp": "\u0001\u0001\u0001\u0001"}})
+    add("dns clientIp 纯空格", {"inbounds": [socks_in], "outbounds": [freedom],
+                               "dns": {"servers": ["8.8.8.8"], "clientIp": "  "}})
+    add("dns clientIp 带空格 IPv4", {"inbounds": [socks_in], "outbounds": [freedom],
+                                     "dns": {"servers": ["8.8.8.8"], "clientIp": " 1.1.1.1 "}})
+    add("dns clientIp 方括号 IPv6", {"inbounds": [socks_in], "outbounds": [freedom],
+                                     "dns": {"servers": ["8.8.8.8"], "clientIp": "[::1]"}})
+    add("dns clientIp 空串", {"inbounds": [socks_in], "outbounds": [freedom],
+                             "dns": {"servers": ["8.8.8.8"], "clientIp": ""}})
+    add("dns nameserver clientIP 非法", {"inbounds": [socks_in], "outbounds": [freedom],
+                                         "dns": {"servers": [{"address": "8.8.8.8", "clientIP": "nope"}]}})
+    add("dns nameserver clientIP 方括号 IPv6", {"inbounds": [socks_in], "outbounds": [freedom],
+                                                "dns": {"servers": [{"address": "8.8.8.8", "clientIP": "[::1]"}]}})
     add("routing domainStrategy 非法", {"inbounds": [socks_in], "outbounds": [freedom],
                                        "routing": {"domainStrategy": "Bogus", "rules": []}})
     add("balancer 缺 selector", {"inbounds": [socks_in], "outbounds": [freedom],
