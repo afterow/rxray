@@ -3444,6 +3444,70 @@ protocol = "freedom"
          b'"users":[{"id":"11111111-1111-1111-1111-111111111111","security":"auto"}]}]}}]}'),
     ]:
         add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"])
+    # ---- 路由 / DNS 校验（本组全部与官方一致，作为回归） ----
+    for _name, _routing in [
+        ("routing 空 rules", b'{"rules":[]}'),
+        ("balancer 无 selector", b'{"balancers":[{"tag":"b"}]}'),
+        ("rule outboundTag 不存在",
+         b'{"balancers":[{"tag":"b","selector":["a"]}],"rules":[{"type":"field",'
+         b'"outboundTag":"zzz","domain":["a.com"]}]}'),
+        ("rule 未知 type",
+         b'{"rules":[{"type":"weird","outboundTag":"a"}]}'),
+        ("rule port 非法",
+         b'{"rules":[{"type":"field","outboundTag":"a","port":"abc"}]}'),
+        ("domainStrategy 非法", b'{"domainStrategy":"Nope","rules":[]}'),
+    ]:
+        add_raw("routing " + _name,
+                {"a.json": b'{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+                           b'"outbounds":[{"protocol":"freedom","tag":"a"}],"routing":'
+                           + _routing + b'}'},
+                ["-test", "-c", "a.json"])
+    for _name, _dns in [
+        ("queryStrategy 非法", b'{"queryStrategy":"XX","servers":["8.8.8.8"]}'),
+        ("servers 空数组", b'{"servers":[]}'),
+        ("hosts 空 map", b'{"hosts":{},"servers":["8.8.8.8"]}'),
+    ]:
+        add_raw("dns " + _name,
+                {"a.json": b'{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+                           b'"outbounds":[{"protocol":"freedom","settings":{}}],"dns":'
+                           + _dns + b'}'},
+                ["-test", "-c", "a.json"])
+    add_raw("fakedns 无 pool",
+            {"a.json": b'{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+                       b'"outbounds":[{"protocol":"freedom","settings":{}}],"fakedns":{}}'},
+            ["-test", "-c", "a.json"])
+
+    # ---- 各协议 settings 校验（同上，作为回归） ----
+    for _name, _ib in [
+        ("socks auth 非法", b'{"port":1080,"protocol":"socks","settings":{"auth":"weird"}}'),
+        ("dokodemo 缺 address",
+         b'{"port":1080,"protocol":"dokodemo-door","settings":{"port":80}}'),
+        ("shadowsocks 缺 method",
+         b'{"port":1080,"protocol":"shadowsocks","settings":{"password":"p"}}'),
+        ("vmess id 非法",
+         b'{"port":1080,"protocol":"vmess","settings":{"clients":[{"id":"not-a-uuid"}]}}'),
+        ("trojan 缺 password",
+         b'{"port":1080,"protocol":"trojan","settings":{"clients":[{"id":"x"}]}}'),
+        ("wireguard 缺 secretKey",
+         b'{"port":1080,"protocol":"wireguard","settings":{"peers":[]}}'),
+    ]:
+        add_raw("入站 " + _name,
+                {"a.json": b'{"inbounds":[' + _ib + b'],"outbounds":[{"protocol":"freedom",'
+                           b'"settings":{}}]}'},
+                ["-test", "-c", "a.json"])
+    for _name, _ob in [
+        ("socks 缺 address",
+         b'{"protocol":"socks","settings":{"servers":[{"port":1080}]}}'),
+        ("freedom domainStrategy 非法",
+         b'{"protocol":"freedom","settings":{"domainStrategy":"Nope"}}'),
+        ("loopback inboundTag 不存在",
+         b'{"protocol":"loopback","settings":{"inboundTag":"nope"}}'),
+    ]:
+        add_raw("出站 " + _name,
+                {"a.json": b'{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+                           b'"outbounds":[' + _ob + b']}'},
+                ["-test", "-c", "a.json"])
+
     # ---- 传输层与协议层告警的相对顺序：官方 stream 构建先于协议 handler ----
     add_raw("ws headers.host 弃用提示排在协议告警之前",
             {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"socks",'
@@ -3546,6 +3610,38 @@ protocol = "freedom"
     ]:
         add_raw(_name, {"a.toml": _body}, ["-test", "-c", "a.toml"])
         add_raw(_name + "（dump）", {"a.toml": _body}, ["-dump", "-c", "a.toml"])
+
+    # ---- TOML：值位置上的非法起始字符与缺逗号（官方 go-toml 口径） ----
+    for _name, _body in [
+        ("toml 值 @", b"log = @\n"),
+        ("toml 值 $", b"log = $\n"),
+        ("toml 值 反引号", b"log = `\n"),
+        ("toml 值 反斜杠", b"log = \\\n"),
+        ("toml 值 下划线", b"log = _\n"),
+        ("toml 值 点", b"log = .\n"),
+        ("toml 值 等号", b"log = =\n"),
+        ("toml 值 右方括号", b"log = ]\n"),
+        ("toml 值 逗号", b"log = ,\n"),
+        ("toml 值 井号", b"log = #c\n"),
+        ("toml 值 @b", b"log = @b\n"),
+        ("toml 数组元素 @", b"log = [1, @]\n"),
+        ("toml 数组元素赋值", b"log = [b = 2]\n"),
+        ("toml 数组元素字母", b"log = [abc]\n"),
+        ("toml 数组元素下划线", b"log = [_,1]\n"),
+        ("toml 数组缺逗号", b"log = [1 2]\n"),
+        ("toml 数组缺逗号 @", b"log = [1 @]\n"),
+        ("toml 内联表值 @", b"log = {b = 1, c = @}\n"),
+        ("toml 内联表值 点", b"log = {b = .}\n"),
+        ("toml 内联表缺逗号", b"log = {b = 1 c = 2}\n"),
+        ("toml 内联表键后闭合", b"log = {b = 1, c}\n"),
+        ("toml 内联表空逗号", b"log = {,}\n"),
+        ("toml 内联表跨行", b"log = {b = 1\nc = 2\n"),
+        ("toml 字符串后 @", b'log = "x"@\n'),
+        ("toml 字面量多余字符", b"log = truex\n"),
+        ("toml 未闭数组（换行）", b"log = [\n1,\n"),
+        ("toml 未闭内联表（换行）", b"log = {b = 1\n"),
+    ]:
+        add_raw(_name, {"a.toml": _body}, ["-test", "-c", "a.toml"])
 
     # ---- YAML：`...` 文档结束符截断后续内容、隐式空文档报 node content ----
     for _name, _body in [

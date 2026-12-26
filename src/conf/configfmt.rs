@@ -3896,12 +3896,10 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
         }
     }
 
-    // 未闭合的内联表 `a = {b = 1`：官方 `unterminated inline table`，列在行尾之后。
+    // 未闭合的内联表 `a = {b = 1`：官方 `unterminated inline table`，位置在 EOF 上。
     if msg.contains("unclosed inline table") {
-        return format!(
-            "({line}, {}): unterminated inline table",
-            line_text.len() + 1
-        );
+        let (l, col) = toml_eof_line_col(text);
+        return format!("({l}, {col}): unterminated inline table");
     }
 
     // 时间字段越界：官方把值当 `time.Parse` 回显。
@@ -4009,9 +4007,10 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
         }
     }
 
-    // 未闭合的数组 `a = [1,2`：官方 `unterminated array`，列在行尾之后。
+    // 未闭合的数组 `a = [1,2`：官方 `unterminated array`，位置在 EOF 上。
     if msg.contains("unclosed array") {
-        return format!("({line}, {}): unterminated array", line_text.len() + 1);
+        let (l, col) = toml_eof_line_col(text);
+        return format!("({l}, {col}): unterminated array");
     }
 
     // 未闭合的多行基本字符串 `"""abc`：官方同样报 `unclosed string`。
@@ -4121,7 +4120,8 @@ fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     // 缺值（`l = `）：官方 `(下一行, 1): expecting a value`。
     if msg.contains("string values must be quoted") {
         if let Some(eq) = line_text.find('=') {
-            if line_text[eq + 1..].trim().is_empty() {
+            let tail = line_text[eq + 1..].trim();
+            if tail.is_empty() || tail.starts_with('#') {
                 // 末尾没有换行的最后一行：官方在本行行尾之后报（`(1, 6): expecting a value`）。
                 if !text.ends_with('\n') && line == text.lines().count() {
                     return format!("({line}, {}): expecting a value", line_text.len() + 1);
@@ -4970,6 +4970,316 @@ fn toml_float_lex_error(text: &str) -> Option<String> {
     None
 }
 
+/// 从 `i` 起跳过一个 TOML 字符串（同一行内），返回（结束位置, 是否闭合）。
+fn toml_quote_span(c: &[char], i: usize) -> (usize, bool) {
+    let q = c[i];
+    if i + 2 < c.len() && c[i + 1] == q && c[i + 2] == q {
+        let mut j = i + 3;
+        while j + 2 < c.len() {
+            if c[j] == '\\' && q == '"' {
+                j += 2;
+                continue;
+            }
+            if c[j] == q && c[j + 1] == q && c[j + 2] == q {
+                return (j + 3, true);
+            }
+            j += 1;
+        }
+        return (c.len(), false);
+    }
+    let mut j = i + 1;
+    while j < c.len() {
+        if c[j] == '\\' && q == '"' {
+            j += 2;
+            continue;
+        }
+        if c[j] == q {
+            return (j + 1, true);
+        }
+        j += 1;
+    }
+    (c.len(), false)
+}
+
+/// 文件末尾（EOF）的行列，官方对「未闭合数组/内联表」就报在 EOF 上。
+fn toml_eof_line_col(text: &str) -> (usize, usize) {
+    let line = text.matches('\n').count() + 1;
+    let tail = text.rsplit('\n').next().unwrap_or("");
+    (line, tail.chars().count() + 1)
+}
+
+/// go-toml v1 对「值位置上不能开始新值的字符」有各自的措辞：
+/// `no value can start with X`、`cannot start float with a dot`、
+/// `unhandled token: "X"`、`cannot have multiple equals for the same key`，
+/// 数组/内联表内缺逗号则是 `missing comma` / `comma expected between fields in inline table`。
+/// toml_edit 一律给「值必须加引号」之类通用消息且坐标落在别的字符上，这里按官方口径先行扫描。
+/// 遇到拿不准的形态（前导正负号、数组内多余逗号、顶层多余 token）直接放手交给后续逻辑。
+fn toml_value_start_error(text: &str) -> Option<String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Frame {
+        Top,
+        Arr,
+        Tbl,
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum St {
+        Key,
+        Val,
+        After,
+    }
+    let mut stack: Vec<(Frame, St)> = vec![(Frame::Top, St::Key)];
+    let mut ml: Option<char> = None;
+    // 内联表里当前键的起始下标（官方报错指向键首而不是闭合符）。
+    let mut key_start: Option<usize> = None;
+    for (idx, raw) in text.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let mut rest = raw;
+        if let Some(q) = ml {
+            let delim = if q == '"' { "\"\"\"" } else { "'''" };
+            match rest.find(delim) {
+                Some(b) => {
+                    rest = &rest[b + 3..];
+                    ml = None;
+                }
+                None => continue,
+            }
+        }
+        if rest.matches("\"\"\"").count() % 2 == 1 {
+            ml = Some('"');
+        } else if rest.matches("'''").count() % 2 == 1 {
+            ml = Some('\'');
+        }
+        if stack.last().map(|f| f.0) == Some(Frame::Top) {
+            stack.last_mut().unwrap().1 = St::Key;
+            key_start = None;
+        } else if stack.last().map(|f| (f.0, f.1)) == Some((Frame::Tbl, St::After)) {
+            // 内联表不允许跨行：下一行还有内容时官方报缺逗号；确实是 EOF 则报未闭合。
+            let t = rest.trim_start();
+            if !t.is_empty() && !t.starts_with('#') {
+                return Some(format!(
+                    "({line_no}, 1): comma expected between fields in inline table"
+                ));
+            }
+            continue;
+        }
+        let c: Vec<char> = rest.chars().collect();
+        let mut i = 0usize;
+        while i < c.len() {
+            let x = c[i];
+            if x == '#' {
+                break;
+            }
+            if x == '"' || x == '\'' {
+                let (j, closed) = toml_quote_span(&c, i);
+                let st = stack.last().map(|f| f.1);
+                if closed && st == Some(St::Val) {
+                    stack.last_mut().unwrap().1 = St::After;
+                }
+                i = j;
+                continue;
+            }
+            let (frame, st) = *stack.last().unwrap();
+            match st {
+                St::Key => match x {
+                    '=' => {
+                        stack.last_mut().unwrap().1 = St::Val;
+                        key_start = None;
+                        i += 1;
+                    }
+                    '}' if frame == Frame::Tbl => {
+                        let start = key_start.unwrap_or(i);
+                        if key_start.is_none() {
+                            // 空内联表 `{}` 合法
+                            stack.pop();
+                            if let Some(f) = stack.last_mut() {
+                                if f.1 == St::Val {
+                                    f.1 = St::After;
+                                }
+                            }
+                            i += 1;
+                        } else {
+                            return Some(format!(
+                                "({line_no}, {}): unexpected token type in inline table: keys cannot contain }} character",
+                                start + 1
+                            ));
+                        }
+                    }
+                    ',' if frame == Frame::Tbl => {
+                        return Some(format!(
+                            "({line_no}, {}): unexpected token type in inline table: keys cannot contain , character",
+                            key_start.unwrap_or(i) + 1
+                        ));
+                    }
+                    ' ' | '\t' => i += 1,
+                    _ => {
+                        if key_start.is_none() && frame == Frame::Tbl {
+                            key_start = Some(i);
+                        }
+                        i += 1;
+                    }
+                },
+                St::Val => match x {
+                    ' ' | '\t' => i += 1,
+                    '[' => {
+                        stack.push((Frame::Arr, St::Val));
+                        i += 1;
+                    }
+                    '{' => {
+                        stack.push((Frame::Tbl, St::Key));
+                        i += 1;
+                    }
+                    '.' => {
+                        return Some(format!("({line_no}, {}): cannot start float with a dot", i + 1))
+                    }
+                    '=' => {
+                        return Some(format!(
+                            "({line_no}, {}): cannot have multiple equals for the same key",
+                            i + 1
+                        ))
+                    }
+                    ']' | '}' | ',' if frame == Frame::Top => {
+                        return Some(format!("unhandled token: \"{x}\""))
+                    }
+                    ',' => return None,
+                    ']' | '}' => {
+                        stack.pop();
+                        if let Some(f) = stack.last_mut() {
+                            if f.1 == St::Val {
+                                f.1 = St::After;
+                            }
+                        }
+                        i += 1;
+                    }
+                    '0'..='9' => {
+                        while i < c.len()
+                            && (c[i].is_ascii_alphanumeric()
+                                || matches!(c[i], '.' | '_' | '+' | '-' | ':'))
+                        {
+                            i += 1;
+                        }
+                        stack.last_mut().unwrap().1 = St::After;
+                    }
+                    '+' | '-' => return None,
+                    _ if x.is_ascii_alphabetic() => {
+                        let mut j = i;
+                        while j < c.len() && (c[j].is_ascii_alphanumeric() || c[j] == '_') {
+                            j += 1;
+                        }
+                        let tok: String = c[i..j].iter().collect();
+                        let mut done = false;
+                        for lit in ["true", "false", "inf", "nan"] {
+                            let Some(tail) = tok.strip_prefix(lit) else {
+                                continue;
+                            };
+                            done = true;
+                            if tail.is_empty() {
+                                i = j;
+                                stack.last_mut().unwrap().1 = St::After;
+                            } else {
+                                let rel = lit.chars().count();
+                                let ch = c[i + rel];
+                                return Some(format!(
+                                    "({line_no}, {}): parsing error: no value can start with {ch}",
+                                    i + rel + 1
+                                ));
+                            }
+                            break;
+                        }
+                        if !done {
+                            return Some(format!(
+                                "({line_no}, {}): no value can start with {x}",
+                                i + 1
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Some(format!("({line_no}, {}): no value can start with {x}", i + 1))
+                    }
+                },
+                St::After => match x {
+                    ' ' | '\t' => i += 1,
+                    ',' => match frame {
+                        Frame::Arr => {
+                            stack.last_mut().unwrap().1 = St::Val;
+                            i += 1;
+                        }
+                        Frame::Tbl => {
+                            stack.last_mut().unwrap().1 = St::Key;
+                            key_start = None;
+                            i += 1;
+                        }
+                        Frame::Top => return None,
+                    },
+                    ']' if frame == Frame::Arr => {
+                        stack.pop();
+                        if let Some(f) = stack.last_mut() {
+                            if f.1 == St::Val {
+                                f.1 = St::After;
+                            }
+                        }
+                        i += 1;
+                    }
+                    '}' if frame == Frame::Tbl => {
+                        stack.pop();
+                        if let Some(f) = stack.last_mut() {
+                            if f.1 == St::Val {
+                                f.1 = St::After;
+                            }
+                        }
+                        i += 1;
+                    }
+                    '#' => break,
+                    _ => match frame {
+                        Frame::Arr => {
+                            return Some(format!("({line_no}, {}): missing comma", i + 1))
+                        }
+                        Frame::Tbl => {
+                            return Some(format!(
+                                "({line_no}, {}): unexpected token type in inline table: no value can start with {x}",
+                                i + 1
+                            ))
+                        }
+                        // 顶层多余 token（`unexpected token Integer` / `unexpected token ,`）
+                        // 交给既有逻辑，只补标点开头的措辞。
+                        Frame::Top => {
+                            // 只补官方确实按「无法开始新值」报的那批标点；`[`/`{`/`,` 等
+                            // 官方另有措辞（`unexpected token …`），交给既有逻辑。
+                            let starter = matches!(
+                                x,
+                                '@' | '$'
+                                    | '%'
+                                    | '^'
+                                    | '&'
+                                    | '*'
+                                    | '!'
+                                    | '?'
+                                    | '~'
+                                    | '`'
+                                    | '|'
+                                    | ';'
+                                    | ')'
+                                    | '/'
+                                    | '\\'
+                                    | '<'
+                                    | '>'
+                                    | '_'
+                            );
+                            if starter {
+                                return Some(format!(
+                                    "({line_no}, {}): parsing error: no value can start with {x}",
+                                    i + 1
+                                ));
+                            }
+                            return None;
+                        }
+                    },
+                },
+            }
+        }
+    }
+    None
+}
+
 /// go-toml v1 的数字词法：下划线必须夹在两个该进制数字之间，
 /// 进制前缀后必须至少有一位该进制的数字，大写进制字母直接拒绝。
 fn toml_number_lex_error(text: &str) -> Option<String> {
@@ -5453,6 +5763,10 @@ pub fn toml_to_json(text: &str) -> Result<Value, String> {
     let text = dot_fixed.as_deref().unwrap_or(text);
     // go-toml v1 不认裸 local date（`d = 1979-05-27`），先按官方规则挡掉。
     if let Some(e) = toml_date_error(text) {
+        return Err(e);
+    }
+    // 值位置上的非法起始字符：`no value can start with X`、`missing comma` 等官方措辞。
+    if let Some(e) = toml_value_start_error(text) {
         return Err(e);
     }
     // 数字词法：下划线位置、进制前缀的数字位数、大写进制字母。
@@ -7430,6 +7744,51 @@ mod configfmt_toml_error_gap_tests {
             ),
             ("a = tru", "(1, 5): no value can start with t"),
             ("[a]\nb = 1\n[a]\n", "(3, 2): duplicated tables"),
+            // 值位置上的非法起始字符：官方按「无法开始新值」报，坐标指向该字符。
+            ("a = @", "(1, 5): no value can start with @"),
+            ("a = [1, @]", "(1, 9): no value can start with @"),
+            ("a = {b = 1, c = @}", "(1, 17): no value can start with @"),
+            ("a=@", "(1, 3): no value can start with @"),
+            ("a = [b = 2]", "(1, 6): no value can start with b"),
+            ("a = [abc]", "(1, 6): no value can start with a"),
+            ("a = [_,1]", "(1, 6): no value can start with _"),
+            (
+                "a = truex",
+                "(1, 9): parsing error: no value can start with x",
+            ),
+            (
+                "a = \"x\"@",
+                "(1, 8): parsing error: no value can start with @",
+            ),
+            ("a = .", "(1, 5): cannot start float with a dot"),
+            (
+                "a = =",
+                "(1, 5): cannot have multiple equals for the same key",
+            ),
+            ("a = ]", "unhandled token: \"]\""),
+            ("a = [1 2]", "(1, 8): missing comma"),
+            ("a = [1 @]", "(1, 8): missing comma"),
+            (
+                "a = {b = 1 c = 2}",
+                "(1, 12): unexpected token type in inline table: no value can start with c",
+            ),
+            (
+                "a = {b = 1, c}",
+                "(1, 13): unexpected token type in inline table: keys cannot contain } character",
+            ),
+            (
+                "a = {,}",
+                "(1, 6): unexpected token type in inline table: keys cannot contain , character",
+            ),
+            // 未闭合结构的位置都落在 EOF 上。
+            ("a = [1,2\n", "(2, 1): unterminated array"),
+            ("a = [\n1,\n", "(3, 1): unterminated array"),
+            ("a = {b = 1\n", "(2, 1): unterminated inline table"),
+            (
+                "a = {b = 1\nc = 2\n",
+                "(2, 1): comma expected between fields in inline table",
+            ),
+            ("a = #c\n", "(2, 1): expecting a value"),
         ];
         for (src, want) in cases {
             assert_eq!(&err(src), want, "源码={src:?}");
