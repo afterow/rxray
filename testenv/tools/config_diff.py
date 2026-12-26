@@ -670,7 +670,6 @@ def builtin_cases() -> list[dict]:
             '"outboundTag": "direct", "outboundTag": "blocked", "domain": ["a.com"]}]}}'
         },
         ["-dump", "-c", "config.json"],
-        known="rules 元素按 RawMessage 原样回显，本仓 Value 解析后只留最后一个重复键",
     )
 
     add_raw(
@@ -3675,7 +3674,13 @@ protocol = "freedom"
         "重复键：dokodemo portMap 两段时官方重建 map（dump）",
         {"c.json": '{"inbounds":[{"protocol":"dokodemo-door","port":1080,"settings":{"address":"1.1.1.1","portMap":{"80":"1.1.1.1:8080"},"portMap":{"443":"1.1.1.1:8443"}}}],"outbounds":[{"protocol":"freedom"}]}'},
         ["-dump", "-c", "c.json"],
-        known="官方 DokodemoConfig.UnmarshalJSON 每次重建 portMap；本仓按通用合并保留两个键",
+        known="官方 dump 的 settings 是 json.RawMessage，原文回显（重复键两段并存）；本仓 Value 合并后只留后段",
+    )
+    add_raw(
+        "重复键：settings 内嵌套重复键官方原文回显（dump）",
+        {"c.json": '{"inbounds":[{"protocol":"socks","port":1080,"settings":{"udp":true,"auth":"noauth","udp":false,"nested":{"a":1,"a":2}}}],"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"AsIs","domainStrategy":"UseIP"}}]}'},
+        ["-dump", "-c", "c.json"],
+        known="官方 dump 的 inbounds/outbounds settings 是 json.RawMessage，全文原文回显（含嵌套重复键）；本仓 Value 合并后只留后段",
     )
     add_raw(
         "重复键：后值为数组且类型不匹配时报 UnmarshalTypeError",
@@ -4139,6 +4144,55 @@ protocol = "freedom"
     add_raw("confdir 内含语法错文件（dump）",
             {"d/01.json": _ok, "d/02.json": b'{\n// c\n"log": "a",\n// d\n}\n'},
             ["-dump", "-c", "d/"])
+
+    # ---- dump 的字符串转义 / 数字格式：特殊字符与官方 `encoding/json` 逐字对齐 ----
+    for _n, _frag in [
+        ("HTML 敏感字符", b'"tag":"<a>&b</a>"'),
+        ("U+2028 U+2029", b'"tag":"x\\u2028y\\u2029z"'),
+        ("控制字符", b'"tag":"a\\u0001b"'),
+        ("孤立代理对", b'"tag":"a\\ud800b"'),
+        ("非 BMP emoji", '"tag":"\U0001F600"'.encode()),
+        ("反斜杠与引号", b'"tag":"a\\\\b\\"c"'),
+        ("大整数 2^53+1", b'"tag":9007199254740993'),
+        ("1e400 溢出", b'"tag":1e400'),
+    ]:
+        add_raw(
+            "dump 特殊字符 " + _n,
+            {"c.json": b'{"outbounds":[{"protocol":"freedom"}],' + _frag + b"}"},
+            ["-dump", "-c", "c.json"],
+        )
+
+    # ---- confdir 收文件规则：扩展名筛选、递归、字典序 ----
+    add_raw("confdir 空目录", {}, ["-dump", "-confdir", "."])
+    add_raw("confdir json 与 txt 混合", {"d/a.json": _ok, "d/b.txt": b"x"},
+            ["-dump", "-confdir", "d"])
+    add_raw("confdir 大写 .JSON 不收录", {"d/a.JSON": _ok, "d/b.json": _ok},
+            ["-dump", "-confdir", "d"])
+    add_raw("confdir json.bak 不收录", {"d/a.json.bak": _ok, "d/b.json": _ok},
+            ["-dump", "-confdir", "d"])
+    add_raw("confdir 深层子目录递归",
+            {"d/top.json": _ok, "d/a/b/c/e.json": b'{"log":{"loglevel":"warning"}}'},
+            ["-dump", "-confdir", "d"])
+    add_raw("confdir 字典序 r10 在 r2 前",
+            {"d/r2.json": b'{"log":{"loglevel":"warning"}}',
+             "d/r10.json": b'{"log":{"loglevel":"debug"}}'},
+            ["-dump", "-confdir", "d"])
+    add_raw("confdir yaml 与 json 混合",
+            {"d/a.json": _ok, "d/b.yaml": b"log:\n  loglevel: warning\n"},
+            ["-dump", "-confdir", "d"])
+
+    # ---- confdir + -format：只有 -format 指定的后缀被收录 ----
+    for _fmt, _args in [
+        ("json", ["-dump", "-confdir", "d", "-format", "json"]),
+        ("大写 JSON", ["-dump", "-confdir", "d", "-format", "JSON"]),
+        ("未知值", ["-dump", "-confdir", "d", "-format", "unknown"]),
+    ]:
+        add_raw(
+            "confdir mixed -format " + _fmt,
+            {"d/a.json": _ok, "d/b.yaml": b"log:\n  loglevel: warning\n",
+             "d/c.toml": b'log.loglevel = "warning"\n'},
+            _args,
+        )
     for _n, _body in [
         ("flow 多行 map 值", b"log: {\n  loglevel: warning\n}\n"),
         ("flow 多行 seq 元素",
