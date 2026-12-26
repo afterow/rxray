@@ -130,6 +130,36 @@ CI 只在打 `v*` tag 或手动触发时跑，push 不触发——私有仓库�
 
 跑 e2e 时跑器会替你做两件事，别手动拆掉：把 `XRAY_LOCATION_ASSET` 指向 `testenv/bin`（`geoip:cn` 这类规则建配置时就要读数据文件），以及清掉代理环境变量（不然自环请求会跑到真代理上，症状是莫名其妙的超时）。端口怎么在并行分片之间隔开、为什么每条用例要单独一个进程组，这些在 [docs/engineering-notes.md](docs/engineering-notes.md)。
 
+## 国内网络下的镜像
+
+拉依赖只在本地生效，不改仓库文件：往 `~/.cargo/config.toml` 加
+
+```toml
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+git-fetch-with-cli = true
+```
+
+回滚就是删掉这两段（`[net]` 可保留，它只是让 cargo 走系统 git）。实测（2026-12-26，本机直连）：rsproxy 稀疏索引 0.23 s、crates.io 官方索引 0.57 s、USTC 的 `crates.io-index` 0.22 s；TUNA 的 crates 索引返回 403。rustup 通道镜像（`RUSTUP_DIST_SERVER` 指向 rsproxy / TUNA / USTC）当前分别是 504 / 403 / 404，都不可用，装工具链直接用官方 rustup。
+
+e2e 要用的官方二进制可以走 GitHub 代理下载，失败重试一次即可：
+
+```bash
+curl -fsSL -o /tmp/xray.zip \
+  "https://gh-proxy.com/https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
+```
+
+实测 `gh-proxy.com` 0.92 s、直连 GitHub 1.08 s；`ghfast.top` 当前连不通。
+
+CI 故意不用镜像：runner 在海外，绕到国内反而更慢，依赖已经由 `Swatinem/rust-cache` 缓存。
+
+仓库本身只推 GitHub，没有 Gitee 之类的镜像仓库；要加的话得先有对应的账号与推送凭据。
+
 ## 已知限制
 
 - wireguard 出站的用例需要先在 `testenv/wg_interop` 里 `go build` 一个对端出来，缺了会直接失败，这不是实现的问题。
