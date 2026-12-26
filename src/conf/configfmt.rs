@@ -729,6 +729,121 @@ fn fold_quoted_scalars(text: &str) -> Vec<(usize, String, bool)> {
     out
 }
 
+/// go-yaml scanner 对双引号转义与 `!!` 空 tag 的诊断（实测 26.11.9）：
+/// - 未知转义 → `found unknown escape character`（**不带**具体字符）
+/// - `\x`/`\u`/`\U` 之后位数不足或不是十六进制 → `did not find expected hexdecimal number`
+/// - `!!` 后没有后缀名 → `did not find expected tag URI`
+///
+/// 行号口径与 `scanner_error` 一致：第 1 行不带 `line N:`，之后带。
+/// 字符串字面量与块标量体里的 `!!`、`\q` 都是普通文本，不参与判定。
+fn yaml_scalar_lex_diag(text: &str) -> Option<String> {
+    const ESCAPES: &str = "0abtnvfre \"/\\N_LP";
+    // 块标量体的缩进列（`|`/`>` 头所在行缩进）；体行不扫描。
+    let mut block_indent: Option<usize> = None;
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let indent = raw.chars().take_while(|c| *c == ' ').count();
+        if let Some(bi) = block_indent {
+            if raw.trim().is_empty() || indent > bi {
+                continue;
+            }
+            block_indent = None;
+        }
+        // 指令行（`%TAG !! tag:...`）里的 `!!` 是 handle 定义，文档标记只是分隔。
+        let head = raw.trim();
+        if head.starts_with('%') || head == "---" || head == "..." {
+            continue;
+        }
+        let chars: Vec<char> = raw.chars().collect();
+        let mut i = 0usize;
+        let mut quote: Option<char> = None;
+        while i < chars.len() {
+            let c = chars[i];
+            if quote.is_none() && c == '#' {
+                break;
+            }
+            match quote {
+                Some('"') => {
+                    if c == '\\' {
+                        let Some(&e) = chars.get(i + 1) else { break };
+                        if "xuU".contains(e) {
+                            let want = match e {
+                                'x' => 2,
+                                'u' => 4,
+                                _ => 8,
+                            };
+                            let hex: Vec<char> =
+                                chars.iter().skip(i + 2).take(want).copied().collect();
+                            if hex.len() < want || !hex.iter().all(|h| h.is_ascii_hexdigit()) {
+                                return Some(yaml_scanner_diag(
+                                    line_no,
+                                    "did not find expected hexdecimal number",
+                                ));
+                            }
+                            i += 2 + want;
+                            continue;
+                        }
+                        if !ESCAPES.contains(e) {
+                            return Some(yaml_scanner_diag(
+                                line_no,
+                                "found unknown escape character",
+                            ));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if c == '"' {
+                        quote = None;
+                    }
+                    i += 1;
+                }
+                Some(_) => {
+                    if c == '\'' {
+                        quote = None;
+                    }
+                    i += 1;
+                }
+                None => {
+                    if c == '"' || c == '\'' {
+                        quote = Some(c);
+                        i += 1;
+                        continue;
+                    }
+                    if c == '!' && chars.get(i + 1) == Some(&'!') {
+                        match chars.get(i + 2) {
+                            None => {
+                                return Some(yaml_scanner_diag(
+                                    line_no,
+                                    "did not find expected tag URI",
+                                ))
+                            }
+                            Some(&n) if n.is_whitespace() || matches!(n, ',' | ']' | '}') => {
+                                return Some(yaml_scanner_diag(
+                                    line_no,
+                                    "did not find expected tag URI",
+                                ))
+                            }
+                            _ => {}
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(c, '|' | '>')
+                        && chars[i + 1..]
+                            .iter()
+                            .all(|x| matches!(x, '+' | '-' | '0'..='9') || x.is_whitespace())
+                    {
+                        block_indent = Some(indent);
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 批次 471：给不带行号的 `yaml: <body>` 诊断补上当前源行号；已带 `line N` 的不重复添加。
 fn with_yaml_line(src_line: usize, err: String) -> String {
     if err.contains("yaml: line ") {
@@ -876,15 +991,15 @@ fn unescape_double(s: &str) -> Result<String, String> {
                     _ => 8,
                 };
                 if i + n >= chars.len() {
-                    return Err("yaml: found unknown escape character".to_string());
+                    return Err("yaml: did not find expected hexdecimal number".to_string());
                 }
                 let hex: String = chars[i + 1..i + 1 + n].iter().collect();
                 let v = u32::from_str_radix(&hex, 16)
-                    .map_err(|_| "yaml: found unknown escape character".to_string())?;
+                    .map_err(|_| "yaml: did not find expected hexdecimal number".to_string())?;
                 out.push(char::from_u32(v).unwrap_or('\0'));
                 i += n;
             }
-            _ => return Err(format!("yaml: found unknown escape character '\\{e}'")),
+            _ => return Err("yaml: found unknown escape character".to_string()),
         }
         i += 1;
     }
@@ -2472,6 +2587,10 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     }
     // 显式标签解码失败（`!!int abc`）按 go-yaml 报错。
     if let Some(e) = yaml_tag_decode_error(text) {
+        return Err(e);
+    }
+    // 双引号转义与 `!!` 空 tag 的 scanner 级诊断（`\q`、`\xzz`、`k: !!`）。
+    if let Some(e) = yaml_scalar_lex_diag(text) {
         return Err(e);
     }
     // JSON 是 YAML 1.2 的子集，官方 `yaml.v3` 直接吃 JSON 文本（`-format yaml` + JSON 配置
@@ -6398,6 +6517,46 @@ mod configfmt_fold_scalar_gap_tests {
 
         let e = parse_scalar_token("'abc").unwrap_err();
         assert!(e.contains("unexpected end of stream"), "{}", e);
+    }
+
+    #[test]
+    fn yaml_scalar_lex_diag_matches_go_yaml() {
+        // 空 tag：`!!` 后没有后缀名。
+        assert_eq!(
+            yaml_to_json("log:\n  loglevel: !!\n").unwrap_err(),
+            "yaml: line 2: did not find expected tag URI"
+        );
+        assert_eq!(
+            yaml_to_json("k: !!\n").unwrap_err(),
+            "yaml: did not find expected tag URI"
+        );
+        // 未知转义：不带具体字符；第 1 行不带行号，之后带。
+        assert_eq!(
+            yaml_to_json("key: \"\\q\"\n").unwrap_err(),
+            "yaml: found unknown escape character"
+        );
+        assert_eq!(
+            yaml_to_json("a: 1\nkey: \"\\z\"\n").unwrap_err(),
+            "yaml: line 2: found unknown escape character"
+        );
+        // 十六进制位数不足或不是 hex。
+        assert_eq!(
+            yaml_to_json("a: 1\nk: \"\\xzz\"\n").unwrap_err(),
+            "yaml: line 2: did not find expected hexdecimal number"
+        );
+        assert_eq!(
+            yaml_to_json("k: \"\\u12\"\n").unwrap_err(),
+            "yaml: did not find expected hexdecimal number"
+        );
+        // 字符串字面量与块标量体里的同一批字符是普通文本，不能误判。
+        for good in [
+            "a: 1\nk: \"ok!!\"\n",
+            "a: 1\nk: 'a!!b'\n",
+            "a: |\n  text !! here\n  quote \"\\q\"\n",
+            "k: \"a\\\\q\"\n",
+        ] {
+            assert!(yaml_to_json(good).is_ok(), "误判: {good:?}");
+        }
     }
 
     #[test]

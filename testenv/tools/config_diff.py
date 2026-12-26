@@ -988,6 +988,23 @@ def builtin_cases() -> list[dict]:
         ["-c", "c.yaml"],
     )
     add_raw("yaml 未知别名", {"c.yaml": "a: *nope\n"}, ["-c", "c.yaml"])
+
+    # go-yaml scanner 层：转义与 tag 的诊断（第 1 行不带行号，之后带 `line N:`）。
+    add_raw("yaml 空 tag 值", {"c.yaml": "log:\n  loglevel: !!\n"}, ["-c", "c.yaml"])
+    add_raw("yaml 空 tag 首行", {"c.yaml": "k: !!\n"}, ["-c", "c.yaml"])
+    add_raw("yaml 未知转义首行", {"c.yaml": 'key: "\\q"\n'}, ["-c", "c.yaml"])
+    add_raw("yaml 未知转义第二行", {"c.yaml": 'a: 1\nkey: "\\z"\n'}, ["-c", "c.yaml"])
+    add_raw("yaml 十六进制转义不足", {"c.yaml": 'a: 1\nk: "\\xzz"\n'}, ["-c", "c.yaml"])
+    add_raw(
+        "yaml 字符串内双叹号合法",
+        {"c.yaml": 'a: 1\nk: "ok!!"\nb: \'x!!y\'\n'},
+        ["-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 块标量体内转义与叹号合法",
+        {"c.yaml": 'a: |\n  text !! here\n  quote "\\q"\n'},
+        ["-c", "c.yaml"],
+    )
     add_raw(
         "yaml map tag 后块映射",
         {"c.yaml": "base: !!map\n  a: 1\noutbounds:\n  - protocol: freedom\n"},
