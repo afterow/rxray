@@ -1705,3 +1705,18 @@ socksout / mux / trojan_server / `socks_connect_line`）统一改走它，源地
   `proxy/http/client.go:79` 用 `target.NetAddr()`。
 
 单测 `fmt_host_brackets_ipv6` 钉住 v4/域名/v6/映射地址/已带括号五种输入。
+
+## 构建期阶段顺序（protocol / 证书 / 告警侧）
+
+`InboundDetourConfig.Build` 的既有顺序是 **streamSettings（transport → TLS）→ handler**，
+出站段一律排在所有入站之后。由此推出三条已验证的语义：
+
+- `protocol` 查表走 `strings.ToLower`（`SOCKS` / `Socks` / `Mixed` 都合法），但报错回显
+  用输入原文，只有 `unknown config id:` 后面是小写。dump 保留原文（`protocol_lower()` 只用于比较）。
+- 证书/密钥的相对路径按 `platform.GetCertLocation`（`xray.location.cert` /
+  `XRAY_LOCATION_CERT`，缺省可执行文件目录）解析，绝对路径原样。所以两个二进制分别放在
+  `testenv/bin` 和 `target/debug` 时，`open <path>` 的绝对前缀天然不同，fuzz 侧按各自
+  exe 目录规整成 `<EXEDIR>/` 占位符再比。
+- 告警落盘时点：入站 handler 失败（如 vless 空 uuid）时 transport 与 REALITY 的 Warning
+  已经在输出里；出站失败时全部入站的 transport / REALITY / 协议告警都已在输出里。
+  jsonspan 的失败快速路径因此要按入站顺序补打，而不是等到实体校验末尾统一入队。

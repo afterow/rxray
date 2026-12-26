@@ -40,7 +40,7 @@ VALUES = [
 ]
 
 
-def clean(lines):
+def clean(lines, exe_dir=None):
     keep = []
     for line in lines:
         body = TS.sub("", line)
@@ -56,13 +56,18 @@ def clean(lines):
             continue
         if "is deprecated" in body or "deprecated, not recommended" in body:
             continue
+        # 证书/密钥的相对路径按各自可执行文件目录解析（`platform.GetCertLocation`），
+        # 两个二进制所在目录不同，绝对路径前缀必然不同，规整成同一个占位符。
+        if exe_dir:
+            body = body.replace(exe_dir + os.sep, "<EXEDIR>/")
         keep.append(body)
     return "\n".join(keep)
 
 
 def run(binary, args, env):
     proc = subprocess.run([binary] + args, capture_output=True, text=True, env=env)
-    text = clean((proc.stdout + proc.stderr).splitlines())
+    exe_dir = os.path.dirname(os.path.abspath(binary))
+    text = clean((proc.stdout + proc.stderr).splitlines(), exe_dir)
     if "panic: runtime error" in text:
         return "PANIC", text
     return proc.returncode, text
