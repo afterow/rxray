@@ -895,9 +895,22 @@ pub(crate) async fn spawn_inbound_listeners(
                         Ok((c, _)) => {
                             let peer = c.peer_addr().ok();
                             let mut first = [0u8; 1];
-                            let socks_first = c
-                                .peek(&mut first)
-                                .await
+                            let peeked = c.peek(&mut first).await;
+                            // 官方 `proxy/socks:Process` 是先读 1 字节再分流：读到 0 字节 EOF
+                            // 时记 `Connection closed immediately, likely health check connection`
+                            // （Info）后正常返回，既不进 HTTP 回退、也不落 malformed。
+                            if let Ok(0) = peeked {
+                                let sid = crate::session::new_id();
+                                log_line(
+                                    LogLevel::Info,
+                                    &format!(
+                                        "[{sid}] proxy/socks: Connection closed immediately, likely \
+health check connection"
+                                    ),
+                                );
+                                continue;
+                            }
+                            let socks_first = peeked
                                 .map(|n| n > 0 && (first[0] == 0x05 || first[0] == 0x04))
                                 .unwrap_or(false);
                             if !socks_first {
