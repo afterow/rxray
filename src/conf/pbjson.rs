@@ -1441,7 +1441,9 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
 
     let bytes: Vec<u8> = if has_pb {
         if positional.len() != 1 {
-            return Err("Only one protobuf config file is allowed".to_string());
+            return Err(
+                "failed to load config: core: Only one protobuf config file is allowed".to_string(),
+            );
         }
         read_input(&positional[0])?
     } else {
@@ -1459,7 +1461,10 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
                 ));
             }
             if f == "protobuf" {
-                return Err("Only one protobuf config file is allowed".to_string());
+                return Err(
+                    "failed to load config: core: Only one protobuf config file is allowed"
+                        .to_string(),
+                );
             }
             // 官方 `mergeConfigs` 先打 `Reading config` 再读文件：读失败时这行也已经在
             // stdout 上（`convert pb a.json nope.json` 实测与 `-test` 同）。

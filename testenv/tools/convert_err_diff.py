@@ -114,6 +114,15 @@ OUT_CASES = [
     ("输出到只读文件", "@readonly", None),
 ]
 
+# 多输入混用：官方 `core.GetMergedConfig` 只允许一个 protobuf 配置文件。
+# (名字, 输入占位列表, 已知原因)；`@cfg` 是合法的 JSON 配置，`@pb` 是现生成的合法 pb。
+MIX_CASES = [
+    ("混用 json+pb", ["@cfg", "@pb"], None),
+    ("两个 pb", ["@pb", "@pb"], None),
+    ("json+不存在的 pb", ["@cfg", "@missingpb"], None),
+    ("多 json 合并", ["@cfg", "@cfg2"], None),
+]
+
 
 def run(binary, sub, path, out, workdir, strict=False):
     env = {**os.environ, "XRAY_LOCATION_ASSET": os.path.join(TESTENV, "bin")}
@@ -229,6 +238,41 @@ def main():
                 fh.write("")
             os.chmod(out, 0o400)
         cmp(name, "pb", out_cfg, known_reason, out=out)
+
+    for name, items, known_reason in MIX_CASES:
+        if args.keyword and args.keyword not in name:
+            continue
+        cfg2 = os.path.join(workdir, "mix2.json")
+        with open(cfg2, "w") as fh:
+            fh.write(json.dumps({"inbounds": [{"port": 1081, "protocol": "socks", "settings": {}}]}))
+        files = []
+        for it in items:
+            files.append({"@cfg": out_cfg, "@cfg2": cfg2, "@pb": good_pb, "@missingpb": os.path.join(workdir, "missing.pb")}[it])
+        out = os.path.join(workdir, "mix.pb")
+        for target in ("official", "rxray"):
+            if os.path.isfile(out):
+                os.remove(out)
+            binary = args.official if target == "official" else args.rxray
+            argv = [binary, "convert", "pb", "-o", out, *files]
+            p = subprocess.run(argv, capture_output=True, text=True, cwd=workdir,
+                               env={**os.environ, "XRAY_LOCATION_ASSET": os.path.join(TESTENV, "bin")})
+            text = TS.sub("", p.stdout + p.stderr)
+            text = "\n".join(
+                l for l in text.splitlines() if "infra/conf/serial: Reading config" not in l
+                and "infra/conf: [" not in l
+            ).strip()
+            if target == "official":
+                orc, otext = p.returncode, text
+            else:
+                rrc, rtext = p.returncode, text
+        if orc == rrc and otext == rtext:
+            same += 1
+        elif known_reason:
+            known += 1
+            print(f"KNOWN {name}（{known_reason}）")
+        else:
+            diff += 1
+            bad.append((name, orc, otext, rrc, rtext))
 
     for name, orc, otext, rrc, rtext in bad:
         print(f"DIFF {name}: rc 官方={orc} rxray={rrc}")
