@@ -1314,7 +1314,18 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
             if list.len() != 1 {
                 return Err("VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead".into());
             }
-            user_obj = list[0].as_object().cloned().unwrap_or_default();
+            // 官方先 `json.Unmarshal(rawUser, &protocol.User)`：元素不是对象直接报类型错，
+            // 不会退化到空用户（否则会误报成 `encryption` 缺失）。
+            user_obj = match list[0].as_object() {
+                Some(o) => o.clone(),
+                None if list[0].is_null() => Map::new(),
+                None => {
+                    return Err(format!(
+                        "VLESS users: invalid user > json: cannot unmarshal {} into Go value of type protocol.User",
+                        crate::app::validate::go_json_kind(&list[0])
+                    ))
+                }
+            };
         }
         None => {
             // 简化写法：id/flow/encryption 等直接写在 settings 上
@@ -32612,5 +32623,22 @@ mod xhttp_settings_branch_gap_tests {
     fn xs_h2_params_null_omitted() {
         let out = build_xhttp_settings(&json!({"h2Params": null})).unwrap();
         assert!(!out.as_object().unwrap().contains_key("h2Params"));
+    }
+}
+
+#[cfg(test)]
+mod vless_vnext_users_type_tests {
+    use super::*;
+
+    #[test]
+    fn non_object_users_member_reports_type_error() {
+        let cfg = json!({
+            "vnext": [{"address": "127.0.0.1", "port": 443, "USERS": [[]]}]
+        });
+        let err = build_vless_outbound(&cfg).unwrap_err();
+        assert!(
+            err.contains("VLESS users: invalid user > json: cannot unmarshal array into Go value of type protocol.User"),
+            "{err}"
+        );
     }
 }

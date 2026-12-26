@@ -173,6 +173,21 @@ def builtin_cases() -> list[dict]:
     add("未知 protocol 报 unknown config id 用小写", {"inbounds": [{
         "port": 1080, "protocol": "NoSuchProto", "settings": {}}],
         "outbounds": [{"protocol": "freedom"}]})
+    add("vless vnext users 元素为数组报类型错", {
+        "inbounds": [{"port": 1080, "protocol": "socks",
+                      "settings": {"udp": True}}],
+        "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+            "address": "a.com", "port": 443, "users": [[]]}]}}]})
+    add("vless vnext users 大写键同样报类型错", {
+        "inbounds": [{"port": 1080, "protocol": "socks",
+                      "settings": {"udp": True}}],
+        "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+            "address": "a.com", "port": 443, "USERS": ["x"]}]}}]})
+    add("vmess vnext users 元素为数组报 invalid VMess user", {
+        "inbounds": [{"port": 1080, "protocol": "socks",
+                      "settings": {"udp": True}}],
+        "outbounds": [{"protocol": "vmess", "settings": {"vnext": [{
+            "address": "a.com", "port": 443, "users": [[]]}]}}]})
     add("port 用 env 前缀且变量未设置", {"inbounds": [{
         "port": "env:RXRAY_UNSET_PORT_ENV_CASE", "protocol": "socks",
         "settings": {"udp": True}}], "outbounds": [freedom]})

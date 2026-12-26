@@ -6850,6 +6850,16 @@ fn outbound_handler_required_error(
             return None;
         }
         for u in users {
+            // 官方 handler 先把每个成员 `json.Unmarshal` 成 `protocol.User`：非对象（非 null）
+            // 直接报类型错，早于 uuid 解析与用户级 encryption 检查。
+            if proto == "vless" && !is_null(u) && !matches!(u.kind, Kind::Object(_)) {
+                return Some(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol vless > \
+infra/conf: VLESS users: invalid user > json: cannot unmarshal {} into Go value of type protocol.User",
+                    kind_name(&u.kind)
+                ));
+            }
             // 官方 handler 先按 `Account.ID` 做 uuid 解析：`id` 缺席即空串，
             // 报空 UUID，早于用户级 encryption 检查。
             if let Kind::Object(uf) = &u.kind {
@@ -12811,6 +12821,28 @@ mod settings_type_tests {
             Some("conf.MasqueClientConfig")
         );
         assert_eq!(outbound_settings_type("unknown"), None);
+    }
+
+    /// 官方先把 `vnext[].users` 的每个成员 `json.Unmarshal` 成 `protocol.User`：非对象
+    /// （null 除外）直接报类型错，早于 uuid 与 encryption 检查；vless 与 vmess 文案前缀不同。
+    #[test]
+    fn vnext_users_element_type_error() {
+        let vl = r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"USERS":[[]]}]}}]}"#;
+        let msg = outbound_settings_error(vl).unwrap();
+        assert!(
+            msg.ends_with("failed to build outbound handler for protocol vless > infra/conf: VLESS users: invalid user > json: cannot unmarshal array into Go value of type protocol.User"),
+            "{msg}"
+        );
+        let vm = r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"a.com","port":443,"users":["x"]}]}}]}"#;
+        let msg = outbound_settings_error(vm).unwrap();
+        assert!(
+            msg.contains("invalid VMess user > json: cannot unmarshal string"),
+            "{msg}"
+        );
+        // null 成员按 Go 语义解成零值用户，落到空 UUID 报错。
+        let nul = r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"users":[null]}]}}]}"#;
+        let msg = outbound_settings_error(nul).unwrap();
+        assert!(msg.ends_with("common/uuid: invalid UUID: "), "{msg}");
     }
 
     /// 官方 `Protocol.Build` 查表用 `strings.ToLower`，所以 `SOCKS` / `Socks` 都能过
