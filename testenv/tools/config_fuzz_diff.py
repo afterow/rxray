@@ -15,6 +15,8 @@
 - 官方运行期 `[Debug] app/log: Logger started` / `creating stream worker` 行：本仓不打；
 - 弃用告警（`is deprecated, not recommended`）走官方异步 logger，随退出竞态丢行；
 - `Reading config` 行同样是异步 logger，偶发丢失；
+- 其余 `[Info]` 行（如 finalmask xdns 的 `infra/conf: <name>. <cap>`）同属异步 logger，
+  成功/失败退出时都可能丢行，一并按噪音过滤；
 - 官方在部分输入上直接 panic（SIGSEGV），本仓正常报错，不复刻 panic。
 """
 import argparse
@@ -47,6 +49,10 @@ def clean(lines):
         if body.startswith("[Debug]"):
             continue
         if "Reading config" in body:
+            continue
+        # 官方 Info 走异步 logger：`Reading config`、xdns 的 `<name>. <cap>` 等都会随
+        # 退出竞态丢行（实测 4/6~5/6 可见），按测量噪音过滤。
+        if body.startswith("[Info]"):
             continue
         if "is deprecated" in body or "deprecated, not recommended" in body:
             continue

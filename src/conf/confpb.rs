@@ -1379,18 +1379,18 @@ fn vmess_security(text: &str) -> &'static str {
 }
 
 fn build_vmess_account(obj: &Map<String, Value>, outbound: bool) -> Result<Value, String> {
-    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    // 官方 `encoding/json` 的字段匹配先精确后忽略大小写（`get_ci`），`ID`/`SECURITY`
+    // 这类大写写法与官方一样能认出来。
+    let id = get_ci(obj, "id").and_then(|v| v.as_str()).unwrap_or("");
     if id.is_empty() {
         return Err("invalid VMess user (missing id)".into());
     }
     let id = normalize_uuid(id)?;
-    let security = obj
-        .get("security")
+    let security = get_ci(obj, "security")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let experiments = obj
-        .get("experiments")
+    let experiments = get_ci(obj, "experiments")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -1453,7 +1453,7 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
         ],
         "vmess settings",
     )?;
-    let vnext: Vec<Value> = match obj.get("vnext").and_then(|v| v.as_array()) {
+    let vnext: Vec<Value> = match get_ci(&obj, "vnext").and_then(|v| v.as_array()) {
         Some(list) => list.clone(),
         None => vec![Value::Object(Map::new())],
     };
@@ -1464,8 +1464,10 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
     // 官方 `VMessOutboundConfig.Build` 的顺序是：vnext 数量 → `users` 数量 → `address`。
     // 简化写法（顶层 `address` 非 null）时官方自己塞 `Users: [{}]`，算 1 个成员；
     // 显式写了 `vnext` 却没带 `users` 时 `len(nil) != 1`，直接报 users 那条。
-    let simplified = obj.get("address").map(|v| !v.is_null()).unwrap_or(false);
-    let users = rec.get("users").and_then(|v| v.as_array());
+    let simplified = get_ci(&obj, "address")
+        .map(|v| !v.is_null())
+        .unwrap_or(false);
+    let users = get_ci(&rec, "users").and_then(|v| v.as_array());
     let users_ok = match users {
         Some(list) => list.len() == 1,
         None => simplified,
@@ -1480,7 +1482,7 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
         }
         None => {
             for key in ["id", "security", "experiments", "level", "email"] {
-                if let Some(v) = obj.get(key) {
+                if let Some(v) = get_ci(&obj, key) {
                     user_obj.insert(key.to_string(), v.clone());
                 }
             }
@@ -1490,16 +1492,15 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
         .get("address")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| obj.get("address").and_then(|v| v.as_str()))
+        .or_else(|| get_ci(&obj, "address").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     if address.is_empty() {
         return Err("VMess vnext: \"address\" is not set".into());
     }
-    let port = rec
-        .get("port")
+    let port = get_ci(&rec, "port")
         .and_then(|v| v.as_u64())
-        .or_else(|| obj.get("port").and_then(|v| v.as_u64()))
+        .or_else(|| get_ci(&obj, "port").and_then(|v| v.as_u64()))
         .unwrap_or(0);
     let mut server = Map::new();
     server.insert("address".into(), json!(address));
@@ -7416,6 +7417,26 @@ fn check_xdns_domain(
     Ok(())
 }
 
+/// 官方 `xdns.NewDomain` 里的 `cap`：`base32.StdEncoding(NoPadding).DecodedLen` 表，
+/// 由 `lenLimit`/`labelLimit` 与名字补齐到上限后的可用载荷长度推出来。
+fn xdns_domain_cap(name: &str, len_limit: i32, label_limit: i32) -> Result<usize, String> {
+    // `dnsmessage.Name.Length` 是 wire 长度（长度字节 + 各 label）去掉结尾 0。
+    let wire: usize = name.split('.').map(|label| 1 + label.len()).sum();
+    let rest = len_limit as usize - wire - 1;
+    let label_limit = label_limit as usize;
+    let n = rest / (label_limit + 1);
+    let left = rest % (label_limit + 1);
+    let mut total = n * label_limit;
+    if left > 1 {
+        total += left - 1;
+    }
+    let cap = total * 5 / 8;
+    if cap < 17 {
+        return Err("cap < 17".into());
+    }
+    Ok(cap)
+}
+
 fn build_xdns_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let mut domains_out = Vec::new();
     if let Some(arr) = obj.get("domains").and_then(|v| v.as_array()) {
@@ -7442,6 +7463,10 @@ fn build_xdns_mask(obj: &Map<String, Value>) -> Result<Value, String> {
             let names = strict_string_array(dobj.get("names"))?;
             for name in &names {
                 check_xdns_domain(name, len_limit, label_limit, edns0)?;
+                // 官方 `XDNS.Build`：每个名字过 `xdns.NewDomain` 后打一条
+                // `errors.LogInfo(ctx, domain.Show())`，`Show` 是 `<name>. <cap>`。
+                let cap = xdns_domain_cap(name, len_limit, label_limit)?;
+                crate::app::log::print_conf_info(&format!("{name}. {cap}"));
                 let mut proto = Map::new();
                 proto.insert("name".into(), json!(name));
                 proto.insert("lenLimit".into(), json!(len_limit));
@@ -11103,6 +11128,20 @@ mod tests {
             .decode("CtMBCgFpEqgBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKDAQoICgYIuAgQuAgadyoDdGNwUnAKLnhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay5ub2lzZS5Db25maWcSPggBEAIaLDgCQgQSAgECQgYIARgKIBRCAggEQgIIBUICCAZCBggCGAUgBUIGCAMYASADGgoIBRAGIAMwATgCGiMKHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEgIgARJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
             .unwrap();
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn xdns_domain_cap_matches_official() {
+        // 官方 `xdns.NewDomain` 的 `cap`（`a.com. 152` 这类 Info 行里的数字）。
+        assert_eq!(xdns_domain_cap("a.com", 255, 63).unwrap(), 152);
+        assert_eq!(xdns_domain_cap("a.com", 255, 20).unwrap(), 147);
+        assert_eq!(xdns_domain_cap("a.b.c.d.com", 255, 63).unwrap(), 148);
+        // 带尾点的名字按空 label 计入 wire 长度。
+        assert_eq!(xdns_domain_cap("a.com.", 255, 63).unwrap(), 151);
+        assert_eq!(
+            xdns_domain_cap("a.com", 20, 63).unwrap_err(),
+            "cap < 17".to_string()
+        );
     }
 
     #[test]

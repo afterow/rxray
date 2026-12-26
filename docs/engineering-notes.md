@@ -642,8 +642,8 @@ python3 testenv/tools/config_diff.py --rxray target/debug/rxray   # 本地 dev �
 
 归一化只做三件事：去时间戳、临时目录换 `<tmp>`、丢版本横幅与 `[Info]` 行。`[Info]` 必须丢，
 因为两边把 Info 写不同流（stdout/stderr），合并收集时顺序会抖动，制造假 DIFF。
-用例可用 `known` 标注已知差异（只记录、不算失败）。当前 1368 条用例里稳定一致的约 1355 条，
-`known` 11~13 条，剩余 0 条不一致；其中 JSON 语法错的报错文案（serde 带行列号、Go 带非法字符）
+用例可用 `known` 标注已知差异（只记录、不算失败）。当前 1736 条用例里 `-test` 模式约
+1717 条一致、`known` 17~19 条，`-dump` 模式 1723 条一致、`known` 12~13 条，剩余 0 条不一致；其中 JSON 语法错的报错文案（serde 带行列号、Go 带非法字符）
 是 `known` 的第一条，其余 `known` 见本文档「不可移植差异」各段。`known` 条数会小幅抖动，
 是官方异步 logger 竞态造成的 FLAKY，不是回归。
 
@@ -687,6 +687,24 @@ toml 数字越界的**文案**已按 go-toml 复刻（剥掉 `_` 与 `0x/0o/0b` 
 报错文案里用 `%#v` 回显内部结构，例如
 `(2, 2): unknown type for path a (a): *toml.tomlValue (&toml.tomlValue{value:1, comment:"", ...})`。
 本仓报 `(2, 2): duplicated tables`，位置一致、后半段不可移植，登记为已知。
+
+**字段名大小写（12-27）**：官方 `encoding/json` 对 struct 字段先精确、再忽略大小写匹配，
+所以 `"ID"`、`"ADDRESS"`、`"PORT"` 这些写法都合法。本仓 typed 结构是 serde derive（敏感），
+已给 `User`/`VNext`/`TrojanServer` 的关键字段补了 `alias`（全大写与首字母大写两种写法），
+覆盖 fuzz 里 `swapcase` 造出的主流形态；任意大小写（如 `iD`）仍未覆盖。
+`confpb` 侧的 `build_vmess_account`/`build_vmess_outbound` 同时改用 `get_ci`。
+
+**`inbounds[].port` 跨段累加（12-27）**：官方 `PortList.UnmarshalJSON` 每次 append，重复键
+（含跨两段 `inbounds` 按下标合并的元素）都累加成 `"1080,1081"`；本仓在 `GoNode::merge` 里
+按 `inbounds.port` 专门拼串，优先级高于 `replaces_instead_of_merges`。
+
+**`finalmask xdns` 的 cap（12-27）**：官方 `XDNS.Build` 逐名字打
+`[Info] infra/conf: <name>. <cap>`，`cap` 由 `lenLimit`/`labelLimit` 与 base32（NoPadding）
+解码长度表推出（`cap < 17` 报错）。`-test` 走 `net/xdns`（早已实现），`convert pb` 走
+`confpb::build_xdns_mask`，这次补上 `xdns_domain_cap` 与 Info 行，两侧实测一致。
+已知残留：同一条 mask 链里 `xdns` 之后紧跟非法项时，官方是逐条 Build（Info 已刷出），
+本仓的后续项形状错在 jsonspan 预检就短路，这行 Info 会丢；`REALITY` 的 Choosing 告警同理
+（官方在 TLS Build 期就打印，本仓要等整条入站校验完才入队）。
 
 **已知差异（12-26）**：畸形表数组头（`[[` 一族）。go-toml v1 的表数组键词法是个显式
 状态机，同一个 `[[` 前缀下的几种畸形各自报不同文案与列号：

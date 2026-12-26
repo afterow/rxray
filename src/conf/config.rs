@@ -1767,14 +1767,14 @@ where
 pub struct TrojanServer {
     /// 字段全部按官方 `Build` 期的顺序校验：servers 数量 → address → port →
     /// password → method/flow，所以这里保留缺省值让校验函数自己报官方文案。
-    #[serde(default)]
+    #[serde(default, alias = "ADDRESS", alias = "Address")]
     pub address: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "PORT", alias = "Port")]
     pub port: Option<u16>,
-    #[serde(default)]
+    #[serde(default, alias = "PASSWORD", alias = "Password")]
     pub password: Option<String>,
     /// shadowsocks 出站：与 `password` 搭配的加密方法名。
-    #[serde(default)]
+    #[serde(default, alias = "METHOD", alias = "Method")]
     pub method: Option<String>,
     /// socks/http outbound 的 `servers[].users`（官方 `SocksRemoteConfig/HTTPRemoteConfig`）。
     /// 官方在 `Build` 里逐元素 `json.Unmarshal`，`null` 元素是空操作，这里同样放开
@@ -1789,66 +1789,86 @@ pub struct TrojanServer {
 #[derive(Debug, Deserialize, Clone)]
 pub struct VNext {
     /// 官方 `Address *Address`：缺省为 nil，由 `Build` 报 `"address" is not set`。
-    #[serde(default)]
+    #[serde(default, alias = "ADDRESS", alias = "Address")]
     pub address: Option<String>,
     /// 官方 `uint16`；`null` 解成 0（批次 333）
-    #[serde(default, deserialize_with = "de_lenient_u16_zero")]
+    #[serde(
+        default,
+        deserialize_with = "de_lenient_u16_zero",
+        alias = "PORT",
+        alias = "Port"
+    )]
     pub port: u16,
-    #[serde(default, deserialize_with = "de_vec_user_keep_null")]
+    #[serde(
+        default,
+        deserialize_with = "de_vec_user_keep_null",
+        alias = "USERS",
+        alias = "Users"
+    )]
     pub users: Vec<User>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct User {
     /// 官方 `string`；`null` 解成空串（随后由 Build 报 `common/uuid: invalid UUID: `）
-    #[serde(default, deserialize_with = "de_lenient_string_zero")]
+    #[serde(
+        default,
+        deserialize_with = "de_lenient_string_zero",
+        alias = "ID",
+        alias = "Id"
+    )]
     pub id: String,
     /// masque 入站的 `users[]`：官方以 `email` 作为账号标识，`pass` 作为密码。
-    #[serde(default)]
+    #[serde(default, alias = "EMAIL", alias = "Email")]
     pub email: Option<String>,
     /// socks/http 出站 `servers[].users[]` 的用户名（官方 `SocksAccount.username`，
     /// JSON 键是 `user`；与 vless 的 `id`、masque 的 `email` 区分）。
-    #[serde(default)]
+    #[serde(default, alias = "USER", alias = "User")]
     pub user: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "PASS", alias = "Pass")]
     pub pass: Option<String>,
-    #[serde(default, rename = "level")]
+    #[serde(default, rename = "level", alias = "LEVEL", alias = "Level")]
     pub level: Option<u32>,
     /// trojan 入站客户端用 `password` 而不是 `id`。
-    #[serde(default)]
+    #[serde(default, alias = "PASSWORD", alias = "Password")]
     pub password: Option<String>,
     /// shadowsocks 用户级 `method`（官方 `ShadowsocksUserConfig.Cipher`）：非 2022 的
     /// 多用户形态要求它是合法 cipher，2022 多用户形态要求它为空。
-    #[serde(default, rename = "method")]
+    #[serde(default, rename = "method", alias = "METHOD", alias = "Method")]
     pub cipher: Option<String>,
     /// hysteria 协议入站/出站的账号口令（官方 `proxy/hysteria.Account.auth`）。
-    #[serde(default)]
+    #[serde(default, alias = "AUTH", alias = "Auth")]
     pub auth: Option<String>,
-    #[serde(default, deserialize_with = "de_string_or_empty")]
+    #[serde(
+        default,
+        deserialize_with = "de_string_or_empty",
+        alias = "FLOW",
+        alias = "Flow"
+    )]
     #[allow(dead_code)]
     pub flow: String,
     /// vmess 用户：body 加密（`auto` / `none` / `aes-128-gcm` / `chacha20-poly1305`）。
-    #[serde(default)]
+    #[serde(default, alias = "SECURITY", alias = "Security")]
     pub security: Option<String>,
     /// 为兼容性接受；仅 AEAD 的构建会忽略 alterId。
     /// 官方 26.11.9 已弃用 `alterId`：任何 JSON 形态都静默忽略（批次 333）
-    #[serde(default, rename = "alterId")]
+    #[serde(default, rename = "alterId", alias = "ALTERID", alias = "AlterId")]
     #[allow(dead_code)]
     pub alter_id: Option<serde_json::Value>,
     /// vmess `experiments`（官方 `TestsEnabled`）：`AuthenticatedLength` 等。
-    #[serde(default)]
+    #[serde(default, alias = "EXPERIMENTS", alias = "Experiments")]
     pub experiments: Option<String>,
     /// vless 出站 users：`encryption`（`none` 或 `mlkem768x25519plus.` 的尾串）。
-    #[serde(default)]
+    #[serde(default, alias = "ENCRYPTION", alias = "Encryption")]
     pub encryption: Option<String>,
     /// vless 出站 users：`xorMode`（0 native / 1 xorpub / 2 random）。
-    #[serde(default, rename = "xorMode")]
+    #[serde(default, rename = "xorMode", alias = "XORMODE", alias = "XorMode")]
     pub xor_mode: Option<u32>,
     /// vless 出站 users：`seconds`（0 = 1-RTT，>0 = 允许 0-RTT）。
-    #[serde(default)]
+    #[serde(default, alias = "SECONDS", alias = "Seconds")]
     pub seconds: Option<u32>,
     /// vless 出站 users：`padding`（`"100-111-1111.75-0-111"`）。
-    #[serde(default)]
+    #[serde(default, alias = "PADDING", alias = "Padding")]
     pub padding: Option<String>,
     /// vless 入站 client 的 `reverse`（官方 `xray.proxy.vless.Reverse`）：带 `tag` 的用户
     /// 才允许建立反向通道（命令 `rvs`），否则官方在 `GetReverse` 里直接拒。
@@ -3559,6 +3579,39 @@ pub(crate) fn json_depth_overflow(text: &str, limit: usize) -> Option<(usize, us
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod config_go_field_name_tests {
+    use super::*;
+
+    #[test]
+    fn user_and_vnext_accept_any_field_case() {
+        // 官方 `encoding/json` 先精确后忽略大小写匹配 tag，`ID`/`ADDRESS` 这些写法照样认。
+        let u: User = serde_json::from_str(r#"{"ID":"a","EMAIL":"e","Security":"none"}"#).unwrap();
+        assert_eq!(u.id, "a");
+        assert_eq!(u.email.as_deref(), Some("e"));
+        assert_eq!(u.security.as_deref(), Some("none"));
+        let u: User = serde_json::from_str(r#"{"Id":"b","Flow":"xtls-rprx-vision"}"#).unwrap();
+        assert_eq!(u.id, "b");
+        assert_eq!(u.flow, "xtls-rprx-vision");
+
+        let v: VNext =
+            serde_json::from_str(r#"{"ADDRESS":"127.0.0.1","PORT":443,"Users":[{"ID":"c"}]}"#)
+                .unwrap();
+        assert_eq!(v.address.as_deref(), Some("127.0.0.1"));
+        assert_eq!(v.port, 443);
+        assert_eq!(v.users[0].id, "c");
+    }
+
+    #[test]
+    fn trojan_server_accepts_any_field_case() {
+        let s: TrojanServer =
+            serde_json::from_str(r#"{"Address":"t.example","PORT":443,"PASSWORD":"pw"}"#).unwrap();
+        assert_eq!(s.address.as_deref(), Some("t.example"));
+        assert_eq!(s.port, Some(443));
+        assert_eq!(s.password.as_deref(), Some("pw"));
+    }
 }
 
 #[cfg(test)]
