@@ -1276,7 +1276,10 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
                 format_of(path)
             };
             if f.is_empty() {
-                return Err(format!("Failed to get format of {path}"));
+                // 官方 `core.GetMergedConfig`：扩展名不认时报 `core: Failed to get format of …`。
+                return Err(format!(
+                    "failed to load config: core: Failed to get format of {path}"
+                ));
             }
             if f == "protobuf" {
                 return Err("Only one protobuf config file is allowed".to_string());

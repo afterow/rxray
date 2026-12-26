@@ -55,7 +55,12 @@ CASES = [
                                                    "xhttpSettings": {"headers": {"host": "a.com"}}}}])), None),
     ("version min 过高", json.dumps(base(version={"min": "99.0"})), None),
     ("路径不存在", None, None),  # 特殊：文件不存在
-    ("toml 语法错", 'inbounds = [', "yaml/toml 语法错文案", ),
+    ("目录当作配置", "@dir", None),
+    ("扩展名不认", "@noext", None),
+    ("toml 数组未闭合", "inbounds = [\n", None),
+    ("toml 键非法", '{"a":}\n', None),
+    ("yaml 语法错", "a: [\n", None),
+    ("yaml 根是标量", "plain scalar\n", None),
     ("yaml 嵌套类型错", 'inbounds: 1\n', None),
 ]
 
@@ -85,6 +90,13 @@ def main():
             continue
         if body is None:
             path = os.path.join(workdir, "missing.json")
+        elif body == "@dir":
+            path = os.path.join(workdir, "confdir.json")
+            os.makedirs(path, exist_ok=True)
+        elif body == "@noext":
+            path = os.path.join(workdir, "plainconf")
+            with open(path, "w") as fh:
+                fh.write("{}")
         else:
             ext = ".toml" if name.startswith("toml") else (".yaml" if name.startswith("yaml") else ".json")
             path = os.path.join(workdir, "c" + ext)

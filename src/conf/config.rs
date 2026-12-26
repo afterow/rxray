@@ -3117,6 +3117,11 @@ infra/conf/serial: failed to read config file{sep}{detail}"
             chain(&strip_position(&detail))
         })?;
     }
+    // 顶层必须能解成 `conf.Config`（struct）：标量/数组报
+    // `json: cannot unmarshal <type> into Go value of type conf.Config`。
+    if let Some(err) = go_json_top_type_error(text, &value) {
+        return Err(chain(&err));
+    }
     if let Some((_pos, msg)) = decode_span_error_pos(text, path) {
         return Err(format!("failed to load config: {msg}"));
     }

@@ -6592,18 +6592,35 @@ mod configfmt_json_dup_key_tests {
 
 /// 按扩展名加载配置为 JSON AST：json/jsonc 走注释剥离，yaml/toml 先转 JSON。
 pub fn load_config_value(path: &str) -> Result<Value, String> {
-    let raw = read_input(path)?;
-    let text = String::from_utf8_lossy(&raw).to_string();
     let format = if path == "stdin:" {
         "json"
     } else {
-        format_of(path)
+        let f = format_of(path);
+        if f.is_empty() {
+            "json"
+        } else {
+            f
+        }
     };
-    match format {
-        "json" | "" => {}
-        "yaml" | "toml" | "protobuf" => {}
-        _ => {}
-    }
+    // 官方 `mergeConfigs` 的包装：读文件错是 `failed to read config: &{Name:… Format:…} > …`，
+    // 解码/格式转换错是 `failed to decode config: &{Name:… Format:…} > …`，外层统一
+    // `failed to load config: `。
+    let decode_chain = |detail: String| -> String {
+        format!(
+            "failed to load config: infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
+infra/conf/serial: {detail}"
+        )
+    };
+    let raw = read_input(path).map_err(|e| {
+        let detail = e
+            .strip_prefix("failed to load config: ")
+            .unwrap_or(&e)
+            .to_string();
+        format!(
+            "failed to load config: infra/conf/serial: failed to read config: &{{Name:{path} Format:{format}}} > {detail}"
+        )
+    })?;
+    let text = String::from_utf8_lossy(&raw).to_string();
     let json_text: String = match format {
         "protobuf" => {
             return Err(format!(
@@ -6611,20 +6628,22 @@ pub fn load_config_value(path: &str) -> Result<Value, String> {
             ))
         }
         "yaml" => {
-            let v =
-                yaml_to_json(&text).map_err(|e| format!("failed to convert yaml to json: {e}"))?;
-            serde_json::to_string(&v).map_err(|e| format!("failed to convert yaml to json: {e}"))?
+            let v = yaml_to_json(&text)
+                .map_err(|e| decode_chain(format!("failed to convert yaml to json > {e}")))?;
+            serde_json::to_string(&v)
+                .map_err(|e| decode_chain(format!("failed to convert yaml to json > {e}")))?
         }
         "toml" => {
-            let v =
-                toml_to_json(&text).map_err(|e| format!("failed to convert toml to map: {e}"))?;
-            serde_json::to_string(&v).map_err(|e| format!("failed to convert map to json: {e}"))?
+            let v = toml_to_json(&text)
+                .map_err(|e| decode_chain(format!("failed to convert toml to map > {e}")))?;
+            serde_json::to_string(&v)
+                .map_err(|e| decode_chain(format!("failed to convert map to json > {e}")))?
         }
         _ => text,
     };
     let cleaned = match decode_json_text(&json_text) {
         Ok(c) => c,
-        Err(e) => return Err(format!("failed to decode config: {e}")),
+        Err(e) => return Err(format!("failed to load config: {e}")),
     };
     // 官方 convert 与 `-test` 共用同一个 `DecodeJSONConfig`：语法错、解码期类型错
     // 都要在这里就以 Go 文案 + `failed to load config: …` 外包装返回。
