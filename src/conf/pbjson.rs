@@ -1445,8 +1445,8 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
         }
         read_input(&positional[0])?
     } else {
-        let mut merged: Option<Value> = None;
-        for (idx, path) in positional.iter().enumerate() {
+        let mut files: Vec<(String, Value)> = Vec::with_capacity(positional.len());
+        for path in positional.iter() {
             let f = if path == "stdin:" {
                 "json"
             } else {
@@ -1461,18 +1461,19 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
             if f == "protobuf" {
                 return Err("Only one protobuf config file is allowed".to_string());
             }
-            let parsed = crate::configfmt::load_config_value(path)?;
-            // 官方 `mergeConfigs` 在每个文件解码成功后打一行 `Reading config`（stdout）。
+            // 官方 `mergeConfigs` 先打 `Reading config` 再读文件：读失败时这行也已经在
+            // stdout 上（`convert pb a.json nope.json` 实测与 `-test` 同）。
             crate::app::log::print_serial_log(path);
-            match &mut merged {
-                None => merged = Some(parsed),
-                Some(base) => {
-                    let _ = idx;
-                    crate::configfmt::override_config(base, &parsed, path);
-                }
-            }
+            let parsed = crate::configfmt::load_config_value(path)?;
+            files.push((path.clone(), parsed));
         }
-        let cfg = merged.unwrap_or(Value::Object(Map::new()));
+        // 官方 convert 与 `-test` 共用 `mergeConfigs`：合并语义、以及 `appended/updated/
+        // prepend … with tag:` 这些 Info 行都走同一份实现。
+        let (merged_cfg, logs) = crate::mergeconf::merge_configs_logged(&files);
+        for line in &logs {
+            crate::app::log::print_conf_info(line);
+        }
+        let cfg = merged_cfg;
         // 官方 convert 与 `-test` 共用 `Config.Build`：Build 期错误链除最外层
         // `failed to load config: ` 与 `-test` 完全一致。这里先跑一遍 `-test` 的
         // 整条 Build 校验，命中 Build 期错误就直接用它（解码期错误上一步已报过）。

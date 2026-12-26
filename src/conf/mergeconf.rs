@@ -218,6 +218,11 @@ fn load_merged_inner(
     // 合并时后文件的 `rules` 整段覆盖前文件，所以这里保留**最后一次**出现的原文。
     let mut rules_raw: Option<Vec<String>> = None;
     for p in paths {
+        // 官方 `mergeConfigs` 是**先打 `Reading config` 再读文件**：文件读不到/解码失败时
+        // 这一行同样已经在 stdout 上（实测 `-test -c a.json -c nope.json` 会先打两行）。
+        if verbose {
+            crate::print_serial_log(p);
+        }
         let fmt = if by_ext {
             crate::configfmt::config_format_by_ext(p)
         } else {
@@ -365,10 +370,6 @@ fn load_merged_inner(
                 fmt,
                 &format!("infra/conf/serial: failed to read config file > {err}"),
             ));
-        }
-        if verbose {
-            // 官方 `mergeConfigs` 在每个文件解码成功后才打 `Reading config`（批次 314）
-            crate::print_serial_log(p);
         }
         if let Some(rs) = crate::jsonspan::routing_rules_reprint(&cleaned) {
             rules_raw = Some(rs);
