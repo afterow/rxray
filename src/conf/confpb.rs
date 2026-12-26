@@ -11005,7 +11005,23 @@ mod tests {
                         .expect("decode KAT b64")
                 }
             };
-            assert_eq!(bytes, expected, "{}", path.display());
+            if bytes != expected {
+                // protobuf 里 http headers 一类是 map 字段，Go 侧序列化顺序随机；
+                // 现场跑官方二进制时同一用例可能给出两种字节序。此时退回语义比对，
+                // 只放行「顺序不同、内容相同」，真实字段差异仍然会失败。
+                let same = match (
+                    crate::conf::pb2conf::config_from_pb(&bytes),
+                    crate::conf::pb2conf::config_from_pb(&expected),
+                ) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => false,
+                };
+                assert!(same, "{}（字节与官方不同，且语义也不同）", path.display());
+                eprintln!(
+                    "note: {} 仅 map 字段顺序不同（官方序列化随机）",
+                    path.display()
+                );
+            }
             checked += 1;
         }
         if checked == 0 {

@@ -6739,7 +6739,8 @@ mod configfmt_fold_scalar_gap_tests {
         ] {
             assert_eq!(
                 yaml_to_json(bad).unwrap_err(),
-                "yaml: line 1: mapping values are not allowed in this context",
+                // 这条路径官方不带行号（yaml.v2 该分支直接返回 scanner 错误）。
+                "yaml: mapping values are not allowed in this context",
                 "输入: {bad:?}"
             );
         }
