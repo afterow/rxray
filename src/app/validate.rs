@@ -3071,7 +3071,9 @@ documentation before removal."
         // 官方 `OutboundDetourConfig.Build` 顺序是 streamSettings（含 transport / headers.host
         // 的弃用提示）→ mux → 协议 handler，所以传输层 Warning 必须早于协议 Warning 入队。
         warn_transport(o.stream_settings.as_ref());
-        validate_out_protocol(o)?;
+        // 官方按 detour 解析找配置 id：未注册的出站协议一律 `unknown config id`，且这一步
+        // 早于 handler 层的 transport 限制（`protocol: xdrive` 因此不报
+        // `the xdrive transport can only be used by VLESS`）。
         if !known_out.contains(&o.protocol.as_str()) {
             let tag = o.tag.clone().unwrap_or_default();
             return Err(format!(
@@ -3080,6 +3082,7 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
                 o.protocol
             ));
         }
+        validate_out_protocol(o)?;
         // trojan / shadowsocks 出站的弃用告警已在 handler 分支开头打（要早于 handler 自己的
         // 报错），这里跳过避免重复（实测 ss 出站成功时原本会打两遍）。
         if !matches!(o.protocol.as_str(), "trojan" | "shadowsocks") {

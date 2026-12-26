@@ -1824,6 +1824,14 @@ def builtin_cases() -> list[dict]:
         network="kcp", kcpSettings={"mtu": 1350, "tti": 20, "rto": 10000, "congestion": False}))
     # 官方 `StreamConfig.Build` 早于 detour 解析与协议 settings 校验：入站 stream 里
     # `hysteriaSettings` 的 version 错会先于 vless 的 `decryption` / 未知 protocol 报出。
+    # 官方 detour 解析按 protocol 找配置 id：`xdrive` / `mixed` 都不是出站协议，
+    # 一律 `unknown config id`，且早于 handler 层的 xdrive transport 限制。
+    for _proto in ("xdrive", "mixed", "bogus"):
+        add(f"出站 protocol {_proto} + network xdrive", {
+            "inbounds": [{"port": 1080, "protocol": "socks", "settings": {"udp": True}}],
+            "outbounds": [{"protocol": _proto, "settings": {},
+                           "streamSettings": {"network": "xdrive"}}],
+        })
     # 出站侧同样：`streamSettings.hysteriaSettings` 属 stream 层，先于协议 handler。
     add("出站 vless + hysteriaSettings 空", {
         "inbounds": [{"port": 1080, "protocol": "socks", "settings": {"udp": True}}],

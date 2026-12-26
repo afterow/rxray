@@ -7242,6 +7242,17 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
                 "infra/conf: failed to build outbound config with tag {tag} > infra/conf: failed to load outbound detour config for protocol  > infra/conf: unknown config id: "
             ));
         }
+        // 官方 detour 解析按 `protocol` 找配置 id：未注册的出站协议一律
+        // `unknown config id`（`xdrive` / `mixed` 都不是出站协议），且这一步早于
+        // handler 层的 transport 限制与 settings 反序列化。
+        if outbound_settings_type(&proto).is_none() {
+            emit_stream_warning(raw, fields);
+            return Some(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol {proto} > \
+infra/conf: unknown config id: {proto}"
+            ));
+        }
         // settings 缺失 / null：官方按 `{}` 二次 unmarshal，协议 Build 期照样报
         // （vless/vmess/trojan/shadowsocks 的成员数断言），这条早于后续 outbound。
         let settings_absent = fields
