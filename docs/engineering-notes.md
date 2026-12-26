@@ -688,6 +688,19 @@ toml 数字越界的**文案**已按 go-toml 复刻（剥掉 `_` 与 `0x/0o/0b` 
 `(2, 2): unknown type for path a (a): *toml.tomlValue (&toml.tomlValue{value:1, comment:"", ...})`。
 本仓报 `(2, 2): duplicated tables`，位置一致、后半段不可移植，登记为已知。
 
+**已知差异（12-26）**：畸形表数组头（`[[` 一族）。go-toml v1 的表数组键词法是个显式
+状态机，同一个 `[[` 前缀下的几种畸形各自报不同文案与列号：
+`[[` → `(1, 3): unexpected token unclosed table array key`、
+`[[[` → `(1, 3): unexpected token table array key cannot contain ']'`、
+`[[[]` → `(1, 3): unexpected token unclosed table array key`、
+`[[ ]` → `(1, 3): invalid table array key: empty key`；
+而 `toml_edit` 统一报 `(1, 2): invalid table array key: unexpected end of key`（或空键的
+`(1, 4)`）。这些分支的判定条件（键内容是否为空、`]` 之后是否还有 `]`、行尾位置）互相
+交织，复刻需要重写一遍词法；实测 4 种形态与「非空键的 `[[a]`」行为又不同（后者两侧
+已经一致），投入产出比过低，登记为已知差异（`config_diff.py` 里 4 条 known）。
+其余常见 toml 语法错（未闭合字符串、未闭合数组/内联表、重复键、非法数字、非法布尔）
+抽样 12 条已全部逐字一致。
+
 **已修（12-25）**：内联表内部的重复键（`log = {a = 1, a = 2}`、嵌套 `{y = {z = 1, z = 2}}`）
 go-toml 取「后者覆盖」，toml_edit 直接报 duplicate key。现在解析报重复键时按层扫描 `{...}`
 （跳过字符串与注释里的括号），把每个内联表里非最后出现的同键条目删掉后重试；字符串里的逗号

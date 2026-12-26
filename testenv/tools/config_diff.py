@@ -777,6 +777,22 @@ def builtin_cases() -> list[dict]:
         known="官方 dump 对 routing rules 原样回显原始字节，本仓经 serde 序列化把 E 归一为 e 并补 `+`（需 RawValue 保真）",
     )
 
+    # 畸形表数组头（`[[` 一族）：go-toml 的词法状态机在这里的措辞与列号都无法用
+    # toml_edit 的报错反推（同一前缀 `[[` 下 `[[`、`[[[`、`[[[]`、`[[ ]` 四种各自
+    # 报不同文案与列号），复刻性价比极低，登记为已知差异。
+    for _name, _body in (
+        ("[[ 后直接结束", "[[\n"),
+        ("[[ 后紧跟单个 ]", "[[[\n"),
+        ("[[] 键已闭合但缺表头 ]", "[[[]\n"),
+        ("[[ ] 空键", "[[ ]\n"),
+    ):
+        add_raw(
+            f"TOML 畸形表数组头：{_name}",
+            {"c.toml": _body},
+            ["-c", "c.toml"],
+            known="go-toml 表数组键词法状态机的报错无法用 toml_edit 反推",
+        )
+
     add_raw(
         "TOML 裸反斜杠：表头内反斜杠 [a\\]",
         {"c.toml": "[a\\]\n"},
