@@ -844,24 +844,39 @@ fn yaml_scalar_lex_diag(text: &str) -> Option<String> {
     None
 }
 
-/// 顶层块序列之后出现、go-yaml 无法并入序列的行（实测 26.11.9）：
-/// - 不缩进的 mapping key → `did not find expected '-' indicator`，行号为冲突行 - 1
-/// - 标量项之后更深缩进的 mapping key → `mapping values are not allowed in this context`，行号为冲突行
+/// 块序列之后出现、go-yaml 无法并入序列的行（实测 26.11.9）：
+/// - 与项同缩进的 mapping key：父 key 比项缩进浅时报 `did not find expected '-' indicator`
+///   （行号为冲突行 - 1）；父 key 与项同缩进（`a:` 后直接跟 `- x`）时是合法退出，放过
+/// - 标量项之后更深缩进的 mapping key → `mapping values are not allowed in this context`（行号为冲突行）
 /// - flow 集合项之后更深缩进的 mapping key → 同 `'-' indicator`
+/// - 顶层不缩进的裸标量行 → `could not find expected ':'`（行号为该行 +1）
 ///
-/// 顶层序列在 Xray 配置里本就不合法，这里只对齐报错口径。项本身是 mapping
-/// （`- a: 1` 后跟 `  b: 2`）、项是块标量头（`- |` 后跟内容）或后续是嵌套
-/// 序列项（`- 1` 后跟 `  - 2`）都是合法形态，直接放过。
+/// 项本身是 mapping（`- a: 1` 后跟 `  b: 2`）、显式 key（`- ? [a]` 后跟 `  : 1`）、
+/// 块标量头（`- |` 后跟内容）、锚点/别名/标签起头（`- &ib` 后跟 `    port: 1`）或后续是
+/// 嵌套序列项（`- 1` 后跟 `  - 2`）都是合法形态。
 fn yaml_block_seq_tail_error(text: &str) -> Option<String> {
-    #[derive(PartialEq)]
+    #[derive(Clone, Copy, PartialEq)]
     enum Kind {
         Empty,
         Scalar,
         Flow,
         Mapping,
     }
-    let mut started = false;
-    let mut kind = Kind::Empty;
+    fn kind_of(r: &str) -> Kind {
+        let r = r.trim();
+        if r.is_empty() || r.starts_with(['|', '>']) || r.starts_with(['&', '*', '!']) {
+            Kind::Empty
+        } else if r.starts_with(['[', '{']) {
+            Kind::Flow
+        } else if r.starts_with('?') || split_key_colon(r).is_some() {
+            Kind::Mapping
+        } else {
+            Kind::Scalar
+        }
+    }
+    // 块序列栈：(项 `-` 所在缩进, 最后一项的类型, 父 key 是否与项同缩进)。
+    let mut stack: Vec<(usize, Kind, bool)> = Vec::new();
+    let mut last_key_indent: Option<usize> = None;
     for (idx, raw) in text.lines().enumerate() {
         let line_no = idx + 1;
         let trimmed = raw.trim();
@@ -869,70 +884,94 @@ fn yaml_block_seq_tail_error(text: &str) -> Option<String> {
             continue;
         }
         let indent = raw.chars().take_while(|c| *c == ' ').count();
-        if indent == 0 {
-            let item = if trimmed == "-" {
-                Some("")
-            } else {
-                trimmed.strip_prefix("- ")
-            };
-            match item {
-                Some(rest) => {
-                    started = true;
-                    let r = rest.trim();
-                    kind = if r.is_empty() || r.starts_with(['|', '>']) {
-                        Kind::Empty
-                    } else if r.starts_with(['[', '{']) {
-                        Kind::Flow
-                    } else if r.starts_with('?') || split_key_colon(r).is_some() {
-                        // 显式 key（`- ? [a]` 后跟 `  : 1`）也是项内 mapping。
-                        Kind::Mapping
-                    } else {
-                        Kind::Scalar
-                    };
-                }
-                None => {
-                    if !started {
-                        return None;
-                    }
-                    if split_key_colon(trimmed).is_some() {
+        if trimmed == "-" || trimmed.starts_with("- ") {
+            let rest = if trimmed == "-" { "" } else { &trimmed[2..] };
+            let kind = kind_of(rest);
+            stack.retain(|(i, _, _)| *i < indent);
+            stack.push((indent, kind, last_key_indent == Some(indent)));
+            continue;
+        }
+        // 缩进不超过当前行的层仍然有效，更深的层已闭合。
+        stack.retain(|(i, _, _)| *i <= indent);
+        let Some(&(si, kind, parent_same)) = stack.last() else {
+            stack.clear();
+            if !trimmed.starts_with([':', '?']) && split_key_colon(trimmed).is_some() {
+                last_key_indent = Some(indent);
+            }
+            continue;
+        };
+        // 值位置又冒出 `key:`；`:`/`?` 起头的是显式 key 的续行。
+        let is_key = !trimmed.starts_with([':', '?']) && split_key_colon(trimmed).is_some();
+        if indent > si {
+            if is_key {
+                last_key_indent = Some(indent);
+                match kind {
+                    Kind::Mapping | Kind::Empty => {}
+                    Kind::Flow => {
                         return Some(format!(
                             "yaml: line {}: did not find expected '-' indicator",
                             line_no.saturating_sub(1).max(1)
-                        ));
+                        ))
                     }
-                    // 不缩进的裸标量行：go-yaml 当 plain scalar 起头的 simple key，
-                    // 跨到下一行仍未见到 `:`，报到该行 +1。
-                    return Some(format!(
-                        "yaml: line {}: could not find expected ':'",
-                        line_no + 1
-                    ));
+                    Kind::Scalar => {
+                        return Some(format!(
+                            "yaml: line {line_no}: mapping values are not allowed in this context"
+                        ))
+                    }
                 }
             }
             continue;
         }
-        if !started {
-            return None;
+        // 与项同级：序列要么继续是 `-` 项，要么由外层 mapping 的下一个键结束。
+        stack.retain(|(i, _, _)| *i < si);
+        if is_key {
+            last_key_indent = Some(indent);
+            if parent_same {
+                continue;
+            }
+            return Some(format!(
+                "yaml: line {}: did not find expected '-' indicator",
+                line_no.saturating_sub(1).max(1)
+            ));
         }
-        if trimmed == "-"
-            || trimmed.starts_with("- ")
-            || trimmed.starts_with([':', '?'])
-            || split_key_colon(trimmed).is_none()
-        {
+        if si == 0 && !parent_same {
+            // 顶层裸标量：go-yaml 当 plain scalar 起头的 simple key，跨到下一行仍无 `:`。
+            return Some(format!(
+                "yaml: line {}: could not find expected ':'",
+                line_no + 1
+            ));
+        }
+    }
+    None
+}
+
+/// `!!binary` 的值必须能按标准 base64 解码，否则 go-yaml 报
+/// `yaml: !!binary value contains invalid base64 data`（不带行号、不影响其余字段）。
+fn yaml_binary_tag_error(text: &str) -> Option<String> {
+    const MSG: &str = "yaml: !!binary value contains invalid base64 data";
+    for raw in text.lines() {
+        let Some(pos) = raw.find("!!binary") else {
+            continue;
+        };
+        let rest = &raw[pos + "!!binary".len()..];
+        if !rest.starts_with([' ', '\t']) {
             continue;
         }
-        match kind {
-            Kind::Mapping | Kind::Empty => continue,
-            Kind::Flow => {
-                return Some(format!(
-                    "yaml: line {}: did not find expected '-' indicator",
-                    line_no.saturating_sub(1).max(1)
-                ))
-            }
-            Kind::Scalar => {
-                return Some(format!(
-                    "yaml: line {line_no}: mapping values are not allowed in this context"
-                ))
-            }
+        let t = rest.trim();
+        let inner = if let Some(x) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+            x
+        } else if let Some(x) = t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
+            x
+        } else {
+            t.split_whitespace().next().unwrap_or("")
+        };
+        let ok = inner.is_empty()
+            || (inner.len() % 4 == 0
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')));
+        if !ok {
+            return Some(MSG.to_string());
         }
     }
     None
@@ -2687,7 +2726,11 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     if let Some(e) = yaml_scalar_lex_diag(text) {
         return Err(e);
     }
-    // 顶层块序列之后无法并入的行（`- 1` 之后跟不缩进的 mapping key）。
+    // `!!binary` 的 base64 解码失败。
+    if let Some(e) = yaml_binary_tag_error(text) {
+        return Err(e);
+    }
+    // 块序列之后无法并入的行（`- 1` 之后跟不缩进的 mapping key）。
     if let Some(e) = yaml_block_seq_tail_error(text) {
         return Err(e);
     }
@@ -6615,6 +6658,76 @@ mod configfmt_fold_scalar_gap_tests {
 
         let e = parse_scalar_token("'abc").unwrap_err();
         assert!(e.contains("unexpected end of stream"), "{}", e);
+    }
+
+    #[test]
+    fn yaml_nested_block_seq_tail_diag_matches_go_yaml() {
+        // 嵌套块序列：与项同缩进的 key 回到 `'-' indicator`（行号 -1）。
+        for (src, line) in [("log:\n  - a\n  b: 1\n", 2), ("log:\n  - [1]\n  b: 1\n", 2)] {
+            assert_eq!(
+                yaml_to_json(src).unwrap_err(),
+                format!("yaml: line {line}: did not find expected '-' indicator"),
+                "输入: {src:?}"
+            );
+        }
+        // 标量项之后更深缩进的 key：`mapping values`（行号即冲突行）。
+        for src in ["log:\n  - 1\n    a: 1\n", "log:\n  - a\n   b: 1\n"] {
+            assert_eq!(
+                yaml_to_json(src).unwrap_err(),
+                "yaml: line 3: mapping values are not allowed in this context",
+                "输入: {src:?}"
+            );
+        }
+        // 项内 mapping 与其子键、序列外层 mapping 的下一个键都不能误判。
+        for good in [
+            "inbounds:\n  - port: 1\n    protocol: socks\n  - port: 2\n",
+            "log:\n  - a\noutbounds:\n  - protocol: freedom\n",
+            "dns:\n  servers:\n    - 8.8.8.8\n  queryStrategy: UseIP\n",
+        ] {
+            assert!(yaml_to_json(good).is_ok(), "误判: {good:?}");
+        }
+    }
+
+    #[test]
+    fn yaml_seq_parent_same_indent_and_anchor_items() {
+        // 父 key 与项同缩进（`a:` 后直接跟 `- x`）：同缩进的 key 是合法退出。
+        for good in [
+            "a:\n- |+\n  x\n\nb: 1\n",
+            "x:\n- 1\ny: 2\n",
+            "inbounds:\n  - &ib\n    port: 10800\n    protocol: socks\n",
+        ] {
+            assert!(yaml_to_json(good).is_ok(), "误判: {good:?}");
+        }
+        // 父 key 比项缩进浅时，同缩进的 key 仍是 `'-' indicator`。
+        assert_eq!(
+            yaml_to_json("log:\n  - a\n  b: 1\n").unwrap_err(),
+            "yaml: line 2: did not find expected '-' indicator"
+        );
+        // 顶层序列没有父 key，同缩进的 key 一律报错。
+        assert_eq!(
+            yaml_to_json("- 1\nlog: x\n").unwrap_err(),
+            "yaml: line 1: did not find expected '-' indicator"
+        );
+    }
+
+    #[test]
+    fn yaml_binary_tag_error_matches_go_yaml() {
+        // 标准 base64：长度必须是 4 的倍数、只用 A-Za-z0-9+/=。
+        for bad in [
+            "a: !!binary \"###\"\n",
+            "a: !!binary \"abc\"\n",
+            "a: !!binary \"aGVsbG8\"\n",
+            "a: !!binary \"a b\"\n",
+        ] {
+            assert_eq!(
+                yaml_to_json(bad).unwrap_err(),
+                "yaml: !!binary value contains invalid base64 data",
+                "输入: {bad:?}"
+            );
+        }
+        for good in ["a: !!binary \"aGVsbG8=\"\n", "a: !!binary \"\"\n"] {
+            assert!(yaml_to_json(good).is_ok(), "误判: {good:?}");
+        }
     }
 
     #[test]

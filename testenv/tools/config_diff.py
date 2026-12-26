@@ -1010,6 +1010,31 @@ def builtin_cases() -> list[dict]:
     )
     add_raw("yaml 序列后裸标量行", {"c.yaml": "- 1\nfoo\n"}, ["-test", "-c", "c.yaml"])
     add_raw(
+        "yaml 嵌套序列同缩进 key",
+        {"c.yaml": "log:\n  - a\n  b: 1\n"},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 嵌套序列标量项后缩进 key",
+        {"c.yaml": "log:\n  - 1\n    a: 1\n"},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 序列外层 key 合法",
+        {"c.yaml": "log:\n  - a\noutbounds:\n  - protocol: freedom\n"},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml binary 非法 base64",
+        {"c.yaml": 'a: !!binary "###"\n'},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml binary 合法 base64",
+        {"c.yaml": 'a: !!binary "aGVsbG8="\n'},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw(
         "yaml 序列项内 mapping 合法",
         {"c.yaml": "- a: 1\n  b: 2\n"},
         ["-test", "-c", "c.yaml"],
