@@ -3611,6 +3611,28 @@ protocol = "freedom"
         add_raw(_name, {"a.toml": _body}, ["-test", "-c", "a.toml"])
         add_raw(_name + "（dump）", {"a.toml": _body}, ["-dump", "-c", "a.toml"])
 
+    # ---- routing.script：文件名不是 .lua（内联脚本正文）时建 server 直接失败 ----
+    add_raw("routing 内联脚本非 .lua 直接失败",
+            {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,'
+                       b'"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom",'
+                       b'"settings":{}}],"routing":{"script":"function route() return 1 end"}}'},
+            ["-test", "-c", "a.json"])
+    add_raw("routing 脚本路径不存在",
+            {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,'
+                       b'"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom",'
+                       b'"settings":{}}],"routing":{"script":"/nonexistent/route.lua"}}'},
+            ["-test", "-c", "a.json"])
+    # 已知差异：官方在 `Config.Build` 打 geodata `.dat` 资源地址的弃用提示，本仓内部
+    # `Config` 不建 geodata 段（该段只在 pb 侧），`-test` 走不到这条告警。
+    add_raw("geodata .dat 资源地址弃用提示（已知差异）",
+            {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,'
+                       b'"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom",'
+                       b'"settings":{}}],"geodata":{"cron":"0 3 * * *","outbound":"direct",'
+                       b'"assets":[{"url":"https://github.com/xtls/xray-rules-dat/releases/'
+                       b'download/latest/geosite.dat","file":"geosite.dat"}]}}'},
+            ["-test", "-c", "a.json"],
+            known="官方 Config.Build 打 `.dat` 资源地址弃用提示，本仓内部 Config 不建 geodata 段")
+
     # ---- TOML：值位置上的非法起始字符与缺逗号（官方 go-toml 口径） ----
     for _name, _body in [
         ("toml 值 @", b"log = @\n"),

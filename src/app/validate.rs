@@ -2083,6 +2083,15 @@ infra/conf: unknown balancing strategy: {other}"
 /// 在 DNS 建客户端之后再报。
 pub(crate) fn router_create_error(cfg: &Config) -> Option<String> {
     let routing = cfg.routing.as_ref()?;
+    // 官方 `Router.Build` 先编译 `routing.script` 再建规则：文件名不是 `.lua`
+    // （例如内联脚本正文）会直接让建 server 失败。
+    if let Some(script) = routing.script.as_deref().filter(|s| !s.is_empty()) {
+        if let Err(e) = crate::app::dnsconf::lua_script_load(script) {
+            return Some(format!(
+                "main: failed to create server > app/router: failed to prepare routing script > {e}"
+            ));
+        }
+    }
     let balancer_tags: Vec<String> = routing.balancers.iter().map(|b| b.tag.clone()).collect();
     for rule in &routing.rules {
         let has_field = !rule.domain.is_empty()
