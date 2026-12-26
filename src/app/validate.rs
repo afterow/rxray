@@ -523,15 +523,19 @@ pub(crate) fn check_stream(
         }
     }
     // 官方 TLSConfig.Build：allowInsecure 已删除、pcs/vcn 在这里解析。
-    if let Some(ts) = ss.tls_settings.as_ref() {
-        if let Err(e) = check_out_tls_build(ts) {
-            return Err(format!(
-                "{mask_prefix} > infra/conf: Failed to build TLS config. > {e}"
-            ));
+    // 只有 `security: "tls"` 才会构建 TLS 配置；`none` / 缺省 / `reality` 都整段
+    // 忽略 `tlsSettings`（reality 走自己的 REALITY 分支，不读证书）。
+    if security.eq_ignore_ascii_case("tls") {
+        if let Some(ts) = ss.tls_settings.as_ref() {
+            if let Err(e) = check_out_tls_build(ts) {
+                return Err(format!(
+                    "{mask_prefix} > infra/conf: Failed to build TLS config. > {e}"
+                ));
+            }
+            crate::peer_verify::TlsClientPolicy::from_settings(ts, None).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: Failed to build TLS config. > {e}")
+            })?;
         }
-        crate::peer_verify::TlsClientPolicy::from_settings(ts, None).map_err(|e| {
-            format!("{mask_prefix} > infra/conf: Failed to build TLS config. > {e}")
-        })?;
     }
     if let Some(hy) = ss.hysteria_settings.as_ref() {
         hy.validate().map_err(|e| {

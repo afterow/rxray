@@ -2144,6 +2144,44 @@ def builtin_cases() -> list[dict]:
         "inbounds": [{"protocol": "socks", "listen": "300.1.1.1", "port": 10800, "settings": {"udp": True}}],
         "outbounds": [freedom],
     })
+    # 官方 `StreamConfig.Build` 只有 `security: "tls"` 才构建 TLS 配置读证书；
+    # `none` / 缺省 / `reality` 都整段忽略 `tlsSettings`。
+    _bad_cert = {"certificates": [{"certificateFile": "/nonexistent/rxray.crt",
+                                   "keyFile": "/nonexistent/rxray.key"}]}
+    _reality_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    add("入站 reality 不读 tlsSettings 证书", {
+        "inbounds": [{"protocol": "vless", "port": 443,
+                      "settings": {"clients": [{"id": "8f5a3b1c-0000-4000-8000-000000000001"}]},
+                      "streamSettings": {
+                          "security": "reality",
+                          "realitySettings": {"dest": "b.com:443", "serverNames": ["b.com"],
+                                              "privateKey": _reality_key, "shortIds": [""]},
+                          "tlsSettings": _bad_cert}}],
+        "outbounds": [freedom],
+    })
+    add("出站 reality 不读 tlsSettings 证书", {
+        "inbounds": [socks_in],
+        "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+            "address": "a.com", "port": 443,
+            "users": [{"id": "8f5a3b1c-0000-4000-8000-000000000001", "encryption": "none"}]}]},
+            "streamSettings": {"security": "reality",
+                               "realitySettings": {"publicKey": _reality_key, "serverName": "a.com"},
+                               "tlsSettings": _bad_cert}}],
+    })
+    add("出站 security 缺省不读 tlsSettings 证书", {
+        "inbounds": [socks_in],
+        "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+            "address": "a.com", "port": 443,
+            "users": [{"id": "8f5a3b1c-0000-4000-8000-000000000001", "encryption": "none"}]}]},
+            "streamSettings": {"tlsSettings": _bad_cert}}],
+    })
+    add("出站 security none 不读 tlsSettings 证书", {
+        "inbounds": [socks_in],
+        "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+            "address": "a.com", "port": 443,
+            "users": [{"id": "8f5a3b1c-0000-4000-8000-000000000001", "encryption": "none"}]}]},
+            "streamSettings": {"security": "none", "tlsSettings": _bad_cert}}],
+    })
     # routing → dns → inbounds 的顺序：balancer 的 selector / strategy 属于
     # `RouterConfig.Build`，必须压过入站缺端口这类入站 Build 错误。
     _bad_in = [{"protocol": "socks", "settings": {}}]

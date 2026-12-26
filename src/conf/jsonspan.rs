@@ -6299,14 +6299,15 @@ fn inbound_tls_cert_error(raw: &str, fields: &[Field], tag: &str) -> Option<Stri
         return None;
     };
     // 官方 `StreamConfig.Build` 只在 `security == "tls"` 时构建 TLS 配置（读证书）；
-    // `security` 空 / `none` 时 `tlsSettings` 整段被忽略，证书文件不打开。
+    // `security` 空 / `none` / `reality` 时 `tlsSettings` 整段被忽略，证书文件不打开。
     let security = sf
         .iter()
         .find(|f| f.key.eq_ignore_ascii_case("security"))
         .and_then(|f| node_str(raw, &f.value))
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if security.is_empty() || security == "none" {
+    // `reality` 走独立的 REALITY 分支，官方完全不碰 `tlsSettings`（连证书都不读）。
+    if security.is_empty() || security == "none" || security == "reality" {
         return None;
     }
     let ts = sf
@@ -15683,6 +15684,31 @@ mod balancer_build_tests {
         assert!(balancer_build_error(r#"{"routing":{"balancers":123}}"#).is_none());
         // 空数组放行。
         assert!(balancer_build_error(r#"{"routing":{"balancers":[]}}"#).is_none());
+    }
+
+    #[test]
+    fn tls_cert_not_read_unless_security_tls() {
+        // 官方 `StreamConfig.Build` 只有 `security: "tls"` 才构建 TLS 配置；`none` /
+        // 缺省 / `reality` 都整段忽略 `tlsSettings`，证书文件不打开。
+        let tls = r#""tlsSettings":{"certificates":[{"certificateFile":"/nope.crt","keyFile":"/nope.key"}]}"#;
+        let vless_clients = r#""clients":[{"id":"8f5a3b1c-0000-4000-8000-000000000001"}]"#;
+        let mk_in = |sec: &str| {
+            format!(
+                r#"{{"inbounds":[{{"protocol":"vless","port":443,"settings":{{{vless_clients}}},"streamSettings":{{{sec}{tls}}}}}],"outbounds":[{{"protocol":"freedom"}}]}}"#
+            )
+        };
+        // security 缺省 / none：不读证书（后续报 vless decryption 之类，反正不是证书错）。
+        for sec in ["", r#""security":"none","#] {
+            let m = inbound_build_error(&mk_in(sec)).unwrap_or_default();
+            assert!(!m.contains("Failed to build TLS config"), "{sec}: {m}");
+        }
+        // reality：走 REALITY 分支，同样不读证书。
+        let reality = r#""security":"reality","realitySettings":{"dest":"b.com:443","serverNames":["b.com"],"privateKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","shortIds":[""]},"#;
+        let m = inbound_build_error(&mk_in(reality)).unwrap_or_default();
+        assert!(!m.contains("Failed to build TLS config"), "reality: {m}");
+        // security tls：证书读不到照常报。
+        let m = inbound_build_error(&mk_in(r#""security":"tls","#)).unwrap_or_default();
+        assert!(m.contains("Failed to build TLS config"), "{m}");
     }
 
     #[test]
