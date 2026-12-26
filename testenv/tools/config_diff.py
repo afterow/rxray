@@ -960,6 +960,28 @@ def builtin_cases() -> list[dict]:
         {"c.json": "{\"Transport\":{\"TcpSettings\":{}},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
         ["-dump", "-c", "c.json"],
     )
+    # `app/log` 在 `-test` 里也真的建文件（0600）；打不开按 create server 链报错，
+    # 且 access 先于 error 初始化（官方 `app/log.New` 的调用顺序，实测）。
+    add_raw(
+        "log.access 目录不存在",
+        {"c.json": "{\"log\":{\"access\":\"nodir/a.log\"},\"inbounds\":[{\"port\":1080,\"protocol\":\"socks\",\"settings\":{}}],\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "log.error 目录不存在",
+        {"c.json": "{\"log\":{\"error\":\"nodir/e.log\"},\"inbounds\":[{\"port\":1080,\"protocol\":\"socks\",\"settings\":{}}],\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "log access 与 error 都是目录",
+        {"c.json": "{\"log\":{\"access\":\".\",\"error\":\".\"},\"inbounds\":[{\"port\":1080,\"protocol\":\"socks\",\"settings\":{}}],\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-test", "-c", "c.json"],
+    )
+    add_raw(
+        "loglevel none 跳过日志文件初始化",
+        {"c.json": "{\"log\":{\"loglevel\":\"none\",\"access\":\"nodir/a.log\",\"error\":\"nodir/e.log\"},\"inbounds\":[{\"port\":1080,\"protocol\":\"socks\",\"settings\":{}}],\"outbounds\":[{\"protocol\":\"freedom\"}]}"},
+        ["-test", "-c", "c.json"],
+    )
     add_raw(
         "API 段大写（dump）",
         {"c.json": "{\"API\":{\"tag\":\"api\"},\"outbounds\":[{\"protocol\":\"freedom\"}]}"},

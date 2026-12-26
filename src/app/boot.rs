@@ -132,6 +132,13 @@ pub(crate) async fn async_main() {
                         println!("Failed to start: {e}");
                         std::process::exit(23);
                     }
+                    // 官方 `-test` 也走 `core.New` 的 `app/log`：`access`/`error` 会真的
+                    // 以 0600 创建（空文件），打不开就按 create server 链报错。
+                    if let Err(e) = crate::logsink::configure(cfg.log.as_ref()) {
+                        flush_pending_warnings();
+                        println!("Failed to start: main: failed to create server > {e}");
+                        std::process::exit(23);
+                    }
                     flush_create_phase_warnings();
                     flush_pending_warnings();
                     // `-test` 走完校验就 `os.Exit`：官方这条 Debug 由异步 writer 输出，

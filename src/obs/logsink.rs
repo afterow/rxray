@@ -285,33 +285,25 @@ pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String>
     let (ek, ep) = ek_ep;
     let (ak, ap) = ak_ap;
 
-    let mut err_file = None;
-    if let Some(p) = ep.as_deref() {
-        match std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(p)
-        {
-            Ok(f) => err_file = Some(f),
+    let mut acc_file = None;
+    if let Some(p) = ap.as_deref() {
+        match open_log_file(p) {
+            Ok(f) => acc_file = Some(f),
             Err(e) => {
                 return Err(format!(
-                    "app/log: failed to initialize error logger > open {p}: {}",
+                    "app/log: failed to initialize access logger > open {p}: {}",
                     go_io_err(&e)
                 ))
             }
         }
     }
-    let mut acc_file = None;
-    if let Some(p) = ap.as_deref() {
-        match std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(p)
-        {
-            Ok(f) => acc_file = Some(f),
+    let mut err_file = None;
+    if let Some(p) = ep.as_deref() {
+        match open_log_file(p) {
+            Ok(f) => err_file = Some(f),
             Err(e) => {
                 return Err(format!(
-                    "app/log: failed to initialize access logger > open {p}: {}",
+                    "app/log: failed to initialize error logger > open {p}: {}",
                     go_io_err(&e)
                 ))
             }
@@ -327,6 +319,19 @@ pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String>
     *ACCESS_FILE.lock_ok() = acc_file;
     set_dns_log(log.and_then(|l| l.dns_log).unwrap_or(false));
     Ok(())
+}
+
+/// 官方 `app/log` 用 `os.OpenFile(..., 0600)` 落日志文件：`-test` 也会真的创建
+/// 空文件，权限 0600（实测 `-rw-------`）。
+fn open_log_file(path: &str) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 /// 官方 `app/dns/config.go` 的 `generateRandomTag()`：`xray.system.<uuid v4>`，
