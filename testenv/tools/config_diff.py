@@ -2689,6 +2689,12 @@ def builtin_cases() -> list[dict]:
                                          "dns": {"servers": [{"address": "8.8.8.8", "clientIP": "nope"}]}})
     add("dns nameserver clientIP 方括号 IPv6", {"inbounds": [socks_in], "outbounds": [freedom],
                                                 "dns": {"servers": [{"address": "8.8.8.8", "clientIP": "[::1]"}]}})
+    add("dns clientIp IPv6 无括号", {"inbounds": [socks_in], "outbounds": [freedom],
+                                     "dns": {"servers": ["8.8.8.8"], "clientIp": "::1"}})
+    add("dns clientIp IPv4-mapped", {"inbounds": [socks_in], "outbounds": [freedom],
+                                     "dns": {"servers": ["8.8.8.8"], "clientIp": "::ffff:1.2.3.4"}})
+    add("dns nameserver address env 前缀", {"inbounds": [socks_in], "outbounds": [freedom],
+                                            "dns": {"servers": [{"address": "env:RXRAY_NOPE"}]}})
     add("dns clientIp env 前缀未设置", {"inbounds": [socks_in], "outbounds": [freedom],
                                        "dns": {"servers": ["8.8.8.8"], "clientIp": "env:RXRAY_NOPE"}})
     add("dns clientIp env 前缀空名", {"inbounds": [socks_in], "outbounds": [freedom],

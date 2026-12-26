@@ -34,6 +34,9 @@ pub enum Kind {
     Port,
     /// `*Address`（输出字符串）
     Addr,
+    /// `*Address` 且按官方 `Address.String()` 规范化：`env:` 前缀展开、去一层方括号、
+    /// 首末非字母数字时 trim、IP 归一（IPv6 带方括号、IPv4-mapped 转 IPv4）。
+    AddrNorm,
     /// `json.RawMessage` / `map` / `interface{}`：原样
     Raw,
     /// `*json.RawMessage`：nil / 缺失跳过，非 nil 原样
@@ -65,6 +68,42 @@ pub enum Kind {
     /// `[]*CustomSockoptConfig`（批次 471）：元素是结构体，六字段（system/network/level/
     /// opt/value/type）键名大小写不敏感，dump 时规范成小写；值原样保留（含空串）。
     CustomSockoptList,
+}
+
+/// 官方 `infra/conf.Address` 的 dump 形态（`UnmarshalJSON` + `MarshalJSON`）：
+///
+/// 1. `UnmarshalJSON`：`env:` 前缀先用 `platform.NewEnvFlag(...).GetValue(func() string { return "" })`
+///    展开——环境变量不存在时得到空串；
+/// 2. 再 `net.ParseAddress`：`[v6]` 去掉一层方括号；首字符或末字符不是 ASCII 字母数字时
+///    `strings.TrimSpace`；然后 `net.ParseIP`，成功即 IP、否则是域名（保留原串）；
+/// 3. `MarshalJSON` 落到 `Address.String()`：IPv4 输出点分十进制；IPv6 输出 `[` + 压缩形式 + `]`；
+///    `IPAddress()` 还会把 IPv4-mapped（`::ffff:1.2.3.4`）收敛成 4 字节 IPv4；域名原样。
+pub(crate) fn dump_address(raw: &str) -> String {
+    let expanded = match raw.strip_prefix("env:") {
+        Some(name) => std::env::var(name).unwrap_or_default(),
+        None => raw.to_string(),
+    };
+    let mut addr = expanded.as_str();
+    let len = addr.len();
+    if len > 1 && addr.starts_with('[') && addr.ends_with(']') {
+        addr = &addr[1..len - 1];
+    }
+    if !addr.is_empty() {
+        let bytes = addr.as_bytes();
+        let head = bytes[0].is_ascii_alphanumeric();
+        let tail = bytes[bytes.len() - 1].is_ascii_alphanumeric();
+        if !head || !tail {
+            addr = addr.trim();
+        }
+    }
+    match addr.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => format!("[{v6}]"),
+        },
+        Err(_) => addr.to_string(),
+    }
 }
 
 fn find<'a>(obj: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
@@ -326,6 +365,11 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
             (Kind::Addr, Some(x)) => {
                 if let Some(s) = x.as_str() {
                     out.insert(f.name.to_string(), Value::String(s.to_string()));
+                }
+            }
+            (Kind::AddrNorm, Some(x)) => {
+                if let Some(s) = x.as_str() {
+                    out.insert(f.name.to_string(), Value::String(dump_address(s)));
                 }
             }
             (Kind::StrPtr, Some(x)) => {
@@ -932,11 +976,11 @@ static DNS_SERVER: &[Field] = &[
     },
     Field {
         name: "address",
-        kind: Kind::Addr,
+        kind: Kind::AddrNorm,
     },
     Field {
         name: "clientIp",
-        kind: Kind::Addr,
+        kind: Kind::AddrNorm,
     },
     Field {
         name: "port",
@@ -1007,7 +1051,7 @@ pub static DNS: &[Field] = &[
     },
     Field {
         name: "clientIp",
-        kind: Kind::Addr,
+        kind: Kind::AddrNorm,
     },
     Field {
         name: "tag",
@@ -1455,8 +1499,10 @@ static BALANCER: &[Field] = &[
         kind: Kind::Str,
     },
     Field {
+        // 官方 `BalancingRule.Selector *StringList`：字符串形式走 `strings.Split(s, ",")`，
+        // 空串得到一项 `[""]`（不过滤空段），与 `StrListCsv` 同规则。
         name: "selector",
-        kind: Kind::StrListFlex,
+        kind: Kind::StrListCsv,
     },
     Field {
         name: "strategy",
@@ -1659,7 +1705,7 @@ pub static INBOUND: &[Field] = &[
     },
     Field {
         name: "listen",
-        kind: Kind::Addr,
+        kind: Kind::AddrNorm,
     },
     Field {
         name: "settings",
@@ -2015,6 +2061,31 @@ fn normalize_host(v: &Value, outbound: bool) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn address_dump_follows_official_string() {
+        // 空格：首末非字母数字触发 TrimSpace。
+        assert_eq!(dump_address(" 1.1.1.1 "), "1.1.1.1");
+        assert_eq!(dump_address("  "), "");
+        // 空串走 domain 分支，输出空串。
+        assert_eq!(dump_address(""), "");
+        // IPv6：无括号输入也输出带括号形式；括号输入幂等。
+        assert_eq!(dump_address("::1"), "[::1]");
+        assert_eq!(dump_address("[::1]"), "[::1]");
+        assert_eq!(dump_address("[2001:db8::1]"), "[2001:db8::1]");
+        // IPv4-mapped 收敛成 IPv4。
+        assert_eq!(dump_address("::ffff:1.2.3.4"), "1.2.3.4");
+        // 域名原样（含非法 IP 字面量）。
+        assert_eq!(dump_address("a.com"), "a.com");
+        assert_eq!(dump_address("nope"), "nope");
+        // `env:` 前缀：不存在的变量得到空串。
+        assert_eq!(dump_address("env:RXRAY_NO_SUCH_VAR_12345"), "");
+        assert_eq!(dump_address("env:"), "");
+        // 存在的变量按地址解析。
+        std::env::set_var("RXRAY_DUMP_ADDR_TEST", "  ::ffff:10.0.0.1  ");
+        assert_eq!(dump_address("env:RXRAY_DUMP_ADDR_TEST"), "10.0.0.1");
+        std::env::remove_var("RXRAY_DUMP_ADDR_TEST");
+    }
 
     #[test]
     fn reality_fills_zero_values_and_drops_unknown_keys() {
