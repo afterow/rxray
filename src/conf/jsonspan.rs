@@ -6407,6 +6407,59 @@ json: cannot unmarshal {} into Go value of type conf.TunConfig",
                 }
             }
         }
+        // 官方 `StreamConfig.Build` 跑在 detour 解析之前：`hysteriaSettings` 的
+        // `HysteriaConfig.Build` 校验因此先于「协议 handler 校验 / 未知协议 / protocol 缺失」
+        // 报出（实测 `protocol:bogus`、缺 `protocol`、`vless` 缺 `decryption` 都先报 hysteria）。
+        if !proto.eq_ignore_ascii_case("hysteria") {
+            let hy_node = fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("streamSettings"))
+                .and_then(|f| match &f.value.kind {
+                    Kind::Object(ssf) => ssf
+                        .iter()
+                        .find(|x| x.key.eq_ignore_ascii_case("hysteriaSettings"))
+                        .filter(|x| !is_null(&x.value)),
+                    _ => None,
+                });
+            if let Some(h) = hy_node {
+                let hy_err = |e: &str| {
+                    Some(format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: Failed to build Hysteria config. > infra/conf: {e}"
+                    ))
+                };
+                let mut version: i64 = 0;
+                let mut idle: Option<i64> = None;
+                if let Kind::Object(hf) = &h.value.kind {
+                    for f in hf.iter() {
+                        let k = f.key.to_ascii_lowercase();
+                        if k == "version" || k == "udpidletimeout" {
+                            let n = match &f.value.kind {
+                                Kind::Leaf("number") => {
+                                    raw[f.value.start..f.value.end].parse::<i64>().ok()
+                                }
+                                _ => None,
+                            };
+                            if let Some(n) = n {
+                                if k == "version" {
+                                    version = n;
+                                } else {
+                                    idle = Some(n);
+                                }
+                            }
+                        }
+                    }
+                }
+                if version != 2 {
+                    return hy_err("version != 2");
+                }
+                if let Some(t) = idle {
+                    if t != 0 && !(2..=600).contains(&t) {
+                        return hy_err("UdpIdleTimeout must be between 2 and 600");
+                    }
+                }
+            }
+        }
         // `protocol` 为 null/缺失：detour 解析阶段（stream 之后）找不到配置 id（批次 324 调整顺序）
         let proto_null = fields
             .iter()

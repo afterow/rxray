@@ -2361,6 +2361,24 @@ infra/conf: failed to build sniffing config > {e}",
                 }
             }
         }
+        // 官方 `StreamSettings.Build` 在协议 handler 之前跑：`hysteriaSettings` 的
+        // version 校验（`Failed to build Hysteria config.`）因此会先于 vless 的
+        // `decryption` 校验报出（实测 `protocol:vless` 且缺 decryption 时先报 hysteria）。
+        if i.protocol != "hysteria" {
+            if let Some(hy) = i
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.hysteria_settings.as_ref())
+            {
+                hy.validate().map_err(|e| {
+                    format!(
+                        "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: Failed to build Hysteria config. > infra/conf: {e}",
+                        i.tag.clone().unwrap_or_default()
+                    )
+                })?;
+            }
+        }
         // 官方 VLESS 入站在 Build 期就校验 fallbacks，错误链带三层包装。
         if i.protocol == "vless" {
             let tag = i.tag.clone().unwrap_or_default();

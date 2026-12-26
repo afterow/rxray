@@ -1822,6 +1822,18 @@ def builtin_cases() -> list[dict]:
         realitySettings={"serverName": "x.com", "shortId": "0011223344556677", "publicKey": "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"}))
     add("kcp rto 上限", vless_out(
         network="kcp", kcpSettings={"mtu": 1350, "tti": 20, "rto": 10000, "congestion": False}))
+    # 官方 `StreamConfig.Build` 早于 detour 解析与协议 settings 校验：入站 stream 里
+    # `hysteriaSettings` 的 version 错会先于 vless 的 `decryption` / 未知 protocol 报出。
+    add("入站 vless 缺 decryption + hysteriaSettings 空", {
+        "inbounds": [{"port": 1080, "protocol": "vless", "settings": {},
+                      "streamSettings": {"network": "hysteria", "hysteriaSettings": {}}}],
+        "outbounds": [{"protocol": "freedom"}],
+    })
+    add("入站未知 protocol + hysteriaSettings 空", {
+        "inbounds": [{"port": 1080, "protocol": "bogus",
+                      "streamSettings": {"network": "hysteria", "hysteriaSettings": {}}}],
+        "outbounds": [{"protocol": "freedom"}],
+    })
     add("hysteria 缺 version", {
         "inbounds": [socks_in],
         "outbounds": [{
