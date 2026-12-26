@@ -2234,23 +2234,26 @@ infra/conf: Metrics must have a tag or listen address."
         if i.protocol != "tun" {
             let tag0 = i.tag.clone().unwrap_or_default();
             if i.port.is_none() {
-                let msg = if i.listen.as_deref().unwrap_or("").is_empty() {
+                let kind =
+                    crate::conf::jsonspan::classify_listen(i.listen.as_deref().unwrap_or(""));
+                let msg = if matches!(kind, crate::conf::jsonspan::ListenKind::Empty) {
                     "infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
                 } else {
                     "infra/conf: Listen on specific ip without port in InboundDetour."
                 };
-                return Err(format!(
-                    "infra/conf: failed to build inbound config with tag {tag0} > {msg}"
-                ));
+                if !matches!(kind, crate::conf::jsonspan::ListenKind::UnixSocket) {
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {tag0} > {msg}"
+                    ));
+                }
             }
             let listen = i.listen.as_deref().unwrap_or("");
-            if !listen.is_empty()
-                && listen != "localhost"
-                && listen.parse::<std::net::IpAddr>().is_err()
+            if let crate::conf::jsonspan::ListenKind::Domain(d) =
+                crate::conf::jsonspan::classify_listen(listen)
             {
                 return Err(format!(
                     "infra/conf: failed to build inbound config with tag {tag0} > \
-infra/conf: unable to listen on domain address: {listen}"
+infra/conf: unable to listen on domain address: {d}"
                 ));
             }
         }

@@ -2,8 +2,8 @@
 """`log` 配置的运行期落地（批次 365）：access / error / RestartLogger。
 
 断言：
-  1. `-test` 不初始化 logger：`log.error` / `log.access` 指到文件也不创建（官方
-     `testConfig` 不调用 `log.New`）；
+  1. `-test` 也初始化 logger：`log.error` / `log.access` 真的以 0600 建空文件
+     （官方 `-test` 走 `core.New` 的 `app/log`），`loglevel: none` 才不建；
   2. `run`：`log.error` 改写到文件（`core: Xray ... started` 在文件里、不在 stdout），
      `log.access` 目标文件被创建；
   3. access 行只在官方会创建 `AccessMessage` 的入站上出现：dokodemo-door 有
@@ -89,8 +89,24 @@ def main():
     open(p, "w").write(json.dumps(cfg))
     env = dict(os.environ, XRAY_LOCATION_ASSET=ASSET)
     r = subprocess.run([BIN, "run", "-test", "-c", p], capture_output=True, text=True, env=env)
-    check("test-no-file", not os.path.exists(cfg["log"]["error"]), r.stdout[-200:])
+    # 官方 `-test` 真的建 access/error 文件（0 字节、0600），见批次 470 实测。
+    for key in ("error", "access"):
+        path = cfg["log"][key]
+        check(f"test-creates-{key}", os.path.exists(path), r.stdout[-200:])
+        check(f"test-empty-{key}", os.path.getsize(path) == 0, r.stdout[-200:])
+        check(f"test-mode-{key}", (os.stat(path).st_mode & 0o777) == 0o600, r.stdout[-200:])
     check("test-ok", r.stdout.strip().endswith("Configuration OK."), r.stdout[-100:])
+    # `loglevel: none` 跳过日志初始化，不建文件。
+    cfg_none = json.loads(json.dumps(cfg))
+    cfg_none["log"]["loglevel"] = "none"
+    cfg_none["log"]["error"] = os.path.join(tmp, "n.log")
+    cfg_none["log"]["access"] = os.path.join(tmp, "nacc.log")
+    pn = os.path.join(tmp, "n.json")
+    open(pn, "w").write(json.dumps(cfg_none))
+    r = subprocess.run([BIN, "run", "-test", "-c", pn], capture_output=True, text=True, env=env)
+    check("test-none-no-file",
+          not os.path.exists(cfg_none["log"]["error"])
+          and not os.path.exists(cfg_none["log"]["access"]), r.stdout[-200:])
 
     # 2) run：error/access 文件
     web = free_port()

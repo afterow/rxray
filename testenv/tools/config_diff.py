@@ -2144,6 +2144,32 @@ def builtin_cases() -> list[dict]:
         "inbounds": [{"protocol": "socks", "listen": "300.1.1.1", "port": 10800, "settings": {"udp": True}}],
         "outbounds": [freedom],
     })
+    # 官方 `ParseAddress` 规范化：`[v6]` 去括号、首/末非字母数字时 TrimSpace；
+    # Unix Domain Socket（绝对路径 / `@` 开头）不要求 port。
+    add("inbound listen 方括号 v6 带 port", {
+        "inbounds": [{"protocol": "socks", "listen": "[::1]", "port": 10800, "settings": {}}],
+        "outbounds": [freedom],
+    })
+    add("inbound listen 空格串按 AnyIP", {
+        "inbounds": [{"protocol": "socks", "listen": " ", "port": 10800, "settings": {}}],
+        "outbounds": [freedom],
+    })
+    add("inbound listen unix socket 无 port", {
+        "inbounds": [{"protocol": "socks", "listen": "/tmp/rxray-diff.sock", "settings": {}}],
+        "outbounds": [freedom],
+    })
+    add("inbound listen abstract socket 无 port", {
+        "inbounds": [{"protocol": "socks", "listen": "@rxray-abstract", "settings": {}}],
+        "outbounds": [freedom],
+    })
+    add("inbound listen 空格域名报 trim 后域名", {
+        "inbounds": [{"protocol": "socks", "listen": " abc ", "port": 10800, "settings": {}}],
+        "outbounds": [freedom],
+    })
+    add("inbound listen 方括号域名报去括号后域名", {
+        "inbounds": [{"protocol": "socks", "listen": "[abc]", "port": 10800, "settings": {}}],
+        "outbounds": [freedom],
+    })
     # ---- finalmask 各 type 的正向路径（空 settings 也算一次完整 Build） ----
     for _t, _arr in (
         ("filter", "udp"), ("filter", "tcp"), ("header-custom", "tcp"), ("header-custom", "udp"),

@@ -6365,6 +6365,42 @@ const KNOWN_INBOUND: [&str; 13] = [
     "hysteria",
 ];
 
+/// 官方 `common/net.ParseAddress` 的解析结果，按 `infra/conf/xray.go` 的用途分档：
+/// 空（AnyIP）、IP（含 `localhost`）、Unix Domain Socket（绝对路径或 `@` 开头）、其余域名。
+pub(crate) enum ListenKind {
+    Empty,
+    Ip,
+    UnixSocket,
+    Domain(String),
+}
+
+/// 复刻官方 `ParseAddress`：`[v6]` 去方括号；首字符或末字符不是 ASCII 字母数字时
+/// `TrimSpace`（所以 `" "` 归一成空串、`" localhost "` 归一成 `localhost`）；
+/// 之后能 `net.ParseIP` 就是 IP，否则是域名。官方随后在 `xray.go` 里按
+/// `IsIP() || Domain()=="localhost"` 判 IP、`filepath.IsAbs || Domain()[0]=='@'`
+/// 判 Unix Domain Socket。
+pub(crate) fn classify_listen(raw: &str) -> ListenKind {
+    let mut s = raw;
+    if !s.is_empty() && s.starts_with('[') && s.ends_with(']') && s.len() >= 2 {
+        s = &s[1..s.len() - 1];
+    }
+    if let (Some(&f), Some(&l)) = (s.as_bytes().first(), s.as_bytes().last()) {
+        if !f.is_ascii_alphanumeric() || !l.is_ascii_alphanumeric() {
+            s = s.trim();
+        }
+    }
+    if s.is_empty() {
+        return ListenKind::Empty;
+    }
+    if s.parse::<std::net::IpAddr>().is_ok() || s == "localhost" {
+        return ListenKind::Ip;
+    }
+    if s.starts_with('/') || s.starts_with('@') {
+        return ListenKind::UnixSocket;
+    }
+    ListenKind::Domain(s.to_string())
+}
+
 pub fn inbound_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let inbounds = field(&root, "inbounds")?;
@@ -6398,13 +6434,13 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
                 .find(|f| f.key.eq_ignore_ascii_case("listen"))
                 .and_then(|f| node_str(raw, &f.value))
                 .unwrap_or_default();
-            if !listen.is_empty()
-                && listen != "localhost"
-                && listen.parse::<std::net::IpAddr>().is_err()
-            {
+            // 官方 `ParseAddress` 规范化（方括号、TrimSpace）后再分类：域名先报，
+            // Unix Domain Socket（绝对路径 / `@` 开头）不要求 port。
+            let kind = classify_listen(&listen);
+            if let ListenKind::Domain(d) = &kind {
                 return Some(format!(
                     "infra/conf: failed to build inbound config with tag {tag} > \
-infra/conf: unable to listen on domain address: {listen}"
+infra/conf: unable to listen on domain address: {d}"
                 ));
             }
             let port_missing = fields
@@ -6412,8 +6448,8 @@ infra/conf: unable to listen on domain address: {listen}"
                 .find(|f| f.key.eq_ignore_ascii_case("port"))
                 .map(|f| is_null(&f.value))
                 .unwrap_or(true);
-            if port_missing {
-                let msg = if listen.is_empty() {
+            if port_missing && !matches!(kind, ListenKind::UnixSocket) {
+                let msg = if matches!(kind, ListenKind::Empty) {
                     "infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
                 } else {
                     "infra/conf: Listen on specific ip without port in InboundDetour."
@@ -9561,6 +9597,36 @@ Config.routing.balancers.0.strategy.type of type string"
             m.ends_with("infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."),
             "{m}"
         );
+    }
+
+    #[test]
+    fn classify_listen_mirrors_parse_address() {
+        // `[v6]` 去方括号后按 IP 处理。
+        assert!(matches!(classify_listen("[::1]"), ListenKind::Ip));
+        assert!(matches!(classify_listen("[1.2.3.4]"), ListenKind::Ip));
+        // 首/末字符非字母数字时 TrimSpace：`" "` 归一成空（AnyIP）。
+        assert!(matches!(classify_listen(" "), ListenKind::Empty));
+        assert!(matches!(classify_listen("::"), ListenKind::Ip));
+        assert!(matches!(classify_listen(" localhost "), ListenKind::Ip));
+        // 域名按 trim/去括号后的串报。
+        match classify_listen(" abc ") {
+            ListenKind::Domain(d) => assert_eq!(d, "abc"),
+            _ => panic!("expected domain"),
+        }
+        match classify_listen("[abc]") {
+            ListenKind::Domain(d) => assert_eq!(d, "abc"),
+            _ => panic!("expected domain"),
+        }
+        // Unix Domain Socket：绝对路径与 `@` 开头，不要求 port；相对路径仍是域名。
+        assert!(matches!(
+            classify_listen("/tmp/x.sock"),
+            ListenKind::UnixSocket
+        ));
+        assert!(matches!(classify_listen("@abs"), ListenKind::UnixSocket));
+        match classify_listen("./rel.sock") {
+            ListenKind::Domain(d) => assert_eq!(d, "./rel.sock"),
+            _ => panic!("expected domain"),
+        }
     }
 
     #[test]
