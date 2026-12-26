@@ -2528,6 +2528,28 @@ def builtin_cases() -> list[dict]:
                                              "policy": {"system": {"statsOutboundDownlink": 1}}})
     add("stats 空对象", {"inbounds": [socks_in], "outbounds": [freedom], "stats": {}})
     add("metrics listen 非法", {"inbounds": [socks_in], "outbounds": [freedom], "metrics": {"listen": "x"}})
+    # ---- metrics / observatory / burstObservatory 字段级（本轮扫路由与顶层各段时补）----
+    add("metrics 非对象", {"inbounds": [socks_in], "outbounds": [freedom], "metrics": [1]})
+    add("metrics 空对象", {"inbounds": [socks_in], "outbounds": [freedom], "metrics": {}})
+    add("metrics tag 非串", {"inbounds": [socks_in], "outbounds": [freedom],
+                           "metrics": {"listen": "127.0.0.1:11111", "tag": 1}})
+    add("observatory 非对象", {"inbounds": [socks_in], "outbounds": [freedom], "observatory": "x"})
+    add("observatory subjectSelector 非数组", {"inbounds": [socks_in], "outbounds": [freedom],
+                                              "observatory": {"subjectSelector": "a"}})
+    add("observatory probeInterval 格式错", {"inbounds": [socks_in], "outbounds": [freedom],
+                                             "observatory": {"probeInterval": "5x"}})
+    add("burstObservatory ping 非对象", {"inbounds": [socks_in], "outbounds": [freedom],
+                                        "burstObservatory": {"ping": 1}})
+    add("policy levels 元素非对象", {"inbounds": [socks_in], "outbounds": [freedom],
+                                   "policy": {"levels": {"0": 1}}})
+    add("policy connIdle 超范围", {"inbounds": [socks_in], "outbounds": [freedom],
+                                  "policy": {"levels": {"0": {"connIdle": -5}}}})
+    add("fakedns poolSize 非数字", {"inbounds": [socks_in], "outbounds": [freedom],
+                                   "fakedns": {"poolSize": "x"}})
+    add("routing rule network 未知", {"inbounds": [socks_in], "outbounds": [freedom],
+                                     "routing": {"rules": [{"network": "bogus", "outboundTag": "f"}]}})
+    add("balancer selector 空", {"inbounds": [socks_in], "outbounds": [freedom],
+                                "routing": {"balancers": [{"tag": "b", "selector": []}]}})
 
     # ---- api 段：官方在 Build 最前面构建，只校验 tag 非空 ----
     add("api 缺 tag", {"api": {"services": ["HandlerService"]}, "inbounds": [socks_in],
