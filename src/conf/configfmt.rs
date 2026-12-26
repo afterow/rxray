@@ -6367,14 +6367,37 @@ pub(crate) enum GoNode {
     Obj(Vec<(String, GoNode)>),
 }
 
+/// 官方 `encoding/json` 里「后值整段替换」而不是「逐字段合并」的路径。
+///
+/// 这些 struct/字段带自定义 `UnmarshalJSON`（或 map 元素是指针），解码时每次都新建
+/// 目标对象，重复键的前一段被整体丢弃：
+/// - `dns.hosts`：`infra/conf.HostsWrapper.UnmarshalJSON` 每次 `make(map)`；
+/// - `routing.rules`：`[]json.RawMessage`，`RawMessage.UnmarshalJSON` 整体替换每项；
+/// - `policy.levels` 下的一级键：`map[uint32]*Policy`，map 元素不可寻址，每次 `reflect.New`。
+fn replaces_instead_of_merges(path: &str, parent: &str) -> bool {
+    matches!(path, "dns.hosts" | "routing.rules") || parent == "policy.levels"
+}
+
 impl GoNode {
     /// 复刻「后值解码进已有目标」：对象逐键递归、数组按下标递归、其余覆盖。
-    fn merge(&mut self, other: GoNode) {
+    /// `path` 是当前节点的点分路径，用于 `replaces_instead_of_merges` 的官方特例。
+    fn merge(&mut self, other: GoNode, path: &str) {
         match (self, other) {
             (GoNode::Obj(base), GoNode::Obj(more)) => {
                 for (k, v) in more {
+                    let child = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
                     match base.iter_mut().find(|(bk, _)| *bk == k) {
-                        Some(slot) => slot.1.merge(v),
+                        Some(slot) => {
+                            if replaces_instead_of_merges(&child, path) {
+                                slot.1 = v;
+                            } else {
+                                slot.1.merge(v, &child);
+                            }
+                        }
                         None => base.push((k, v)),
                     }
                 }
@@ -6383,7 +6406,7 @@ impl GoNode {
                 let len = more.len();
                 for (i, v) in more.into_iter().enumerate() {
                     match base.get_mut(i) {
-                        Some(slot) => slot.merge(v),
+                        Some(slot) => slot.merge(v, path),
                         None => base.push(v),
                     }
                 }
@@ -6392,6 +6415,51 @@ impl GoNode {
             }
             (slot, other) => *slot = other,
         }
+    }
+
+    /// 两阶段解析的第一步：先按输入顺序收集（重复键并存），再在这里就地合并。
+    ///
+    /// 必须在拿到完整路径之后合并，才能对 `dns.hosts` / `routing.rules` /
+    /// `policy.levels.<level>` 这类「官方整体替换」的路径走特例。
+    fn resolve_duplicates(&mut self, path: &str) {
+        match self {
+            GoNode::Obj(entries) => {
+                let taken = std::mem::take(entries);
+                let mut out: Vec<(String, GoNode)> = Vec::with_capacity(taken.len());
+                for (k, mut v) in taken {
+                    let child = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    v.resolve_duplicates(&child);
+                    match out.iter_mut().find(|(bk, _)| *bk == k) {
+                        Some(slot) => {
+                            if replaces_instead_of_merges(&child, path) {
+                                slot.1 = v;
+                            } else {
+                                slot.1.merge(v, &child);
+                            }
+                        }
+                        None => out.push((k, v)),
+                    }
+                }
+                *entries = out;
+            }
+            GoNode::Arr(items) => {
+                for item in items.iter_mut() {
+                    item.resolve_duplicates(path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 所有调用方都应该走这里：先把重复键按官方语义合并，再转成 `Value`。
+    /// 直接 `into_value()` 会让重复键退化成「后者覆盖」。
+    pub(crate) fn into_value_resolved(mut self) -> Value {
+        self.resolve_duplicates("");
+        self.into_value()
     }
 
     pub(crate) fn into_value(self) -> Value {
@@ -6470,12 +6538,11 @@ impl<'de> serde::de::Visitor<'de> for GoNodeVisitor {
     where
         A: serde::de::MapAccess<'de>,
     {
+        // 只按输入顺序收集（重复键暂时并存），合并交给 `resolve_duplicates`：
+        // 那里才知道完整路径，能区分「逐字段合并」和官方的「整体替换」特例。
         let mut entries: Vec<(String, GoNode)> = Vec::new();
         while let Some((k, v)) = map.next_entry::<String, GoNode>()? {
-            match entries.iter_mut().find(|(bk, _)| *bk == k) {
-                Some(slot) => slot.1.merge(v),
-                None => entries.push((k, v)),
-            }
+            entries.push((k, v));
         }
         // 开了 `arbitrary_precision` 后，serde_json 把「带小数点/指数」的数字原样包成
         // `{"$serde_json::private::Number": "1.5"}` 结构体交给 visitor，这里还原成数字，
@@ -6503,8 +6570,9 @@ impl<'de> serde::Deserialize<'de> for GoNode {
 /// 带重复键合并语义的 JSON 解析。语法错时不在这里定文案，交回 `serde_json` 报原有错误。
 fn parse_json_go_merge(text: &str) -> Result<Value, serde_json::Error> {
     let mut de = serde_json::Deserializer::from_str(text);
-    let node = <GoNode as serde::Deserialize>::deserialize(&mut de)?;
+    let mut node = <GoNode as serde::Deserialize>::deserialize(&mut de)?;
     de.end()?;
+    node.resolve_duplicates("");
     Ok(node.into_value())
 }
 
@@ -6541,6 +6609,50 @@ mod configfmt_json_dup_key_tests {
     fn duplicate_array_appends_extra_elements() {
         let v = p(r#"{"a":[1],"a":[2,3]}"#);
         assert_eq!(v["a"], serde_json::json!([2, 3]));
+    }
+
+    #[test]
+    fn custom_unmarshal_paths_replace_instead_of_merge() {
+        // `dns.hosts`：官方 `HostsWrapper.UnmarshalJSON` 每次重建 map，前段整段丢弃。
+        let v = p(r#"{"dns":{"hosts":{"a.com":"1.1.1.1"},"hosts":{"b.com":"2.2.2.2"}}}"#);
+        assert!(v["dns"]["hosts"].get("a.com").is_none(), "{v}");
+        assert_eq!(v["dns"]["hosts"]["b.com"], Value::String("2.2.2.2".into()));
+
+        // `policy.levels.<level>`：map 元素是指针，每次 `reflect.New`，同名 level 整段替换。
+        let v = p(
+            r#"{"policy":{"levels":{"0":{"statsUserUplink":true}},"levels":{"0":{"statsUserDownlink":true}}}}"#,
+        );
+        assert!(
+            v["policy"]["levels"]["0"].get("statsUserUplink").is_none(),
+            "{v}"
+        );
+        assert_eq!(
+            v["policy"]["levels"]["0"]["statsUserDownlink"],
+            Value::Bool(true)
+        );
+
+        // 不同 level 仍然并存（不是整段替换 map）。
+        let v = p(
+            r#"{"policy":{"levels":{"0":{"statsUserUplink":true}},"levels":{"1":{"statsUserDownlink":true}}}}"#,
+        );
+        assert_eq!(
+            v["policy"]["levels"]["0"]["statsUserUplink"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            v["policy"]["levels"]["1"]["statsUserDownlink"],
+            Value::Bool(true)
+        );
+
+        // `routing.rules`：`[]json.RawMessage`，后值整段替换（长度按后值截断）。
+        let v = p(concat!(
+            r#"{"routing":{"rules":[{"outboundTag":"direct","domain":["a.com"]},{"outboundTag":"blocked"}],"#,
+            r#""rules":[{"domain":["c.com"]}]}}"#
+        ));
+        let rules = v["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1, "{v}");
+        assert!(rules[0].get("outboundTag").is_none(), "{v}");
+        assert_eq!(rules[0]["domain"][0], Value::String("c.com".into()));
     }
 
     #[test]

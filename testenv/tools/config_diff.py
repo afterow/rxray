@@ -3663,13 +3663,13 @@ protocol = "freedom"
         "重复键：policy.levels 同名键时官方整段重建（dump）",
         {"c.json": '{"policy":{"levels":{"0":{"statsUserUplink":true}},"levels":{"0":{"statsUserDownlink":true}}},"outbounds":[{"protocol":"freedom"}]}'},
         ["-dump", "-c", "c.json"],
-        known="官方 map 元素的指针类型每次新建，同名键整段替换；本仓按通用合并保留了上一段字段",
+
     )
     add_raw(
         "重复键：dns.hosts 两段时官方重建 map（dump）",
         {"c.json": '{"dns":{"hosts":{"a.com":"1.1.1.1"},"hosts":{"b.com":"2.2.2.2"}},"outbounds":[{"protocol":"freedom"}]}'},
         ["-dump", "-c", "c.json"],
-        known="官方该 struct 的 UnmarshalJSON 每次重建 hosts map；本仓按通用合并保留了 a.com",
+
     )
     add_raw(
         "重复键：dokodemo portMap 两段时官方重建 map（dump）",
@@ -3693,7 +3693,8 @@ protocol = "freedom"
         "重复键：routing.rules 两段时官方整段替换（dump）",
         {"c.json": '{"routing":{"rules":[{"type":"field","domain":["a.com"],"outboundTag":"direct"},{"type":"field","domain":["b.com"],"outboundTag":"blocked"}],"rules":[{"domain":["c.com"]}]},"outbounds":[{"protocol":"freedom"}]}'},
         ["-dump", "-c", "c.json"],
-        known="官方 rules 元素是 json.RawMessage 切片，后值截断到 1 个且整段替换；本仓 dump 从原文回填 rules，保留第一段两个元素",
+        known="dump 的 rules 从原文回填（不是 GoNode 合并后的值），重复键时保留第一段两条；官方按 RawMessage 整段替换",
+
     )
     add_raw(
         "重复键：大小写不同的 log/Log 官方会合并（dump）",

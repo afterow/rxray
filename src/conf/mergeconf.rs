@@ -270,7 +270,7 @@ fn load_merged_inner(
         let mut v: Value = <crate::configfmt::GoNode as serde::Deserialize>::deserialize(
             serde_stacker::Deserializer::new(&mut de),
         )
-        .map(|node| node.into_value())
+        .map(|node| node.into_value_resolved())
         .map_err(|e| {
             // 与 `-test` 共用 Go `encoding/json` 的措辞（位置串按 findOffset 语义）。
             let detail =

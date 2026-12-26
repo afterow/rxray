@@ -3104,7 +3104,7 @@ pub(crate) fn convert_decode_value(text: &str, path: &str) -> Result<serde_json:
     let value = <crate::configfmt::GoNode as serde::Deserialize>::deserialize(
         serde_stacker::Deserializer::new(&mut de),
     )
-    .map(|node| node.into_value())
+    .map(|node| node.into_value_resolved())
     .map_err(|e| {
         let detail = go_json_syntax_error(text, &e).unwrap_or_else(|| e.to_string());
         let detail = if strict_json {
@@ -3669,7 +3669,7 @@ impl Config {
         let mut value = <crate::configfmt::GoNode as serde::Deserialize>::deserialize(
             serde_stacker::Deserializer::new(&mut de),
         )
-        .map(|node| node.into_value())
+        .map(|node| node.into_value_resolved())
         .map_err(|e| {
             let detail = go_json_syntax_error(&text, &e).unwrap_or_else(|| e.to_string());
             let detail = if strict_json {
