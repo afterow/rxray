@@ -2038,9 +2038,13 @@ pub struct XdriveSettings {
     /// `google-drive` 需要恰好三个：ClientID、ClientSecret、RefreshToken。
     #[serde(default, deserialize_with = "de_lenient_string_list")]
     pub secrets: Vec<String>,
+    // Go 的字段匹配不区分大小写：`remotefolder` / `RemoteFolder` 都命中 `remoteFolder`。
     #[serde(
         default,
         rename = "remoteFolder",
+        alias = "remotefolder",
+        alias = "RemoteFolder",
+        alias = "REMOTEFOLDER",
         deserialize_with = "de_lenient_string"
     )]
     pub remote_folder: Option<String>,
