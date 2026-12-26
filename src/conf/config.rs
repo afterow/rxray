@@ -5837,3 +5837,65 @@ mod json_syntax_error_text_tests {
         );
     }
 }
+
+/// 官方 `Protocol` 在建配置时统一 `strings.ToLower` 查表（`SOCKS`/`Socks` 都能认），
+/// 但 `-dump` 保留原文，所以比较走这里、回显仍用字段原文。
+impl Inbound {
+    pub fn protocol_is(&self, want: &str) -> bool {
+        self.protocol.eq_ignore_ascii_case(want)
+    }
+
+    pub fn protocol_is_any(&self, wants: &[&str]) -> bool {
+        wants.iter().any(|w| self.protocol.eq_ignore_ascii_case(w))
+    }
+
+    pub fn protocol_lower(&self) -> String {
+        self.protocol.to_ascii_lowercase()
+    }
+}
+
+impl Outbound {
+    pub fn protocol_is(&self, want: &str) -> bool {
+        self.protocol.eq_ignore_ascii_case(want)
+    }
+
+    pub fn protocol_is_any(&self, wants: &[&str]) -> bool {
+        wants.iter().any(|w| self.protocol.eq_ignore_ascii_case(w))
+    }
+
+    pub fn protocol_lower(&self) -> String {
+        self.protocol.to_ascii_lowercase()
+    }
+}
+
+#[cfg(test)]
+mod protocol_case_tests {
+    use super::*;
+
+    fn inbound(proto: &str) -> Inbound {
+        Inbound {
+            protocol: proto.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn outbound(proto: &str) -> Outbound {
+        Outbound {
+            protocol: proto.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn protocol_compare_ignores_ascii_case() {
+        assert!(inbound("SOCKS").protocol_is("socks"));
+        assert!(inbound("Socks").protocol_is("SOCKS"));
+        assert!(inbound("mixed").protocol_is_any(&["socks", "mixed"]));
+        assert!(!inbound("vless").protocol_is("socks"));
+        assert_eq!(inbound("Socks").protocol_lower(), "socks");
+        assert!(outbound("FREEDOM").protocol_is("freedom"));
+        assert_eq!(outbound("Freedom").protocol_lower(), "freedom");
+        // 原文不动，保证 dump 回显
+        assert_eq!(outbound("FREEDOM").protocol, "FREEDOM");
+    }
+}

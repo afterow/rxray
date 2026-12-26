@@ -162,6 +162,17 @@ def builtin_cases() -> list[dict]:
     _rk = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
     # 官方 PortList 对含 `env:` 的段先做环境变量插值（原名→归一化名），未设置即空串，
     # 于是报 `invalid port range: <原段> > common/net: invalid port range: `。
+    # 官方 `Protocol.Build` 查表走 `strings.ToLower`，`SOCKS`/`Socks` 与 `socks` 等价；
+    # 但报错回显用原文，`unknown config id:` 后面则是小写。
+    add("protocol 大小写混写仍能识别", {"inbounds": [{
+        "port": 1080, "protocol": "SOCKS", "settings": {"udp": True}}],
+        "outbounds": [{"protocol": "FREEDOM"}]})
+    add("大写 protocol 的 settings 类型错回显原文", {"inbounds": [{
+        "port": 1080, "protocol": "Socks", "settings": 1}],
+        "outbounds": [{"protocol": "freedom"}]})
+    add("未知 protocol 报 unknown config id 用小写", {"inbounds": [{
+        "port": 1080, "protocol": "NoSuchProto", "settings": {}}],
+        "outbounds": [{"protocol": "freedom"}]})
     add("port 用 env 前缀且变量未设置", {"inbounds": [{
         "port": "env:RXRAY_UNSET_PORT_ENV_CASE", "protocol": "socks",
         "settings": {"udp": True}}], "outbounds": [freedom]})

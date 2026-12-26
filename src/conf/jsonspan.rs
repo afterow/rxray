@@ -6489,12 +6489,14 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
             .find(|f| f.key.eq_ignore_ascii_case("protocol"))
             .and_then(|f| node_str(raw, &f.value))
             .unwrap_or_default();
+        // 官方 `Protocol.Build` 用 `strings.ToLower` 查表（`SOCKS` 也认），但报错回显用原文。
+        let proto_lc = proto.to_ascii_lowercase();
         let tag = fields
             .iter()
             .find(|f| f.key.eq_ignore_ascii_case("tag"))
             .and_then(|f| node_str(raw, &f.value))
             .unwrap_or_default();
-        if proto != "tun" {
+        if proto_lc != "tun" {
             // 官方先解析 `listen`，再判端口是否缺失：非 IP、非 `localhost` 的域名地址
             // 直接报 `unable to listen on domain address`（比缺端口更早）。
             let listen = fields
@@ -6538,7 +6540,7 @@ infra/conf: unable to listen on domain address: {d}"
         }
         // 官方 `tun` 的 settings 反序列化成 `*conf.TunConfig`：非对象在 detour 阶段报
         // `json: cannot unmarshal <kind> into Go value of type conf.TunConfig`（批次 464）。
-        if proto == "tun" {
+        if proto_lc == "tun" {
             if let Some(st) = fields
                 .iter()
                 .find(|f| f.key.eq_ignore_ascii_case("settings"))
@@ -6567,7 +6569,7 @@ json: cannot unmarshal {} into Go value of type conf.TunConfig",
         }
         // 未知协议：官方 detour 阶段按 protocol 找配置 id，找不到即 `unknown config id`。
         // 这条属入站段，必须早于出站段；前置入站已完整构建，其弃用提示先输出。
-        if !KNOWN_INBOUND.contains(&proto.as_str()) {
+        if !KNOWN_INBOUND.contains(&proto_lc.as_str()) {
             for prev in &items[..idx] {
                 if let Kind::Object(pf) = &prev.kind {
                     if let Some(p) = pf
@@ -6583,7 +6585,7 @@ json: cannot unmarshal {} into Go value of type conf.TunConfig",
             return Some(format!(
                 "infra/conf: failed to build inbound config with tag {tag} > \
 infra/conf: failed to load inbound detour config for protocol {proto} > \
-infra/conf: unknown config id: {proto}"
+infra/conf: unknown config id: {proto_lc}"
             ));
         }
         if let Some(msg) = inbound_settings_fields_error(raw, fields, &tag, &proto) {
@@ -6602,7 +6604,7 @@ infra/conf: unknown config id: {proto}"
                     .and_then(|f| node_str(raw, &f.value))
                 {
                     let nw = n.to_ascii_lowercase();
-                    if nw == "xdrive" && proto != "vless" {
+                    if nw == "xdrive" && proto_lc != "vless" {
                         return Some(format!(
                             "infra/conf: failed to build inbound config with tag {tag} > infra/conf: the xdrive transport can only be used by VLESS"
                         ));
@@ -6614,7 +6616,7 @@ infra/conf: unknown config id: {proto}"
                 }
             }
         }
-        if let Some(go) = inbound_settings_type(&proto) {
+        if let Some(go) = inbound_settings_type(&proto_lc) {
             if let Some(f) = fields
                 .iter()
                 .find(|f| f.key.eq_ignore_ascii_case("settings"))
@@ -6633,7 +6635,7 @@ json: cannot unmarshal {} into Go value of type {go}",
         // `settings` 缺省/为 null 时是零值结构体，必填字段照样报错。这条必须落在
         // 入站循环内，才能保证「入站 handler 错」早于「出站 Build 错」
         // （出站段统一在 `outbound_settings_error` 里后置）。
-        if let Some(msg) = inbound_handler_required_error(raw, fields, &tag, &proto) {
+        if let Some(msg) = inbound_handler_required_error(raw, fields, &tag, &proto_lc) {
             return Some(msg);
         }
     }
@@ -6649,7 +6651,7 @@ fn inbound_handler_required_error(
     tag: &str,
     proto: &str,
 ) -> Option<String> {
-    if proto != "shadowsocks" {
+    if !proto.eq_ignore_ascii_case("shadowsocks") {
         return None;
     }
     let empty = Node {
@@ -7332,6 +7334,8 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
             .find(|f| f.key.eq_ignore_ascii_case("tag"))
             .and_then(|f| node_str(raw, &f.value))
             .unwrap_or_default();
+        // 与入站同：查表用 ToLower，回显用原文。
+        let proto_lc = proto.to_ascii_lowercase();
         if let Some(msg) = stream_build_for(raw, fields, &tag, false) {
             return Some(msg);
         }
@@ -7349,7 +7353,7 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
         // 官方 detour 解析按 `protocol` 找配置 id：未注册的出站协议一律
         // `unknown config id`（`xdrive` / `mixed` 都不是出站协议），且这一步早于
         // handler 层的 transport 限制与 settings 反序列化。
-        if outbound_settings_type(&proto).is_none() {
+        if outbound_settings_type(&proto_lc).is_none() {
             // 官方在这里报错时，前序入站的协议弃用提示已经打出（入站段逐个 build 完就
             // warn），所以要先按入站顺序补一遍 `warn_protocol`，再补本出站的传输提示。
             if let Some(inb) = field(&root, "inbounds") {
@@ -7371,7 +7375,7 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
             return Some(format!(
                 "infra/conf: failed to build outbound config with tag {tag} > \
 infra/conf: failed to load outbound detour config for protocol {proto} > \
-infra/conf: unknown config id: {proto}"
+infra/conf: unknown config id: {proto_lc}"
             ));
         }
         // settings 缺失 / null：官方按 `{}` 二次 unmarshal，协议 Build 期照样报
@@ -7383,7 +7387,7 @@ infra/conf: unknown config id: {proto}"
             .unwrap_or(true);
         if settings_absent {
             let empty = parse("{}")?;
-            if let Some(msg) = proto_settings_error(raw, &empty, &proto, &tag) {
+            if let Some(msg) = proto_settings_error(raw, &empty, &proto_lc, &tag) {
                 return Some(msg);
             }
         }
@@ -7392,23 +7396,23 @@ infra/conf: unknown config id: {proto}"
             .find(|f| f.key.eq_ignore_ascii_case("settings"))
         {
             if !is_null(&f.value) && matches!(f.value.kind, Kind::Object(_)) {
-                if let Some(msg) = proto_settings_error(raw, &f.value, &proto, &tag) {
+                if let Some(msg) = proto_settings_error(raw, &f.value, &proto_lc, &tag) {
                     return Some(msg);
                 }
-                if let Some(msg) = outbound_settings_shape_error(raw, &f.value, &proto, &tag) {
+                if let Some(msg) = outbound_settings_shape_error(raw, &f.value, &proto_lc, &tag) {
                     return Some(msg);
                 }
-                if proto == "dns" {
+                if proto_lc == "dns" {
                     if let Some(msg) = dns_settings_error(raw, &f.value, &tag) {
                         return Some(msg);
                     }
                 }
-                if proto == "blackhole" {
+                if proto_lc == "blackhole" {
                     if let Some(msg) = blackhole_settings_error(raw, &f.value, &tag) {
                         return Some(msg);
                     }
                 }
-                if proto == "freedom" {
+                if proto_lc == "freedom" {
                     if let Some(msg) = freedom_settings_error(raw, &f.value, &tag) {
                         return Some(msg);
                     }
@@ -7424,21 +7428,21 @@ infra/conf: unknown config id: {proto}"
         {
             if !is_null(&f.value)
                 && !matches!(f.value.kind, Kind::Object(_))
-                && outbound_settings_type(&proto).is_none()
+                && outbound_settings_type(&proto_lc).is_none()
             {
                 return Some(format!(
                     "infra/conf: failed to build outbound config with tag {tag} > \
 infra/conf: failed to load outbound detour config for protocol {proto} > \
-infra/conf: unknown config id: {proto}"
+infra/conf: unknown config id: {proto_lc}"
                 ));
             }
         }
         // 顺序上的最后一道：官方按出站顺序做 handler 级检查，出站 0 的这项必须早于
         // 出站 1 的 `protocol` 缺失（否则空元素会抢跑真正的 cipher 错）。
-        if let Some(msg) = outbound_handler_required_error(raw, fields, &tag, &proto) {
+        if let Some(msg) = outbound_handler_required_error(raw, fields, &tag, &proto_lc) {
             return Some(msg);
         }
-        if let Some(go) = outbound_settings_type(&proto) {
+        if let Some(go) = outbound_settings_type(&proto_lc) {
             if let Some(f) = fields
                 .iter()
                 .find(|f| f.key.eq_ignore_ascii_case("settings"))
@@ -12702,7 +12706,32 @@ mod settings_type_tests {
         assert_eq!(outbound_settings_type("unknown"), None);
     }
 
+    /// 官方 `Protocol.Build` 查表用 `strings.ToLower`，所以 `SOCKS` / `Socks` 都能过
+    /// detour 解析；报错回显用原文，只有 `unknown config id:` 后面是小写。
     #[test]
+    fn protocol_case_is_insensitive_for_lookup() {
+        let ok = r#"{"inbounds":[{"port":1080,"protocol":"SOCKS","settings":{"udp":true}}]}"#;
+        assert_eq!(inbound_build_error(ok), None);
+        let ok2 = r#"{"inbounds":[{"port":1080,"protocol":"Mixed","settings":{}}]}"#;
+        assert_eq!(inbound_build_error(ok2), None);
+        let out_ok = r#"{"outbounds":[{"protocol":"FREEDOM"}]}"#;
+        assert_eq!(outbound_settings_error(out_ok), None);
+        // settings 类型错：回显原文大小写
+        let bad = r#"{"inbounds":[{"port":1080,"protocol":"Socks","settings":1}]}"#;
+        let msg = inbound_build_error(bad).unwrap();
+        assert!(
+            msg.ends_with("for protocol Socks > json: cannot unmarshal number into Go value of type conf.SocksServerConfig"),
+            "{msg}"
+        );
+        // 未注册协议：detour 段回显原文，unknown config id 用小写
+        let unk = r#"{"inbounds":[{"port":1080,"protocol":"NoSuchProto","settings":{}}]}"#;
+        let msg = inbound_build_error(unk).unwrap();
+        assert!(
+            msg.ends_with("for protocol NoSuchProto > infra/conf: unknown config id: nosuchproto"),
+            "{msg}"
+        );
+    }
+
     fn inbound_settings_type_maps_known_protocols() {
         assert_eq!(
             inbound_settings_type("socks"),

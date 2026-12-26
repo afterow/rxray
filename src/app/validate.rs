@@ -679,7 +679,7 @@ fn go_atoi(s: &str) -> Result<i64, String> {
 
 /// 官方 `proxy/masque.NewServer` 里的地址池校验：`-test` 也会走到「创建服务」这一步。
 pub(crate) fn check_masque_servers(cfg: &Config) -> Result<(), String> {
-    for inb in cfg.inbounds.iter().filter(|i| i.protocol == "masque") {
+    for inb in cfg.inbounds.iter().filter(|i| i.protocol_is("masque")) {
         let settings = masque::MasqueServerSettings::from_in(
             inb.settings.as_ref().unwrap_or(&Default::default()),
             inb.stream_settings.as_ref(),
@@ -2235,7 +2235,7 @@ infra/conf: Metrics must have a tag or listen address."
     for (in_idx, i) in cfg.inbounds.iter().enumerate() {
         // 官方 Build 顺序实测：端口/listen 校验先于协议识别（`inbounds:[null]` 报的是
         // Listen on AnyIP，不是 unknown config id）。
-        if i.protocol != "tun" {
+        if !i.protocol_is("tun") {
             let tag0 = i.tag.clone().unwrap_or_default();
             if i.port.is_none() {
                 let kind =
@@ -2283,14 +2283,14 @@ infra/conf: unable to listen on domain address: {d}"
                 ));
             }
         }
-        if !known_in.contains(&i.protocol.as_str()) {
+        if !known_in.contains(&i.protocol_lower().as_str()) {
             return Err(format!(
                 "infra/conf: failed to build inbound config with tag {} > \
 infra/conf: failed to load inbound detour config for protocol {} > \
 infra/conf: unknown config id: {}",
                 i.tag.clone().unwrap_or_default(),
                 i.protocol,
-                i.protocol
+                i.protocol_lower()
             ));
         }
         // 官方 `transport_sockopt.go` 先校验 `domainStrategy` 再校验 `addressPortStrategy`：
@@ -2382,7 +2382,7 @@ infra/conf: failed to build sniffing config > {e}",
         // 官方 `StreamSettings.Build` 在协议 handler 之前跑：`hysteriaSettings` 的
         // version 校验（`Failed to build Hysteria config.`）因此会先于 vless 的
         // `decryption` 校验报出（实测 `protocol:vless` 且缺 decryption 时先报 hysteria）。
-        if i.protocol != "hysteria" {
+        if !i.protocol_is("hysteria") {
             if let Some(hy) = i
                 .stream_settings
                 .as_ref()
@@ -2398,7 +2398,7 @@ infra/conf: Failed to build Hysteria config. > infra/conf: {e}",
             }
         }
         // 官方 VLESS 入站在 Build 期就校验 fallbacks，错误链带三层包装。
-        if i.protocol == "vless" {
+        if i.protocol_is("vless") {
             let tag = i.tag.clone().unwrap_or_default();
             let fallbacks = i
                 .settings
@@ -2498,7 +2498,7 @@ infra/conf: the xdrive transport needs VLESS \"decryption\", run \"xray vlessenc
         }
         // trojan 入站：官方 `TrojanServerConfig.Build` 先打弃用提示，再逐 client 拒 `flow`
         // （`Flow for Trojan` 已移除），错误链只到 handler 层。
-        if i.protocol == "trojan" {
+        if i.protocol_is("trojan") {
             let tag = i.tag.clone().unwrap_or_default();
             let st = i.settings.clone().unwrap_or_default();
             let flow_bad = st
@@ -2517,7 +2517,7 @@ common/errors: The feature Flow for Trojan has been removed. Please update your 
         }
         // shadowsocks 入站：官方 `inboundConfigurationWithPassword` 先校验口令非空，再校验
         // `method`（`unknown cipher method: <method>`）。
-        if i.protocol == "shadowsocks" {
+        if i.protocol_is("shadowsocks") {
             let tag = i.tag.clone().unwrap_or_default();
             let st = i.settings.clone().unwrap_or_default();
             let handler_err = |e: &str| {
@@ -2625,7 +2625,7 @@ infra/conf: failed to build inbound handler for protocol shadowsocks > infra/con
         }
         // wireguard 入站：官方 `WireGuardConfig.Build` 无条件跑 `ParseWireGuardKey(c.SecretKey)`，
         // `settings` 缺省/null 时私钥是空串，同样落 `key must not be empty`（文案带 `%w` 残留）。
-        if i.protocol == "wireguard" {
+        if i.protocol_is("wireguard") {
             let tag = i.tag.clone().unwrap_or_default();
             let fail = |e: &str| {
                 format!(
@@ -2657,7 +2657,7 @@ infra/conf: failed to build inbound handler for protocol wireguard > infra/conf:
         }
         // `protocol: hysteria`（官方 `proxy/hysteria`）：Build 期先校验 version，再校验
         // `hysteriaSettings`；错误链与官方 `-test` 逐字一致。
-        if i.protocol == "hysteria" {
+        if i.protocol_is("hysteria") {
             let tag = i.tag.clone().unwrap_or_default();
             let ver = i.settings.as_ref().and_then(|s| s.version).unwrap_or(0);
             if ver != 2 {
@@ -2708,7 +2708,7 @@ infra/conf: Failed to build Hysteria config. > infra/conf: UdpIdleTimeout must b
         }
         // 官方 `proxy/dokodemo.(*DokodemoDoor).Init` 在建 server 期要求 allowedNetworks 非空，
         // 只有显式写 `network: []` 才会空（缺省 / `""` / `[""]` 都落默认 TCP，实测过）。
-        if i.protocol == "dokodemo-door"
+        if i.protocol_is("dokodemo-door")
             && i.settings
                 .as_ref()
                 .and_then(|s| s.network.as_deref())
@@ -2722,7 +2722,7 @@ infra/conf: Failed to build Hysteria config. > infra/conf: UdpIdleTimeout must b
         // 官方 `proxy/wireguard.NewServer` 建 server 期的校验顺序：先 `address`（`ParseAddr`
         // 失败再试 `ParsePrefix`），再每个 peer 的 `publicKey`（hex 解码后必须 32 字节，错误带
         // `proxy/wireguard:` 包前缀），最后 `allowedIPs`（`netip.ParsePrefix` 原生错误，不带前缀）。
-        if i.protocol == "wireguard" && pending_create.is_none() {
+        if i.protocol_is("wireguard") && pending_create.is_none() {
             let st = i.settings.clone().unwrap_or_default();
             let addrs = st.address.as_ref().map(|a| a.list()).unwrap_or_default();
             let mut first: Option<String> = None;
@@ -2756,7 +2756,7 @@ infra/conf: Failed to build Hysteria config. > infra/conf: UdpIdleTimeout must b
         }
         // `tun` 的 MTU 不做区间校验：官方 `TunConfig.Build` 原样透传（实测 0/40/65536
         // 都过 `-test`），越界在起核建 TUN 设备时才由系统报错。
-        if i.protocol == "tun" {
+        if i.protocol_is("tun") {
             // 官方 `TunConfig.Build` 的默认值/平台约束/WFP 展开都在入站构建期执行。
             let settings = i.settings.clone().unwrap_or_default();
             if let Err(e) = config::TunInbound::from_settings(&settings) {
@@ -2780,7 +2780,7 @@ infra/conf: failed to build inbound handler for protocol tun > {e}"
             }
         }
         // masque 入站：官方在 Build 期就校验 users / address 前缀 / mtu。
-        if i.protocol == "masque" {
+        if i.protocol_is("masque") {
             let settings = i.settings.clone().unwrap_or_default();
             masque::MasqueServerSettings::from_in(&settings, i.stream_settings.as_ref()).map_err(
                 |e| {
@@ -2800,7 +2800,7 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
         }
         // 官方 `infra/conf/xray.go:212-215`：handler 建完后，若 stream 是 masque 传输
         // 而 handler 不是 `*masque.ServerConfig`，直接报（load 期）。
-        if i.protocol != "masque"
+        if !i.protocol_is("masque")
             && i.stream_settings
                 .as_ref()
                 .and_then(|s| s.network.as_deref())
@@ -2903,7 +2903,7 @@ infra/conf: Failed to build sockopt. > \
 infra/conf: unsupported address and port strategy: {v}"
                 ));
             }
-            if o.protocol == "freedom" && lower != "none" && !lower.is_empty() {
+            if o.protocol_is("freedom") && lower != "none" && !lower.is_empty() {
                 return Err(format!(
                     "infra/conf: failed to build outbound config with tag {tag} > \
 infra/conf: freedom outbound does not support \"sockopt.addressPortStrategy\""
@@ -2925,7 +2925,7 @@ infra/conf: failed to build stream settings for outbound detour",
         }
         // 官方 `infra/conf/xray.go:405-408`：handler 建完后，若 stream 是 masque 传输
         // 而 handler 不是 `*masque.ClientConfig`，直接报（load 期，早于 create server）。
-        if o.protocol != "masque"
+        if !o.protocol_is("masque")
             && o.stream_settings
                 .as_ref()
                 .and_then(|s| s.network.as_deref())
@@ -2939,7 +2939,7 @@ infra/conf: the masque transport can only be used by the masque outbound"
             ));
         }
         // 官方 `HysteriaClientConfig.Build` 只认 version=2，且 address/port 必填。
-        if o.protocol == "hysteria" {
+        if o.protocol_is("hysteria") {
             let st = o.settings.clone().unwrap_or_default();
             let tag = o.tag.clone().unwrap_or_default();
             let wrap = |e: String| {
@@ -2971,8 +2971,9 @@ infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
         // （`client.go:60-64`）在建 server 期先看 stream settings 里的 `ProtocolSettings`
         // 是不是同协议传输：不是就报 `not <协议> transport`。也就是说这两个出站**必须**
         // 配 `streamSettings.network` 且与该协议同名，缺省或不匹配都算错。
-        if matches!(o.protocol.as_str(), "hysteria" | "masque") {
-            let want = o.protocol.as_str();
+        if o.protocol_is_any(&["hysteria", "masque"]) {
+            let want = o.protocol_lower();
+            let want = want.as_str();
             let net = o
                 .stream_settings
                 .as_ref()
@@ -2987,7 +2988,7 @@ infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
             }
         }
         // 官方 masque：address/port 必填（handler 层），传输/path/headers/warp（stream 层）。
-        if o.protocol == "masque" {
+        if o.protocol_is("masque") {
             let st = o.settings.clone().unwrap_or_default();
             let tag = o.tag.clone().unwrap_or_default();
             // 官方 26.11.9 已删除 `allowInsecure`，TLS 构建期直接拒绝。
@@ -3053,7 +3054,7 @@ infra/conf: Failed to build MASQUE config. > infra/conf: {e}"
             }
         }
         // 官方 `buildFinalRule` 对仍在用 `blockDelay` 的规则逐条提示迁移到 `delay`。
-        if o.protocol == "freedom" {
+        if o.protocol_is("freedom") {
             let has_block_delay = o
                 .settings
                 .as_ref()
@@ -3081,18 +3082,19 @@ documentation before removal."
         // 官方按 detour 解析找配置 id：未注册的出站协议一律 `unknown config id`，且这一步
         // 早于 handler 层的 transport 限制（`protocol: xdrive` 因此不报
         // `the xdrive transport can only be used by VLESS`）。
-        if !known_out.contains(&o.protocol.as_str()) {
+        if !known_out.contains(&o.protocol_lower().as_str()) {
             let tag = o.tag.clone().unwrap_or_default();
             return Err(format!(
                 "infra/conf: failed to build outbound config with tag {tag} > \
-infra/conf: failed to load outbound detour config for protocol {0} > infra/conf: unknown config id: {0}",
-                o.protocol
+infra/conf: failed to load outbound detour config for protocol {0} > infra/conf: unknown config id: {1}",
+                o.protocol,
+                o.protocol_lower()
             ));
         }
         validate_out_protocol(o)?;
         // trojan / shadowsocks 出站的弃用告警已在 handler 分支开头打（要早于 handler 自己的
         // 报错），这里跳过避免重复（实测 ss 出站成功时原本会打两遍）。
-        if !matches!(o.protocol.as_str(), "trojan" | "shadowsocks") {
+        if !o.protocol_is_any(&["trojan", "shadowsocks"]) {
             warn_protocol(&o.protocol);
         }
         warn_freedom_strategy(o);
@@ -3102,7 +3104,7 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
     for o in &cfg.outbounds {
         // 官方 `proxy/shadowsocks_2022.NewClient` 在建 server 期解析 PSK：先按 base64 解，
         // 解不开就按原串，长度必须等于 keySaltLength，否则 `invalid key` 套 `bad key`。
-        if o.protocol == "shadowsocks" {
+        if o.protocol_is("shadowsocks") {
             let st = o.settings.clone().unwrap_or_default();
             for srv in out_servers(&st) {
                 let method = srv.method.clone().unwrap_or_default();
@@ -3124,7 +3126,7 @@ invalid key: {pwd} > proxy/shadowsocks_2022: bad key"
                 }
             }
         }
-        if o.protocol == "wireguard" {
+        if o.protocol_is("wireguard") {
             let st = o.settings.clone().unwrap_or_default();
             let peers = st.peers.clone().unwrap_or_default();
             if peers.is_empty() {
@@ -3312,7 +3314,7 @@ pub(crate) fn vless_encryption_startup_check(cfg: &Config) -> Option<String> {
     // （vision 组合的说明见本函数下方注释）。真正的配置校验在入站 Build 段
     // （本文件 vless 入站分支）与出站 `validate_out_protocol` 段完成。
     for i in &cfg.inbounds {
-        if i.protocol != "vless" {
+        if !i.protocol_is("vless") {
             continue;
         }
         let dec = i
@@ -3323,7 +3325,7 @@ pub(crate) fn vless_encryption_startup_check(cfg: &Config) -> Option<String> {
         let _ = dec;
     }
     for o in &cfg.outbounds {
-        if o.protocol != "vless" {
+        if !o.protocol_is("vless") {
             continue;
         }
         let users = o
