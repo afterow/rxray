@@ -7246,6 +7246,23 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
         // `unknown config id`（`xdrive` / `mixed` 都不是出站协议），且这一步早于
         // handler 层的 transport 限制与 settings 反序列化。
         if outbound_settings_type(&proto).is_none() {
+            // 官方在这里报错时，前序入站的协议弃用提示已经打出（入站段逐个 build 完就
+            // warn），所以要先按入站顺序补一遍 `warn_protocol`，再补本出站的传输提示。
+            if let Some(inb) = field(&root, "inbounds") {
+                if let Kind::Array(items) = &inb.kind {
+                    for prev in items {
+                        if let Kind::Object(pf) = &prev.kind {
+                            if let Some(p) = pf
+                                .iter()
+                                .find(|f| f.key.eq_ignore_ascii_case("protocol"))
+                                .and_then(|f| node_str(raw, &f.value))
+                            {
+                                crate::app::log::warn_protocol(&p);
+                            }
+                        }
+                    }
+                }
+            }
             emit_stream_warning(raw, fields);
             return Some(format!(
                 "infra/conf: failed to build outbound config with tag {tag} > \
