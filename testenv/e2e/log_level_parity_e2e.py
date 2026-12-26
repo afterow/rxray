@@ -147,10 +147,20 @@ def collect(binary, level, cfg_path):
         log.close()
 
 
+# 退出期的异步日志竞态，不参与逐行比较：
+# `app/log: Logger closing` 由关闭阶段的后台 goroutine 打印，官方进程被 terminate 后
+# 经常来不及 flush（实测 5 次丢 1 次），本仓是确定性打印，属于官方自身的抖动。
+RACY_LINES = ("[Debug] app/log: Logger closing",)
+
+
 def lines_of(level, binary):
     path = os.path.join(ROOT, "logs", f"loglevel-{level}-{os.path.basename(binary)}.log")
     text = open(path, errors="replace").read()
-    return [normalize(ln) for ln in text.splitlines() if ln.strip()]
+    return [
+        normalize(ln)
+        for ln in text.splitlines()
+        if ln.strip() and normalize(ln) not in RACY_LINES
+    ]
 
 
 def main():
