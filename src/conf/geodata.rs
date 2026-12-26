@@ -101,8 +101,10 @@ fn request_uri_error(url: &str) -> Option<String> {
                 ' ' | '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`'
             )
         }) {
+            // Go 的 `%q` 作用于字符串，输出 `" "` 而不是 Rust 字符的 `' '`。
             return Some(format!(
-                "parse {url:?}: invalid character {bad:?} in host name"
+                "parse {url:?}: invalid character {:?} in host name",
+                bad.to_string()
             ));
         }
     }

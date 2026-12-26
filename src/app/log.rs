@@ -220,17 +220,12 @@ pub(crate) fn warn_transport(ss: Option<&config::StreamSettings>) {
         return;
     };
     warn_network(ss.network.as_deref().unwrap_or("tcp"));
-    // 批次 324：`headers.host` 迁移提示（官方 ws/httpupgrade/xhttp 三处一致）。
-    for ws in [ss.ws_settings.as_ref(), ss.httpupgrade_settings.as_ref()]
-        .into_iter()
-        .flatten()
-    {
+    // `headers.host` 迁移提示只由 `WebSocketConfig.Build` 打：官方 `StreamConfig.Build`
+    // 对所有非空 transport 段无条件构建，所以与 `network` 取值无关。httpupgrade / xhttp
+    // 的同一字段是硬错误（`"headers" can't contain "host"`），由 stream 构建期先报，
+    // 不会走到这条提示。
+    if let Some(ws) = ss.ws_settings.as_ref() {
         if ws.headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
-            deprecated_feature_before_removal("\"host\" in \"headers\"", "independent \"host\"");
-        }
-    }
-    if let Some(hs) = ss.xhttp_settings.as_ref().and_then(|x| x.headers.as_ref()) {
-        if hs.keys().any(|k| k.eq_ignore_ascii_case("host")) {
             deprecated_feature_before_removal("\"host\" in \"headers\"", "independent \"host\"");
         }
     }
@@ -947,21 +942,37 @@ mod tests {
         assert_eq!(warn_queue().len(), 1);
         assert!(warn_queue()[0].contains("XHTTP stream-up H2"));
 
-        // ws/httpupgrade/xhttp 的 host 头（大小写不敏感）→ 迁移文案。
-        for (net, settings_key, header_key) in [
-            ("tcp", "wsSettings", "Host"),
-            ("tcp", "httpupgradeSettings", "host"),
-            ("tcp", "xhttpSettings", "HOST"),
-        ] {
+        // 只有 wsSettings 的 host 头（大小写不敏感）走迁移文案，且与 network 无关
+        // （官方 `StreamConfig.Build` 对所有非空 transport 段都构建）。
+        for (net, header_key) in [("tcp", "Host"), ("ws", "host"), ("xhttp", "HOST")] {
             drain_warn_queues();
             let json = format!(
-                r#"{{"network":"{net}","{settings_key}":{{"headers":{{"{header_key}":"example.com"}}}}}}"#
+                r#"{{"network":"{net}","wsSettings":{{"path":"/x","headers":{{"{header_key}":"example.com"}}}}}}"#
             );
             let ss: config::StreamSettings = serde_json::from_str(&json).unwrap();
             warn_transport(Some(&ss));
             let q = warn_queue();
-            assert_eq!(q.len(), 1, "{json}");
-            assert!(q[0].contains(r#""host" in "headers""#), "{json}: {}", q[0]);
+            assert!(
+                q.iter().any(|m| m.contains(r#""host" in "headers""#)),
+                "{json}: {q:?}"
+            );
+        }
+
+        // httpupgrade / xhttp 的 headers.host 是 stream 构建期硬错误，不在这里告警。
+        for settings_key in ["httpupgradeSettings", "xhttpSettings"] {
+            drain_warn_queues();
+            let json = format!(
+                r#"{{"network":"tcp","{settings_key}":{{"headers":{{"host":"example.com"}}}}}}"#
+            );
+            let ss: config::StreamSettings = serde_json::from_str(&json).unwrap();
+            warn_transport(Some(&ss));
+            assert!(
+                !warn_queue()
+                    .iter()
+                    .any(|m| m.contains(r#""host" in "headers""#)),
+                "{json}: {:?}",
+                warn_queue()
+            );
         }
 
         // 无 host 头且 network=tcp → 不告警。

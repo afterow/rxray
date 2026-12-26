@@ -3609,8 +3609,8 @@ protocol = "freedom"
                        b'"settings":{"clients":[{"id":"11111111-1111-1111-1111-111111111111"}]}}],'
                        b'"outbounds":[{"protocol":"freedom","settings":{}}]}'},
             ["-test", "-c", "a.json"])
-    # 已知差异：官方 httpupgrade / xhttp 的 headers 不允许带 host（stream 构建期报错），
-    # 本仓 confpb 的 stream 构建排在 vless decryption 等 handler 校验之后，先报的会是 handler 错。
+    # 官方 httpupgrade / xhttp 的 `headers` 不允许带 `host`，且是 stream 构建期错误
+    # （早于协议 handler）。`extra` 存在时整个 xhttp config 被 extra 覆盖，只校验 extra 的 headers。
     for _name, _body in [
         ("httpupgrade headers.host 入站",
          b'{"inbounds":[{"port":1080,"protocol":"vless","streamSettings":{"network":"httpupgrade",'
@@ -3633,9 +3633,37 @@ protocol = "freedom"
          b'{"path":"/p","headers":{"Host":"a"}}},"settings":{"vnext":[{"address":"1.2.3.4",'
          b'"port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}]}'),
     ]:
-        add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"],
-                known="官方 stream 构建期报 \"headers\" can't contain \"host\"，本仓 confpb 的 "
-                      "stream 构建排在 handler 校验之后，先报 handler 错")
+        add_raw(
+            _name,
+            {"a.json": _body},
+            ["-test", "-c", "a.json"],
+            known="`HTTPUpgrade transport` 弃用提示走官方异步 logger，错误退出时约一半概率被丢弃；"
+                  "本仓确定性可见（两边报错链逐字一致）",
+        )
+    _hgc = (b'{"inbounds":[{"port":1080,"protocol":"vless","settings":{"decryption":"none",'
+            b'"clients":[{"id":"11111111-1111-1111-1111-111111111111"}]},"streamSettings":')
+    _hgt = b'}],"outbounds":[{"protocol":"freedom","settings":{}}]}'
+    add_raw("xhttp headers 含 X-Host 允许",
+            {"a.json": _hgc + b'{"network":"xhttp","xhttpSettings":{"path":"/p",'
+                               b'"headers":{"X-Host":"a"}}}' + _hgt},
+            ["-test", "-c", "a.json"])
+    add_raw("xhttp extra.headers 含 host",
+            {"a.json": _hgc + b'{"network":"xhttp","xhttpSettings":{"path":"/p",'
+                               b'"extra":{"headers":{"host":"a"}}}}' + _hgt},
+            ["-test", "-c", "a.json"])
+    add_raw("xhttp extra 存在时顶层 headers 不参与校验",
+            {"a.json": _hgc + b'{"network":"xhttp","xhttpSettings":{"path":"/p",'
+                               b'"headers":{"host":"a"},"extra":{"path":"/q"}}}' + _hgt},
+            ["-test", "-c", "a.json"])
+    add_raw("ws headers 不允许 host 但会改成弃用提示（入站）",
+            {"a.json": _hgc + b'{"network":"ws","wsSettings":{"path":"/x",'
+                               b'"headers":{"Host":"a"}}}' + _hgt},
+            ["-test", "-c", "a.json"])
+    add_raw("httpupgradeSettings 与 network 无关照样构建（headers.host 报错）",
+            {"a.json": _hgc + b'{"network":"ws","wsSettings":{"path":"/x"},'
+                               b'"httpupgradeSettings":{"path":"/h","headers":{"host":"a"}}}' + _hgt},
+            ["-test", "-c", "a.json"],
+            known="`WebSocket transport` 弃用提示同样走官方异步 logger，错误退出时随机丢弃")
     # 孤代理落进有效字段：`-dump` 要打出替换后的字符（U+FFFD）
     add_raw("json 孤代理在 tag 内（dump）",
             {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"tag":"x\\ud800y","port":1080,'

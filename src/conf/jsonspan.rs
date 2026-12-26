@@ -3779,7 +3779,65 @@ fn xhttp_top_enum_error(raw: &str, tf: &[Field], head: &str) -> Option<String> {
 /// `streamSettings` 的 **Build 期**三项校验（批次 245）。官方顺序：
 /// 入站「端口/listen → streamSettings → 协议 → settings」，出站「streamSettings → 协议 settings」，
 /// stream 内部顺序 `tcpSettings.header`(RAW) → `xhttpSettings.extra`(XHTTP) → `sockopt.tcpFastOpen`。
+/// 官方 `SplitHTTPConfig.Build` 的 `headers` 检查：不允许出现 `host`（大小写不敏感）。
+///
+/// `extra` 是 `json.RawMessage`，官方先把它整体解成新 config 再覆盖 Host/Path/Mode，
+/// 所以 `extra` 存在时顶层 `headers` 完全不参与校验（实测）。
+fn xhttp_headers_host_error(tf: &[Field], head: &str) -> Option<String> {
+    let chain = format!("{head}infra/conf: Failed to build XHTTP config. > infra/conf: ");
+    let extra = tf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("extra"))
+        .filter(|f| !is_null(&f.value));
+    let headers = match extra {
+        Some(e) => match &e.value.kind {
+            Kind::Object(ef) => ef
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("headers"))
+                .map(|f| &f.value),
+            _ => None,
+        },
+        None => tf
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("headers"))
+            .map(|f| &f.value),
+    };
+    let h = headers?;
+    let Kind::Object(hf) = &h.kind else {
+        return None;
+    };
+    if hf.iter().any(|f| f.key.eq_ignore_ascii_case("host")) {
+        return Some(format!("{chain}\"headers\" can't contain \"host\""));
+    }
+    None
+}
+
 fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Option<String> {
+    let msg = stream_build_for_inner(raw, fields, tag, inbound);
+    // 官方 `StreamConfig.Build` 的第一步是 `TransportProtocol.Build()`：`ws` / `grpc` /
+    // `httpupgrade` 的弃用提示在**任何**后续 stream 错误之前就已打出（实测 errors 也会
+    // flush 这条 warn）。成功路径由 `app::log::warn_transport` 打，避免重复。
+    if msg.is_some() {
+        if let Some(ss) = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("streamSettings"))
+        {
+            if let Kind::Object(ss_fields) = &ss.value.kind {
+                if let Some(net) = ss_fields
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("network"))
+                    .filter(|f| matches!(f.value.kind, Kind::Leaf("string")))
+                    .and_then(|f| node_str(raw, &f.value))
+                {
+                    crate::app::log::warn_network(&net);
+                }
+            }
+        }
+    }
+    msg
+}
+
+fn stream_build_for_inner(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Option<String> {
     let ss = fields
         .iter()
         .find(|f| f.key.eq_ignore_ascii_case("streamSettings"))?;
@@ -4013,6 +4071,12 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
             if let Kind::Object(tf) = &obj.value.kind {
                 // 顶层枚举取值：官方在 stream settings 构建期就报，早于协议 handler。
                 if let Some(msg) = xhttp_top_enum_error(raw, tf, &head) {
+                    return Some(msg);
+                }
+                // 官方 `SplitHTTPConfig.Build`：`extra` 存在时整个 config 被 extra 覆盖，
+                // 于是只有 extra 里的 `headers` 参与校验；否则看顶层 `headers`。
+                // `httpupgradeSettings` 同理（`HttpUpgradeConfig.Build` 直接遍历 Headers）。
+                if let Some(msg) = xhttp_headers_host_error(tf, &head) {
                     return Some(msg);
                 }
                 if let Some(e) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("extra")) {
@@ -5092,6 +5156,24 @@ infra/conf: Failed to unmarshal \"extra\". > "
                     return Some(format!(
                         "{head}infra/conf: Failed to build XHTTP config. > infra/conf: Can not use \"downloadSettings\" in \"stream-one\" mode."
                     ));
+                }
+            }
+        }
+    }
+    // 官方 `HttpUpgradeConfig.Build`：`headers` 里不允许 `host`（大小写不敏感）。
+    // 与 network 无关，`HTTPUPGRADESettings != nil` 就会建（位置在 XHTTP / WS 之后）。
+    if let Some(obj) = ss_fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("httpupgradeSettings"))
+    {
+        if let Kind::Object(tf) = &obj.value.kind {
+            let chain =
+                format!("{head}infra/conf: Failed to build HTTPUpgrade config. > infra/conf: ");
+            if let Some(h) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("headers")) {
+                if let Kind::Object(hf) = &h.value.kind {
+                    if hf.iter().any(|f| f.key.eq_ignore_ascii_case("host")) {
+                        return Some(format!("{chain}\"headers\" can't contain \"host\""));
+                    }
                 }
             }
         }
