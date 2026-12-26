@@ -139,6 +139,36 @@ def builtin_cases() -> list[dict]:
     # ---- 基线：最小可用配置与几种常见错误 ----
     add("最小 socks+freedom", {"inbounds": [socks_in], "outbounds": [freedom]})
     add("空配置", {})
+    # 官方 encoding/json 把 `null` 交给任意字段都是 no-op（slice/map 解成 nil），
+    # 下面几条锁住「集合字段写 null」不报类型错。
+    add("集合字段写 null finalmask", {"inbounds": [{
+        "port": 1080, "protocol": "socks", "settings": {"udp": True},
+        "streamSettings": {"network": "tcp",
+                           "finalmask": {"tcp": None, "udp": [{"type": "noise",
+                                                              "settings": {}}]}}}],
+        "outbounds": [freedom]})
+    add("集合字段写 null api services 与 balancers", {
+        "api": {"tag": "a", "services": None},
+        "routing": {"balancers": None, "rules": []},
+        "inbounds": [socks_in], "outbounds": [freedom]})
+    add("集合字段写 null vless fallbacks", {"inbounds": [{
+        "port": 443, "protocol": "vless",
+        "settings": {"clients": [], "fallbacks": None}}], "outbounds": [freedom]})
+    add("集合字段写 null http accounts", {"inbounds": [{
+        "port": 8080, "protocol": "http", "settings": {"accounts": None}}],
+        "outbounds": [freedom]})
+    add("集合字段写 null noise packet", {"outbounds": [{
+        "protocol": "freedom", "tag": "f",
+        "streamSettings": {"network": "udp", "finalmask": {"udp": [
+            {"type": "noise", "settings": {"noise": [{"type": "array",
+                                                      "packet": None}]}}]}}}],
+        "inbounds": [socks_in]})
+    add("集合字段写 null tls certificates", {"inbounds": [{
+        "port": 8443, "protocol": "trojan",
+        "settings": {"clients": [{"password": "pw"}]},
+        "streamSettings": {"network": "tcp", "security": "tls",
+                           "tlsSettings": {"certificates": None}}}],
+        "outbounds": [freedom]})
     add("非法端口字符串", {"inbounds": [{"port": "x"}], "outbounds": [freedom]})
     _warp = {
         "network": "masque",
