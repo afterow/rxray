@@ -1084,6 +1084,157 @@ fn go_json_error(e: &serde_json::Error) -> String {
     }
 }
 
+/// 官方 `convert json` 把输入文件交给 `json.Unmarshal` 解成
+/// `serial.TypedMessage{Type string; Value []byte}`：语法错、顶层类型错、字段类型错、
+/// base64 错都是 `encoding/json` 的原生措辞，这里逐条复刻。
+fn unmarshal_typed_message(text: &str) -> Result<(String, Vec<u8>), String> {
+    let parsed: Value =
+        serde_json::from_str(text).map_err(|e| convert_json_unmarshal_error(text, &e))?;
+    let err = |detail: String| format!("failed to unmarshal config: {detail}");
+    let obj = match &parsed {
+        Value::Object(m) => m,
+        Value::Null => return Ok((String::new(), Vec::new())),
+        other => {
+            return Err(err(format!(
+                "json: cannot unmarshal {} into Go value of type serial.TypedMessage",
+                go_json_kind(other)
+            )))
+        }
+    };
+    let type_name = match obj.get("type") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => {
+            return Err(err(format!(
+                "json: cannot unmarshal {} into Go struct field TypedMessage.type of type string",
+                go_json_kind(other)
+            )))
+        }
+    };
+    let value = match obj.get("value") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => match go_std_base64_decode(s) {
+            Ok(v) => v,
+            Err(at) => {
+                return Err(err(format!(
+                    "json: cannot unmarshal string into Go struct field TypedMessage.value of type []uint8: \
+illegal base64 data at input byte {at}"
+                )))
+            }
+        },
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    // Go 对 `[]byte` 里的 null 元素写 0，不报错。
+                    Value::Null => out.push(0),
+                    Value::Number(n) => match n.as_u64() {
+                        Some(u) if u <= 255 => out.push(u as u8),
+                        _ => {
+                            return Err(err(format!(
+                                "json: cannot unmarshal number {n} into TypedMessage.value.{i} of type uint8"
+                            )))
+                        }
+                    },
+                    other => {
+                        return Err(err(format!(
+                            "json: cannot unmarshal {} into TypedMessage.value.{i} of type uint8",
+                            go_json_kind(other)
+                        )))
+                    }
+                }
+            }
+            out
+        }
+        Some(other) => {
+            return Err(err(format!(
+                "json: cannot unmarshal {} into Go struct field TypedMessage.value of type []uint8",
+                go_json_kind(other)
+            )))
+        }
+    };
+    Ok((type_name, value))
+}
+
+/// `encoding/json` 报错里用的 JSON 类型名。
+fn go_json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// 复刻 Go `base64.StdEncoding.DecodeString` 的接受集与错误定位
+/// （`illegal base64 data at input byte N`，N 是原文里的字节偏移；`\r`/`\n` 会被跳过）。
+fn go_std_base64_decode(s: &str) -> Result<Vec<u8>, usize> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    loop {
+        // 一个四元组的起始偏移：尾部不完整时报它（Go 用 si）。
+        let start = i;
+        let mut q = [0u8; 4];
+        let mut j = 0usize;
+        while j < 4 {
+            if i >= b.len() {
+                return if j == 0 { Ok(out) } else { Err(start) };
+            }
+            let c = b[i];
+            if c == b'\r' || c == b'\n' {
+                i += 1;
+                continue;
+            }
+            if c == b'=' {
+                // padding：j==2 收 1 字节、j==3 收 2 字节；其余位置非法。
+                if j < 2 {
+                    return Err(i);
+                }
+                out.push(q[0] << 2 | q[1] >> 4);
+                if j == 3 {
+                    out.push(q[1] << 4 | q[2] >> 2);
+                }
+                // 其后（跳过换行）必须只剩 '='；padding 之后出现杂质时 Go 报**首个 '=' 的
+                // 偏移**（实测 `AA=A` → byte 2），不是杂质本身的位置。
+                let pad_at = i;
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'=' => i += 1,
+                        b'\r' | b'\n' => i += 1,
+                        _ => return Err(pad_at),
+                    }
+                }
+                return Ok(out);
+            }
+            match val(c) {
+                Some(v) => {
+                    q[j] = v;
+                    j += 1;
+                    i += 1;
+                }
+                None => return Err(i),
+            }
+        }
+        out.push(q[0] << 2 | q[1] >> 4);
+        out.push(q[1] << 4 | q[2] >> 2);
+        out.push(q[2] << 6 | q[3]);
+    }
+}
+
 fn run_convert_json(args: &[String]) -> Result<(), String> {
     let mut inject = false;
     let mut positional: Vec<String> = Vec::new();
@@ -1119,23 +1270,7 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
     }
     let raw = read_input(&positional[0])?;
     let text = String::from_utf8_lossy(&raw).to_string();
-    // 官方这一段也是 `encoding/json` 的 Unmarshal：语法错文案走同一套 Go 措辞映射。
-    let parsed: Value =
-        serde_json::from_str(&text).map_err(|e| convert_json_unmarshal_error(&text, &e))?;
-    let type_name = parsed
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let value_b64 = parsed
-        .get("value")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    use base64::Engine as _;
-    let value = base64::engine::general_purpose::STANDARD
-        .decode(value_b64.as_bytes())
-        .map_err(|e| format!("failed to unmarshal config: {e}"))?;
+    let (type_name, value) = unmarshal_typed_message(&text)?;
     match dump_typed_message(&type_name, &value, inject) {
         Some(v) => {
             println!("{}\n", to_json_string(&v));
@@ -1932,6 +2067,58 @@ mod pbjson_codec_tests {
         let v = dump_typed_message("xray.common.serial.TypedMessage", &buf, true).unwrap();
         assert_eq!(v, json!(80));
         assert!(v.get("_TypedMessage_").is_none());
+    }
+
+    #[test]
+    fn go_std_base64_decode_matches_go_errors() {
+        assert_eq!(go_std_base64_decode("YWJj"), Ok(b"abc".to_vec()));
+        // 尾部不满四元组时报该四元组起点。
+        assert_eq!(go_std_base64_decode("AAA"), Err(0));
+        // padding 位置错、padding 后杂质、非标准字母表，都报首个 '=' 或非法字符的偏移。
+        assert_eq!(go_std_base64_decode("A==="), Err(1));
+        assert_eq!(go_std_base64_decode("AA=A"), Err(2));
+        assert_eq!(go_std_base64_decode("AAAA="), Err(4));
+        assert_eq!(go_std_base64_decode("_w=="), Err(0));
+        assert_eq!(go_std_base64_decode("YWJjZA"), Err(4));
+        // 换行/回车按 Go 的规则跳过，不参与判定。
+        assert_eq!(go_std_base64_decode("YWJj\n"), Ok(b"abc".to_vec()));
+    }
+
+    #[test]
+    fn unmarshal_typed_message_matches_go_field_errors() {
+        assert_eq!(
+            unmarshal_typed_message("[]").unwrap_err(),
+            "failed to unmarshal config: json: cannot unmarshal array into Go value of type serial.TypedMessage"
+        );
+        assert_eq!(
+            unmarshal_typed_message(r#"{"type":123,"value":""}"#).unwrap_err(),
+            "failed to unmarshal config: json: cannot unmarshal number into Go struct field TypedMessage.type of type string"
+        );
+        assert_eq!(
+            unmarshal_typed_message(r#"{"type":"a.b.C","value":123}"#).unwrap_err(),
+            "failed to unmarshal config: json: cannot unmarshal number into Go struct field TypedMessage.value of type []uint8"
+        );
+        assert_eq!(
+            unmarshal_typed_message(r#"{"type":"a.b.C","value":[300]}"#).unwrap_err(),
+            "failed to unmarshal config: json: cannot unmarshal number 300 into TypedMessage.value.0 of type uint8"
+        );
+        assert_eq!(
+            unmarshal_typed_message(r#"{"type":"a.b.C","value":"!!!"}"#).unwrap_err(),
+            "failed to unmarshal config: json: cannot unmarshal string into Go struct field TypedMessage.value of type []uint8: illegal base64 data at input byte 0"
+        );
+        // null 顶层与缺省字段都视为空，交给上层走 `marshal TypedMessage to json failed`。
+        assert_eq!(
+            unmarshal_typed_message("null").unwrap(),
+            (String::new(), Vec::new())
+        );
+        assert_eq!(
+            unmarshal_typed_message(r#"{"type":null,"value":null}"#).unwrap(),
+            (String::new(), Vec::new())
+        );
+        assert_eq!(
+            unmarshal_typed_message(r#"{"type":"a.b.C","value":[1,2]}"#).unwrap(),
+            ("a.b.C".to_string(), vec![1, 2])
+        );
     }
 
     #[test]
