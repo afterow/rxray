@@ -1393,17 +1393,35 @@ fn block_head_rest(trimmed: &str) -> bool {
 /// 返回 (是否折叠, 是否 chomp 掉尾换行, 是否保留尾空行, 缩进指示符)。
 /// 值位置上又冒出 `key: `（`a: b: c`、`a: <<: 1`）：go-yaml 报
 /// `mapping values are not allowed in this context`。
-/// 以 flow 集合、引号、tag/anchor、块标量起头的都是合法值形态，直接放过；
+/// 以 flow 集合、引号、块标量起头的都是合法值形态，直接放过；tag/anchor 起头时先剥掉
+/// 该 token（`!!str b: c`、`&x b: c` 官方同样报 mapping values），剩余部分照常判定。
 /// 其余形态只在顶层（跳过引号与 `[]`/`{}` 内部）出现「冒号 + 空白/行尾」时判真。
+/// 剥掉值开头的 tag（`!!str`、`!<tag:yaml.org,2002:str>`）或 anchor（`&x`）token，
+/// 返回其后剩余文本；token 后没有内容时返回 `None`。
+fn yaml_skip_property_token(t: &str) -> Option<&str> {
+    let rest = if let Some(after) = t.strip_prefix("!<") {
+        let close = after.find('>')?;
+        &after[close + 1..]
+    } else {
+        let end = t.find(char::is_whitespace).unwrap_or(t.len());
+        &t[end..]
+    };
+    let rest = rest.trim_start();
+    (!rest.is_empty()).then_some(rest)
+}
+
 fn yaml_value_has_extra_colon(rest: &str) -> bool {
     let t = rest.trim_start();
     let Some(&first) = t.as_bytes().first() else {
         return false;
     };
-    if matches!(
-        first,
-        b'[' | b'{' | b'"' | b'\'' | b'&' | b'*' | b'!' | b'|' | b'>'
-    ) {
+    if matches!(first, b'&' | b'!') {
+        return match yaml_skip_property_token(t) {
+            Some(rest) => yaml_value_has_extra_colon(rest),
+            None => false,
+        };
+    }
+    if matches!(first, b'[' | b'{' | b'"' | b'\'' | b'*' | b'|' | b'>') {
         return false;
     }
     let chars: Vec<char> = t.chars().collect();
@@ -6708,6 +6726,27 @@ mod configfmt_fold_scalar_gap_tests {
             yaml_to_json("- 1\nlog: x\n").unwrap_err(),
             "yaml: line 1: did not find expected '-' indicator"
         );
+    }
+
+    #[test]
+    fn yaml_tag_anchor_before_extra_colon() {
+        // tag/anchor 之后又冒出 `key:`：go-yaml 仍报 mapping values。
+        for bad in [
+            "a: !!merge <<: *x\n",
+            "a: !!str b: c\n",
+            "a: &x b: c\n",
+            "a: !<tag:yaml.org,2002:str> b: c\n",
+        ] {
+            assert_eq!(
+                yaml_to_json(bad).unwrap_err(),
+                "yaml: line 1: mapping values are not allowed in this context",
+                "输入: {bad:?}"
+            );
+        }
+        // flow 集合或值在下一行的写法仍合法。
+        for good in ["a: !!str {b: 1}\n", "a: !!str b\n", "a: &x\n  b: c\n"] {
+            assert!(yaml_to_json(good).is_ok(), "误判: {good:?}");
+        }
     }
 
     #[test]

@@ -1010,6 +1010,21 @@ def builtin_cases() -> list[dict]:
     )
     add_raw("yaml 序列后裸标量行", {"c.yaml": "- 1\nfoo\n"}, ["-test", "-c", "c.yaml"])
     add_raw(
+        "yaml tag 后多余冒号",
+        {"c.yaml": "a: !!merge <<: *x\n"},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml anchor 后多余冒号",
+        {"c.yaml": "a: &x b: c\n"},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml tag 后 flow 合法",
+        {"c.yaml": "a: !!str {b: 1}\n"},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw(
         "yaml 嵌套序列同缩进 key",
         {"c.yaml": "log:\n  - a\n  b: 1\n"},
         ["-test", "-c", "c.yaml"],
