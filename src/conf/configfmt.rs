@@ -5563,7 +5563,7 @@ pub fn decode_json_text(text: &str) -> Result<String, String> {
     }
     if strict_json_enabled() {
         // `xray.json.strict=true` 时官方走 `DecodeJSONConfigStrict`：不剥注释、不追求空流容错
-        return Ok(text.to_string());
+        return Ok(repair_lone_surrogates(text).into_owned());
     }
     let stripped = strip_json_comments(text.as_bytes());
     let mut cleaned = String::from_utf8_lossy(&stripped).to_string();
@@ -5625,7 +5625,65 @@ invalid character '\\ufeff' looking for beginning of value"
             )
         });
     }
-    Ok(cleaned)
+    Ok(repair_lone_surrogates(&cleaned).into_owned())
+}
+
+/// Go `encoding/json` 对**孤代理**（`\ud800` 没有配对低位、或单独一个 `\udc00`）不报错，
+/// 而是在解码时替换成 U+FFFD；serde 直接判语法错（`lone leading surrogate in hex escape`）。
+/// 这里按官方口径把无效代理位就地改成 `\ufffd`（等长 6 字节，行号/字节偏移不受影响）。
+pub fn repair_lone_surrogates(text: &str) -> std::borrow::Cow<'_, str> {
+    let b = text.as_bytes();
+    let hex4 = |at: usize| -> Option<u32> {
+        let s = b.get(at..at + 4)?;
+        let mut v = 0u32;
+        for &c in s {
+            let d = (c as char).to_digit(16)?;
+            v = v * 16 + d;
+        }
+        Some(v)
+    };
+    let mut out: Option<String> = None;
+    let mut in_string = false;
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                in_string = !in_string;
+                i += 1;
+            }
+            b'\\' if in_string => {
+                if b.get(i + 1) == Some(&b'u') {
+                    if let Some(v) = hex4(i + 2) {
+                        let (bad, step) = if (0xD800..=0xDBFF).contains(&v) {
+                            // 高位代理：后面紧跟 `\uDC00`-`\uDFFF` 才成对。
+                            let paired = b.get(i + 6) == Some(&b'\\')
+                                && b.get(i + 7) == Some(&b'u')
+                                && hex4(i + 8).is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo));
+                            if paired {
+                                (false, 12)
+                            } else {
+                                (true, 6)
+                            }
+                        } else {
+                            ((0xDC00..=0xDFFF).contains(&v), 6)
+                        };
+                        if bad {
+                            let buf = out.get_or_insert_with(|| text.to_string());
+                            buf.replace_range(i..i + 6, "\\ufffd");
+                        }
+                        i += step;
+                        continue;
+                    }
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    match out {
+        Some(s) => std::borrow::Cow::Owned(s),
+        None => std::borrow::Cow::Borrowed(text),
+    }
 }
 
 /// 官方 `serial.UseStrictJSON`（`xray.json.strict` / `XRAY_JSON_STRICT` == `"true"`，精确小写）。
@@ -8649,5 +8707,28 @@ mod yaml_complex_key_tests {
         assert_eq!(bad_key("x: {\"[a]\": 1}\n"), None);
         assert_eq!(bad_key("? 1.0\n: 1\n"), None);
         assert_eq!(bad_key("log:\n  loglevel: warning\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod lone_surrogate_repair_tests {
+    use super::repair_lone_surrogates;
+
+    #[test]
+    fn repairs_lone_surrogates_like_go() {
+        let fix = |t: &str| repair_lone_surrogates(t).into_owned();
+        // 孤高位/孤低位：替换成 `\ufffd`（等长，位置不变）。
+        assert_eq!(fix(r#"{"a":"\ud800"}"#), r#"{"a":"\ufffd"}"#);
+        assert_eq!(fix(r#"{"a":"\udc00"}"#), r#"{"a":"\ufffd"}"#);
+        assert_eq!(fix(r#"{"a":"\ud800\u0041"}"#), r#"{"a":"\ufffd\u0041"}"#);
+        assert_eq!(fix(r#"{"a":"\ud800\ud800"}"#), r#"{"a":"\ufffd\ufffd"}"#);
+        // 成对代理原样保留；字符串外的 `\u` 不动（那不是 JSON 字符串）。
+        assert_eq!(fix(r#"{"a":"\ud83d\ude00"}"#), r#"{"a":"\ud83d\ude00"}"#);
+        assert_eq!(fix(r#"\ud800"#), r#"\ud800"#);
+        // 不需要修复时零拷贝。
+        assert!(matches!(
+            repair_lone_surrogates(r#"{"a":1}"#),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

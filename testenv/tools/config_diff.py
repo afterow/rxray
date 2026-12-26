@@ -3405,8 +3405,30 @@ protocol = "freedom"
         ("json 尾逗号内侧闭符", b'{"log": {"loglevel": "info"},}'),
         ("json 尾逗号带空格", b'{"log": {"loglevel": "info"}, }'),
         ("json 数组尾逗号", b'{"a": [1,]}'),
+        # 字符串里的原始控制字符：Go 报 `invalid character '\t' in string`，位置指向该字节；
+        # 原始换行会把位置报到下一行行首（findOffset 撞 `\n` 本身 → 下一行 char 0）。
+        ("json 原始 tab 在字符串内", b'{"log":{"loglevel":"a\tb"}}'),
+        ("json 原始换行在字符串内", b'{"log":{"loglevel":"a\nb"}}'),
+        ("json 原始回车在字符串内", b'{"log":{"loglevel":"a\rb"}}'),
+        ("json 原始 NUL 在字符串内", b'{"log":{"loglevel":"a\x00b"}}'),
+        ("json 原始 0x01 在字符串内", b'{"log":{"loglevel":"a\x01b"}}'),
+        ("json 原始垂直制表在字符串内", b'{"log":{"loglevel":"a\x0bb"}}'),
+        ("json 原始换页在字符串内", b'{"log":{"loglevel":"a\x0cb"}}'),
+        ("json 原始 TAB 在键内", b'{"a\tb":1}'),
+        # 孤代理：Go 解码时替换成 U+FFFD 而不报错，本仓按同口径修复后再解析
+        ("json 孤高位代理", b'{"a":"\\ud800"}'),
+        ("json 孤高位代理后跟 ASCII", b'{"a":"\\ud800\\u0041"}'),
+        ("json 孤低位代理", b'{"a":"\\udc00"}'),
+        ("json 连续两个高位代理", b'{"a":"\\ud800\\ud800"}'),
+        ("json 大写孤高位代理", b'{"a":"\\uD83D"}'),
+        ("json 正常代理对", b'{"a":"\\ud83d\\ude00"}'),
     ]:
         add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"])
+    # 孤代理落进有效字段：`-dump` 要打出替换后的字符（U+FFFD）
+    add_raw("json 孤代理在 tag 内（dump）",
+            {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"tag":"x\\ud800y","port":1080,'
+                       b'"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom","settings":{}}]}'},
+            ["-dump", "-c", "a.json"])
     # ---- YAML：缺冒号报下一行、mapping values 上下文、多行 plain scalar 折叠 ----
     for _name, _body in [
         ("yaml 缺冒号报下一行（缩进项）", b"log:\n  loglevel: warning\n  bad\n"),

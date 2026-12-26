@@ -3105,8 +3105,30 @@ pub fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String>
     } else {
         None
     };
-    // 非法转义：Go 报整段转义序列（`\q`、`\uZZZZ`），不是单个字符。
     let abs0 = line_start(text, e.line()) + byte_off;
+    // 字符串里的原始控制字符：Go 报 `invalid character '\t' in string`（`%q` 风格转义），
+    // 且位置指向**控制字符本身**——serde 对原始换行会把位置报到下一行行首，
+    // 这里往前找回收到的那个字节。
+    if body.starts_with("control character") {
+        let bytes = text.as_bytes();
+        let mut pos = abs0;
+        if !bytes.get(pos).is_some_and(|&c| c < 0x20) {
+            for back in 1..=3usize {
+                if pos >= back && bytes[pos - back] < 0x20 {
+                    pos -= back;
+                    break;
+                }
+            }
+        }
+        let lit = go_char_lit(bytes.get(pos).map(|&c| c as char));
+        let base = format!("invalid character {lit} in string");
+        if pos + 1 >= bytes.len() {
+            return Some(base);
+        }
+        let (line, col) = go_line_char(text, pos);
+        return Some(format!("at line {line} char {col} > {base}"));
+    }
+    // 非法转义：Go 报整段转义序列（`\q`、`\uZZZZ`），不是单个字符。
     if body.starts_with("invalid escape") {
         let esc = json_escape_sequence(text, abs0);
         let base = format!("invalid escape sequence `{esc}` in string");
@@ -3153,7 +3175,7 @@ pub fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String>
     } else if body.starts_with("invalid escape") {
         "in string escape code"
     } else if body.starts_with("control character") || body.contains("while parsing a string") {
-        "in string literal"
+        "in string"
     } else if body.starts_with("invalid number") {
         "in numeric literal"
     } else if body.starts_with("expected value")
@@ -3380,10 +3402,37 @@ fn json_literal_hint(text: &str, abs: usize) -> Option<(&'static str, char)> {
     })
 }
 
+/// 官方 `findOffset(b, o)` 的行列口径：`o` 是错误字节的 1 起偏移，`char` 从 0 起算
+/// （所以行内第 1 个字节报 `char 1`，撞到 `\n` 本身则报下一行的 `char 0`）。
+fn go_line_char(text: &str, pos: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut ch = 0usize;
+    for (i, &b) in text.as_bytes().iter().enumerate() {
+        if i > pos {
+            break;
+        }
+        if b == b'\n' {
+            line += 1;
+            ch = 0;
+        } else {
+            ch += 1;
+        }
+    }
+    (line, ch)
+}
+
 fn go_char_lit(c: Option<char>) -> String {
     match c {
         Some('\'') => "'\\''".to_string(),
         Some('\\') => "'\\\\'".to_string(),
+        // Go `%q` 的转义表：这几个控制字符有短形式，其余非打印字符才走 `\xNN`。
+        Some('\u{7}') => "'\\a'".to_string(),
+        Some('\u{8}') => "'\\b'".to_string(),
+        Some('\t') => "'\\t'".to_string(),
+        Some('\n') => "'\\n'".to_string(),
+        Some('\u{b}') => "'\\v'".to_string(),
+        Some('\u{c}') => "'\\f'".to_string(),
+        Some('\r') => "'\\r'".to_string(),
         Some(c) if (c as u32) < 0x20 || c as u32 == 0x7f => format!("'\\x{:02x}'", c as u32),
         // Go 的 `%q` 把 U+FEFF 这类不可打印字符转义成 `\ufeff`。
         Some('\u{feff}') => "'\\ufeff'".to_string(),
@@ -5506,6 +5555,29 @@ mod json_syntax_error_text_tests {
         assert_eq!(
             detail(r#"{"log": {"loglevel": nul}}"#),
             "at line 1 char 25 > invalid character '}' in literal null (expecting 'l')"
+        );
+    }
+
+    #[test]
+    fn raw_control_char_in_string_matches_go() {
+        // 有短转义形式的控制字符按 Go `%q` 回显；位置指向控制字符本身。
+        assert_eq!(
+            detail("{\"log\":{\"loglevel\":\"a\tb\"}}"),
+            "at line 1 char 22 > invalid character '\\t' in string"
+        );
+        assert_eq!(
+            detail("{\"log\":{\"loglevel\":\"a\u{1}b\"}}"),
+            "at line 1 char 22 > invalid character '\\x01' in string"
+        );
+        // 原始换行：serde 报到下一行行首，Go 的 `findOffset` 撞到 `\n` 本身 → 下一行 char 0。
+        assert_eq!(
+            detail("{\"log\":{\"loglevel\":\"a\nb\"}}"),
+            "at line 2 char 0 > invalid character '\\n' in string"
+        );
+        // 控制字符恰是输入最后一个字节：`findOffset` 越界，官方不带位置。
+        assert_eq!(
+            detail("{\"a\":\"x\u{1}"),
+            "invalid character '\\x01' in string"
         );
     }
 
