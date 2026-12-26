@@ -2182,6 +2182,74 @@ def builtin_cases() -> list[dict]:
             "users": [{"id": "8f5a3b1c-0000-4000-8000-000000000001", "encryption": "none"}]}]},
             "streamSettings": {"security": "none", "tlsSettings": _bad_cert}}],
     })
+    # sniffing / sockopt / mux / transport 的字段级错误与 Build 顺序。
+    _vless_bad = {"protocol": "vless", "port": 10801, "settings": {"clients": []}}
+    _none_proto = {"protocol": "nope", "port": 10802, "settings": {}}
+    add("sniffing enabled 非布尔", {
+        "inbounds": [{"protocol": "socks", "port": 10800,
+                      "settings": {"udp": True},
+                      "sniffing": {"enabled": "yes", "destOverride": ["http"]}}],
+        "outbounds": [freedom],
+    })
+    add("sniffing destOverride 未知值仍合法", {
+        "inbounds": [{"protocol": "socks", "port": 10800,
+                      "settings": {"udp": True},
+                      "sniffing": {"enabled": True, "destOverride": ["xyz"]}}],
+        "outbounds": [freedom],
+    })
+    add("sockopt tcpFastOpenQueueLength 非数字", {
+        "inbounds": [{"protocol": "socks", "port": 10800,
+                      "settings": {"udp": True},
+                      "sockopt": {"tcpFastOpen": True, "tcpFastOpenQueueLength": "128"}}],
+        "outbounds": [freedom],
+    })
+    add("出站 mux xudpProxyUDP443 非法", {
+        "inbounds": [socks_in],
+        "outbounds": [{"protocol": "freedom",
+                       "mux": {"enabled": True, "xudpProxyUDP443": "maybe"}}],
+    })
+    add("network 未知", {
+        "inbounds": [{"protocol": "socks", "port": 10800,
+                      "settings": {"udp": True},
+                      "streamSettings": {"network": "abc"}}],
+        "outbounds": [freedom],
+    })
+    add("api services 不存在", {
+        "api": {"services": ["NopeService"]},
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+    })
+    add("policy levels 键非数字", {
+        "policy": {"levels": {"abc": {"handshake": 8}}},
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+    })
+    add("dns queryStrategy 非法", {
+        "dns": {"queryStrategy": "useip", "servers": ["1.1.1.1"]},
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+    })
+    # Build 顺序：routing 先于 inbounds、dns 先于 outbounds。
+    add("顺序 routing 坏 + 入站坏", {
+        "routing": {"balancers": [{"tag": "b1"}]},
+        "inbounds": [_vless_bad],
+        "outbounds": [freedom],
+    })
+    add("顺序 dns 坏 + 出站坏", {
+        "dns": {"servers": ["invalid://x"]},
+        "inbounds": [socks_in],
+        "outbounds": [{"protocol": "nope"}],
+    })
+    add("顺序 log 坏 + routing 坏", {
+        "log": {"error": "/tmp"},
+        "routing": {"balancers": [{"tag": "b1"}]},
+        "inbounds": [socks_in],
+        "outbounds": [freedom],
+    })
+    add("顺序 两个入站都坏报第一个", {
+        "inbounds": [_vless_bad, _none_proto],
+        "outbounds": [freedom],
+    })
     # routing → dns → inbounds 的顺序：balancer 的 selector / strategy 属于
     # `RouterConfig.Build`，必须压过入站缺端口这类入站 Build 错误。
     _bad_in = [{"protocol": "socks", "settings": {}}]
