@@ -4162,6 +4162,13 @@ protocol = "freedom"
             ["-dump", "-c", "c.json"],
         )
 
+    add_raw(
+        "字段名大小写：vless users 的 ID/ENCRYPTION",
+        {"c.json": '{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"1.2.3.4","port":8080,"users":[{"ID":"5c2f7e3a-8b1d-4a9e-9f2a-3b8c1d2e4f60","ENCRYPTION":"none"}]}]}}]}'},
+        ["-test", "-c", "c.json"],
+        known="官方 encoding/json 字段名匹配大小写不敏感；本仓 Build 阶段已按不敏感查找，但 validate 的早期校验走 typed 结构（敏感）抢先报 common/uuid: invalid UUID",
+    )
+
     # ---- confdir 收文件规则：扩展名筛选、递归、字典序 ----
     add_raw("confdir 空目录", {}, ["-dump", "-confdir", "."])
     add_raw("confdir json 与 txt 混合", {"d/a.json": _ok, "d/b.txt": b"x"},

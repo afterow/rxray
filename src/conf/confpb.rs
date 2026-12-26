@@ -977,25 +977,26 @@ fn build_vless_account(
     testseed: &[u64],
     outbound: bool,
 ) -> Result<Value, String> {
-    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let id = get_ci(obj, "id").and_then(|v| v.as_str()).unwrap_or("");
     if id.is_empty() {
         return Err("VLESS users: invalid user (missing id)".into());
     }
     let id = normalize_uuid(id)?;
-    let mut flow = obj
-        .get("flow")
+    let mut flow = get_ci(obj, "flow")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let mut encryption = obj
-        .get("encryption")
+    let mut encryption = get_ci(obj, "encryption")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     let mut mlkem_state: Option<MlkemParts> = None;
     let mut reverse_value: Option<Value> = None;
     if outbound {
-        if obj.get("reverse").map(|v| !v.is_null()).unwrap_or(false) {
+        if get_ci(obj, "reverse")
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
+        {
             return Err(
                 "VLESS users: please use simplified outbound's config style to use \"reverse\""
                     .into(),
@@ -1039,13 +1040,16 @@ fn build_vless_account(
                 ))
             }
         }
-        if let Some(rv) = obj.get("reverse").filter(|v| !v.is_null()) {
+        if let Some(rv) = get_ci(obj, "reverse").filter(|v| !v.is_null()) {
             let robj = rv.as_object().ok_or("VLESS users: invalid user")?;
-            let tag = robj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            let tag = get_ci(robj, "tag").and_then(|v| v.as_str()).unwrap_or("");
             if tag.is_empty() {
                 return Err("VLESS users: \"tag\" can't be empty for \"reverse\"".into());
             }
-            if robj.get("sniffing").map(|v| !v.is_null()).unwrap_or(false) {
+            if get_ci(robj, "sniffing")
+                .map(|v| !v.is_null())
+                .unwrap_or(false)
+            {
                 return Err("VLESS users: inbound's \"reverse\" can't have \"sniffing\"".into());
             }
             reverse_value = Some(typed("xray.proxy.vless.Reverse", {
@@ -1066,7 +1070,7 @@ fn build_vless_account(
     if !encryption.is_empty() {
         account.insert("encryption".into(), json!(encryption));
     }
-    let user_seed = uint_list(obj.get("testseed"));
+    let user_seed = uint_list(get_ci(obj, "testseed"));
     let seed = if user_seed.len() < 4 {
         testseed
     } else {
@@ -1075,7 +1079,7 @@ fn build_vless_account(
     if !seed.is_empty() {
         account.insert("testseed".into(), json!(seed));
     }
-    if let Some(pre) = obj.get("testpre").and_then(|v| v.as_u64()) {
+    if let Some(pre) = get_ci(obj, "testpre").and_then(|v| v.as_u64()) {
         if pre > 0 {
             account.insert("testpre".into(), json!(pre));
         }
@@ -1097,17 +1101,17 @@ fn build_vless_account(
 fn build_fallback(raw: &Value, ctx: &str) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("fallback 必须是对象")?;
     let mut out = Map::new();
-    if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+    if let Some(name) = get_ci(obj, "name").and_then(|v| v.as_str()) {
         if !name.is_empty() {
             out.insert("name".into(), json!(name));
         }
     }
-    if let Some(alpn) = obj.get("alpn").and_then(|v| v.as_str()) {
+    if let Some(alpn) = get_ci(obj, "alpn").and_then(|v| v.as_str()) {
         if !alpn.is_empty() {
             out.insert("alpn".into(), json!(alpn));
         }
     }
-    let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let path = get_ci(obj, "path").and_then(|v| v.as_str()).unwrap_or("");
     if !path.is_empty() {
         if !path.starts_with('/') {
             return Err(format!(
@@ -1116,13 +1120,12 @@ fn build_fallback(raw: &Value, ctx: &str) -> Result<Value, String> {
         }
         out.insert("path".into(), json!(path));
     }
-    let mut dest = match obj.get("dest") {
+    let mut dest = match get_ci(obj, "dest") {
         Some(Value::Number(n)) => n.as_u64().map(|x| x.to_string()).unwrap_or_default(),
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
     };
-    let mut fb_type = obj
-        .get("type")
+    let mut fb_type = get_ci(obj, "type")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -1158,7 +1161,7 @@ fn build_fallback(raw: &Value, ctx: &str) -> Result<Value, String> {
         out.insert("dest".into(), json!(dest));
     }
     out.insert("type".into(), json!(fb_type));
-    if let Some(xver) = obj.get("xver").and_then(|v| v.as_u64()) {
+    if let Some(xver) = get_ci(obj, "xver").and_then(|v| v.as_u64()) {
         if xver > 2 {
             return Err(format!(
                 "{ctx} fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"
@@ -1186,7 +1189,7 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
         "vless settings",
     )?;
     let mut out = Map::new();
-    let inherit_flow = obj.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+    let inherit_flow = get_ci(&obj, "flow").and_then(|v| v.as_str()).unwrap_or("");
     match inherit_flow {
         "" | "xtls-rprx-vision" => {}
         other => {
@@ -1195,10 +1198,10 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
             ))
         }
     }
-    let testseed = uint_list(obj.get("testseed"));
-    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+    let testseed = uint_list(get_ci(&obj, "testseed"));
+    let users = match get_ci(&obj, "clients").and_then(|v| v.as_array()) {
         Some(a) => Some(a),
-        None => obj.get("users").and_then(|v| v.as_array()),
+        None => get_ci(&obj, "users").and_then(|v| v.as_array()),
     };
     if let Some(list) = users {
         let mut users_out = Vec::new();
@@ -1211,8 +1214,7 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
             out.insert("users".into(), Value::Array(users_out));
         }
     }
-    let decryption = obj
-        .get("decryption")
+    let decryption = get_ci(&obj, "decryption")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -1241,7 +1243,7 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
             "VLESS settings: unsupported \"decryption\": {decryption}"
         ));
     }
-    if let Some(fbs) = obj.get("fallbacks").and_then(|v| v.as_array()) {
+    if let Some(fbs) = get_ci(&obj, "fallbacks").and_then(|v| v.as_array()) {
         let final_dec = out
             .get("decryption")
             .and_then(|v| v.as_str())
@@ -1284,7 +1286,7 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
         "vless settings",
     )?;
     // 简化写法：顶层 address/port 等价于单个 vnext。
-    let vnext: Vec<Value> = match obj.get("vnext").and_then(|v| v.as_array()) {
+    let vnext: Vec<Value> = match get_ci(&obj, "vnext").and_then(|v| v.as_array()) {
         Some(list) => list.clone(),
         None => vec![Value::Object(Map::new())],
     };
@@ -1292,22 +1294,20 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
         return Err("VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VLESS outbounds and routing balancer instead".into());
     }
     let rec = vnext[0].as_object().cloned().unwrap_or_default();
-    let address = rec
-        .get("address")
+    let address = get_ci(&rec, "address")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| obj.get("address").and_then(|v| v.as_str()))
+        .or_else(|| get_ci(&obj, "address").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     if address.is_empty() {
         return Err("VLESS vnext: \"address\" is not set".into());
     }
-    let port = rec
-        .get("port")
+    let port = get_ci(&rec, "port")
         .and_then(|v| v.as_u64())
-        .or_else(|| obj.get("port").and_then(|v| v.as_u64()))
+        .or_else(|| get_ci(&obj, "port").and_then(|v| v.as_u64()))
         .unwrap_or(0);
-    let users = rec.get("users").and_then(|v| v.as_array());
+    let users = get_ci(&rec, "users").and_then(|v| v.as_array());
     let mut user_obj: Map<String, Value> = Map::new();
     match users {
         Some(list) => {
@@ -1340,17 +1340,17 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
     }
     let mut account = build_vless_account(&user_obj, "", &[], true)?;
     // 官方只在简化写法（顶层 address）下读 settings.reverse；vnext 形式下静默忽略。
-    let simplified = obj.get("address").filter(|v| !v.is_null()).is_some();
+    let simplified = get_ci(&obj, "address").filter(|v| !v.is_null()).is_some();
     if simplified {
-        if let Some(rv) = obj.get("reverse").filter(|v| !v.is_null()) {
+        if let Some(rv) = get_ci(&obj, "reverse").filter(|v| !v.is_null()) {
             let robj = rv.as_object().ok_or("VLESS reverse 必须是对象")?;
-            let tag = robj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            let tag = get_ci(robj, "tag").and_then(|v| v.as_str()).unwrap_or("");
             if tag.is_empty() {
                 return Err("VLESS reverse: \"tag\" can't be empty".into());
             }
             let mut m = Map::new();
             m.insert("tag".into(), json!(tag));
-            if let Some(sn) = robj.get("sniffing").filter(|v| !v.is_null()) {
+            if let Some(sn) = get_ci(robj, "sniffing").filter(|v| !v.is_null()) {
                 m.insert(
                     "sniffing".into(),
                     build_sniffing(sn)
