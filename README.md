@@ -123,6 +123,8 @@ SOCKS 入站，VLESS + REALITY 出站：
 | 本机自环冒烟 | `python3 testenv/smoke_loopback.py` |
 | 与官方互通 | `python3 testenv/smoke_interop.py` |
 | 端到端 | `python3 testenv/run_e2e.py -j 6` |
+| 全部示例配置对拍（`-test`） | `python3 testenv/tools/configs_stdin_diff.py --rxray target/debug/rxray` |
+| 同上，比 `-dump` 输出 | `python3 testenv/tools/configs_stdin_diff.py --rxray target/debug/rxray --mode dump` |
 
 前四项提交前在本机跑一遍。端到端 280 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
 
