@@ -1775,15 +1775,22 @@ pub fn routing_rules_reprint(raw: &str) -> Option<Vec<String>> {
     let Kind::Object(fields) = &root.kind else {
         return None;
     };
-    let routing = fields.iter().find(|f| f.key == "routing")?;
-    let Kind::Object(rfields) = &routing.value.kind else {
-        return None;
-    };
-    let rules = rfields.iter().find(|f| f.key == "rules")?;
-    let Kind::Array(items) = &rules.value.kind else {
-        return None;
-    };
-    Some(items.iter().map(|n| reprint_pretty(raw, n, 12)).collect())
+    // 官方 `Config.routing.RULES` 是 `[]json.RawMessage`：重复键时 `encoding/json`
+    // 第二段解码会先截断再 append，即**最后一次出现**的数组胜出（`routing` 自身重复键
+    // 也按字段合并，只有出现 `rules` 的那段才覆盖）。
+    let mut found: Option<Vec<String>> = None;
+    for routing in fields.iter().filter(|f| f.key == "routing") {
+        let Kind::Object(rfields) = &routing.value.kind else {
+            return None;
+        };
+        for rules in rfields.iter().filter(|f| f.key == "rules") {
+            let Kind::Array(items) = &rules.value.kind else {
+                return None;
+            };
+            found = Some(items.iter().map(|n| reprint_pretty(raw, n, 12)).collect());
+        }
+    }
+    found
 }
 
 pub fn int_range_decode_error(raw: &str) -> Option<String> {
@@ -9465,6 +9472,25 @@ pub fn policy_decode_error(raw: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_rules_reprint_takes_last_duplicate() {
+        // 官方 `[]json.RawMessage`：第二段解码先截断再 append，最后一次出现的数组胜出。
+        let got =
+            routing_rules_reprint(r#"{"routing":{"rules":[{"a":1},{"b":2}],"rules":[{"c":3}]}}"#)
+                .expect("应取到 rules");
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("\"c\""), "应为最后一段: {got:?}");
+        // `routing` 自身重复键按字段合并：后段没有 `rules` 时保留前段。
+        let got = routing_rules_reprint(
+            r#"{"routing":{"rules":[{"a":1}]},"routing":{"domainStrategy":"IPIfNonMatch"}}"#,
+        )
+        .expect("应取到 rules");
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("\"a\""), "应保留前段: {got:?}");
+        // 后段 `rules` 不是数组：官方解码期报类型错，这里交回 Value 渲染。
+        assert!(routing_rules_reprint(r#"{"routing":{"rules":[],"rules":1}}"#).is_none());
+    }
 
     #[test]
     fn inbound_port_appends_merges_duplicate_keys() {

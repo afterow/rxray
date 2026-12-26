@@ -3693,7 +3693,6 @@ protocol = "freedom"
         "重复键：routing.rules 两段时官方整段替换（dump）",
         {"c.json": '{"routing":{"rules":[{"type":"field","domain":["a.com"],"outboundTag":"direct"},{"type":"field","domain":["b.com"],"outboundTag":"blocked"}],"rules":[{"domain":["c.com"]}]},"outbounds":[{"protocol":"freedom"}]}'},
         ["-dump", "-c", "c.json"],
-        known="dump 的 rules 从原文回填（不是 GoNode 合并后的值），重复键时保留第一段两条；官方按 RawMessage 整段替换",
 
     )
     add_raw(
