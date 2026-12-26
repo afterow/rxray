@@ -1883,9 +1883,7 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                     let addr = out_vnexts(&st).first().and_then(|v| v.address.clone());
                     if requires_transport_security(addr.as_deref()) {
                         // 官方在 stream 构建时就打了 transport 弃用提示（批次 327）。
-                        if let Some(ss) = o.stream_settings.as_ref() {
-                            warn_network(ss.network.as_deref().unwrap_or("tcp"));
-                        }
+                        // transport 弃用提示已由出站循环按官方顺序（stream → 协议）打过。
                         return Err(cfg_wrap(
                             "vless without TLS or other encryption is prohibited unless the server address is a private IP or domain",
                         ));
@@ -1895,9 +1893,7 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
             "trojan" => {
                 let addr = out_servers(&st).first().and_then(|s| s.address.clone());
                 if requires_transport_security(addr.as_deref()) {
-                    if let Some(ss) = o.stream_settings.as_ref() {
-                        warn_network(ss.network.as_deref().unwrap_or("tcp"));
-                    }
+                    // transport 弃用提示已由出站循环按官方顺序（stream → 协议）打过。
                     return Err(cfg_wrap(
                         "trojan without TLS is prohibited unless the server address is a private IP or domain",
                     ));
@@ -3034,6 +3030,9 @@ documentation before removal."
             }
             otags.push(tag);
         }
+        // 官方 `OutboundDetourConfig.Build` 顺序是 streamSettings（含 transport / headers.host
+        // 的弃用提示）→ mux → 协议 handler，所以传输层 Warning 必须早于协议 Warning 入队。
+        warn_transport(o.stream_settings.as_ref());
         validate_out_protocol(o)?;
         if !known_out.contains(&o.protocol.as_str()) {
             let tag = o.tag.clone().unwrap_or_default();
@@ -3043,7 +3042,6 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
                 o.protocol
             ));
         }
-        warn_transport(o.stream_settings.as_ref());
         // trojan / shadowsocks 出站的弃用告警已在 handler 分支开头打（要早于 handler 自己的
         // 报错），这里跳过避免重复（实测 ss 出站成功时原本会打两遍）。
         if !matches!(o.protocol.as_str(), "trojan" | "shadowsocks") {

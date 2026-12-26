@@ -3444,6 +3444,47 @@ protocol = "freedom"
          b'"users":[{"id":"11111111-1111-1111-1111-111111111111","security":"auto"}]}]}}]}'),
     ]:
         add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"])
+    # ---- 传输层与协议层告警的相对顺序：官方 stream 构建先于协议 handler ----
+    add_raw("ws headers.host 弃用提示排在协议告警之前",
+            {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"socks",'
+                       b'"settings":{}}],"outbounds":[{"protocol":"shadowsocks","streamSettings":'
+                       b'{"network":"ws","wsSettings":{"path":"/x","headers":{"Host":"a"}}},'
+                       b'"settings":{"servers":[{"address":"1.2.3.4","port":8388,'
+                       b'"method":"aes-256-gcm","password":"p"}]}}]}'},
+            ["-test", "-c", "a.json"])
+    add_raw("入站 ws 无 headers.host 只打一条传输提示",
+            {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"vless",'
+                       b'"streamSettings":{"network":"ws","wsSettings":{"path":"/x"}},'
+                       b'"settings":{"clients":[{"id":"11111111-1111-1111-1111-111111111111"}]}}],'
+                       b'"outbounds":[{"protocol":"freedom","settings":{}}]}'},
+            ["-test", "-c", "a.json"])
+    # 已知差异：官方 httpupgrade / xhttp 的 headers 不允许带 host（stream 构建期报错），
+    # 本仓 confpb 的 stream 构建排在 vless decryption 等 handler 校验之后，先报的会是 handler 错。
+    for _name, _body in [
+        ("httpupgrade headers.host 入站",
+         b'{"inbounds":[{"port":1080,"protocol":"vless","streamSettings":{"network":"httpupgrade",'
+         b'"httpupgradeSettings":{"path":"/h","headers":{"Host":"a"}}},'
+         b'"settings":{"clients":[{"id":"11111111-1111-1111-1111-111111111111",'
+         b'"encryption":"none"}]}}],"outbounds":[{"protocol":"freedom","settings":{}}]}'),
+        ("xhttp headers.host 入站",
+         b'{"inbounds":[{"port":1080,"protocol":"vless","streamSettings":{"network":"xhttp",'
+         b'"xhttpSettings":{"path":"/p","headers":{"Host":"a"}}},'
+         b'"settings":{"clients":[{"id":"11111111-1111-1111-1111-111111111111",'
+         b'"encryption":"none"}]}}],"outbounds":[{"protocol":"freedom","settings":{}}]}'),
+        ("httpupgrade headers.host 出站",
+         b'{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":'
+         b'[{"protocol":"vmess","streamSettings":{"network":"httpupgrade","httpupgradeSettings":'
+         b'{"path":"/h","headers":{"Host":"a"}}},"settings":{"vnext":[{"address":"1.2.3.4",'
+         b'"port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}]}'),
+        ("xhttp headers.host 出站",
+         b'{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":'
+         b'[{"protocol":"vmess","streamSettings":{"network":"xhttp","xhttpSettings":'
+         b'{"path":"/p","headers":{"Host":"a"}}},"settings":{"vnext":[{"address":"1.2.3.4",'
+         b'"port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}]}'),
+    ]:
+        add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"],
+                known="官方 stream 构建期报 \"headers\" can't contain \"host\"，本仓 confpb 的 "
+                      "stream 构建排在 handler 校验之后，先报 handler 错")
     # 孤代理落进有效字段：`-dump` 要打出替换后的字符（U+FFFD）
     add_raw("json 孤代理在 tag 内（dump）",
             {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"tag":"x\\ud800y","port":1080,'
