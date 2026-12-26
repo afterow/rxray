@@ -6230,6 +6230,8 @@ fn go_byte_slice(v: &Value) -> Result<Vec<u8>, String> {
             }
             Ok(out)
         }
+        // 官方 `encoding/json` 对 `[]byte` 字段拿到 `null` 是 no-op（解成 nil）。
+        Value::Null => Ok(Vec::new()),
         other => Err(format!(
             "json: cannot unmarshal {} into Go value of type []uint8",
             match other {

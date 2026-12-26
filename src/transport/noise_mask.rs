@@ -300,6 +300,11 @@ fn parse_item(raw: &Value) -> Result<Item, String> {
 
 /// 官方 `PraseByteSlice`：`""`/`array` 走 JSON 字节数组，`str`/`hex`/`base64` 走字符串。
 fn parse_packet(v: &Value, ty: &str) -> Result<Vec<u8>, String> {
+    // 官方 `encoding/json` 对 `packet` 拿到 `null` 是 no-op：`[]byte` / `string` 都解成
+    // 零值，不会报类型错（`type: "exp"` 的分支在调用方单独校验）。
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
     match ty {
         "" | "array" => {
             if let Some(str) = v.as_str() {
@@ -780,6 +785,18 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.items[0].rand, Some((8, 12)));
         assert!(cfg.items[0].packet.is_some());
+    }
+
+    #[test]
+    fn parse_packet_null_is_empty() {
+        // 官方 `encoding/json` 对 `[]byte` / `string` 字段拿到 `null` 是 no-op。
+        for ty in ["", "array", "str", "hex", "base64"] {
+            assert_eq!(
+                parse_packet(&Value::Null, ty).unwrap(),
+                Vec::<u8>::new(),
+                "{ty}"
+            );
+        }
     }
 
     #[test]

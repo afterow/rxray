@@ -123,6 +123,65 @@ where
     Ok(Option::<Vec<serde_json::Value>>::deserialize(d)?.unwrap_or_default())
 }
 
+/// 官方 `encoding/json` 把 `null` 交给 slice 字段是 no-op（解成 nil，不报错），
+/// 元素 `null` 解成零值条目。以下三个 helper 复刻这一行为。
+fn de_null_vec_certificates<'de, D>(d: D) -> Result<Vec<TlsCertificate>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // `TlsCertificate` 没有 Default（官方是 `[]*Certificate`）：元素 `null` 在官方
+    // Build 期会 nil 解引用 panic，这里直接丢弃。
+    Ok(Option::<Vec<Option<TlsCertificate>>>::deserialize(d)?
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+fn de_null_vec_services<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<Option<String>>>::deserialize(d)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+
+fn de_null_vec_balancers<'de, D>(d: D) -> Result<Vec<Balancer>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<Option<Balancer>>>::deserialize(d)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+
+fn de_null_vec_fallbacks<'de, D>(d: D) -> Result<Vec<Fallback>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<Option<Fallback>>>::deserialize(d)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+
+fn de_null_vec_accounts<'de, D>(d: D) -> Result<Vec<Account>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<Option<Account>>>::deserialize(d)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct LogSettings {
     // `jsonspan::normalize_struct_keys` 会把 LOG 段的键规范成官方 pbjson 标签 `logLevel`，
@@ -231,7 +290,7 @@ pub struct ApiSettings {
     pub tag: Option<String>,
     #[serde(default)]
     pub listen: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec_services")]
     pub services: Vec<String>,
 }
 
@@ -286,7 +345,7 @@ pub struct RoutingSettings {
     pub domain_strategy: Option<String>,
     #[serde(default, deserialize_with = "de_null_vec_rules")]
     pub rules: Vec<RoutingRule>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec_balancers")]
     pub balancers: Vec<Balancer>,
 }
 
@@ -983,7 +1042,7 @@ pub struct InSettings {
     #[serde(default, deserialize_with = "de_lenient_i32")]
     pub version: Option<i32>,
     /// VLESS 入站的 TLS fallback：非 VLESS 的 TLS 客户端会被中继到这里。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec_fallbacks")]
     pub fallbacks: Vec<Fallback>,
     /// shadowsocks 入站：加密方法名（`method`）与 `password`。
     #[serde(default)]
@@ -1005,7 +1064,7 @@ pub struct InSettings {
     #[serde(default, deserialize_with = "de_lenient_string")]
     pub dest: Option<String>,
     /// HTTP 代理入站账号（`{"user": "...", "pass": "..."}`）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec_accounts")]
     pub accounts: Vec<Account>,
     /// dokodemo-door fixed target；masque 入站是 `[]string` 形式的地址前缀
     /// （官方 `MasqueServerConfig.Address []string`），因此这里用可单可复的 `AddressValue`。
@@ -2208,8 +2267,14 @@ fn de_mask_entries<'de, D>(d: D) -> Result<Vec<MaskEntry>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let raw: Vec<Option<MaskEntry>> = Vec::deserialize(d)?;
-    Ok(raw.into_iter().map(Option::unwrap_or_default).collect())
+    // 官方 `FinalMask.TCP/UDP` 是 slice：`null` 解成 nil（不报错、dump 时省略），
+    // 数组里的 `null` 元素解成零值条目。
+    let raw: Option<Vec<Option<MaskEntry>>> = Option::deserialize(d)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
 }
 
 /// 官方 `FinalMask`：`{"tcp":[{type,settings}], "udp":[...], "quicParams":{}}`。
@@ -2761,7 +2826,7 @@ pub struct TlsSettings {
         deserialize_with = "de_lenient_string"
     )]
     pub verify_peer_cert_by_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec_certificates")]
     pub certificates: Vec<TlsCertificate>,
     /// 官方 `fingerprint`（uTLS 指纹名，出站构建期校验合法性）。
     #[serde(default)]
@@ -3632,6 +3697,60 @@ mod config_json_depth_tests {
             Some((2, 22))
         );
         assert_eq!(json_depth_overflow("{\"a\": \"[[[\"}", 2), None);
+    }
+}
+
+#[cfg(test)]
+mod final_mask_null_tests {
+    use super::{Config, FinalMaskSettings};
+
+    /// 官方 `FinalMask.TCP/UDP` 是 slice：`null` 解成 nil（不报错），元素 `null` 解成零值。
+    #[test]
+    fn null_mask_lists_are_accepted() {
+        let m: FinalMaskSettings =
+            serde_json::from_str(r#"{"tcp":null,"udp":[null,{"type":"noise"}]}"#)
+                .expect("官方接受 null");
+        assert!(m.tcp.is_empty());
+        assert_eq!(m.udp.len(), 2);
+        assert!(m.udp[0].kind.is_empty());
+        assert_eq!(m.udp[1].kind, "noise");
+
+        let m: FinalMaskSettings =
+            serde_json::from_str(r#"{"tcp":[{"type":"sudoku"}]}"#).expect("正常数组照常解析");
+        assert_eq!(m.tcp.len(), 1);
+        assert!(m.udp.is_empty());
+    }
+
+    /// 官方 `encoding/json` 对 slice 字段拿到 `null` 是 no-op：`certificates` /
+    /// `api.services` / `routing.balancers` / vless `fallbacks` / http `accounts` 全都要放行。
+    #[test]
+    fn null_collection_fields_are_accepted() {
+        let c: Config = serde_json::from_str(
+            r#"{"api":{"tag":"a","services":null},
+                "routing":{"balancers":null,"rules":[]},
+                "inbounds":[{"protocol":"vless","port":1,"settings":{"fallbacks":null}},
+                            {"protocol":"http","port":2,"settings":{"accounts":null},
+                             "streamSettings":{"security":"tls","tlsSettings":{"certificates":null}}}],
+                "outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .expect("官方接受 null 集合");
+        let api = c.api.as_ref().expect("api 段");
+        assert!(api.services.is_empty());
+        let routing = c.routing.as_ref().expect("routing 段");
+        assert!(routing.balancers.is_empty());
+        assert!(c.inbounds[0]
+            .settings
+            .as_ref()
+            .unwrap()
+            .fallbacks
+            .is_empty());
+        assert!(c.inbounds[1].settings.as_ref().unwrap().accounts.is_empty());
+        let tls = c.inbounds[1]
+            .stream_settings
+            .as_ref()
+            .and_then(|s| s.tls_settings.as_ref())
+            .expect("tls 段");
+        assert!(tls.certificates.is_empty());
     }
 }
 
