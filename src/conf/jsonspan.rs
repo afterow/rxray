@@ -15765,7 +15765,10 @@ json: cannot unmarshal number into Go value of type conf.strategyEmptyConfig"
         // 数组元素非对象时 continue 跳过，不报错。
         assert!(balancer_build_error(r#"{"routing":{"balancers":["a",1,true,null]}}"#).is_none());
         // 混合：非对象元素被跳过，合法对象通过。
-        assert!(balancer_build_error(r#"{"routing":{"balancers":["x",{"tag":"b1"}]}}"#).is_none());
+        assert!(balancer_build_error(
+            r#"{"routing":{"balancers":["x",{"tag":"b1","selector":["a"]}]}}"#
+        )
+        .is_none());
     }
 
     #[test]
@@ -15787,15 +15790,17 @@ json: cannot unmarshal number into Go value of type conf.strategyEmptyConfig"
     #[test]
     fn balancer_multiple_items_order() {
         // 第一个合法、第二个空 tag：遍历到第二个报错（顺序敏感）。
-        let raw = r#"{"routing":{"balancers":[{"tag":"ok"},{"tag":""}]}}"#;
+        let raw = r#"{"routing":{"balancers":[{"tag":"ok","selector":["a"]},{"tag":""}]}}"#;
         assert_eq!(err(raw), EMPTY_TAG);
         // 第一个空 tag 立即报错，即使后面有合法项。
-        let raw = r#"{"routing":{"balancers":[{"tag":""},{"tag":"ok"}]}}"#;
+        let raw = r#"{"routing":{"balancers":[{"tag":""},{"tag":"ok","selector":["a"]}]}}"#;
         assert_eq!(err(raw), EMPTY_TAG);
         // 全部合法放行。
         assert!(
-            balancer_build_error(r#"{"routing":{"balancers":[{"tag":"b1"},{"tag":"b2"}]}}"#)
-                .is_none()
+            balancer_build_error(
+                r#"{"routing":{"balancers":[{"tag":"b1","selector":["a"]},{"tag":"b2","selector":["b"]}]}}"#
+            )
+            .is_none()
         );
     }
 
@@ -15803,7 +15808,8 @@ json: cannot unmarshal number into Go value of type conf.strategyEmptyConfig"
     fn balancer_tag_case_insensitive_and_valid() {
         // tag 键大小写不敏感。
         for key in ["tag", "TAG", "Tag", "tAg"] {
-            let raw = format!(r#"{{"routing":{{"balancers":[{{"{key}":"b1"}}]}}}}"#);
+            let raw =
+                format!(r#"{{"routing":{{"balancers":[{{"{key}":"b1","selector":["a"]}}]}}}}"#);
             assert!(balancer_build_error(&raw).is_none(), "key={}", key);
         }
         // 完整合法 balancer（含 selector/strategy 等其它字段）。
