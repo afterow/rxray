@@ -6381,7 +6381,12 @@ fn replaces_instead_of_merges(path: &str, parent: &str) -> bool {
 /// `inbounds[].port` 是 `PortList`，`UnmarshalJSON` 每次 append：同名键（含跨
 /// `inbounds` 两段按下标合并的元素）都是累加而不是覆盖。
 fn port_list_appends(path: &str) -> bool {
-    path == "inbounds.port"
+    // 官方 `PortList.UnmarshalJSON` 永远 append，所以顶层 `inbounds` 重复出现（或 `PORT`
+    // / `port` 大小写变体并存）时每一轮都会累加，dump 出来是 `25493,25493` 这种。
+    let mut it = path.rsplit('.');
+    let leaf = it.next().unwrap_or("");
+    let parent = it.next().unwrap_or("");
+    parent.eq_ignore_ascii_case("inbounds") && leaf.eq_ignore_ascii_case("port")
 }
 
 fn port_text(node: &GoNode) -> Option<String> {

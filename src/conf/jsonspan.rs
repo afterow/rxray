@@ -6356,6 +6356,94 @@ fn emit_stream_warning(raw: &str, fields: &[Field]) {
     crate::warn_network(&net);
 }
 
+/// 入站 REALITY 在 TLS 构建期打的两条告警（`REALITYConfig.Build`）。官方 TLS 构建早于
+/// 协议 handler，所以 handler 报错（如 vless 空 uuid）时这两行已经在输出里；jsonspan 的
+/// 失败快速路径必须自己补一遍，否则失败用例整段丢行（fuzz 991003 等）。
+fn emit_reality_warnings(raw: &str, fields: &[Field]) {
+    let Some(ss) = fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("streamSettings"))
+    else {
+        return;
+    };
+    let Kind::Object(sf) = &ss.value.kind else {
+        return;
+    };
+    let get = |k: &str| {
+        sf.iter()
+            .find(|f| f.key.eq_ignore_ascii_case(k))
+            .and_then(|f| node_str(raw, &f.value))
+    };
+    if !get("security")
+        .map(|v| v.eq_ignore_ascii_case("reality"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let Some(rs) = sf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("realitySettings"))
+        .and_then(|f| match &f.value.kind {
+            Kind::Object(m) => Some(m),
+            _ => None,
+        })
+    else {
+        return;
+    };
+    // 服务端分支（`dest`/`target` 存在）才有 Choosing 告警；目标含苹果/微软域名或
+    // 国家后缀（.ru/.ir/.cn）时逐条提示，回显转小写后的 serverNames 元素。
+    let server_side = rs.iter().any(|f| {
+        (f.key.eq_ignore_ascii_case("dest") || f.key.eq_ignore_ascii_case("target"))
+            && !is_null(&f.value)
+    });
+    if server_side {
+        if let Some(names) = rs
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("serverNames"))
+            .and_then(|f| match &f.value.kind {
+                Kind::Array(items) => Some(items),
+                _ => None,
+            })
+        {
+            for item in names {
+                let Some(name) = node_str(raw, item) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                if [".ru", ".ir", ".cn"].iter().any(|sfx| lower.ends_with(sfx))
+                    || ["apple", "microsoft", "icloud"]
+                        .iter()
+                        .any(|k| lower.contains(k))
+                {
+                    crate::warn_pending(format!(
+                        "infra/conf: REALITY: Choosing \"{lower}\" as the target will increase the likelihood of your server's IP being blocked by the GFW"
+                    ));
+                }
+            }
+        }
+    }
+    // 端口不是唯一 443 时的提示。
+    let ports: Vec<String> = fields
+        .iter()
+        .filter(|f| f.key.eq_ignore_ascii_case("port"))
+        .filter_map(|f| match &f.value.kind {
+            Kind::Leaf("string") => node_str(raw, &f.value),
+            Kind::Leaf("number") => Some(raw[f.value.start..f.value.end].to_string()),
+            _ => None,
+        })
+        .flat_map(|v| {
+            v.split(',')
+                .map(|x| x.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if ports.iter().any(|p| p != "443") {
+        crate::warn_pending(
+            "infra/conf: REALITY: Listening on non-443 ports will increase the likelihood of your server's IP being blocked by the GFW".to_string(),
+        );
+    }
+}
+
 /// 入站 `tlsSettings.certificates` 的文件类错误（官方 `Failed to build TLS config.`）。
 /// 解析失败（形态非法）时返回 `None`，交给后续的形态检查报错。
 fn inbound_tls_cert_error(raw: &str, fields: &[Field], tag: &str) -> Option<String> {
@@ -6588,8 +6676,9 @@ infra/conf: failed to load inbound detour config for protocol {proto} > \
 infra/conf: unknown config id: {proto_lc}"
             ));
         }
-        if let Some(msg) = inbound_settings_fields_error(raw, fields, &tag, &proto) {
+        if let Some(msg) = inbound_settings_fields_error(raw, fields, &tag, &proto_lc) {
             emit_stream_warning(raw, fields);
+            emit_reality_warnings(raw, fields);
             return Some(msg);
         }
         // 批次 257：xdrive / masque transport 的协议限制（Build 期，紧跟 stream 构建之后）。
@@ -7313,7 +7402,42 @@ fn outbound_settings_shape_error(
     None
 }
 
+/// 出站段报错时，官方早已逐个 build 完所有入站，所以入站的
+/// transport（含 TLS/REALITY）与协议弃用 Warning 都已在输出里；jsonspan 的失败快速
+/// 路径要在返回错误前按入站顺序补一遍（fuzz 990031 / 990181 等）。
+fn emit_prior_inbound_warnings(raw: &str) {
+    let Some(root) = parse(raw) else {
+        return;
+    };
+    let Some(inb) = field(&root, "inbounds") else {
+        return;
+    };
+    let Kind::Array(items) = &inb.kind else {
+        return;
+    };
+    for prev in items {
+        let Kind::Object(pf) = &prev.kind else {
+            continue;
+        };
+        emit_stream_warning(raw, pf);
+        emit_reality_warnings(raw, pf);
+        if let Some(p) = pf
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("protocol"))
+            .and_then(|f| node_str(raw, &f.value))
+        {
+            crate::app::log::warn_protocol(&p);
+        }
+    }
+}
+
 pub fn outbound_settings_error(raw: &str) -> Option<String> {
+    let err = outbound_settings_error_inner(raw)?;
+    emit_prior_inbound_warnings(raw);
+    Some(err)
+}
+
+fn outbound_settings_error_inner(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let outbounds = field(&root, "outbounds")?;
     let Kind::Array(items) = &outbounds.kind else {
@@ -7354,23 +7478,6 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
         // `unknown config id`（`xdrive` / `mixed` 都不是出站协议），且这一步早于
         // handler 层的 transport 限制与 settings 反序列化。
         if outbound_settings_type(&proto_lc).is_none() {
-            // 官方在这里报错时，前序入站的协议弃用提示已经打出（入站段逐个 build 完就
-            // warn），所以要先按入站顺序补一遍 `warn_protocol`，再补本出站的传输提示。
-            if let Some(inb) = field(&root, "inbounds") {
-                if let Kind::Array(items) = &inb.kind {
-                    for prev in items {
-                        if let Kind::Object(pf) = &prev.kind {
-                            if let Some(p) = pf
-                                .iter()
-                                .find(|f| f.key.eq_ignore_ascii_case("protocol"))
-                                .and_then(|f| node_str(raw, &f.value))
-                            {
-                                crate::app::log::warn_protocol(&p);
-                            }
-                        }
-                    }
-                }
-            }
             emit_stream_warning(raw, fields);
             return Some(format!(
                 "infra/conf: failed to build outbound config with tag {tag} > \

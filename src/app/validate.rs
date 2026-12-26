@@ -2379,6 +2379,13 @@ infra/conf: failed to build sniffing config > {e}",
                 }
             }
         }
+        // 官方 `InboundDetourConfig.Build` 的顺序是 streamSettings（transport → TLS）→
+        // handler，所以 transport 与 REALITY 的告警都早于协议 handler 校验：handler 失败
+        // （如 vless 空 uuid）时这些 Warning 已经落盘。此前放在实体校验末尾，导致失败
+        // 路径整段丢行（fuzz 991003 等）。
+        warn_transport(i.stream_settings.as_ref());
+        warn_reality_target(i);
+        warn_reality_port(i);
         // 官方 `StreamSettings.Build` 在协议 handler 之前跑：`hysteriaSettings` 的
         // version 校验（`Failed to build Hysteria config.`）因此会先于 vless 的
         // `decryption` 校验报出（实测 `protocol:vless` 且缺 decryption 时先报 hysteria）。
@@ -2842,9 +2849,6 @@ infra/conf: the xdrive transport can only listen on one port",
         }
         // 官方 warning 走异步 buffered logger，`-test` 失败会 `os.Exit(23)` 丢掉未 flush 的
         // 尾部日志；所以 warning 必须等该实体全部校验通过后才入队。
-        warn_transport(i.stream_settings.as_ref());
-        warn_reality_target(i);
-        warn_reality_port(i);
         warn_protocol(&i.protocol);
     }
     let known_out = [
