@@ -1824,6 +1824,12 @@ def builtin_cases() -> list[dict]:
         network="kcp", kcpSettings={"mtu": 1350, "tti": 20, "rto": 10000, "congestion": False}))
     # 官方 `StreamConfig.Build` 早于 detour 解析与协议 settings 校验：入站 stream 里
     # `hysteriaSettings` 的 version 错会先于 vless 的 `decryption` / 未知 protocol 报出。
+    # 出站侧同样：`streamSettings.hysteriaSettings` 属 stream 层，先于协议 handler。
+    add("出站 vless + hysteriaSettings 空", {
+        "inbounds": [{"port": 1080, "protocol": "socks", "settings": {"udp": True}}],
+        "outbounds": [{"protocol": "vless", "settings": {"vnext": []},
+                       "streamSettings": {"network": "hysteria", "hysteriaSettings": {}}}],
+    })
     add("入站 vless 缺 decryption + hysteriaSettings 空", {
         "inbounds": [{"port": 1080, "protocol": "vless", "settings": {},
                       "streamSettings": {"network": "hysteria", "hysteriaSettings": {}}}],

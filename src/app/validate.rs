@@ -1409,6 +1409,17 @@ infra/conf: failed to build stream settings for outbound detour > {e}"
 infra/conf: failed to build stream settings for outbound detour > {e}"
             ));
         }
+        // 官方 `StreamConfig.Build` 的 `hysteriaSettings`：version 必须为 2，
+        // `udpIdleTimeout` 只能 0 或 2..=600，属 stream 层（早于协议 handler）。
+        if let Some(hy) = ss.hysteria_settings.as_ref() {
+            hy.validate().map_err(|e| {
+                format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build Hysteria config. > infra/conf: {e}"
+                )
+            })?;
+        }
     }
     // 官方 `infra/conf` 的 xdrive transport 前置条件（批次 299）：只允许 VLESS、必须带
     // 真实 `encryption`（`xray vlessenc` 生成）、必须启用 mux。这一组属 handler 层，
