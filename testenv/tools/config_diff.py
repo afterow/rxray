@@ -3390,6 +3390,23 @@ protocol = "freedom"
             ["-dump", "-c", "a.json"])
     add_raw("jsonc 前后块注释包裹", {"a.json": b'/* a */ {"log":{"loglevel":"w"}} /* b */'},
             ["-dump", "-c", "a.json"])
+    # ---- JSON 语法错文案：非法转义回显整段、半截字面量回显期望字符、尾逗号定位 ----
+    for _name, _body in [
+        ("json 非法转义 \\q 回显整段", b'{"s": "\\q"}'),
+        ("json 非法转义 \\x 只回显两字符", b'{"s": "\\x41"}'),
+        ("json 非法转义 \\u 吞四位", b'{"s": "\\uZZZZ"}'),
+        ("json 非法转义 \\u 不足四位", b'{"s": "\\u12"}'),
+        ("json 非法转义 \\U 只回显两字符", b'{"s": "\\U1234"}'),
+        ("json 半截字面量 null", b'{"n": nul}'),
+        ("json 半截字面量 true", b'{"n": t}'),
+        ("json 半截字面量 true 三字母", b'{"n": tru}'),
+        ("json 半截字面量 false", b'{"n": fals}'),
+        ("json 半截字面量带位置", b'{"log": {"loglevel": nul}}'),
+        ("json 尾逗号内侧闭符", b'{"log": {"loglevel": "info"},}'),
+        ("json 尾逗号带空格", b'{"log": {"loglevel": "info"}, }'),
+        ("json 数组尾逗号", b'{"a": [1,]}'),
+    ]:
+        add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"])
     # ---- YAML：缺冒号报下一行、mapping values 上下文、多行 plain scalar 折叠 ----
     for _name, _body in [
         ("yaml 缺冒号报下一行（缩进项）", b"log:\n  loglevel: warning\n  bad\n"),

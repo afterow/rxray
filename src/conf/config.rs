@@ -3105,6 +3105,32 @@ pub fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String>
     } else {
         None
     };
+    // 非法转义：Go 报整段转义序列（`\q`、`\uZZZZ`），不是单个字符。
+    let abs0 = line_start(text, e.line()) + byte_off;
+    if body.starts_with("invalid escape") {
+        let esc = json_escape_sequence(text, abs0);
+        let base = format!("invalid escape sequence `{esc}` in string");
+        return Some(if abs0 + 1 >= text.len() {
+            base
+        } else {
+            format!("at line {} char {} > {base}", e.line(), byte_off + 1)
+        });
+    }
+    // 未完成的字面量（`nul`、`tru`、`fals`）：Go 报 `in literal <lit> (expecting '<c>')`。
+    if body.starts_with("expected ident") {
+        if let Some((lit, expect)) = json_literal_hint(text, abs0) {
+            let at = text[abs0..].chars().next();
+            let base = format!(
+                "invalid character {} in literal {lit} (expecting '{expect}')",
+                go_char_lit(at)
+            );
+            return Some(if abs0 + 1 >= text.len() {
+                base
+            } else {
+                format!("at line {} char {} > {base}", e.line(), byte_off + 1)
+            });
+        }
+    }
     // `trailing comma` 的字符是容器的闭符，措辞按所在容器定。
     let kind = if let Some(k) = early_kind {
         k
@@ -3156,7 +3182,16 @@ pub fn go_json_syntax_error(text: &str, e: &serde_json::Error) -> Option<String>
             ']'
         };
         let upto = abs.min(text.len());
-        if let Some((i, c)) = text[..upto].char_indices().rev().find(|&(_, c)| c == close) {
+        // serde 的列在「逗号后紧跟闭符」时可能停在逗号上，闭符要在其后；先向后找，找不到再向前。
+        let found = text
+            .get(upto..)
+            .and_then(|tail| {
+                tail.char_indices()
+                    .find(|&(_, c)| c == close)
+                    .map(|(i, c)| (upto + i, c))
+            })
+            .or_else(|| text[..upto].char_indices().rev().find(|&(_, c)| c == close));
+        if let Some((i, c)) = found {
             abs = i;
             final_ch = Some(c);
         }
@@ -3300,6 +3335,49 @@ fn strip_position(detail: &str) -> String {
         Some((head, tail)) if head.starts_with("at line ") => tail.to_string(),
         _ => detail.to_string(),
     }
+}
+
+/// 值位置的非法转义序列：从保险位置的字符回溯到 `\`，按 `\x`/`\u`/`\U` 的位宽
+/// 取满（Go 报的是整段 `\uZZZZ`，不是单个字符）。
+fn json_escape_sequence(text: &str, abs: usize) -> String {
+    let bytes = text.as_bytes();
+    let mut i = abs.min(bytes.len());
+    while i > 0 && bytes[i - 1] != b'\\' {
+        i -= 1;
+        if abs - i > 8 {
+            return format!("\\{}", text[abs..].chars().next().unwrap_or('?'));
+        }
+    }
+    if i == 0 {
+        return format!("\\{}", text[abs..].chars().next().unwrap_or('?'));
+    }
+    let mut s = String::from("\\");
+    let rest: Vec<char> = text[i..].chars().collect();
+    if let Some(&c0) = rest.first() {
+        s.push(c0);
+        // 官方只对 `\u` 继续吞 4 个字节（不足也照吞），其余转义只报 `\` + 该字符。
+        let width = if c0 == 'u' { 4 } else { 0 };
+        for c in rest.iter().skip(1).take(width) {
+            s.push(*c);
+        }
+    }
+    s
+}
+
+/// 光标处正在构造的字面量：返回 (完整字面量, 期望的下一个字符)。
+fn json_literal_hint(text: &str, abs: usize) -> Option<(&'static str, char)> {
+    let bytes = text.as_bytes();
+    let mut start = abs.min(bytes.len());
+    let mut n = 0usize;
+    while start > 0 && bytes[start - 1].is_ascii_lowercase() && n < 5 {
+        start -= 1;
+        n += 1;
+    }
+    let prefix = &text[start..abs.min(bytes.len())];
+    ["null", "true", "false"].into_iter().find_map(|lit| {
+        (!prefix.is_empty() && lit.starts_with(prefix) && prefix.len() < lit.len())
+            .then(|| (lit, lit.as_bytes()[prefix.len()] as char))
+    })
 }
 
 fn go_char_lit(c: Option<char>) -> String {
@@ -5384,4 +5462,59 @@ fn build_probe_error(value: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod json_syntax_error_text_tests {
+    use super::go_json_syntax_error;
+
+    /// 走真实 serde 错误，取映射后的 Go 文案（无则退回 serde 原文）。
+    fn detail(text: &str) -> String {
+        let e = serde_json::from_str::<serde_json::Value>(text).expect_err("应当解析失败");
+        go_json_syntax_error(text, &e).unwrap_or_else(|| e.to_string())
+    }
+
+    #[test]
+    fn invalid_escape_reports_whole_sequence() {
+        // 官方只对 `\u` 继续吞 4 字节，其余转义只回显 `\` + 该字符。
+        assert_eq!(
+            detail(r#"{"s": "\q"}"#),
+            "at line 1 char 9 > invalid escape sequence `\\q` in string"
+        );
+        assert_eq!(
+            detail(r#"{"s": "\x41"}"#),
+            "at line 1 char 9 > invalid escape sequence `\\x` in string"
+        );
+        assert_eq!(
+            detail(r#"{"s": "\uZZZZ"}"#),
+            "at line 1 char 13 > invalid escape sequence `\\uZZZZ` in string"
+        );
+    }
+
+    #[test]
+    fn incomplete_literal_reports_expected_char() {
+        // 撞到的是输入最后一个字节时官方不带位置（`findOffset` 越界返回 nil）。
+        assert_eq!(
+            detail(r#"{"n": nul}"#),
+            "invalid character '}' in literal null (expecting 'l')"
+        );
+        assert_eq!(
+            detail(r#"{"n": tru}"#),
+            "invalid character '}' in literal true (expecting 'e')"
+        );
+        // 后面还有内容时照常带位置。
+        assert_eq!(
+            detail(r#"{"log": {"loglevel": nul}}"#),
+            "at line 1 char 25 > invalid character '}' in literal null (expecting 'l')"
+        );
+    }
+
+    #[test]
+    fn trailing_comma_points_at_outer_bracket() {
+        // 闭符要往后找：命中内层 `}` 会把位置算错，官方这里直接不带位置。
+        assert_eq!(
+            detail(r#"{"log": {"loglevel": "info"},}"#),
+            "invalid character '}' looking for beginning of object key string"
+        );
+    }
 }
