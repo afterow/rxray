@@ -160,6 +160,11 @@ def builtin_cases() -> list[dict]:
     # REALITY 的 Choosing 告警：官方口径是 `.ru`/`.ir`/`.cn` 后缀或含
     # apple/icloud/microsoft 子串，且只在服务端分支（有 dest/target）里打。
     _rk = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+    # 官方 PortList 对含 `env:` 的段先做环境变量插值（原名→归一化名），未设置即空串，
+    # 于是报 `invalid port range: <原段> > common/net: invalid port range: `。
+    add("port 用 env 前缀且变量未设置", {"inbounds": [{
+        "port": "env:RXRAY_UNSET_PORT_ENV_CASE", "protocol": "socks",
+        "settings": {"udp": True}}], "outbounds": [freedom]})
     add("reality serverNames 命中 .cn 打告警", {"inbounds": [{
         "port": 443, "protocol": "vless",
         "settings": {"decryption": "none",

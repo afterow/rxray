@@ -2241,8 +2241,68 @@ fn scan_number(seg: &str) -> Result<u64, TErr> {
     Ok(n)
 }
 
+/// 官方 `platform.EnvFlag.GetValue`：先按原名查，再按 `NormalizeEnvName`
+/// （`strings.ToUpper(strings.TrimSpace(name))` 且 `.` 换成 `_`）查，都没有就是空串。
+fn env_flag_value(name: &str) -> String {
+    if let Ok(v) = std::env::var(name) {
+        return v;
+    }
+    let alt = name.trim().to_uppercase().replace('.', "_");
+    if !alt.is_empty() {
+        if let Ok(v) = std::env::var(&alt) {
+            return v;
+        }
+    }
+    String::new()
+}
+
 /// 单段（不含逗号）的 PortRange 解析，返回官方外层文案 + 内层文案 + 可选 char。
+///
+/// 官方 `PortList.UnmarshalJSON` 对含 `env:` 的段走 `parseStringPort`（`env:` 先解析成
+/// 环境变量值，再按 `-` 拆区间，每段用 `PortFromString`），外层文案固定是
+/// `invalid port range: <原段>`；其余段走 `parseIntPort`（JSON 解 `uint32`）。
 fn parse_port_seg(seg: &str) -> Result<(), (String, String, Option<u32>)> {
+    if let Some(rest) = seg.strip_prefix("env:") {
+        let resolved = env_flag_value(rest);
+        return parse_string_port(&resolved)
+            .map_err(|inner| (format!("invalid port range: {seg}"), inner, None));
+    }
+    parse_port_seg_literal(seg)
+}
+
+/// 官方 `parseStringPort` 的错误口径：`PortFromString` 对非数字 / 越界 / 空串 / 含 `-`
+/// 一律报 `common/net: invalid port range: <该段>`。
+fn parse_string_port(resolved: &str) -> Result<(), String> {
+    let bad = |part: &str| format!("common/net: invalid port range: {part}");
+    let mut it = resolved.splitn(2, '-');
+    let first = it.next().unwrap_or("");
+    match it.next() {
+        None => {
+            // `resolved` 为空串时 `PortFromString("")` 同样失败，内层文案是空段。
+            port_from_string(first).ok_or_else(|| bad(first))?;
+            Ok(())
+        }
+        Some(second) => {
+            port_from_string(first).ok_or_else(|| bad(first))?;
+            port_from_string(second).ok_or_else(|| bad(second))?;
+            Ok(())
+        }
+    }
+}
+
+/// 官方 `common/net.PortFromString`：`strconv.Atoi` + 0..=65535 区间，失败即 None。
+fn port_from_string(s: &str) -> Option<u16> {
+    if s.contains('-') {
+        return None;
+    }
+    s.parse::<i64>()
+        .ok()
+        .filter(|n| (0..=65535).contains(n))
+        .map(|n| n as u16)
+}
+
+/// 不含 `env:` 的单段：官方走 `parseIntPort`（`json.Unmarshal` 到 `uint32`）。
+fn parse_port_seg_literal(seg: &str) -> Result<(), (String, String, Option<u32>)> {
     if seg.is_empty() {
         return Ok(());
     }
@@ -12459,6 +12519,40 @@ mod port_scan_tests {
         assert!(parse_port_seg("1000-2000").is_ok());
         // 不校验起止大小顺序，只校验每段数值上限。
         assert!(parse_port_seg("2000-1000").is_ok());
+    }
+
+    /// 官方 `PortList.UnmarshalJSON` + `parseStringPort` 的 `env:` 插值：
+    /// 先查原名、再查 `NormalizeEnvName`（大写、`.` 换 `_`），都没有就是空串。
+    #[test]
+    fn parse_port_seg_resolves_env_prefix() {
+        const HIT: &str = "RXRAY_TEST_PORT_SEG_ENV_HIT";
+        const DOTTED: &str = "RXRAY_TEST_PORT_SEG_ENV_DOTTED";
+        std::env::set_var(HIT, "3000-3001");
+        std::env::set_var("RXRAY_TEST_PORT_SEG_ENV_DOTTED_UP", "1080");
+        let _ = DOTTED;
+        assert!(parse_port_seg(&format!("env:{HIT}")).is_ok());
+        // 全大写 + 点换下划线的归一化名也命中。
+        assert!(parse_port_seg("env:rxray.test.port.seg.env.dotted.up").is_ok());
+        std::env::remove_var(HIT);
+        std::env::remove_var("RXRAY_TEST_PORT_SEG_ENV_DOTTED_UP");
+
+        // 未设置 → 空串 → `PortFromString("")` 失败，外层固定 `invalid port range: <原段>`。
+        let missing = "RXRAY_TEST_PORT_SEG_ENV_MISSING";
+        assert!(std::env::var(missing).is_err());
+        let (outer, inner, ch) = parse_port_seg(&format!("env:{missing}")).unwrap_err();
+        assert_eq!(outer, format!("invalid port range: env:{missing}"));
+        assert_eq!(inner, "common/net: invalid port range: ");
+        assert_eq!(ch, None);
+
+        // 非数字 / 越界：内层是 `PortFromString` 的文案（不是 JSON 词法错）。
+        const BAD: &str = "RXRAY_TEST_PORT_SEG_ENV_BAD";
+        for (value, part) in [("abc", "abc"), ("70000", "70000"), ("1-x", "x")] {
+            std::env::set_var(BAD, value);
+            let (outer, inner, _) = parse_port_seg(&format!("env:{BAD}")).unwrap_err();
+            assert_eq!(outer, format!("invalid port range: env:{BAD}"));
+            assert_eq!(inner, format!("common/net: invalid port range: {part}"));
+        }
+        std::env::remove_var(BAD);
     }
 
     #[test]
