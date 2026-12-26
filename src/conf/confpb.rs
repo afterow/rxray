@@ -16123,12 +16123,15 @@ mod fakedns_build_gap_tests {
     }
 
     #[test]
-    fn fb_element_rejects_non_object_and_unknown_key() {
+    fn fb_element_rejects_non_object_and_ignores_unknown_key() {
         assert!(fakedns_element(&json!([1, 2])).is_err());
         assert!(fakedns_element(&json!("x")).is_err());
         assert!(fakedns_element(&Value::Null).is_err());
-        let err = fakedns_element(&json!({"ipPool": "x", "bogus": 1})).unwrap_err();
-        assert!(err.contains("fakedns"), "{err}");
+        // 官方 `FakeDNSConfig` 解码不开 `DisallowUnknownFields`：多余键直接忽略
+        // （实测 `{"ipPool":"x","extra":1}` 官方 `-test` 为 `Configuration OK.`）。
+        let (ip, size) = fakedns_element(&json!({"ipPool": "x", "bogus": 1})).unwrap();
+        assert_eq!(ip, "x");
+        assert_eq!(size, 0);
     }
 
     #[test]

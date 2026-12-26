@@ -3079,6 +3079,9 @@ pub(crate) fn convert_decode_value(text: &str, path: &str) -> Result<serde_json:
             f
         }
     };
+    // strict 模式（`xray.json.strict`）里这一层前缀是 `failed to parse remote JSON config`，
+    // 宽松模式才是 `failed to read config file`（与 `-test` 共用 `json_error_prefix`）。
+    let prefix = crate::configfmt::json_error_prefix();
     let chain = |detail: &str| -> String {
         let sep = if detail.starts_with("at line ") {
             " "
@@ -3087,7 +3090,7 @@ pub(crate) fn convert_decode_value(text: &str, path: &str) -> Result<serde_json:
         };
         format!(
             "failed to load config: infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
-infra/conf/serial: failed to read config file{sep}{detail}"
+{prefix}{sep}{detail}"
         )
     };
     let strict_json = crate::configfmt::strict_json_enabled();

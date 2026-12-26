@@ -6641,10 +6641,16 @@ infra/conf/serial: {detail}"
         }
         _ => text,
     };
-    let cleaned = match decode_json_text(&json_text) {
-        Ok(c) => c,
-        Err(e) => return Err(format!("failed to load config: {e}")),
-    };
+    // 空文件/纯空白/只有注释：官方 convert 同样先过 `failed to decode config: &{…}` 这层，
+    // 再是 `failed to read config file > EOF`（strict 模式为
+    // `failed to parse remote JSON config > unexpected end of JSON input`）。
+    let cleaned = decode_json_text(&json_text).map_err(|e| {
+        decode_chain(
+            e.strip_prefix("infra/conf/serial: ")
+                .unwrap_or(&e)
+                .to_string(),
+        )
+    })?;
     // 官方 convert 与 `-test` 共用同一个 `DecodeJSONConfig`：语法错、解码期类型错
     // 都要在这里就以 Go 文案 + `failed to load config: …` 外包装返回。
     let parsed: Value = crate::conf::config::convert_decode_value(&cleaned, path)?;

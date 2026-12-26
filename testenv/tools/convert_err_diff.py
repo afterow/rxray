@@ -62,13 +62,32 @@ CASES = [
     ("yaml 语法错", "a: [\n", None),
     ("yaml 根是标量", "plain scalar\n", None),
     ("yaml 嵌套类型错", 'inbounds: 1\n', None),
+    # 空输入：官方 convert 也先过 `failed to decode config: &{…}`，再 `… failed to read config file > EOF`。
+    ("空文件", "@empty", None),
+    ("纯空白", "   \n\t\n", None),
+    ("只有注释", "// only comment\n", None),
+    # strict 模式（`xray.json.strict`）空输入换成 `failed to parse remote JSON config`。
+    ("strict 空文件", "@empty:strict", None),
+    ("strict 只有注释", "// only comment\n:strict", None),
+]
+
+# `convert json`（TypedMessage pb → json）方向的错误文案：官方这一段是 `json.Unmarshal`，
+# 措辞与位置前缀都和 serial 层不同（`unexpected end of JSON input`、无 `at line … char …`）。
+# (名字, 内容, 已知原因)；`@pbgood` 表示用官方 `convert pb` 现生成一份合法的 core.Config pb。
+JSON_CASES = [
+    ("json-核心配置 pb 无 Any 包装", "@pbgood", None),
+    ("json-非 pb 内容", "notpb", None),
+    ("json-空文件", "@empty", None),
+    ("json-json 文件当 pb", "@json", None),
 ]
 
 
-def run(binary, path, out, workdir):
+def run(binary, sub, path, out, workdir, strict=False):
     env = {**os.environ, "XRAY_LOCATION_ASSET": os.path.join(TESTENV, "bin")}
-    p = subprocess.run([binary, "convert", "pb", "-o", out, path],
-                       capture_output=True, text=True, cwd=workdir, env=env)
+    if strict:
+        env["XRAY_JSON_STRICT"] = "true"
+    argv = [binary, "convert", "pb", "-o", out, path] if sub == "pb" else [binary, "convert", "json", path]
+    p = subprocess.run(argv, capture_output=True, text=True, cwd=workdir, env=env)
     text = TS.sub("", p.stdout + p.stderr)
     # 官方 `Reading config` 走异步 logger，错误退出路径上常被丢弃；两侧都过滤。
     lines = [l for l in text.splitlines() if "infra/conf/serial: Reading config" not in l]
@@ -85,11 +104,50 @@ def main():
     workdir = tempfile.mkdtemp(prefix="convert-err-")
     same = diff = known = 0
     bad = []
+
+    def cmp(name, sub, path, known_reason, strict=False):
+        nonlocal same, diff, known
+        # 两侧用同一个输出文件名，避免 `Output ProtoBuf file is …` 这行本身不同。
+        out = os.path.join(workdir, "out.pb")
+        for target in ("official", "rxray"):
+            if os.path.exists(out):
+                os.remove(out)
+            binary = args.official if target == "official" else args.rxray
+            rc, text = run(binary, sub, path, out, workdir, strict)
+            if target == "official":
+                orc, otext = rc, text
+            else:
+                rrc, rtext = rc, text
+        if orc == rrc and otext == rtext:
+            same += 1
+            return
+        if known_reason:
+            known += 1
+            print(f"KNOWN {name}（{known_reason}）")
+            return
+        diff += 1
+        bad.append((name, orc, otext, rrc, rtext))
+
+    # `convert json` 用的合法 pb：现让官方生成一份（内容随本仓无关）。
+    good_pb = os.path.join(workdir, "good.pb")
+    good_cfg = os.path.join(workdir, "good.json")
+    with open(good_cfg, "w") as fh:
+        fh.write(json.dumps(SOCKS))
+    subprocess.run([args.official, "convert", "pb", "-o", good_pb, good_cfg],
+                   capture_output=True, text=True, cwd=workdir,
+                   env={**os.environ, "XRAY_LOCATION_ASSET": os.path.join(TESTENV, "bin")})
+
     for name, body, known_reason in CASES:
         if args.keyword and args.keyword not in name:
             continue
+        strict = name.endswith(":strict") or (isinstance(body, str) and body.endswith(":strict"))
+        if isinstance(body, str) and body.endswith(":strict"):
+            body = body[: -len(":strict")]
         if body is None:
             path = os.path.join(workdir, "missing.json")
+        elif body == "@empty":
+            path = os.path.join(workdir, "empty.json")
+            open(path, "w").close()
         elif body == "@dir":
             path = os.path.join(workdir, "confdir.json")
             os.makedirs(path, exist_ok=True)
@@ -102,23 +160,24 @@ def main():
             path = os.path.join(workdir, "c" + ext)
             with open(path, "w") as fh:
                 fh.write(body)
-        # 两侧用同一个输出文件名，避免 `Output ProtoBuf file is …` 这行本身不同。
-        out = os.path.join(workdir, "out.pb")
-        if os.path.exists(out):
-            os.remove(out)
-        orc, otext = run(args.official, path, out, workdir)
-        if os.path.exists(out):
-            os.remove(out)
-        rrc, rtext = run(args.rxray, path, out, workdir)
-        if orc == rrc and otext == rtext:
-            same += 1
+        cmp(name, "pb", path, known_reason, strict)
+
+    for name, body, known_reason in JSON_CASES:
+        if args.keyword and args.keyword not in name:
             continue
-        if known_reason:
-            known += 1
-            print(f"KNOWN {name}（{known_reason}）")
-            continue
-        diff += 1
-        bad.append((name, orc, otext, rrc, rtext))
+        if body == "@pbgood":
+            path = good_pb
+        elif body == "@json":
+            path = good_cfg
+        elif body == "@empty":
+            path = os.path.join(workdir, "empty.pb")
+            open(path, "w").close()
+        else:
+            path = os.path.join(workdir, "jinput.pb")
+            with open(path, "w") as fh:
+                fh.write(body)
+        cmp(name, "json", path, known_reason)
+
     for name, orc, otext, rrc, rtext in bad:
         print(f"DIFF {name}: rc 官方={orc} rxray={rrc}")
         print(f"  官方: {otext[:400]}")

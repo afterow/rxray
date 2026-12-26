@@ -1118,8 +1118,10 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
         return Err("empty input list".to_string());
     }
     let raw = read_input(&positional[0])?;
-    let parsed: Value = serde_json::from_slice(&raw)
-        .map_err(|e| format!("failed to unmarshal config: {}", go_json_error(&e)))?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    // 官方这一段也是 `encoding/json` 的 Unmarshal：语法错文案走同一套 Go 措辞映射。
+    let parsed: Value =
+        serde_json::from_str(&text).map_err(|e| convert_json_unmarshal_error(&text, &e))?;
     let type_name = parsed
         .get("type")
         .and_then(|v| v.as_str())
@@ -1141,6 +1143,25 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
         }
         None => Err("marshal TypedMessage to json failed".to_string()),
     }
+}
+
+/// `convert json` 读入的 TypedMessage 文本用 `json.Unmarshal` 解析。
+///
+/// 官方这一层的措辞与 serial 层不同：**没有** `at line … char … > ` 位置前缀，且读到输入
+/// 结尾时报 `unexpected end of JSON input`（不是 `json.Decoder` 的 `unexpected EOF`）。
+fn convert_json_unmarshal_error(text: &str, e: &serde_json::Error) -> String {
+    let detail =
+        crate::conf::config::go_json_syntax_error(text, e).unwrap_or_else(|| go_json_error(e));
+    let detail = match detail.split_once(" > ") {
+        Some((head, tail)) if head.starts_with("at line ") => tail.to_string(),
+        _ => detail,
+    };
+    let detail = if detail == "unexpected EOF" || detail == "EOF" {
+        "unexpected end of JSON input".to_string()
+    } else {
+        detail
+    };
+    format!("failed to unmarshal config: {detail}")
 }
 
 /// `xray convert <sub> ...` 的入口。
@@ -1911,5 +1932,23 @@ mod pbjson_codec_tests {
         let v = dump_typed_message("xray.common.serial.TypedMessage", &buf, true).unwrap();
         assert_eq!(v, json!(80));
         assert!(v.get("_TypedMessage_").is_none());
+    }
+
+    #[test]
+    fn convert_json_unmarshal_error_matches_go_wording() {
+        // 空输入：`json.Unmarshal` 报 `unexpected end of JSON input`（不是 `unexpected EOF`）。
+        let mut de = serde_json::Deserializer::from_str("");
+        let err = <serde_json::Value as serde::Deserialize>::deserialize(&mut de).unwrap_err();
+        assert_eq!(
+            convert_json_unmarshal_error("", &err),
+            "failed to unmarshal config: unexpected end of JSON input"
+        );
+        // 非法字面量：Go 措辞且**不带** `at line … char … > ` 位置前缀。
+        let text = "notpb";
+        let err = serde_json::from_str::<serde_json::Value>(text).unwrap_err();
+        assert_eq!(
+            convert_json_unmarshal_error(text, &err),
+            "failed to unmarshal config: invalid character 'o' in literal null (expecting 'u')"
+        );
     }
 }
