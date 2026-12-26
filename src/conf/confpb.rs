@@ -4057,17 +4057,20 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("realitySettings 必须是对象")?;
     // 官方 `REALITYConfig` 是普通结构体解码：未知键直接忽略，不报错。
     let mut out = Map::new();
-    if let Some(text) = obj.get("masterKeyLog").and_then(|v| v.as_str()) {
+    if let Some(text) = get_ci(obj, "masterKeyLog").and_then(|v| v.as_str()) {
         if !text.is_empty() {
             out.insert("masterKeyLog".into(), json!(text));
         }
     }
-    if obj.get("show").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if get_ci(obj, "show")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("show".into(), json!(true));
     }
     // 官方：`if c.Target != nil { c.Dest = c.Target }`，然后 `if c.Dest != nil` 进服务端分支；
     // `dest` 是 `json.RawMessage`，`null` 也能进（按 uint16 解成功得 0）。
-    let dest = obj.get("target").or(obj.get("dest"));
+    let dest = get_ci(obj, "target").or(get_ci(obj, "dest"));
     match dest {
         Some(dest_value) => {
             // 服务端分支：dest 决定内容。
@@ -4080,8 +4083,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 Value::String(s) => s.clone(),
                 _ => String::new(),
             };
-            let mut ty = obj
-                .get("type")
+            let mut ty = get_ci(obj, "type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
@@ -4106,15 +4108,17 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
             if ty.is_empty() {
                 return Err("please fill in a valid value for \"target\"".into());
             }
-            let xver = obj.get("xver").and_then(|v| v.as_u64()).unwrap_or(0);
+            let xver = get_ci(obj, "xver").and_then(|v| v.as_u64()).unwrap_or(0);
             if xver > 2 {
                 return Err("invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2".into());
             }
-            let server_names = string_list_keep_null(obj.get("serverNames"));
+            let server_names = string_list_keep_null(get_ci(obj, "serverNames"));
             if server_names.is_empty() {
                 return Err("empty \"serverNames\"".into());
             }
-            let private_key = obj.get("privateKey").and_then(|v| v.as_str()).unwrap_or("");
+            let private_key = get_ci(obj, "privateKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if private_key.is_empty() {
                 return Err("empty \"privateKey\"".into());
             }
@@ -4122,7 +4126,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 .filter(|b| b.len() == 32)
                 .ok_or_else(|| format!("invalid \"privateKey\": {private_key}"))?;
             out.insert("privateKey".into(), bytes_value(&pk));
-            if let Some(min) = obj.get("minClientVer").and_then(|v| v.as_str()) {
+            if let Some(min) = get_ci(obj, "minClientVer").and_then(|v| v.as_str()) {
                 if !min.is_empty() {
                     out.insert(
                         "minClientVer".into(),
@@ -4130,7 +4134,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                     );
                 }
             }
-            if let Some(max) = obj.get("maxClientVer").and_then(|v| v.as_str()) {
+            if let Some(max) = get_ci(obj, "maxClientVer").and_then(|v| v.as_str()) {
                 if !max.is_empty() {
                     out.insert(
                         "maxClientVer".into(),
@@ -4138,7 +4142,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                     );
                 }
             }
-            let short_ids = string_list_keep_null(obj.get("shortIds"));
+            let short_ids = string_list_keep_null(get_ci(obj, "shortIds"));
             if short_ids.is_empty() {
                 return Err("empty \"shortIds\"".into());
             }
@@ -4158,12 +4162,12 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 out.insert("xver".into(), json!(xver));
             }
             out.insert("serverNames".into(), json!(server_names));
-            if let Some(n) = obj.get("maxTimeDiff").and_then(|v| v.as_u64()) {
+            if let Some(n) = get_ci(obj, "maxTimeDiff").and_then(|v| v.as_u64()) {
                 if n != 0 {
                     out.insert("maxTimeDiff".into(), json!(n));
                 }
             }
-            if let Some(seed) = obj.get("mldsa65Seed").and_then(|v| v.as_str()) {
+            if let Some(seed) = get_ci(obj, "mldsa65Seed").and_then(|v| v.as_str()) {
                 if !seed.is_empty() {
                     if seed == private_key {
                         return Err(format!(
@@ -4177,16 +4181,16 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 }
             }
             // 两个 limitFallback 无论配置是否给出都会 new 出来（空消息也要写出去）。
-            let upload = build_limit_fallback(obj.get("limitFallbackUpload"))?
+            let upload = build_limit_fallback(get_ci(obj, "limitFallbackUpload"))?
                 .unwrap_or_else(|| Value::Object(Map::new()));
-            let download = build_limit_fallback(obj.get("limitFallbackDownload"))?
+            let download = build_limit_fallback(get_ci(obj, "limitFallbackDownload"))?
                 .unwrap_or_else(|| Value::Object(Map::new()));
             out.insert("limitFallbackUpload".into(), upload);
             out.insert("limitFallbackDownload".into(), download);
         }
         None => {
             // 客户端分支。
-            let fingerprint = lower(obj.get("fingerprint"));
+            let fingerprint = lower(get_ci(obj, "fingerprint"));
             // 官方客户端分支对空指纹直接跳过（不校验）。
             if !fingerprint.is_empty() {
                 if fingerprint == "unsafe" || fingerprint == "hellogolang" {
@@ -4197,15 +4201,14 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 }
             }
             out.insert("Fingerprint".into(), json!(fingerprint));
-            if !string_list(obj.get("serverNames")).is_empty() {
+            if !string_list(get_ci(obj, "serverNames")).is_empty() {
                 return Err("non-empty \"serverNames\", please use \"serverName\" instead".into());
             }
-            let mut public_key = obj
-                .get("publicKey")
+            let mut public_key = get_ci(obj, "publicKey")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if let Some(password) = obj.get("password").and_then(|v| v.as_str()) {
+            if let Some(password) = get_ci(obj, "password").and_then(|v| v.as_str()) {
                 if !password.is_empty() {
                     public_key = password.to_string();
                 }
@@ -4221,17 +4224,19 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 .filter(|b| b.len() == 32)
                 .ok_or_else(|| format!("invalid \"password\": {public_key}"))?;
             out.insert("publicKey".into(), bytes_value(&pk));
-            if !string_list(obj.get("shortIds")).is_empty() {
+            if !string_list(get_ci(obj, "shortIds")).is_empty() {
                 return Err("non-empty \"shortIds\", please use \"shortId\" instead".into());
             }
-            let short_id = obj.get("shortId").and_then(|v| v.as_str()).unwrap_or("");
+            let short_id = get_ci(obj, "shortId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if short_id.len() > 16 {
                 return Err(format!("too long \"shortId\": {short_id}"));
             }
             let bytes =
                 hex_fixed(short_id, 8).ok_or_else(|| format!("invalid \"shortId\": {short_id}"))?;
             out.insert("shortId".into(), bytes_value(&bytes));
-            if let Some(verify) = obj.get("mldsa65Verify").and_then(|v| v.as_str()) {
+            if let Some(verify) = get_ci(obj, "mldsa65Verify").and_then(|v| v.as_str()) {
                 if !verify.is_empty() {
                     let bytes = b64_url_raw(verify)
                         .filter(|b| b.len() == 1952)
@@ -4239,7 +4244,9 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                     out.insert("mldsa65Verify".into(), bytes_value(&bytes));
                 }
             }
-            let mut spider = obj.get("spiderX").and_then(|v| v.as_str()).unwrap_or("");
+            let mut spider = get_ci(obj, "spiderX")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if spider.is_empty() {
                 spider = "/";
             }
@@ -4252,7 +4259,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 "spiderY".into(),
                 Value::Array(spider_y.into_iter().map(|n| json!(n)).collect()),
             );
-            if let Some(name) = obj.get("serverName").and_then(|v| v.as_str()) {
+            if let Some(name) = get_ci(obj, "serverName").and_then(|v| v.as_str()) {
                 if !name.is_empty() {
                     out.insert("serverName".into(), json!(name));
                 }
