@@ -844,6 +844,100 @@ fn yaml_scalar_lex_diag(text: &str) -> Option<String> {
     None
 }
 
+/// 顶层块序列之后出现、go-yaml 无法并入序列的行（实测 26.11.9）：
+/// - 不缩进的 mapping key → `did not find expected '-' indicator`，行号为冲突行 - 1
+/// - 标量项之后更深缩进的 mapping key → `mapping values are not allowed in this context`，行号为冲突行
+/// - flow 集合项之后更深缩进的 mapping key → 同 `'-' indicator`
+///
+/// 顶层序列在 Xray 配置里本就不合法，这里只对齐报错口径。项本身是 mapping
+/// （`- a: 1` 后跟 `  b: 2`）、项是块标量头（`- |` 后跟内容）或后续是嵌套
+/// 序列项（`- 1` 后跟 `  - 2`）都是合法形态，直接放过。
+fn yaml_block_seq_tail_error(text: &str) -> Option<String> {
+    #[derive(PartialEq)]
+    enum Kind {
+        Empty,
+        Scalar,
+        Flow,
+        Mapping,
+    }
+    let mut started = false;
+    let mut kind = Kind::Empty;
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        let indent = raw.chars().take_while(|c| *c == ' ').count();
+        if indent == 0 {
+            let item = if trimmed == "-" {
+                Some("")
+            } else {
+                trimmed.strip_prefix("- ")
+            };
+            match item {
+                Some(rest) => {
+                    started = true;
+                    let r = rest.trim();
+                    kind = if r.is_empty() || r.starts_with(['|', '>']) {
+                        Kind::Empty
+                    } else if r.starts_with(['[', '{']) {
+                        Kind::Flow
+                    } else if r.starts_with('?') || split_key_colon(r).is_some() {
+                        // 显式 key（`- ? [a]` 后跟 `  : 1`）也是项内 mapping。
+                        Kind::Mapping
+                    } else {
+                        Kind::Scalar
+                    };
+                }
+                None => {
+                    if !started {
+                        return None;
+                    }
+                    if split_key_colon(trimmed).is_some() {
+                        return Some(format!(
+                            "yaml: line {}: did not find expected '-' indicator",
+                            line_no.saturating_sub(1).max(1)
+                        ));
+                    }
+                    // 不缩进的裸标量行：go-yaml 当 plain scalar 起头的 simple key，
+                    // 跨到下一行仍未见到 `:`，报到该行 +1。
+                    return Some(format!(
+                        "yaml: line {}: could not find expected ':'",
+                        line_no + 1
+                    ));
+                }
+            }
+            continue;
+        }
+        if !started {
+            return None;
+        }
+        if trimmed == "-"
+            || trimmed.starts_with("- ")
+            || trimmed.starts_with([':', '?'])
+            || split_key_colon(trimmed).is_none()
+        {
+            continue;
+        }
+        match kind {
+            Kind::Mapping | Kind::Empty => continue,
+            Kind::Flow => {
+                return Some(format!(
+                    "yaml: line {}: did not find expected '-' indicator",
+                    line_no.saturating_sub(1).max(1)
+                ))
+            }
+            Kind::Scalar => {
+                return Some(format!(
+                    "yaml: line {line_no}: mapping values are not allowed in this context"
+                ))
+            }
+        }
+    }
+    None
+}
+
 /// 批次 471：给不带行号的 `yaml: <body>` 诊断补上当前源行号；已带 `line N` 的不重复添加。
 fn with_yaml_line(src_line: usize, err: String) -> String {
     if err.contains("yaml: line ") {
@@ -2591,6 +2685,10 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     }
     // 双引号转义与 `!!` 空 tag 的 scanner 级诊断（`\q`、`\xzz`、`k: !!`）。
     if let Some(e) = yaml_scalar_lex_diag(text) {
+        return Err(e);
+    }
+    // 顶层块序列之后无法并入的行（`- 1` 之后跟不缩进的 mapping key）。
+    if let Some(e) = yaml_block_seq_tail_error(text) {
         return Err(e);
     }
     // JSON 是 YAML 1.2 的子集，官方 `yaml.v3` 直接吃 JSON 文本（`-format yaml` + JSON 配置
@@ -6517,6 +6615,54 @@ mod configfmt_fold_scalar_gap_tests {
 
         let e = parse_scalar_token("'abc").unwrap_err();
         assert!(e.contains("unexpected end of stream"), "{}", e);
+    }
+
+    #[test]
+    fn yaml_block_seq_tail_diag_matches_go_yaml() {
+        // 不缩进的 mapping key：`'-' indicator`，行号为冲突行 - 1。
+        for (src, line) in [
+            ("- 1\nlog: x\n", 1),
+            ("- 1\n- 2\nlog: x\n", 2),
+            ("- 1\n\nlog: x\n", 2),
+            ("- 1\nlog: x\n- 2\n", 1),
+        ] {
+            assert_eq!(
+                yaml_to_json(src).unwrap_err(),
+                format!("yaml: line {line}: did not find expected '-' indicator"),
+                "输入: {src:?}"
+            );
+        }
+        // 标量项之后更深缩进的 mapping key：`mapping values are not allowed`，行号为冲突行。
+        for src in ["- 1\n  a: 1\n", "- a\n  b: 1\n  c: 2\n", "- 1\n  'q': 1\n"] {
+            assert_eq!(
+                yaml_to_json(src).unwrap_err(),
+                "yaml: line 2: mapping values are not allowed in this context",
+                "输入: {src:?}"
+            );
+        }
+        // flow 集合项之后更深缩进的 mapping key 回到 `'-' indicator`。
+        assert_eq!(
+            yaml_to_json("- [1]\n  a: 1\n").unwrap_err(),
+            "yaml: line 1: did not find expected '-' indicator"
+        );
+        // 不缩进的裸标量行：`could not find expected ':'`，行号为该行 +1。
+        assert_eq!(
+            yaml_to_json("- 1\nfoo\n").unwrap_err(),
+            "yaml: line 3: could not find expected ':'"
+        );
+        assert_eq!(
+            yaml_to_json("- 1\n- 2\nfoo\n").unwrap_err(),
+            "yaml: line 4: could not find expected ':'"
+        );
+        // 项内 mapping、嵌套序列项、块标量项都不能误判。
+        for good in [
+            "- a: 1\n  b: 2\n",
+            "- 1\n  - 2\n",
+            "- |\n  text\n",
+            "- 1\n  foo\n",
+        ] {
+            assert!(yaml_to_json(good).is_ok(), "误判: {good:?}");
+        }
     }
 
     #[test]

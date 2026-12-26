@@ -991,6 +991,29 @@ def builtin_cases() -> list[dict]:
 
     # go-yaml scanner 层：转义与 tag 的诊断（第 1 行不带行号，之后带 `line N:`）。
     add_raw("yaml 空 tag 值", {"c.yaml": "log:\n  loglevel: !!\n"}, ["-c", "c.yaml"])
+    # 顶层块序列之后无法并入的行（顶层序列在 Xray 配置里本就不合法，只对齐报错）。
+    add_raw("yaml 序列后不缩进 key", {"c.yaml": "- 1\nlog: x\n"}, ["-test", "-c", "c.yaml"])
+    add_raw(
+        "yaml 序列第二项后不缩进 key",
+        {"c.yaml": "- 1\n- 2\nlog: x\n"},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 序列项后缩进 key",
+        {"c.yaml": "- 1\n  a: 1\n"},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw(
+        "yaml 序列 flow 项后缩进 key",
+        {"c.yaml": "- [1]\n  a: 1\n"},
+        ["-test", "-c", "c.yaml"],
+    )
+    add_raw("yaml 序列后裸标量行", {"c.yaml": "- 1\nfoo\n"}, ["-test", "-c", "c.yaml"])
+    add_raw(
+        "yaml 序列项内 mapping 合法",
+        {"c.yaml": "- a: 1\n  b: 2\n"},
+        ["-test", "-c", "c.yaml"],
+    )
     add_raw("yaml 空 tag 首行", {"c.yaml": "k: !!\n"}, ["-c", "c.yaml"])
     add_raw("yaml 未知转义首行", {"c.yaml": 'key: "\\q"\n'}, ["-c", "c.yaml"])
     add_raw("yaml 未知转义第二行", {"c.yaml": 'a: 1\nkey: "\\z"\n'}, ["-c", "c.yaml"])
