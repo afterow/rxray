@@ -8633,6 +8633,77 @@ pub fn balancer_build_error(raw: &str) -> Option<String> {
                     .to_string(),
             );
         }
+        // 官方 `BalancingRule.Build` 紧接着判 selector 非空（缺失 / null / 空串 / 空数组）。
+        let sel = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("selector"));
+        let sel_empty = match sel {
+            None => true,
+            Some(f) => match &f.value.kind {
+                Kind::Leaf("null") => true,
+                Kind::Array(a) => a.is_empty(),
+                // 官方 `StringList.UnmarshalJSON` 对字符串走 `strings.Split(s, ",")`，
+                // 空串也会得到一项，长度不会是 0，所以字符串形式一律放行。
+                Kind::Leaf("string") => false,
+                _ => false,
+            },
+        };
+        if sel_empty {
+            return Some(
+                "infra/conf: failed to build routing configuration > infra/conf: empty selector list"
+                    .to_string(),
+            );
+        }
+        // 再判 strategy：type 小写化后必须在白名单里，合法时按对应 settings 类型解码。
+        let Some(st) = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("strategy"))
+        else {
+            continue;
+        };
+        let Kind::Object(sf) = &st.value.kind else {
+            continue;
+        };
+        let ty = sf
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("type"))
+            .and_then(|f| node_str(raw, &f.value))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let settings = sf
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("settings"))
+            .map(|f| &f.value);
+        match ty.as_str() {
+            "leastload" => {
+                if let Some(v) = settings {
+                    // settings 原文切片交给 typed 校验（复用 `validate_least_load_settings`
+                    // 的逐字段 Go 文案）。
+                    if let Ok(j) = serde_json::from_str::<serde_json::Value>(&raw[v.start..v.end]) {
+                        if let Err(e) = crate::app::validate::validate_least_load_settings(Some(&j))
+                        {
+                            return Some(e);
+                        }
+                    }
+                }
+            }
+            "" | "random" | "leastping" | "roundrobin" => {
+                if let Some(v) = settings {
+                    if !matches!(v.kind, Kind::Object(_) | Kind::Leaf("null")) {
+                        return Some(crate::app::validate::strategy_parse_err(&format!(
+                            "json: cannot unmarshal {} into Go value of type conf.strategyEmptyConfig",
+                            kind_name(&v.kind)
+                        )));
+                    }
+                }
+            }
+            other => {
+                return Some(format!(
+                    "infra/conf: failed to build routing configuration > \
+infra/conf: unknown balancing strategy: {other}"
+                ))
+            }
+        }
     }
     None
 }
@@ -15612,6 +15683,55 @@ mod balancer_build_tests {
         assert!(balancer_build_error(r#"{"routing":{"balancers":123}}"#).is_none());
         // 空数组放行。
         assert!(balancer_build_error(r#"{"routing":{"balancers":[]}}"#).is_none());
+    }
+
+    #[test]
+    fn balancer_selector_and_strategy_build_errors() {
+        const EMPTY_SEL: &str =
+            "infra/conf: failed to build routing configuration > infra/conf: empty selector list";
+        // selector 缺失 / null / 空数组都报 empty selector list。
+        for raw in [
+            r#"{"routing":{"balancers":[{"tag":"b1"}]}}"#,
+            r#"{"routing":{"balancers":[{"tag":"b1","selector":null}]}}"#,
+            r#"{"routing":{"balancers":[{"tag":"b1","selector":[]}]}}"#,
+        ] {
+            assert_eq!(err(raw), EMPTY_SEL, "{raw}");
+        }
+        // 字符串形式走 `strings.Split`，空串也有一项，放行。
+        assert!(
+            balancer_build_error(r#"{"routing":{"balancers":[{"tag":"b1","selector":""}]}}"#)
+                .is_none()
+        );
+        // tag 空比 selector 空更早报。
+        assert_eq!(
+            err(r#"{"routing":{"balancers":[{"selector":[]}]}}"#),
+            EMPTY_TAG
+        );
+        // strategy.type 小写化后不在白名单：报小写化后的值。
+        assert_eq!(
+            err(
+                r#"{"routing":{"balancers":[{"tag":"b1","selector":["x"],"strategy":{"type":"BoGus"}}]}}"#
+            ),
+            "infra/conf: failed to build routing configuration > \
+infra/conf: unknown balancing strategy: bogus"
+        );
+        // 合法 type 时 settings 按空结构体解码：非对象报 strategyEmptyConfig。
+        assert_eq!(
+            err(
+                r#"{"routing":{"balancers":[{"tag":"b1","selector":["x"],"strategy":{"type":"roundRobin","settings":5}}]}}"#
+            ),
+            "infra/conf: failed to build routing configuration > \
+infra/conf: failed to parse to strategy config. > \
+json: cannot unmarshal number into Go value of type conf.strategyEmptyConfig"
+        );
+        // leastLoad 的 settings 逐字段校验（复用 typed 实现）。
+        assert!(err(r#"{"routing":{"balancers":[{"tag":"b1","selector":["x"],"strategy":{"type":"leastLoad","settings":{"costs":[1]}}}]}}"#)
+            .contains("strategyLeastLoadConfig.costs.0"));
+        // 合法 leastLoad settings 放行。
+        assert!(balancer_build_error(
+            r#"{"routing":{"balancers":[{"tag":"b1","selector":["x"],"strategy":{"type":"leastLoad","settings":{"baselines":["1s"],"expected":2}}}]}}"#
+        )
+        .is_none());
     }
 
     #[test]

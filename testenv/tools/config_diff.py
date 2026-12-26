@@ -2144,6 +2144,33 @@ def builtin_cases() -> list[dict]:
         "inbounds": [{"protocol": "socks", "listen": "300.1.1.1", "port": 10800, "settings": {"udp": True}}],
         "outbounds": [freedom],
     })
+    # routing → dns → inbounds 的顺序：balancer 的 selector / strategy 属于
+    # `RouterConfig.Build`，必须压过入站缺端口这类入站 Build 错误。
+    _bad_in = [{"protocol": "socks", "settings": {}}]
+    add("balancer 空 selector 压过入站错误", {
+        "inbounds": _bad_in, "outbounds": [freedom],
+        "routing": {"balancers": [{"tag": "b1", "selector": []}]},
+    })
+    add("balancer strategy 非法压过入站错误", {
+        "inbounds": _bad_in, "outbounds": [freedom],
+        "routing": {"balancers": [{"tag": "b1", "selector": ["direct"],
+                                   "strategy": {"type": "bogus"}}]},
+    })
+    add("balancer leastLoad settings 非法压过入站错误", {
+        "inbounds": _bad_in, "outbounds": [freedom],
+        "routing": {"balancers": [{"tag": "b1", "selector": ["direct"],
+                                   "strategy": {"type": "leastLoad",
+                                                "settings": {"costs": [1]}}}]},
+    })
+    add("balancer selector 空串", {
+        "inbounds": [socks_in], "outbounds": [freedom],
+        "routing": {"balancers": [{"tag": "b1", "selector": ""}]},
+    })
+    add("balancer strategy settings 非对象", {
+        "inbounds": [socks_in], "outbounds": [freedom],
+        "routing": {"balancers": [{"tag": "b1", "selector": ["direct"],
+                                   "strategy": {"type": "roundRobin", "settings": 5}}]},
+    })
     # 官方 `ParseAddress` 规范化：`[v6]` 去括号、首/末非字母数字时 TrimSpace；
     # Unix Domain Socket（绝对路径 / `@` 开头）不要求 port。
     add("inbound listen 方括号 v6 带 port", {
