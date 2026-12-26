@@ -10201,7 +10201,7 @@ fn build_fakedns_pool(ip_pool: &str, lru_size: i64) -> Value {
 
 fn fakedns_element(v: &Value) -> Result<(String, i64), String> {
     let obj = v.as_object().ok_or("fakedns 元素必须是对象")?;
-    strict_keys(obj, &["ipPool", "poolSize"], "fakedns")?;
+    // 官方 `FakeDNSPoolElementConfig` 无 `DisallowUnknownFields`：多余键直接忽略。
     let ip = get_ci(obj, "ipPool").and_then(|x| x.as_str()).unwrap_or("");
     let size = opt_i64(obj, "poolSize").unwrap_or(0);
     Ok((ip.to_string(), size))
@@ -10581,7 +10581,8 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
     if let Some(policy) = obj.get("policy").filter(|v| !v.is_null()) {
         app.push(build_policy(policy)?);
     }
-    if let Some(fakedns) = obj.get("fakedns").filter(|v| !v.is_null()) {
+    // 官方字段名是 `fakeDns`（`json:"fakeDns"`），Go 侧大小写不敏感，两种写法都要认。
+    if let Some(fakedns) = get_ci(&obj, "fakeDns").filter(|v| !v.is_null()) {
         app.insert(0, build_fakedns(fakedns)?);
     }
     if let Some(observatory) = obj.get("observatory").filter(|v| !v.is_null()) {

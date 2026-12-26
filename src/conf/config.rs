@@ -3065,6 +3065,64 @@ infra/conf/serial: {prefix} {at}> {msg}"
     None
 }
 
+/// `convert pb` 的解码阶段：与官方 `serial.DecodeJSONConfig` 同一层，但外层是
+/// convert 的 `failed to load config: …`（不带 `-test` 路径上的 `parse <path>: …`）。
+///
+/// 官方 convert 也先走 `mergeConfigs`（逐文件 `decode` 再 `Override`），所以这里
+/// 复用同一套语法错 / 解码期类型错的判定，只换外包装。
+pub(crate) fn convert_decode_value(text: &str, path: &str) -> Result<serde_json::Value, String> {
+    let format = {
+        let f = crate::conf::pbjson::format_of(path);
+        if f.is_empty() {
+            "json"
+        } else {
+            f
+        }
+    };
+    let chain = |detail: &str| -> String {
+        let sep = if detail.starts_with("at line ") {
+            " "
+        } else {
+            " > "
+        };
+        format!(
+            "failed to load config: infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
+infra/conf/serial: failed to read config file{sep}{detail}"
+        )
+    };
+    let strict_json = crate::configfmt::strict_json_enabled();
+    if let Some((line, ch)) = json_depth_overflow(text, 10_000) {
+        return Err(chain(&format!(
+            "at line {line} char {ch} > exceeded max depth"
+        )));
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let value = <crate::configfmt::GoNode as serde::Deserialize>::deserialize(
+        serde_stacker::Deserializer::new(&mut de),
+    )
+    .map(|node| node.into_value())
+    .map_err(|e| {
+        let detail = go_json_syntax_error(text, &e).unwrap_or_else(|| e.to_string());
+        let detail = if strict_json {
+            strip_position(&detail)
+        } else {
+            detail
+        };
+        chain(&detail)
+    })?;
+    if strict_json {
+        de.end().map_err(|e| {
+            let detail = go_json_syntax_error(text, &e).unwrap_or_else(|| e.to_string());
+            chain(&strip_position(&detail))
+        })?;
+    }
+    if let Some((_pos, msg)) = decode_span_error_pos(text, path) {
+        return Err(format!("failed to load config: {msg}"));
+    }
+    Ok(value)
+}
+
 /// 把 `serde_json` 的语法错误映射成 Go `encoding/json` 的措辞。
 ///
 /// 官方文案分两段：`failed to read config file at line L char C > invalid character 'x' …`

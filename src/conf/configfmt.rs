@@ -6626,11 +6626,9 @@ pub fn load_config_value(path: &str) -> Result<Value, String> {
         Ok(c) => c,
         Err(e) => return Err(format!("failed to decode config: {e}")),
     };
-    let parsed: Value = match parse_json_go_merge(&cleaned) {
-        Ok(v) => v,
-        Err(_) => serde_json::from_str(&cleaned)
-            .map_err(|e| format!("failed to decode config: failed to read config file: {}", e))?,
-    };
+    // 官方 convert 与 `-test` 共用同一个 `DecodeJSONConfig`：语法错、解码期类型错
+    // 都要在这里就以 Go 文案 + `failed to load config: …` 外包装返回。
+    let parsed: Value = crate::conf::config::convert_decode_value(&cleaned, path)?;
     // `convert pb` 这条链也走这里：`h2Params` / xdrive `template` 在官方是
     // `json.RawMessage`，pb 里存源文件原文，先登记再构建。
     crate::conf::rawjson::record_from_source(&cleaned);

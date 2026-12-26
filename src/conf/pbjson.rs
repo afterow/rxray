@@ -1282,6 +1282,8 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
                 return Err("Only one protobuf config file is allowed".to_string());
             }
             let parsed = crate::configfmt::load_config_value(path)?;
+            // 官方 `mergeConfigs` 在每个文件解码成功后打一行 `Reading config`（stdout）。
+            crate::app::log::print_serial_log(path);
             match &mut merged {
                 None => merged = Some(parsed),
                 Some(base) => {
@@ -1291,7 +1293,16 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
             }
         }
         let cfg = merged.unwrap_or(Value::Object(Map::new()));
-        super::confpb::build_config(&cfg)?
+        // 官方 convert 与 `-test` 共用 `Config.Build`：Build 期错误链除最外层
+        // `failed to load config: ` 与 `-test` 完全一致。这里先跑一遍 `-test` 的
+        // 整条 Build 校验，命中 Build 期错误就直接用它（解码期错误上一步已报过）。
+        let build_text = serde_json::to_string(&cfg).unwrap_or_default();
+        if let Err(e) = crate::conf::config::Config::load_text(build_text, &positional[0]) {
+            if !e.contains("failed to decode config") && !e.starts_with("parse ") {
+                return Err(format!("failed to load config: {e}"));
+            }
+        }
+        super::confpb::build_config(&cfg).map_err(|e| format!("failed to load config: {e}"))?
     };
 
     if debug {

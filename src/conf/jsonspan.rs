@@ -5186,7 +5186,12 @@ infra/conf: Failed to unmarshal \"extra\". > "
 fn node_address_text(raw: &str, n: &Node) -> String {
     let text = serde_json::from_str::<String>(&raw[n.start..n.end])
         .unwrap_or_else(|_| raw[n.start + 1..n.end.saturating_sub(1)].to_string());
-    normalize_address_text(&text)
+    // 官方 `conf.Address.UnmarshalJSON` 先处理 `env:` 前缀（未设置取空串），再走 `net.ParseAddress`。
+    let resolved = match text.strip_prefix("env:") {
+        Some(name) => std::env::var(name).unwrap_or_default(),
+        None => text,
+    };
+    normalize_address_text(&resolved)
 }
 
 fn normalize_address_text(text: &str) -> String {
