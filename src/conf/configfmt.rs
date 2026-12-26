@@ -5259,7 +5259,6 @@ fn toml_value_start_error(text: &str) -> Option<String> {
                                     | ';'
                                     | ')'
                                     | '/'
-                                    | '\\'
                                     | '<'
                                     | '>'
                                     | '_'
