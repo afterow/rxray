@@ -3680,6 +3680,11 @@ impl Config {
         if let Some(msg) = crate::jsonspan::dns_build_error(&text) {
             return Err(msg);
         }
+        // 官方 Build 顺序：… → geodata → inbounds → outbounds；geodata 的 cron / asset url
+        // 错误要压过入站、出站错误，`.dat` 迁移提示也在这里打（`-dump` 不触发）。
+        if let Some(msg) = crate::conf::geodata::build_error(&value) {
+            return Err(msg);
+        }
         // 官方 Build 顺序：routing → dns → inbounds → outbounds。
         if let Some(msg) = crate::jsonspan::inbound_build_error(&text) {
             return Err(msg);

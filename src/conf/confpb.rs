@@ -10362,50 +10362,22 @@ fn build_version(v: &Value) -> Result<Value, String> {
 }
 
 fn validate_https(url: &str) -> Result<(), String> {
-    let lower = url.to_ascii_lowercase();
-    if !lower.starts_with("https://") {
-        return Err("scheme must be https".to_string());
+    // 官方 `validateHTTPS` = `url.ParseRequestURI` + `scheme == https && host != ""`。
+    match crate::conf::geodata::url_error(url) {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    let rest = &url["https://".len()..];
-    if rest.is_empty() || rest.starts_with('/') {
-        return Err("scheme must be https".to_string());
-    }
-    Ok(())
 }
 
 fn migrate_geodata_url(url: &str) -> String {
-    let lower = url.to_ascii_lowercase();
-    if lower.ends_with(".dat")
-        && (lower.starts_with("https://github.com/xtls/xray-rules-dat/")
-            || lower.starts_with("https://raw.githubusercontent.com/xtls/xray-rules-dat/"))
-    {
-        return format!("{url}.gz");
-    }
-    url.to_string()
+    crate::conf::geodata::migrate_target(url).unwrap_or_else(|| url.to_string())
 }
 
 fn validate_cron(spec: &str) -> Result<(), String> {
-    let text = spec.trim();
-    if text.is_empty() {
-        return Err("invalid geodata cron".to_string());
+    match crate::conf::geodata::cron_error(spec) {
+        Some(detail) => Err(format!("invalid geodata cron > {detail}")),
+        None => Ok(()),
     }
-    if let Some(desc) = text.strip_prefix('@') {
-        if let Some(rest) = desc.strip_prefix("every ") {
-            go_duration_ns(rest.trim()).map_err(|_| "invalid geodata cron".to_string())?;
-            return Ok(());
-        }
-        return match desc {
-            "yearly" | "annually" | "monthly" | "weekly" | "daily" | "midnight" | "hourly" => {
-                Ok(())
-            }
-            _ => Err("invalid geodata cron".to_string()),
-        };
-    }
-    let fields: Vec<&str> = text.split_whitespace().collect();
-    if fields.len() != 5 {
-        return Err("invalid geodata cron".to_string());
-    }
-    Ok(())
 }
 
 fn build_geodata(v: &Value) -> Result<Value, String> {
@@ -10429,7 +10401,7 @@ fn build_geodata(v: &Value) -> Result<Value, String> {
             let a = item.as_object().ok_or("geodata asset 必须是对象")?;
             strict_keys(a, &["url", "file"], "geodata asset")?;
             let url = get_ci(a, "url").and_then(|x| x.as_str()).unwrap_or("");
-            validate_https(url).map_err(|e| format!("invalid geodata asset url: {url}: {e}"))?;
+            validate_https(url).map_err(|e| format!("invalid geodata asset url: {url} > {e}"))?;
             let mut asset = Map::new();
             asset.insert("url".into(), json!(migrate_geodata_url(url)));
             if let Some(file) = get_ci(a, "file").and_then(|x| x.as_str()) {
@@ -12988,16 +12960,22 @@ mod geodata_validate_gap_tests {
 
     #[test]
     fn vh_https_invalid() {
-        for url in [
-            "http://example.com",
-            "ftp://example.com",
-            "example.com",
-            "",
-            "https://",
-            "https:///path",
-        ] {
+        // 官方 `validateHTTPS` 先 `url.ParseRequestURI`，解析失败报 parse 文案，
+        // 解析通过后才判 scheme/host（实测 26.11.9）。
+        let cases = [
+            ("http://example.com", "scheme must be https"),
+            ("ftp://example.com", "scheme must be https"),
+            (
+                "example.com",
+                "parse \"example.com\": invalid URI for request",
+            ),
+            ("", "parse \"\": empty url"),
+            ("https://", "scheme must be https"),
+            ("https:///path", "scheme must be https"),
+        ];
+        for (url, expect) in cases {
             let err = validate_https(url).unwrap_err();
-            assert_eq!(err, "scheme must be https", "{url:?} 应报 scheme 错误");
+            assert_eq!(err, expect, "{url:?} 文案应与官方一致");
         }
     }
 

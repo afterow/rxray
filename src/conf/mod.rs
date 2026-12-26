@@ -11,6 +11,7 @@ pub(crate) mod configfmt;
 pub(crate) mod confpb;
 pub(crate) mod dumpnorm;
 pub(crate) mod gencmd;
+pub(crate) mod geodata;
 pub(crate) mod jsonspan;
 pub(crate) mod mergeconf;
 pub(crate) mod pb2conf;

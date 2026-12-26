@@ -6639,7 +6639,7 @@ pub fn load_config_value(path: &str) -> Result<Value, String> {
 
 // ---------------------------------------------------------------- Override
 
-fn get_ci<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+pub(crate) fn get_ci<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     if let Some(v) = obj.get(key) {
         return Some(v);
     }

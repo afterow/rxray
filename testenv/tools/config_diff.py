@@ -3426,6 +3426,24 @@ protocol = "freedom"
         ["-dump", "-c", "c.json"],
         known="官方在这里报 json: cannot unmarshal array into Go struct field Config.log；本仓合并层不做类型校验",
     )
+    add_raw(
+        "重复键：inbounds 跨数组的 port 会 append（dump）",
+        {"c.json": '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"inbounds":[{"port":1081,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}]}'},
+        ["-dump", "-c", "c.json"],
+        known="官方 PortList.UnmarshalJSON 是 append 语义，跨 `inbounds` 两段得到 \"1080,1081\"；本仓只在同一对象内连续重复 port 时 append",
+    )
+    add_raw(
+        "重复键：routing.rules 两段时官方整段替换（dump）",
+        {"c.json": '{"routing":{"rules":[{"type":"field","domain":["a.com"],"outboundTag":"direct"},{"type":"field","domain":["b.com"],"outboundTag":"blocked"}],"rules":[{"domain":["c.com"]}]},"outbounds":[{"protocol":"freedom"}]}'},
+        ["-dump", "-c", "c.json"],
+        known="官方 rules 元素是 json.RawMessage 切片，后值截断到 1 个且整段替换；本仓 dump 从原文回填 rules，保留第一段两个元素",
+    )
+    add_raw(
+        "重复键：大小写不同的 log/Log 官方会合并（dump）",
+        {"c.json": '{"log":{"loglevel":"warning"},"Log":{"access":"none"}}'},
+        ["-dump", "-c", "c.json"],
+        known="官方结构体字段名大小写不敏感，两段合并；本仓在 Value 层做键规范化，解析期已丢前段",
+    )
 
     # ---- JSONC 注释：纯注释只报 EOF；注释内非法字节被剥掉；位置串按剥注释后字节 ----
     for _name, _body in [
@@ -3691,16 +3709,73 @@ protocol = "freedom"
                        b'"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom",'
                        b'"settings":{}}],"routing":{"script":"/nonexistent/route.lua"}}'},
             ["-test", "-c", "a.json"])
-    # 已知差异：官方在 `Config.Build` 打 geodata `.dat` 资源地址的弃用提示，本仓内部
-    # `Config` 不建 geodata 段（该段只在 pb 侧），`-test` 走不到这条告警。
-    add_raw("geodata .dat 资源地址弃用提示（已知差异）",
-            {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,'
-                       b'"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom",'
-                       b'"settings":{}}],"geodata":{"cron":"0 3 * * *","outbound":"direct",'
-                       b'"assets":[{"url":"https://github.com/xtls/xray-rules-dat/releases/'
-                       b'download/latest/geosite.dat","file":"geosite.dat"}]}}'},
-            ["-test", "-c", "a.json"],
-            known="官方 Config.Build 打 `.dat` 资源地址弃用提示，本仓内部 Config 不建 geodata 段")
+    # ---- geodata 段：官方在 `Config.Build` 里校验 cron / asset url 并打 `.dat` 迁移提示 ----
+    _geo_base = (b'"log":{"loglevel":"warning"},"inbounds":[{"port":1080,'
+                 b'"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom",'
+                 b'"settings":{}}]')
+    _geo_cron = [
+        ("geodata cron 字段数不足", b'"bad cron"'),
+        ("geodata cron 字段数过多", b'"0 3 * * * *"'),
+        ("geodata cron 星期超上限", b'"0 3 * * 60"'),
+        ("geodata cron 分钟非数字", b'"a * * * *"'),
+        ("geodata cron 步长为零", b'"*/0 * * * *"'),
+        ("geodata cron 连字符过多", b'"1-2-3 * * * *"'),
+        ("geodata cron @every 非法时长", b'"@every bad"'),
+        ("geodata cron 未知描述符", b'"@bad"'),
+        ("geodata cron 合法", b'"0 3 * * MON-FRI"'),
+    ]
+    for _name, _cron in _geo_cron:
+        add_raw(_name,
+                {"a.json": b'{"' + _geo_base + b',"geodata":{"cron":' + _cron + b'}}'},
+                ["-test", "-c", "a.json"])
+
+    _geo_urls = [
+        ("geodata asset url 空串", b'""'),
+        ("geodata asset url 相对路径", b'"./x.dat"'),
+        ("geodata asset url 无 scheme", b'"abc"'),
+        ("geodata asset url http", b'"http://a.com/x.dat"'),
+        ("geodata asset url 空 host", b'"https://"'),
+        ("geodata asset url 三斜杠", b'"https:///x"'),
+        ("geodata asset url 绝对路径", b'"/x.dat"'),
+        ("geodata asset url host 带空格", b'"https://a b.com/x"'),
+        ("geodata asset url 路径带空格", b'"https://a.com/x y"'),
+        ("geodata asset url 大写 scheme", b'"HTTPS://A.COM/x.dat"'),
+    ]
+    for _name, _url in _geo_urls:
+        add_raw(_name,
+                {"a.json": b'{"' + _geo_base + b',"geodata":{"assets":[{"url":' + _url
+                          + b',"file":"x.dat"}]}}'},
+                ["-test", "-c", "a.json"])
+
+    for _name, _url in [
+        ("geodata .dat 迁移提示 github",
+         b'"https://github.com/xtls/xray-rules-dat/releases/download/latest/geosite.dat"'),
+        ("geodata .dat 迁移提示 raw",
+         b'"https://raw.githubusercontent.com/xtls/xray-rules-dat/main/geoip.dat"'),
+        ("geodata .dat 已 gz 无提示",
+         b'"https://github.com/xtls/xray-rules-dat/releases/download/latest/geosite.dat.gz"'),
+    ]:
+        add_raw(_name,
+                {"a.json": b'{"' + _geo_base + b',"geodata":{"cron":"0 3 * * *",'
+                          b'"outbound":"direct","assets":[{"url":' + _url
+                          + b',"file":"geosite.dat"}]}}'},
+                ["-test", "-c", "a.json"])
+
+    # 官方 Build 段顺序：geodata 早于 inbounds / outbounds，所以 geodata 的错误要压过出站错误。
+    add_raw("geodata cron 错误压过 outbounds 未知协议",
+            {"a.json": b'{"' + _geo_base + b',"geodata":{"cron":"bad"},'
+                       b'"outbounds":[{"protocol":"bogus"}]}'},
+            ["-test", "-c", "a.json"])
+
+    # `-dump` 只回显 Value，不跑 Build：既报错也不打提示、不改写 `.dat`。
+    add_raw("geodata dump 不校验 cron",
+            {"a.json": b'{"' + _geo_base + b',"geodata":{"cron":"bad"}}'},
+            ["-dump", "-c", "a.json"])
+    add_raw("geodata dump 不迁移 .dat",
+            {"a.json": b'{"' + _geo_base + b',"geodata":{"assets":[{"url":'
+                       b'"https://github.com/xtls/xray-rules-dat/releases/download/latest/'
+                       b'geosite.dat","file":"geosite.dat"}]}}'},
+            ["-dump", "-c", "a.json"])
 
     # ---- TOML：值位置上的非法起始字符与缺逗号（官方 go-toml 口径） ----
     for _name, _body in [

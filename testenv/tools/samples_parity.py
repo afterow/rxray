@@ -27,7 +27,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 KNOWN = {
     "routing.json": "官方 localIP warning 异步丢日志（本仓确定性可见）",
-    "sections.json": "官方 geodata .dat 地址弃用提示，本仓 -test 无 geodata 段",
     "ss2022-relay.json": "官方 ss 弃用提示走异步 logger，退出码 23 时 8 次里约 1 次丢",
     "dns-outbound.json": "官方 nonIPQuery/blockTypes 弃用提示走异步 logger，实测 8 次只出现 1 次",
 }
