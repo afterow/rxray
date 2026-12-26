@@ -3692,7 +3692,12 @@ protocol = "freedom"
         "重复键：inbounds 跨数组的 port 会 append（dump）",
         {"c.json": '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"inbounds":[{"port":1081,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}]}'},
         ["-dump", "-c", "c.json"],
-        known="官方 PortList.UnmarshalJSON 是 append 语义，跨 `inbounds` 两段得到 \"1080,1081\"；本仓只在同一对象内连续重复 port 时 append",
+    )
+    add_raw(
+        "重复键：大小写不同字段两段且后段类型不符时报 UnmarshalTypeError",
+        {"c.json": '{"outbounds":[{"protocol":"freedom"}],"OUTBOUNDS":{}}'},
+        ["-dump", "-c", "c.json"],
+        known="官方逐键解码时第二段先报 json: cannot unmarshal object into Go struct field Config.OUTBOUNDS；本仓合并层把两键当同一字段合并后不再报错",
     )
     add_raw(
         "重复键：routing.rules 两段时官方整段替换（dump）",

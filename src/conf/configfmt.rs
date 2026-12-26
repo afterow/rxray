@@ -6378,6 +6378,20 @@ fn replaces_instead_of_merges(path: &str, parent: &str) -> bool {
     matches!(path, "dns.hosts" | "routing.rules") || parent == "policy.levels"
 }
 
+/// `inbounds[].port` 是 `PortList`，`UnmarshalJSON` 每次 append：同名键（含跨
+/// `inbounds` 两段按下标合并的元素）都是累加而不是覆盖。
+fn port_list_appends(path: &str) -> bool {
+    path == "inbounds.port"
+}
+
+fn port_text(node: &GoNode) -> Option<String> {
+    match node {
+        GoNode::Num(n) => Some(n.to_string()),
+        GoNode::Str(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
 impl GoNode {
     /// 复刻「后值解码进已有目标」：对象逐键递归、数组按下标递归、其余覆盖。
     /// `path` 是当前节点的点分路径，用于 `replaces_instead_of_merges` 的官方特例。
@@ -6390,9 +6404,25 @@ impl GoNode {
                     } else {
                         format!("{path}.{k}")
                     };
+                    let port_append = port_list_appends(&child)
+                        .then(|| port_text(&v))
+                        .flatten()
+                        .and_then(|next| {
+                            base.iter()
+                                .find(|(bk, _)| *bk == k)
+                                .and_then(|(_, old)| port_text(old))
+                                .map(|prev| (prev, next))
+                        });
                     match base.iter_mut().find(|(bk, _)| *bk == k) {
                         Some(slot) => {
-                            if replaces_instead_of_merges(&child, path) {
+                            if let Some((prev, next)) = port_append {
+                                let merged = if prev.is_empty() {
+                                    next
+                                } else {
+                                    format!("{prev},{next}")
+                                };
+                                slot.1 = GoNode::Str(merged);
+                            } else if replaces_instead_of_merges(&child, path) {
                                 slot.1 = v;
                             } else {
                                 slot.1.merge(v, &child);
@@ -6582,6 +6612,28 @@ mod configfmt_json_dup_key_tests {
 
     fn p(s: &str) -> Value {
         parse_json_go_merge(s).expect("应解析成功")
+    }
+
+    #[test]
+    fn inbound_port_appends_across_duplicate_array_sections() {
+        // 官方 `[]*InboundDetourConfig`：两次解码复用同一元素指针，`PortList` 逐次 append。
+        let v = p(concat!(
+            r#"{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"#,
+            r#""inbounds":[{"port":1081,"protocol":"socks","settings":{}}]}"#
+        ));
+        assert_eq!(v["inbounds"][0]["port"], Value::String("1080,1081".into()));
+        // 单个对象内重复 `port` 由 jsonspan 侧折叠成串，这里再遇一段仍继续累加。
+        let v = p(concat!(
+            r#"{"inbounds":[{"port":"1080,1081","protocol":"socks","settings":{}}],"#,
+            r#""inbounds":[{"port":"1082"}]}"#
+        ));
+        assert_eq!(
+            v["inbounds"][0]["port"],
+            Value::String("1080,1081,1082".into())
+        );
+        // 非 PortList 路径不受影响：`dns.servers[].port` 仍是覆盖语义。
+        let v = p(r#"{"dns":{"servers":[{"address":"1.1.1.1","port":53,"port":54}]}}"#);
+        assert_eq!(v["dns"]["servers"][0]["port"], serde_json::json!(54));
     }
 
     #[test]
