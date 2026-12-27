@@ -132,6 +132,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | 生成类子命令结构对拍（UUID/密钥抹随机串后比结构） | `python3 testenv/tools/gencmd_diff.py --rxray target/debug/rxray` |
 | 命令行参数随机组合对拍（rc 与输出） | `python3 testenv/tools/cli_fuzz_diff.py --rxray target/debug/rxray --rounds 150` |
 | help / usage 文本逐字对拍 | `python3 testenv/tools/help_diff.py --rxray target/debug/rxray` |
+| `convert pb` 的 wire 层边界与字节变异对拍 | `python3 testenv/tools/pb_wire_edge_diff.py --rxray target/debug/rxray` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
 
 前四项提交前在本机跑一遍。端到端 280 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
