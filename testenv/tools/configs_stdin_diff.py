@@ -80,16 +80,30 @@ def main():
 
     def check(path):
         data = open(path, "rb").read()
-        o_rc, o_out = run(official, args.mode, data, env, args.timeout)
-        r_rc, r_out = run(args.rxray, args.mode, data, env, args.timeout)
-        ok = o_rc == r_rc and normalize(o_out, args.all) == normalize(r_out, args.all)
-        return path, ok, o_rc, r_rc, o_out, r_out
+
+        def once():
+            o_rc, o_out = run(official, args.mode, data, env, args.timeout)
+            r_rc, r_out = run(args.rxray, args.mode, data, env, args.timeout)
+            ok = o_rc == r_rc and normalize(o_out, args.all) == normalize(r_out, args.all)
+            return ok, o_rc, r_rc, o_out, r_out
+
+        ok, o_rc, r_rc, o_out, r_out = once()
+        if ok:
+            return path, "same", o_rc, r_rc, o_out, r_out
+        # 官方部分告警（弃用提示、burst 健康检查、wireguard 等）走异步 logger，
+        # `-test` 成功退出时偶尔来不及 flush，单轮会假 DIFF；不一致就再来一轮。
+        ok2, _, _, _, _ = once()
+        return path, ("flaky" if ok2 else "diff"), o_rc, r_rc, o_out, r_out
 
     same = diff = 0
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for path, ok, o_rc, r_rc, o_out, r_out in pool.map(check, files):
-            if ok:
+        for path, status, o_rc, r_rc, o_out, r_out in pool.map(check, files):
+            if status == "same":
                 same += 1
+                continue
+            if status == "flaky":
+                same += 1
+                print(f"FLAKY {os.path.basename(path)}（首轮不一致，重跑一致：官方异步告警丢行）")
                 continue
             diff += 1
             print(f"DIFF {os.path.basename(path)}  rc 官方 {o_rc} / 本仓 {r_rc}")

@@ -188,6 +188,30 @@ def builtin_cases() -> list[dict]:
                       "settings": {"udp": True}}],
         "outbounds": [{"protocol": "vmess", "settings": {"vnext": [{
             "address": "a.com", "port": 443, "users": [[]]}]}}]})
+    # `-test` 成功退出前官方异步 logger 几乎总是丢掉 burst 的这条 Warning（实测 3 次
+    # 只出现 1 次），本仓按「多数情况」不打；`run` 路径会打（见 app/run.rs）。
+    add("burstObservatory interval 小于 10s 不打告警", {
+        "burstObservatory": {"subjectSelector": ["proxy"], "pingConfig": {
+            "destination": "https://example.com/204",
+            "connectivity": "https://example.com/204",
+            "interval": "5s", "sampling": 10, "timeout": "3s",
+            "httpMethod": "GET"}},
+        "inbounds": [{"tag": "i", "listen": "127.0.0.1", "port": 25872,
+                      "protocol": "socks", "settings": {"auth": "noauth"}}],
+        "outbounds": [{"tag": "proxy", "protocol": "freedom"}]},
+        known="官方异步 logger 在 -test 退出前常丢掉该 Warning（实测 1/3 出现），偶发假 DIFF")
+    add("burstObservatory interval 等于 10s 不打告警", {
+        "burstObservatory": {"subjectSelector": ["proxy"], "pingConfig": {
+            "interval": "10s", "sampling": 5}},
+        "inbounds": [{"tag": "i", "listen": "127.0.0.1", "port": 25873,
+                      "protocol": "socks", "settings": {"auth": "noauth"}}],
+        "outbounds": [{"tag": "proxy", "protocol": "freedom"}]})
+    add("burstObservatory interval 缺省不打告警", {
+        "burstObservatory": {"subjectSelector": ["proxy"], "pingConfig": {
+            "sampling": 5}},
+        "inbounds": [{"tag": "i", "listen": "127.0.0.1", "port": 25874,
+                      "protocol": "socks", "settings": {"auth": "noauth"}}],
+        "outbounds": [{"tag": "proxy", "protocol": "freedom"}]})
     add("port 用 env 前缀且变量未设置", {"inbounds": [{
         "port": "env:RXRAY_UNSET_PORT_ENV_CASE", "protocol": "socks",
         "settings": {"udp": True}}], "outbounds": [freedom]})

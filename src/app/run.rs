@@ -755,7 +755,27 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         if let Some(obs) = cfg.burst_observatory.as_ref() {
             let ctx_obs = ctx.clone();
             let sel = sel_list(obs, "subjectSelector");
-            let iv = interval_of(obs, &["pingConfig", "interval"]);
+            // 官方 `burst.NewHealthPing`：interval 为 0 或缺省按 1 分钟；非 0 且小于 10s
+            // 打这条 Warning 并抬到 10s。（`-test` 成功路径上官方异步 logger 常在退出前
+            // 丢掉它，所以那里不打，避免与官方多数情况相反。）
+            let cfg_iv = obs
+                .get("pingConfig")
+                .and_then(|p| p.get("interval"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| crate::godur::parse_duration(s).ok())
+                .map(|ns| std::time::Duration::from_nanos(ns.max(0) as u64));
+            let iv = match cfg_iv {
+                None => std::time::Duration::from_secs(60),
+                Some(d) if d.is_zero() => std::time::Duration::from_secs(60),
+                Some(d) if d < std::time::Duration::from_secs(10) => {
+                    log_line(
+                        LogLevel::Warning,
+                        "app/observatory/burst: health check interval is too small, 10s is applied",
+                    );
+                    std::time::Duration::from_secs(10)
+                }
+                Some(d) => d,
+            };
             // burstObservatory 复用同一近似循环；其单成员配置下串行/并发节拍一致，
             // 这里按默认串行切片调度（批次 463）。
             tokio::spawn(async move {

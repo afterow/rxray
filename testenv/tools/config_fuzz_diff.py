@@ -21,6 +21,7 @@
 """
 import argparse
 import glob
+import copy
 import json
 import os
 import random
@@ -37,6 +38,15 @@ TS = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+ ")
 VALUES = [
     0, 1, -1, 65536, 1.5, "", "x", True, False, None,
     [], {}, [1], {"a": 1}, "1-2", "env:NOPE",
+]
+
+# 结构格外别扭的值：嵌套数组/对象、数值与字符串边界、非法 UUID、NUL 与超长串。
+# 用来逼出解码期的类型错文案、范围检查与 Go 数值转换差异。
+SHAPES = [
+    [[1]], [[]], [{}, {}], {"a": [{}]}, {"vnext": [[]]}, {"users": [[]]},
+    {"servers": [[]]}, {"clients": [[]]}, 0, -1, 65535, 65536, 4294967296,
+    1e308, "", "0", "-1", "65536", "env:", "env:", "zz", "not-a-uuid",
+    "a" * 300, "\u0000", "\u0000x", " ", "\n",
 ]
 
 
@@ -106,7 +116,7 @@ def mutate(cfg, rng, log):
     if not ps:
         return
     for _ in range(rng.randint(1, 3)):
-        kind = rng.choice(["value", "delete", "unknown", "swapcase"])
+        kind = rng.choice(["value", "delete", "unknown", "swapcase", "shape"])
         path = rng.choice(ps)
         try:
             parent = get(cfg, path[:-1]) if len(path) > 1 else cfg
@@ -126,6 +136,9 @@ def mutate(cfg, rng, log):
         elif kind == "unknown" and isinstance(parent, dict):
             parent["xUnknown" + str(rng.randint(0, 9))] = rng.choice(VALUES)
             log.append(f"unknown {path[:-1]}")
+        elif kind == "shape":
+            set_path(cfg, path, copy.deepcopy(rng.choice(SHAPES)))
+            log.append(f"shape {path}")
         elif kind == "swapcase" and isinstance(parent, dict) and isinstance(key, str):
             newk = key.upper() if key.islower() else key.lower()
             if newk != key and newk not in parent:

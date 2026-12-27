@@ -26799,9 +26799,22 @@ mod vless_outbound_build_gap_tests {
     }
 
     #[test]
-    fn vo_users_non_object_member_missing_id() {
+    fn vo_users_non_object_member_reports_type_error() {
+        // 官方先把成员解成 `protocol.User`：字符串成员报类型错，不会落到「缺 id」。
         let err = build_vless_outbound(&json!({
             "vnext": [{"address": "5.6.7.8", "users": ["x"]}]
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains(
+                "VLESS users: invalid user > json: cannot unmarshal string into Go value of type protocol.User"
+            ),
+            "{err}"
+        );
+        // null 成员按 Go 语义解成零值用户（空 id）。CLI 路径上 jsonspan 会先按官方
+        // 文案报 `common/uuid: invalid UUID: `，这里只锁住 confpb 自身的兜底行为。
+        let err = build_vless_outbound(&json!({
+            "vnext": [{"address": "5.6.7.8", "users": [null]}]
         }))
         .unwrap_err();
         assert!(err.contains("missing id"), "{err}");
