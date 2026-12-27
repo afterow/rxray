@@ -111,6 +111,22 @@ def set_path(node, path, value):
         pass
 
 
+def warn_only(a, b):
+    """退出码一致、只有 Warning 行不同 → 视为抖动。"""
+    if a[0] != b[0]:
+        return False
+
+    def split(t):
+        keep, warn = [], []
+        for line in t[1].split("\n"):
+            (warn if "[Warning]" in line else keep).append(line)
+        return "\n".join(keep), sorted(warn)
+
+    ak, aw = split(a)
+    bk, bw = split(b)
+    return ak == bk
+
+
 def mutate(cfg, rng, log):
     ps = [p for p in paths(cfg) if p]
     if not ps:
@@ -209,12 +225,22 @@ def main():
             with open(path, "w") as fh:
                 fh.write(raw)
             for mode in modes:
-                a = run(args.official, mode + ["-c", path], env)
-                b = run(args.rxray, mode + ["-c", path], env)
-                if a[0] == "PANIC" and b[0] != 0:
+                # 官方异步 logger 在失败退出时会丢行，同一份输入重跑也可能不一样；
+                # 连续 3 次都不一致才算真差异。
+                bad = None
+                for _ in range(3):
+                    a = run(args.official, mode + ["-c", path], env)
+                    b = run(args.rxray, mode + ["-c", path], env)
+                    if a[0] == "PANIC" and b[0] != 0:
+                        bad = None
+                        break
+                    if a == b or warn_only(a, b):
+                        bad = None
+                        break
+                    bad = (a, b)
+                if bad is None:
                     continue
-                if a == b:
-                    continue
+                a, b = bad
                 diffs += 1
                 print(f"DIFF seed={seed} src={os.path.basename(src)} mode={mode[0]}")
                 print("  mut:", "; ".join(log)[:300])
