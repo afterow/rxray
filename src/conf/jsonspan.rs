@@ -5573,6 +5573,117 @@ fn settings_shape_error(
         )],
         _ => &[],
     };
+    // 官方按 JSON 文档顺序解码 settings：逐字段解码，遇错即停。元素级错误
+    // （accounts 元素不是对象、用户列表元素的列类型、testseed 元素）都属于该字段
+    // 自身的解码过程，因此要跟字段一起按出现顺序检查。
+    let elem_err = |f: &Field| -> Option<String> {
+        if matches!(proto, "socks" | "http") && f.key.eq_ignore_ascii_case("accounts") {
+            let acct = if proto == "socks" {
+                "SocksAccount"
+            } else {
+                "HTTPAccount"
+            };
+            if let Kind::Array(items) = &f.value.kind {
+                for (i, it) in items.iter().enumerate() {
+                    if is_null(it) || matches!(it.kind, Kind::Object(_)) {
+                        continue;
+                    }
+                    return Some(format!(
+                        "{head}{detour}json: cannot unmarshal {} into {ty}.accounts.{i} of type conf.{acct}",
+                        kind_name(&it.kind)
+                    ));
+                }
+            }
+        }
+        if let Some((_, cols)) = elems.iter().find(|(k, _)| f.key.eq_ignore_ascii_case(k)) {
+            if let Kind::Array(items) = &f.value.kind {
+                for (i, it) in items.iter().enumerate() {
+                    let Kind::Object(cf) = &it.kind else { continue };
+                    for (col, want) in cols.iter() {
+                        let Some(c) = cf.iter().find(|c| c.key.eq_ignore_ascii_case(col)) else {
+                            continue;
+                        };
+                        if is_null(&c.value) {
+                            continue;
+                        }
+                        let ok = match *want {
+                            // 整型列要判浮点与越界（官方 `number 1.5 into … of type uint32`）。
+                            "uint32" | "uint16" | "uint8" => {
+                                if !matches!(c.value.kind, Kind::Leaf("number")) {
+                                    false
+                                } else {
+                                    let max: u64 = match *want {
+                                        "uint32" => u32::MAX as u64,
+                                        "uint16" => 65535,
+                                        _ => 255,
+                                    };
+                                    match raw[c.value.start..c.value.end].parse::<i64>() {
+                                        Ok(n) => n >= 0 && (n as u64) <= max,
+                                        Err(_) => false,
+                                    }
+                                }
+                            }
+                            _ => matches!(c.value.kind, Kind::Leaf("string")),
+                        };
+                        if !ok {
+                            // 整数目标带字面量（`number 1.5`），其余只报类型名。
+                            let kind = if want.starts_with("uint") {
+                                go_kind_text(raw, &c.value, want)
+                            } else {
+                                kind_name(&c.value.kind).to_string()
+                            };
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {kind} into Go struct field {ty}.{}.{i}.{} of type {want}",
+                                f.key,
+                                c.key
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // masque 的 `users`/`clients` 元素不是对象：官方路径 `MasqueServerConfig.users.0`，
+        // 不带 `Go struct field`。
+        let user_elem_ty = match proto {
+            "masque" => Some(("MasqueServerConfig", "conf.MasqueUserConfig")),
+            "hysteria" => Some(("HysteriaServerConfig", "conf.HysteriaUserConfig")),
+            _ => None,
+        };
+        if let Some((e_ty, e_conf)) = user_elem_ty {
+            if f.key.eq_ignore_ascii_case("users") || f.key.eq_ignore_ascii_case("clients") {
+                if let Kind::Array(items) = &f.value.kind {
+                    for (i, it) in items.iter().enumerate() {
+                        if is_null(it) || matches!(it.kind, Kind::Object(_)) {
+                            continue;
+                        }
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into {e_ty}.{}.{i} of type {e_conf}",
+                            kind_name(&it.kind),
+                            f.key
+                        ));
+                    }
+                }
+            }
+        }
+        // `vless.settings.testseed` 的元素是 `uint32`，官方案案不带 `Go struct field`。
+        if proto == "vless" && f.key.eq_ignore_ascii_case("testseed") {
+            if let Kind::Array(items) = &f.value.kind {
+                for (i, it) in items.iter().enumerate() {
+                    if is_null(it) {
+                        continue;
+                    }
+                    if !matches!(it.kind, Kind::Leaf("number")) {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into VLessInboundConfig.{}.{i} of type uint32",
+                            kind_name(&it.kind),
+                            f.key
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    };
     for f in sf {
         let Some((_, form, want)) = specs.iter().find(|(k, _, _)| f.key.eq_ignore_ascii_case(k))
         else {
@@ -5652,6 +5763,9 @@ fn settings_shape_error(
                 continue;
             }
         }
+        if let Some(msg) = elem_err(f) {
+            return Some(msg);
+        }
         if !bad {
             continue;
         }
@@ -5687,124 +5801,6 @@ fn settings_shape_error(
             "{head}{detour}json: cannot unmarshal {kind} into Go struct field {ty}.{} of type {want}",
             f.key
         ));
-    }
-    // socks/http 的 `accounts[]` 元素是 `*conf.SocksAccount` / `*conf.HTTPAccount`：
-    // 元素不是对象时官方报 `{ty}.accounts.{i} of type conf.XXXAccount`（不带 `Go struct field`）。
-    if matches!(proto, "socks" | "http") {
-        let acct = if proto == "socks" {
-            "SocksAccount"
-        } else {
-            "HTTPAccount"
-        };
-        if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("accounts")) {
-            if let Kind::Array(items) = &f.value.kind {
-                for (i, it) in items.iter().enumerate() {
-                    if is_null(it) || matches!(it.kind, Kind::Object(_)) {
-                        continue;
-                    }
-                    return Some(format!(
-                        "{head}{detour}json: cannot unmarshal {} into {ty}.accounts.{i} of type conf.{acct}",
-                        kind_name(&it.kind)
-                    ));
-                }
-            }
-        }
-    }
-    for (arr, cols) in elems {
-        let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(arr)) else {
-            continue;
-        };
-        let Kind::Array(items) = &f.value.kind else {
-            continue;
-        };
-        for (i, it) in items.iter().enumerate() {
-            let Kind::Object(cf) = &it.kind else { continue };
-            for (col, want) in cols.iter() {
-                let Some(c) = cf.iter().find(|c| c.key.eq_ignore_ascii_case(col)) else {
-                    continue;
-                };
-                if is_null(&c.value) {
-                    continue;
-                }
-                let ok = match *want {
-                    // 整型列要判浮点与越界（官方 `number 1.5 into … of type uint32`）。
-                    "uint32" | "uint16" | "uint8" => {
-                        if !matches!(c.value.kind, Kind::Leaf("number")) {
-                            false
-                        } else {
-                            let max: u64 = match *want {
-                                "uint32" => u32::MAX as u64,
-                                "uint16" => 65535,
-                                _ => 255,
-                            };
-                            match raw[c.value.start..c.value.end].parse::<i64>() {
-                                Ok(n) => n >= 0 && (n as u64) <= max,
-                                Err(_) => false,
-                            }
-                        }
-                    }
-                    _ => matches!(c.value.kind, Kind::Leaf("string")),
-                };
-                if !ok {
-                    // 整数目标带字面量（`number 1.5`），其余只报类型名。
-                    let kind = if want.starts_with("uint") {
-                        go_kind_text(raw, &c.value, want)
-                    } else {
-                        kind_name(&c.value.kind).to_string()
-                    };
-                    return Some(format!(
-                        "{head}{detour}json: cannot unmarshal {kind} into Go struct field {ty}.{}.{i}.{} of type {want}",
-                        f.key,
-                        c.key
-                    ));
-                }
-            }
-        }
-    }
-    // masque 的 `users`/`clients` 元素不是对象：官方路径 `MasqueServerConfig.users.0`，
-    // 不带 `Go struct field`。
-    let user_elem_ty = match proto {
-        "masque" => Some(("MasqueServerConfig", "conf.MasqueUserConfig")),
-        "hysteria" => Some(("HysteriaServerConfig", "conf.HysteriaUserConfig")),
-        _ => None,
-    };
-    if let Some((e_ty, e_conf)) = user_elem_ty {
-        for arr in ["users", "clients"] {
-            let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(arr)) else {
-                continue;
-            };
-            let Kind::Array(items) = &f.value.kind else {
-                continue;
-            };
-            for (i, it) in items.iter().enumerate() {
-                if is_null(it) || matches!(it.kind, Kind::Object(_)) {
-                    continue;
-                }
-                return Some(format!(
-                    "{head}{detour}json: cannot unmarshal {} into {e_ty}.{arr}.{i} of type {e_conf}",
-                    kind_name(&it.kind)
-                ));
-            }
-        }
-    }
-    // `vless.settings.testseed` 的元素是 `uint32`，官方案案不带 `Go struct field`。
-    if proto == "vless" {
-        if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("testseed")) {
-            if let Kind::Array(items) = &f.value.kind {
-                for (i, it) in items.iter().enumerate() {
-                    if is_null(it) {
-                        continue;
-                    }
-                    if !matches!(it.kind, Kind::Leaf("number")) {
-                        return Some(format!(
-                            "{head}{detour}json: cannot unmarshal {} into VLessInboundConfig.{}.{i} of type uint32",
-                            kind_name(&it.kind),
-                            f.key
-                        ));
-                    }
-                }
-            }
-        }
     }
     None
 }
@@ -6611,6 +6607,11 @@ pub(crate) fn classify_listen(raw: &str) -> ListenKind {
         }
     }
     if s.is_empty() {
+        return ListenKind::Empty;
+    }
+    // 官方 `ParseAddress` 里 `env:` 前缀走环境变量分支，取不到就退回 AnyIP；
+    // 无论变量是否存在，都不会落到「域名地址」那条报错。
+    if s.starts_with("env:") {
         return ListenKind::Empty;
     }
     if s.parse::<std::net::IpAddr>().is_ok() || s == "localhost" {
@@ -10002,6 +10003,10 @@ Config.routing.balancers.0.strategy.type of type string"
         assert!(matches!(classify_listen("[1.2.3.4]"), ListenKind::Ip));
         // 首/末字符非字母数字时 TrimSpace：`" "` 归一成空（AnyIP）。
         assert!(matches!(classify_listen(" "), ListenKind::Empty));
+        // `env:` 前缀走环境变量分支，取不到就退回 AnyIP，不按域名报错。
+        assert!(matches!(classify_listen("env:"), ListenKind::Empty));
+        assert!(matches!(classify_listen("env:NOPE"), ListenKind::Empty));
+        assert!(matches!(classify_listen("env: NOPE"), ListenKind::Empty));
         assert!(matches!(classify_listen("::"), ListenKind::Ip));
         assert!(matches!(classify_listen(" localhost "), ListenKind::Ip));
         // 域名按 trim/去括号后的串报。
@@ -15818,6 +15823,35 @@ mod inbound_build_tests {
         // 合法 socks inbound。
         let socks = r#"{"protocol":"socks","tag":"s","port":1080,"settings":{"auth":"noauth","udp":true,"userLevel":1}}"#;
         assert!(ok(socks));
+    }
+
+    #[test]
+    fn inbound_settings_errors_follow_json_order() {
+        // 官方按 JSON 文档顺序逐字段解码、遇错即停；`clients` 在前就先报它的元素列，
+        // `address` 在前就先报它。字段表顺序不能替代文档顺序。
+        let e = err(
+            r#"{"protocol":"masque","port":443,"settings":{"clients":[{"email":true,"pass":"p1"}],"address":-1}}"#,
+        );
+        assert!(
+            e.contains("MasqueServerConfig.clients.0.email of type string"),
+            "{}",
+            e
+        );
+        let e = err(
+            r#"{"protocol":"masque","port":443,"settings":{"address":-1,"clients":[{"email":true,"pass":"p1"}]}}"#,
+        );
+        assert!(
+            e.contains("MasqueServerConfig.address of type []string"),
+            "{}",
+            e
+        );
+        // accounts 元素不是对象时同样按出现顺序抢在后续顶层字段前面。
+        let e = err(r#"{"protocol":"socks","port":1080,"settings":{"accounts":[1],"auth":2}}"#);
+        assert!(
+            e.contains("SocksServerConfig.accounts.0 of type conf.SocksAccount"),
+            "{}",
+            e
+        );
     }
 }
 
