@@ -136,6 +136,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | `api` 子命令 CLI 面对拍（解析/参数/连接失败路径） | `python3 testenv/tools/api_cli_diff.py --rxray target/debug/rxray` |
 | `tls` 子命令 CLI 面对拍（参数校验/错误文案/文件缺失） | `python3 testenv/tools/tls_cli_diff.py --rxray target/debug/rxray` |
 | `base64` 子命令 CLI 面对拍（输入形式/`--`/`-gzip` 取值） | `python3 testenv/tools/base64_cli_diff.py --rxray target/debug/rxray` |
+| 多配置与 run 开关组合对拍（重复 `-c`/`-confdir`/`-dump`+`-test`/`stdin:` 混用） | `python3 testenv/tools/flagcombo_diff.py --rxray target/debug/rxray` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
 
 前四项提交前在本机跑一遍。端到端 280 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
