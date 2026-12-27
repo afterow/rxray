@@ -22,6 +22,28 @@ fn typed_empty(type_name: &str) -> Value {
 }
 
 /// Go 的 encoding/json 对字段名大小写不敏感匹配 tag；这里做同样的查找。
+/// `get_ci` 的 `Value` 版：非对象直接当没有这个键。
+fn get_ci_v<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.as_object().and_then(|obj| obj.get_ci(key))
+}
+
+/// Go 的 `json.Unmarshal` 匹配结构体字段时大小写不敏感，取值要跟着忽略大小写。
+trait GetCi {
+    fn get_ci(&self, key: &str) -> Option<&Value>;
+}
+
+impl GetCi for Map<String, Value> {
+    fn get_ci(&self, key: &str) -> Option<&Value> {
+        get_ci(self, key)
+    }
+}
+
+impl GetCi for Value {
+    fn get_ci(&self, key: &str) -> Option<&Value> {
+        get_ci_v(self, key)
+    }
+}
+
 fn get_ci<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     obj.get(key).or_else(|| {
         obj.iter()
@@ -46,7 +68,7 @@ fn build_log(cfg: Option<&Value>) -> Result<Value, String> {
             let obj = v.as_object().ok_or("log 段必须是对象")?;
             out.insert("errorLogType".into(), json!("Console"));
             out.insert("accessLogType".into(), json!("Console"));
-            match get_ci(obj, "access").and_then(|x| x.as_str()).unwrap_or("") {
+            match obj.get_ci("access").and_then(|x| x.as_str()).unwrap_or("") {
                 "none" => {
                     out.insert("accessLogType".into(), json!("None"));
                 }
@@ -56,7 +78,7 @@ fn build_log(cfg: Option<&Value>) -> Result<Value, String> {
                     out.insert("accessLogPath".into(), json!(path));
                 }
             }
-            match get_ci(obj, "error").and_then(|x| x.as_str()).unwrap_or("") {
+            match obj.get_ci("error").and_then(|x| x.as_str()).unwrap_or("") {
                 "none" => {
                     out.insert("errorLogType".into(), json!("None"));
                 }
@@ -66,7 +88,8 @@ fn build_log(cfg: Option<&Value>) -> Result<Value, String> {
                     out.insert("errorLogPath".into(), json!(path));
                 }
             }
-            let level = get_ci(obj, "logLevel")
+            let level = obj
+                .get_ci("logLevel")
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_lowercase();
@@ -88,13 +111,14 @@ fn build_log(cfg: Option<&Value>) -> Result<Value, String> {
                     out.insert("errorLogLevel".into(), json!("Warning"));
                 }
             }
-            if get_ci(obj, "dnsLog")
+            if obj
+                .get_ci("dnsLog")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false)
             {
                 out.insert("enableDnsLog".into(), json!(true));
             }
-            if let Some(mask) = get_ci(obj, "maskAddress").and_then(|x| x.as_str()) {
+            if let Some(mask) = obj.get_ci("maskAddress").and_then(|x| x.as_str()) {
                 if !mask.is_empty() {
                     out.insert("maskAddress".into(), json!(mask));
                 }
@@ -140,7 +164,7 @@ fn socks_server_settings(settings: &Value) -> Result<Value, String> {
     }
     let mut out = Map::new();
     let auth = obj
-        .get("auth")
+        .get_ci("auth")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
@@ -149,8 +173,8 @@ fn socks_server_settings(settings: &Value) -> Result<Value, String> {
         out.insert("authType".into(), json!("PASSWORD"));
     }
     let accounts = obj
-        .get("accounts")
-        .or_else(|| obj.get("users"))
+        .get_ci("accounts")
+        .or_else(|| obj.get_ci("users"))
         .and_then(|v| v.as_array());
     if let Some(list) = accounts {
         let mut map = Map::new();
@@ -163,15 +187,15 @@ fn socks_server_settings(settings: &Value) -> Result<Value, String> {
             out.insert("accounts".into(), Value::Object(map));
         }
     }
-    if let Some(ip) = obj.get("ip").and_then(|v| v.as_str()) {
+    if let Some(ip) = obj.get_ci("ip").and_then(|v| v.as_str()) {
         if !ip.is_empty() {
             out.insert("address".into(), json!(ip));
         }
     }
-    if obj.get("udp").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if obj.get_ci("udp").and_then(|v| v.as_bool()).unwrap_or(false) {
         out.insert("udpEnabled".into(), json!(true));
     }
-    if let Some(level) = obj.get("userLevel").and_then(|v| v.as_u64()) {
+    if let Some(level) = obj.get_ci("userLevel").and_then(|v| v.as_u64()) {
         if level > 0 {
             out.insert("userLevel".into(), json!(level));
         }
@@ -186,20 +210,20 @@ fn build_client_endpoint(
     ctx: &str,
 ) -> Result<Value, String> {
     // 官方：顶层 `address` 非 nil 时直接用它覆盖 servers；否则必须给且只给一个 servers 项。
-    let simplified = obj.get("address").filter(|v| !v.is_null()).is_some();
+    let simplified = obj.get_ci("address").filter(|v| !v.is_null()).is_some();
     let label = if ctx.starts_with("socks") {
         "SOCKS"
     } else {
         "HTTP"
     };
     let (address, port, users): (String, u64, Vec<Value>) = if simplified {
-        let address = obj.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        let address = obj.get_ci("address").and_then(|v| v.as_str()).unwrap_or("");
         if address.is_empty() {
             return Err(format!("{ctx}.address 为空"));
         }
-        let port = obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+        let port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
         let has_user = obj
-            .get("user")
+            .get_ci("user")
             .and_then(|v| v.as_str())
             .map(|u| !u.is_empty())
             .unwrap_or(false);
@@ -211,7 +235,7 @@ fn build_client_endpoint(
         (address.to_string(), port, users)
     } else {
         let servers = obj
-            .get("servers")
+            .get_ci("servers")
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
@@ -249,32 +273,32 @@ fn build_client_endpoint(
         let uobj = first.as_object().cloned().unwrap_or_default();
         let (username, pass, level, email) = if simplified {
             (
-                obj.get("user")
+                obj.get_ci("user")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
-                obj.get("pass")
+                obj.get_ci("pass")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
-                obj.get("level").and_then(|v| v.as_u64()).unwrap_or(0),
-                obj.get("email")
+                obj.get_ci("level").and_then(|v| v.as_u64()).unwrap_or(0),
+                obj.get_ci("email")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
             )
         } else {
             (
-                uobj.get("user")
+                uobj.get_ci("user")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
-                uobj.get("pass")
+                uobj.get_ci("pass")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
-                uobj.get("level").and_then(|v| v.as_u64()).unwrap_or(0),
-                uobj.get("email")
+                uobj.get_ci("level").and_then(|v| v.as_u64()).unwrap_or(0),
+                uobj.get_ci("email")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
@@ -330,28 +354,13 @@ fn strip_legacy(obj: Map<String, Value>, legacy: &[&str]) -> Map<String, Value> 
     out
 }
 
-/// 严格校验 settings 的键：未实现的键必须报错，不允许静默丢弃字段。
-fn strict_keys(obj: &Map<String, Value>, allowed: &[&str], ctx: &str) -> Result<(), String> {
-    for (k, v) in obj {
-        if allowed.iter().any(|a| a.eq_ignore_ascii_case(k)) {
-            continue;
-        }
-        if v.is_null() {
-            continue;
-        }
-        let empty_like = match v {
-            Value::Object(o) => o.is_empty(),
-            Value::Array(a) => a.is_empty(),
-            Value::String(s) => s.is_empty(),
-            Value::Bool(b) => !*b,
-            Value::Number(n) => n.as_u64().map(|x| x == 0).unwrap_or(false),
-            _ => false,
-        };
-        if empty_like {
-            continue;
-        }
-        return Err(format!("{ctx}.{k} 暂未实现"));
-    }
+/// 检查 settings 的键。
+///
+/// 官方走 `json.Unmarshal`，结构体里没有的键一律忽略、不报错，所以这里也不拦未知键 ——
+/// 拦下来会让同一份配置官方能 `convert pb`、rxray 却失败。
+/// `allowed` 保留为「该结构已知字段」的清单，新增字段时对照用；
+/// 严格性由各 `build_*` 对已知字段的类型校验负责。
+fn strict_keys(_obj: &Map<String, Value>, _allowed: &[&str], _ctx: &str) -> Result<(), String> {
     Ok(())
 }
 
@@ -400,7 +409,7 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
     )?;
     let mut out = Map::new();
     let action = obj
-        .get("action")
+        .get_ci("action")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_lowercase();
@@ -412,21 +421,21 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
     if block {
         out.insert("action".into(), json!("Block"));
     }
-    if let Some(v) = obj.get("network") {
+    if let Some(v) = obj.get_ci("network") {
         out.insert("networks".into(), Value::Array(build_networks(Some(v))));
     }
-    if let Some(v) = obj.get("port") {
+    if let Some(v) = obj.get_ci("port") {
         out.insert("portList".into(), port_value(v)?);
     }
-    if let Some(v) = obj.get("ip") {
+    if let Some(v) = obj.get_ci("ip") {
         let list = build_ip_rules(Some(v))?;
         if !list.is_empty() {
             out.insert("ip".into(), Value::Array(list));
         }
     }
-    let delay = obj.get("delay").or_else(|| {
-        if obj.get("blockDelay").is_some() {
-            obj.get("blockDelay")
+    let delay = obj.get_ci("delay").or_else(|| {
+        if obj.get_ci("blockDelay").is_some() {
+            obj.get_ci("blockDelay")
         } else {
             None
         }
@@ -434,7 +443,7 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
     if !block {
         if delay.is_some()
             || obj
-                .get("logLevel")
+                .get_ci("logLevel")
                 .and_then(|x| x.as_str())
                 .is_some_and(|s| !s.is_empty())
         {
@@ -457,7 +466,7 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
     }
     // block 规则总会写出 logLevel：空值等价 "info"。
     let level = obj
-        .get("logLevel")
+        .get_ci("logLevel")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_lowercase();
@@ -492,15 +501,15 @@ fn build_freedom(settings: &Value) -> Result<Value, String> {
         "freedom settings",
     )?;
     // 官方已把单数 `noise` 移除，只留 `noises` 数组；这里照抄它的报错文案。
-    if obj.get("noise").is_some_and(|v| !v.is_null()) {
+    if obj.get_ci("noise").is_some_and(|v| !v.is_null()) {
         return Err("The feature noise = { ... } has been removed and migrated to noises = [ { ... } ]. Please update your config(s) according to release note and documentation.".to_string());
     }
     let mut out = Map::new();
     let strategy = obj
-        .get("targetStrategy")
+        .get_ci("targetStrategy")
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| obj.get("domainStrategy").and_then(|x| x.as_str()))
+        .or_else(|| obj.get_ci("domainStrategy").and_then(|x| x.as_str()))
         .unwrap_or("")
         .to_lowercase();
     let strategy_name = match strategy.as_str() {
@@ -520,17 +529,17 @@ fn build_freedom(settings: &Value) -> Result<Value, String> {
     if let Some(name) = strategy_name {
         out.insert("domainStrategy".into(), json!(name));
     }
-    if let Some(level) = obj.get("userLevel").and_then(|x| x.as_u64()) {
+    if let Some(level) = obj.get_ci("userLevel").and_then(|x| x.as_u64()) {
         if level > 0 {
             out.insert("userLevel".into(), json!(level));
         }
     }
-    if let Some(pp) = obj.get("proxyProtocol").and_then(|x| x.as_u64()) {
+    if let Some(pp) = obj.get_ci("proxyProtocol").and_then(|x| x.as_u64()) {
         if pp > 0 && pp <= 2 {
             out.insert("proxyProtocol".into(), json!(pp));
         }
     }
-    if let Some(redirect) = obj.get("redirect").and_then(|x| x.as_str()) {
+    if let Some(redirect) = obj.get_ci("redirect").and_then(|x| x.as_str()) {
         if !redirect.is_empty() {
             let (host, port_text) = split_host_port(redirect)
                 .ok_or_else(|| format!("invalid redirect address: {redirect}"))?;
@@ -545,7 +554,7 @@ fn build_freedom(settings: &Value) -> Result<Value, String> {
             out.insert("destinationOverride".into(), json!({ "server": server }));
         }
     }
-    if let Some(rules) = obj.get("finalRules").and_then(|x| x.as_array()) {
+    if let Some(rules) = obj.get_ci("finalRules").and_then(|x| x.as_array()) {
         let mut list = Vec::new();
         for r in rules {
             list.push(build_freedom_final_rule(r)?);
@@ -554,10 +563,10 @@ fn build_freedom(settings: &Value) -> Result<Value, String> {
             out.insert("finalRules".into(), Value::Array(list));
         }
     }
-    if let Some(frag) = obj.get("fragment").filter(|v| !v.is_null()) {
+    if let Some(frag) = obj.get_ci("fragment").filter(|v| !v.is_null()) {
         out.insert("fragment".into(), build_freedom_fragment(frag)?);
     }
-    if let Some(list) = obj.get("noises").and_then(|x| x.as_array()) {
+    if let Some(list) = obj.get_ci("noises").and_then(|x| x.as_array()) {
         let mut noises = Vec::new();
         for n in list {
             noises.push(build_freedom_noise(n)?);
@@ -578,7 +587,7 @@ fn build_freedom_fragment(raw: &Value) -> Result<Value, String> {
         &["packets", "length", "interval", "maxSplit"],
         "fragment",
     )?;
-    let packets = obj.get("packets").and_then(|v| v.as_str()).unwrap_or("");
+    let packets = obj.get_ci("packets").and_then(|v| v.as_str()).unwrap_or("");
     let (from, to) = match packets.to_lowercase().as_str() {
         "tlshello" => (0i64, 1i64),
         "" => (0, 0),
@@ -591,12 +600,12 @@ fn build_freedom_fragment(raw: &Value) -> Result<Value, String> {
             (a, b)
         }
     };
-    let length = obj.get("length").ok_or("Length can't be empty")?;
+    let length = obj.get_ci("length").ok_or("Length can't be empty")?;
     let (length_min, length_max) = int32_range(length)?;
     if length_min == 0 {
         return Err("LengthMin can't be 0".to_string());
     }
-    let interval = obj.get("interval").ok_or("Interval can't be empty")?;
+    let interval = obj.get_ci("interval").ok_or("Interval can't be empty")?;
     let (interval_min, interval_max) = int32_range(interval)?;
     let mut out = Map::new();
     if from > 0 {
@@ -617,7 +626,7 @@ fn build_freedom_fragment(raw: &Value) -> Result<Value, String> {
     if interval_max > 0 {
         out.insert("intervalMax".into(), json!(interval_max));
     }
-    if let Some(ms) = obj.get("maxSplit").filter(|v| !v.is_null()) {
+    if let Some(ms) = obj.get_ci("maxSplit").filter(|v| !v.is_null()) {
         let (split_min, split_max) = int32_range(ms)?;
         if split_min > 0 {
             out.insert("maxSplitMin".into(), json!(split_min));
@@ -633,9 +642,9 @@ fn build_freedom_fragment(raw: &Value) -> Result<Value, String> {
 fn build_freedom_noise(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("noises 元素必须是对象")?;
     strict_keys(obj, &["type", "packet", "delay", "applyTo"], "noises")?;
-    let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = obj.get_ci("type").and_then(|v| v.as_str()).unwrap_or("");
     let packet = obj
-        .get("packet")
+        .get_ci("packet")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
@@ -682,7 +691,7 @@ fn build_freedom_noise(raw: &Value) -> Result<Value, String> {
         }
         _ => return Err("Invalid packet, only rand/str/hex/base64 are supported".to_string()),
     }
-    if let Some(delay) = obj.get("delay").filter(|v| !v.is_null()) {
+    if let Some(delay) = obj.get_ci("delay").filter(|v| !v.is_null()) {
         let (min, max) = int32_range(delay)?;
         if min > 0 {
             out.insert("delayMin".into(), json!(min));
@@ -692,7 +701,7 @@ fn build_freedom_noise(raw: &Value) -> Result<Value, String> {
         }
     }
     let apply_to = obj
-        .get("applyTo")
+        .get_ci("applyTo")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
@@ -723,7 +732,7 @@ fn build_blackhole(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
     strict_keys(&obj, &["response"], "blackhole settings")?;
     let mut out = Map::new();
-    if let Some(response) = obj.get("response").and_then(|x| x.as_object()) {
+    if let Some(response) = obj.get_ci("response").and_then(|x| x.as_object()) {
         strict_keys(
             response,
             &["type", "customResponseData"],
@@ -776,8 +785,8 @@ fn build_http_server(settings: &Value) -> Result<Value, String> {
     )?;
     let mut out = Map::new();
     let accounts = obj
-        .get("accounts")
-        .or_else(|| obj.get("users"))
+        .get_ci("accounts")
+        .or_else(|| obj.get_ci("users"))
         .and_then(|x| x.as_array());
     if let Some(list) = accounts {
         let mut map = Map::new();
@@ -791,13 +800,13 @@ fn build_http_server(settings: &Value) -> Result<Value, String> {
         }
     }
     if obj
-        .get("allowTransparent")
+        .get_ci("allowTransparent")
         .and_then(|x| x.as_bool())
         .unwrap_or(false)
     {
         out.insert("allowTransparent".into(), json!(true));
     }
-    if let Some(level) = obj.get("userLevel").and_then(|x| x.as_u64()) {
+    if let Some(level) = obj.get_ci("userLevel").and_then(|x| x.as_u64()) {
         if level > 0 {
             out.insert("userLevel".into(), json!(level));
         }
@@ -814,7 +823,7 @@ fn build_http_client(settings: &Value) -> Result<Value, String> {
         ],
         "http settings",
     )?;
-    let headers = string_map(obj.get("headers"), "http settings.headers")?;
+    let headers = string_map(obj.get_ci("headers"), "http settings.headers")?;
     let inner = build_client_endpoint(&obj, "xray.proxy.http.Account", "http settings")?;
     let mut cfg = match inner {
         Value::Object(m) => m,
@@ -868,12 +877,12 @@ fn normalize_uuid(text: &str) -> Result<String, String> {
 /// `protocol.User`：level/email 来自原始 JSON，account 是 TypedMessage。
 fn build_user_message(obj: &Map<String, Value>, account: Value) -> Value {
     let mut out = Map::new();
-    if let Some(level) = obj.get("level").and_then(|v| v.as_u64()) {
+    if let Some(level) = obj.get_ci("level").and_then(|v| v.as_u64()) {
         if level > 0 {
             out.insert("level".into(), json!(level));
         }
     }
-    if let Some(email) = obj.get("email").and_then(|v| v.as_str()) {
+    if let Some(email) = obj.get_ci("email").and_then(|v| v.as_str()) {
         if !email.is_empty() {
             out.insert("email".into(), json!(email));
         }
@@ -977,26 +986,25 @@ fn build_vless_account(
     testseed: &[u64],
     outbound: bool,
 ) -> Result<Value, String> {
-    let id = get_ci(obj, "id").and_then(|v| v.as_str()).unwrap_or("");
+    let id = obj.get_ci("id").and_then(|v| v.as_str()).unwrap_or("");
     if id.is_empty() {
         return Err("VLESS users: invalid user (missing id)".into());
     }
     let id = normalize_uuid(id)?;
-    let mut flow = get_ci(obj, "flow")
+    let mut flow = obj
+        .get_ci("flow")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let mut encryption = get_ci(obj, "encryption")
+    let mut encryption = obj
+        .get_ci("encryption")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     let mut mlkem_state: Option<MlkemParts> = None;
     let mut reverse_value: Option<Value> = None;
     if outbound {
-        if get_ci(obj, "reverse")
-            .map(|v| !v.is_null())
-            .unwrap_or(false)
-        {
+        if obj.get_ci("reverse").map(|v| !v.is_null()).unwrap_or(false) {
             return Err(
                 "VLESS users: please use simplified outbound's config style to use \"reverse\""
                     .into(),
@@ -1040,7 +1048,7 @@ fn build_vless_account(
                 ))
             }
         }
-        if let Some(rv) = get_ci(obj, "reverse").filter(|v| !v.is_null()) {
+        if let Some(rv) = obj.get_ci("reverse").filter(|v| !v.is_null()) {
             let robj = rv.as_object().ok_or("VLESS users: invalid user")?;
             let tag = get_ci(robj, "tag").and_then(|v| v.as_str()).unwrap_or("");
             if tag.is_empty() {
@@ -1070,7 +1078,7 @@ fn build_vless_account(
     if !encryption.is_empty() {
         account.insert("encryption".into(), json!(encryption));
     }
-    let user_seed = uint_list(get_ci(obj, "testseed"));
+    let user_seed = uint_list(obj.get_ci("testseed"));
     let seed = if user_seed.len() < 4 {
         testseed
     } else {
@@ -1079,7 +1087,7 @@ fn build_vless_account(
     if !seed.is_empty() {
         account.insert("testseed".into(), json!(seed));
     }
-    if let Some(pre) = get_ci(obj, "testpre").and_then(|v| v.as_u64()) {
+    if let Some(pre) = obj.get_ci("testpre").and_then(|v| v.as_u64()) {
         if pre > 0 {
             account.insert("testpre".into(), json!(pre));
         }
@@ -1101,17 +1109,17 @@ fn build_vless_account(
 fn build_fallback(raw: &Value, ctx: &str) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("fallback 必须是对象")?;
     let mut out = Map::new();
-    if let Some(name) = get_ci(obj, "name").and_then(|v| v.as_str()) {
+    if let Some(name) = obj.get_ci("name").and_then(|v| v.as_str()) {
         if !name.is_empty() {
             out.insert("name".into(), json!(name));
         }
     }
-    if let Some(alpn) = get_ci(obj, "alpn").and_then(|v| v.as_str()) {
+    if let Some(alpn) = obj.get_ci("alpn").and_then(|v| v.as_str()) {
         if !alpn.is_empty() {
             out.insert("alpn".into(), json!(alpn));
         }
     }
-    let path = get_ci(obj, "path").and_then(|v| v.as_str()).unwrap_or("");
+    let path = obj.get_ci("path").and_then(|v| v.as_str()).unwrap_or("");
     if !path.is_empty() {
         if !path.starts_with('/') {
             return Err(format!(
@@ -1120,12 +1128,13 @@ fn build_fallback(raw: &Value, ctx: &str) -> Result<Value, String> {
         }
         out.insert("path".into(), json!(path));
     }
-    let mut dest = match get_ci(obj, "dest") {
+    let mut dest = match obj.get_ci("dest") {
         Some(Value::Number(n)) => n.as_u64().map(|x| x.to_string()).unwrap_or_default(),
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
     };
-    let mut fb_type = get_ci(obj, "type")
+    let mut fb_type = obj
+        .get_ci("type")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -1161,7 +1170,7 @@ fn build_fallback(raw: &Value, ctx: &str) -> Result<Value, String> {
         out.insert("dest".into(), json!(dest));
     }
     out.insert("type".into(), json!(fb_type));
-    if let Some(xver) = get_ci(obj, "xver").and_then(|v| v.as_u64()) {
+    if let Some(xver) = obj.get_ci("xver").and_then(|v| v.as_u64()) {
         if xver > 2 {
             return Err(format!(
                 "{ctx} fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"
@@ -1189,7 +1198,7 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
         "vless settings",
     )?;
     let mut out = Map::new();
-    let inherit_flow = get_ci(&obj, "flow").and_then(|v| v.as_str()).unwrap_or("");
+    let inherit_flow = obj.get_ci("flow").and_then(|v| v.as_str()).unwrap_or("");
     match inherit_flow {
         "" | "xtls-rprx-vision" => {}
         other => {
@@ -1198,10 +1207,10 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
             ))
         }
     }
-    let testseed = uint_list(get_ci(&obj, "testseed"));
-    let users = match get_ci(&obj, "clients").and_then(|v| v.as_array()) {
+    let testseed = uint_list(obj.get_ci("testseed"));
+    let users = match obj.get_ci("clients").and_then(|v| v.as_array()) {
         Some(a) => Some(a),
-        None => get_ci(&obj, "users").and_then(|v| v.as_array()),
+        None => obj.get_ci("users").and_then(|v| v.as_array()),
     };
     if let Some(list) = users {
         let mut users_out = Vec::new();
@@ -1214,7 +1223,8 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
             out.insert("users".into(), Value::Array(users_out));
         }
     }
-    let decryption = get_ci(&obj, "decryption")
+    let decryption = obj
+        .get_ci("decryption")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -1243,7 +1253,7 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
             "VLESS settings: unsupported \"decryption\": {decryption}"
         ));
     }
-    if let Some(fbs) = get_ci(&obj, "fallbacks").and_then(|v| v.as_array()) {
+    if let Some(fbs) = obj.get_ci("fallbacks").and_then(|v| v.as_array()) {
         let final_dec = out
             .get("decryption")
             .and_then(|v| v.as_str())
@@ -1286,7 +1296,7 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
         "vless settings",
     )?;
     // 简化写法：顶层 address/port 等价于单个 vnext。
-    let vnext: Vec<Value> = match get_ci(&obj, "vnext").and_then(|v| v.as_array()) {
+    let vnext: Vec<Value> = match obj.get_ci("vnext").and_then(|v| v.as_array()) {
         Some(list) => list.clone(),
         None => vec![Value::Object(Map::new())],
     };
@@ -1297,7 +1307,7 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
     let address = get_ci(&rec, "address")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| get_ci(&obj, "address").and_then(|v| v.as_str()))
+        .or_else(|| obj.get_ci("address").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     if address.is_empty() {
@@ -1305,7 +1315,7 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
     }
     let port = get_ci(&rec, "port")
         .and_then(|v| v.as_u64())
-        .or_else(|| get_ci(&obj, "port").and_then(|v| v.as_u64()))
+        .or_else(|| obj.get_ci("port").and_then(|v| v.as_u64()))
         .unwrap_or(0);
     let users = get_ci(&rec, "users").and_then(|v| v.as_array());
     let mut user_obj: Map<String, Value> = Map::new();
@@ -1351,9 +1361,9 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
     }
     let mut account = build_vless_account(&user_obj, "", &[], true)?;
     // 官方只在简化写法（顶层 address）下读 settings.reverse；vnext 形式下静默忽略。
-    let simplified = get_ci(&obj, "address").filter(|v| !v.is_null()).is_some();
+    let simplified = obj.get_ci("address").filter(|v| !v.is_null()).is_some();
     if simplified {
-        if let Some(rv) = get_ci(&obj, "reverse").filter(|v| !v.is_null()) {
+        if let Some(rv) = obj.get_ci("reverse").filter(|v| !v.is_null()) {
             let robj = rv.as_object().ok_or("VLESS reverse 必须是对象")?;
             let tag = get_ci(robj, "tag").and_then(|v| v.as_str()).unwrap_or("");
             if tag.is_empty() {
@@ -1392,16 +1402,18 @@ fn vmess_security(text: &str) -> &'static str {
 fn build_vmess_account(obj: &Map<String, Value>, outbound: bool) -> Result<Value, String> {
     // 官方 `encoding/json` 的字段匹配先精确后忽略大小写（`get_ci`），`ID`/`SECURITY`
     // 这类大写写法与官方一样能认出来。
-    let id = get_ci(obj, "id").and_then(|v| v.as_str()).unwrap_or("");
+    let id = obj.get_ci("id").and_then(|v| v.as_str()).unwrap_or("");
     if id.is_empty() {
         return Err("invalid VMess user (missing id)".into());
     }
     let id = normalize_uuid(id)?;
-    let security = get_ci(obj, "security")
+    let security = obj
+        .get_ci("security")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let experiments = get_ci(obj, "experiments")
+    let experiments = obj
+        .get_ci("experiments")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -1424,15 +1436,15 @@ fn build_vmess_inbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
     strict_keys(&obj, &["users", "clients", "default"], "vmess settings")?;
     let mut out = Map::new();
-    if let Some(def) = obj.get("default").and_then(|v| v.as_object()) {
+    if let Some(def) = obj.get_ci("default").and_then(|v| v.as_object()) {
         let level = def.get("level").and_then(|v| v.as_u64()).unwrap_or(0);
         if level > 0 {
             out.insert("default".into(), json!({ "level": level }));
         }
     }
-    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+    let users = match obj.get_ci("clients").and_then(|v| v.as_array()) {
         Some(a) => Some(a),
-        None => obj.get("users").and_then(|v| v.as_array()),
+        None => obj.get_ci("users").and_then(|v| v.as_array()),
     };
     if let Some(list) = users {
         let mut users_out = Vec::new();
@@ -1464,7 +1476,7 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
         ],
         "vmess settings",
     )?;
-    let vnext: Vec<Value> = match get_ci(&obj, "vnext").and_then(|v| v.as_array()) {
+    let vnext: Vec<Value> = match obj.get_ci("vnext").and_then(|v| v.as_array()) {
         Some(list) => list.clone(),
         None => vec![Value::Object(Map::new())],
     };
@@ -1475,9 +1487,7 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
     // 官方 `VMessOutboundConfig.Build` 的顺序是：vnext 数量 → `users` 数量 → `address`。
     // 简化写法（顶层 `address` 非 null）时官方自己塞 `Users: [{}]`，算 1 个成员；
     // 显式写了 `vnext` 却没带 `users` 时 `len(nil) != 1`，直接报 users 那条。
-    let simplified = get_ci(&obj, "address")
-        .map(|v| !v.is_null())
-        .unwrap_or(false);
+    let simplified = obj.get_ci("address").map(|v| !v.is_null()).unwrap_or(false);
     let users = get_ci(&rec, "users").and_then(|v| v.as_array());
     let users_ok = match users {
         Some(list) => list.len() == 1,
@@ -1493,7 +1503,7 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
         }
         None => {
             for key in ["id", "security", "experiments", "level", "email"] {
-                if let Some(v) = get_ci(&obj, key) {
+                if let Some(v) = obj.get_ci(key) {
                     user_obj.insert(key.to_string(), v.clone());
                 }
             }
@@ -1503,7 +1513,7 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
         .get("address")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| get_ci(&obj, "address").and_then(|v| v.as_str()))
+        .or_else(|| obj.get_ci("address").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     if address.is_empty() {
@@ -1511,7 +1521,7 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
     }
     let port = get_ci(&rec, "port")
         .and_then(|v| v.as_u64())
-        .or_else(|| get_ci(&obj, "port").and_then(|v| v.as_u64()))
+        .or_else(|| obj.get_ci("port").and_then(|v| v.as_u64()))
         .unwrap_or(0);
     let mut server = Map::new();
     server.insert("address".into(), json!(address));
@@ -1565,14 +1575,17 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
         ],
         "shadowsocks settings",
     )?;
-    let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let method = obj.get_ci("method").and_then(|v| v.as_str()).unwrap_or("");
     let networks = ss_network(&obj);
-    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+    let users = match obj.get_ci("clients").and_then(|v| v.as_array()) {
         Some(a) => Some(a),
-        None => obj.get("users").and_then(|v| v.as_array()),
+        None => obj.get_ci("users").and_then(|v| v.as_array()),
     };
     if is_ss2022_method(method) {
-        let key = obj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        let key = obj
+            .get_ci("password")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let mut out = Map::new();
         out.insert("method".into(), json!(method.to_lowercase()));
         if !key.is_empty() {
@@ -1580,12 +1593,12 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
         }
         let has_users = users.map(|u| !u.is_empty()).unwrap_or(false);
         if !has_users {
-            if let Some(email) = obj.get("email").and_then(|v| v.as_str()) {
+            if let Some(email) = obj.get_ci("email").and_then(|v| v.as_str()) {
                 if !email.is_empty() {
                     out.insert("email".into(), json!(email));
                 }
             }
-            if let Some(level) = obj.get("level").and_then(|v| v.as_u64()) {
+            if let Some(level) = obj.get_ci("level").and_then(|v| v.as_u64()) {
                 if level > 0 {
                     out.insert("level".into(), json!(level));
                 }
@@ -1612,30 +1625,33 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
             let mut destinations = Vec::new();
             for u in list {
                 let uobj = u.as_object().cloned().unwrap_or_default();
-                let m = uobj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let m = uobj.get_ci("method").and_then(|v| v.as_str()).unwrap_or("");
                 if !m.is_empty() {
                     return Err("shadowsocks 2022 (relay): users must have empty method".into());
                 }
                 let address = uobj
-                    .get("address")
+                    .get_ci("address")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .ok_or("shadowsocks 2022 (relay): all users must have relay address")?;
                 let mut d = Map::new();
-                let key = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                let key = uobj
+                    .get_ci("password")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 d.insert("key".into(), json!(key));
-                if let Some(email) = uobj.get("email").and_then(|v| v.as_str()) {
+                if let Some(email) = uobj.get_ci("email").and_then(|v| v.as_str()) {
                     if !email.is_empty() {
                         d.insert("email".into(), json!(email));
                     }
                 }
                 d.insert("address".into(), ip_or_domain(address));
-                if let Some(port) = uobj.get("port").and_then(|v| v.as_u64()) {
+                if let Some(port) = uobj.get_ci("port").and_then(|v| v.as_u64()) {
                     if port != 0 {
                         d.insert("port".into(), json!(port));
                     }
                 }
-                if let Some(level) = uobj.get("level").and_then(|v| v.as_u64()) {
+                if let Some(level) = uobj.get_ci("level").and_then(|v| v.as_u64()) {
                     if level != 0 {
                         d.insert("level".into(), json!(level));
                     }
@@ -1653,14 +1669,17 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
         let mut users_out = Vec::new();
         for u in list {
             let uobj = u.as_object().cloned().unwrap_or_default();
-            if let Some(m) = uobj.get("method").and_then(|v| v.as_str()) {
+            if let Some(m) = uobj.get_ci("method").and_then(|v| v.as_str()) {
                 if !m.is_empty() {
                     return Err(
                         "shadowsocks 2022 (multi-user): users must have empty method".into(),
                     );
                 }
             }
-            let key = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let key = uobj
+                .get_ci("password")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let account = typed("xray.proxy.shadowsocks_2022.Account", {
                 let mut m = Map::new();
                 m.insert("key".into(), json!(key));
@@ -1685,11 +1704,14 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
             let mut users_out = Vec::new();
             for u in list {
                 let uobj = u.as_object().cloned().unwrap_or_default();
-                let password = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                let password = uobj
+                    .get_ci("password")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 if password.is_empty() {
                     return Err("Shadowsocks password is not specified.".into());
                 }
-                let cipher = uobj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let cipher = uobj.get_ci("method").and_then(|v| v.as_str()).unwrap_or("");
                 let cipher_name = cipher_from_string(cipher);
                 if cipher_name == "UNKNOWN" {
                     return Err(format!("unsupported cipher method: {cipher}"));
@@ -1705,7 +1727,10 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
             out.insert("users".into(), Value::Array(users_out));
         }
         _ => {
-            let password = obj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let password = obj
+                .get_ci("password")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if password.is_empty() {
                 return Err("Shadowsocks password is not specified.".into());
             }
@@ -1714,12 +1739,12 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
                 return Err(format!("unknown cipher method: {method}"));
             }
             let mut user = Map::new();
-            if let Some(email) = obj.get("email").and_then(|v| v.as_str()) {
+            if let Some(email) = obj.get_ci("email").and_then(|v| v.as_str()) {
                 if !email.is_empty() {
                     user.insert("email".into(), json!(email));
                 }
             }
-            if let Some(level) = obj.get("level").and_then(|v| v.as_u64()) {
+            if let Some(level) = obj.get_ci("level").and_then(|v| v.as_u64()) {
                 if level > 0 {
                     user.insert("level".into(), json!(level));
                 }
@@ -1751,7 +1776,7 @@ fn build_ss_outbound(settings: &Value) -> Result<Value, String> {
         ],
         "shadowsocks settings",
     )?;
-    let servers: Vec<Value> = match obj.get("servers").and_then(|v| v.as_array()) {
+    let servers: Vec<Value> = match obj.get_ci("servers").and_then(|v| v.as_array()) {
         Some(list) => list.clone(),
         None => vec![Value::Object(Map::new())],
     };
@@ -1763,7 +1788,7 @@ fn build_ss_outbound(settings: &Value) -> Result<Value, String> {
         .get("address")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| obj.get("address").and_then(|v| v.as_str()))
+        .or_else(|| obj.get_ci("address").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     if address.is_empty() {
@@ -1772,7 +1797,7 @@ fn build_ss_outbound(settings: &Value) -> Result<Value, String> {
     let port = rec
         .get("port")
         .and_then(|v| v.as_u64())
-        .or_else(|| obj.get("port").and_then(|v| v.as_u64()))
+        .or_else(|| obj.get_ci("port").and_then(|v| v.as_u64()))
         .unwrap_or(0);
     if port == 0 {
         return Err("Invalid Shadowsocks port.".into());
@@ -1781,14 +1806,14 @@ fn build_ss_outbound(settings: &Value) -> Result<Value, String> {
         .get("method")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| obj.get("method").and_then(|v| v.as_str()))
+        .or_else(|| obj.get_ci("method").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     let password = rec
         .get("password")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| obj.get("password").and_then(|v| v.as_str()))
+        .or_else(|| obj.get_ci("password").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     if password.is_empty() {
@@ -1813,7 +1838,7 @@ fn build_ss_outbound(settings: &Value) -> Result<Value, String> {
     let level = rec
         .get("level")
         .and_then(|v| v.as_u64())
-        .or_else(|| obj.get("level").and_then(|v| v.as_u64()))
+        .or_else(|| obj.get_ci("level").and_then(|v| v.as_u64()))
         .unwrap_or(0);
     if level > 0 {
         user.insert("level".into(), json!(level));
@@ -1821,7 +1846,7 @@ fn build_ss_outbound(settings: &Value) -> Result<Value, String> {
     let email = rec
         .get("email")
         .and_then(|v| v.as_str())
-        .or_else(|| obj.get("email").and_then(|v| v.as_str()))
+        .or_else(|| obj.get_ci("email").and_then(|v| v.as_str()))
         .unwrap_or("");
     if !email.is_empty() {
         user.insert("email".into(), json!(email));
@@ -1845,22 +1870,25 @@ fn build_trojan_inbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
     strict_keys(&obj, &["users", "clients", "fallbacks"], "trojan settings")?;
     let mut out = Map::new();
-    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+    let users = match obj.get_ci("clients").and_then(|v| v.as_array()) {
         Some(a) => Some(a),
-        None => obj.get("users").and_then(|v| v.as_array()),
+        None => obj.get_ci("users").and_then(|v| v.as_array()),
     };
     if let Some(list) = users {
         let mut users_out = Vec::new();
         for u in list {
             let uobj = u.as_object().ok_or("trojan user 必须是对象")?;
             if uobj
-                .get("flow")
+                .get_ci("flow")
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.is_empty())
             {
                 return Err("Flow for Trojan 已移除".into());
             }
-            let password = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let password = uobj
+                .get_ci("password")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let account = typed("xray.proxy.trojan.Account", {
                 let mut m = Map::new();
                 if !password.is_empty() {
@@ -1874,7 +1902,7 @@ fn build_trojan_inbound(settings: &Value) -> Result<Value, String> {
             out.insert("users".into(), Value::Array(users_out));
         }
     }
-    if let Some(fbs) = obj.get("fallbacks").and_then(|v| v.as_array()) {
+    if let Some(fbs) = obj.get_ci("fallbacks").and_then(|v| v.as_array()) {
         let mut list = Vec::new();
         for fb in fbs {
             list.push(build_fallback(fb, "Trojan")?);
@@ -1895,7 +1923,7 @@ fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
         ],
         "trojan settings",
     )?;
-    let servers: Vec<Value> = match obj.get("servers").and_then(|v| v.as_array()) {
+    let servers: Vec<Value> = match obj.get_ci("servers").and_then(|v| v.as_array()) {
         Some(list) => list.clone(),
         None => vec![Value::Object(Map::new())],
     };
@@ -1907,7 +1935,7 @@ fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
         .get("address")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| obj.get("address").and_then(|v| v.as_str()))
+        .or_else(|| obj.get_ci("address").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     if address.is_empty() {
@@ -1916,7 +1944,7 @@ fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
     let port = rec
         .get("port")
         .and_then(|v| v.as_u64())
-        .or_else(|| obj.get("port").and_then(|v| v.as_u64()))
+        .or_else(|| obj.get_ci("port").and_then(|v| v.as_u64()))
         .unwrap_or(0);
     if port == 0 {
         return Err("Invalid Trojan port.".into());
@@ -1932,7 +1960,7 @@ fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
         .get("password")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| obj.get("password").and_then(|v| v.as_str()))
+        .or_else(|| obj.get_ci("password").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     if password.is_empty() {
@@ -1945,7 +1973,7 @@ fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
     let level = rec
         .get("level")
         .and_then(|v| v.as_u64())
-        .or_else(|| obj.get("level").and_then(|v| v.as_u64()))
+        .or_else(|| obj.get_ci("level").and_then(|v| v.as_u64()))
         .unwrap_or(0);
     if level > 0 {
         user.insert("level".into(), json!(level));
@@ -1953,7 +1981,7 @@ fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
     let email = rec
         .get("email")
         .and_then(|v| v.as_str())
-        .or_else(|| obj.get("email").and_then(|v| v.as_str()))
+        .or_else(|| obj.get_ci("email").and_then(|v| v.as_str()))
         .unwrap_or("");
     if !email.is_empty() {
         user.insert("email".into(), json!(email));
@@ -1981,9 +2009,9 @@ fn build_masque_inbound(settings: &Value) -> Result<Value, String> {
         &["users", "clients", "address", "mtu"],
         "masque settings",
     )?;
-    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+    let users = match obj.get_ci("clients").and_then(|v| v.as_array()) {
         Some(a) => Some(a),
-        None => obj.get("users").and_then(|v| v.as_array()),
+        None => obj.get_ci("users").and_then(|v| v.as_array()),
     };
     let mut out = Map::new();
     let mut emails: Vec<String> = Vec::new();
@@ -1991,14 +2019,14 @@ fn build_masque_inbound(settings: &Value) -> Result<Value, String> {
         let mut users_out = Vec::new();
         for u in list {
             let uobj = u.as_object().ok_or("MASQUE users: invalid user")?;
-            let email = uobj.get("email").and_then(|v| v.as_str()).unwrap_or("");
+            let email = uobj.get_ci("email").and_then(|v| v.as_str()).unwrap_or("");
             if email.is_empty() {
                 return Err("MASQUE: \"email\" is empty".to_string());
             }
             if email.contains(':') {
                 return Err(format!("MASQUE: invalid \"email\" {email}"));
             }
-            let pass = uobj.get("pass").and_then(|v| v.as_str()).unwrap_or("");
+            let pass = uobj.get_ci("pass").and_then(|v| v.as_str()).unwrap_or("");
             if pass.is_empty() {
                 return Err(format!("MASQUE: \"pass\" of {email} is empty"));
             }
@@ -2011,7 +2039,7 @@ fn build_masque_inbound(settings: &Value) -> Result<Value, String> {
             account.insert("password".into(), json!(pass));
             let mut user = Map::new();
             user.insert("email".into(), json!(email));
-            if let Some(level) = uobj.get("level").and_then(|v| v.as_u64()) {
+            if let Some(level) = uobj.get_ci("level").and_then(|v| v.as_u64()) {
                 if level != 0 {
                     user.insert("level".into(), json!(level));
                 }
@@ -2026,7 +2054,7 @@ fn build_masque_inbound(settings: &Value) -> Result<Value, String> {
             out.insert("users".into(), Value::Array(users_out));
         }
     }
-    let addresses = string_list(obj.get("address"));
+    let addresses = string_list(obj.get_ci("address"));
     if addresses.is_empty() {
         return Err("MASQUE: \"address\" is not set".to_string());
     }
@@ -2069,7 +2097,7 @@ fn build_masque_inbound(settings: &Value) -> Result<Value, String> {
         "address".into(),
         Value::Array(addresses.iter().map(|a| json!(a)).collect()),
     );
-    if let Some(mtu) = obj.get("mtu").and_then(|v| v.as_u64()) {
+    if let Some(mtu) = obj.get_ci("mtu").and_then(|v| v.as_u64()) {
         if mtu != 0 && !(1280..=65535).contains(&mtu) {
             return Err("MASQUE: \"mtu\" must be between 1280 and 65535".to_string());
         }
@@ -2084,15 +2112,15 @@ fn build_masque_outbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().ok_or("MASQUE settings 必须是对象")?;
     strict_keys(obj, &["address", "port", "remoteDNS"], "masque settings")?;
     let address = obj
-        .get("address")
+        .get_ci("address")
         .filter(|v| !v.is_null())
         .ok_or("MASQUE: \"address\" is not set")?;
     let address_text = addr_address_text(address)?;
-    let port = obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+    let port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
     if port == 0 {
         return Err("MASQUE: \"port\" is not set".to_string());
     }
-    let remote = string_list(obj.get("remoteDNS"));
+    let remote = string_list(obj.get_ci("remoteDNS"));
     for s in &remote {
         s.parse::<std::net::IpAddr>()
             .map_err(|_| format!("MASQUE: invalid \"remoteDNS\" {s}"))?;
@@ -2117,13 +2145,13 @@ fn build_masque_outbound(settings: &Value) -> Result<Value, String> {
 fn build_hysteria_inbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().ok_or("hysteria settings 必须是对象")?;
     strict_keys(obj, &["version", "users", "clients"], "hysteria settings")?;
-    let version = obj.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+    let version = obj.get_ci("version").and_then(|v| v.as_i64()).unwrap_or(0);
     if version != 2 {
         return Err("version != 2".to_string());
     }
-    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+    let users = match obj.get_ci("clients").and_then(|v| v.as_array()) {
         Some(a) => Some(a),
-        None => obj.get("users").and_then(|v| v.as_array()),
+        None => obj.get_ci("users").and_then(|v| v.as_array()),
     };
     let mut out = Map::new();
     if let Some(list) = users {
@@ -2131,16 +2159,16 @@ fn build_hysteria_inbound(settings: &Value) -> Result<Value, String> {
         for u in list {
             let uobj = u.as_object().ok_or("hysteria users: invalid user")?;
             let mut account = Map::new();
-            if let Some(auth) = uobj.get("auth").and_then(|v| v.as_str()) {
+            if let Some(auth) = uobj.get_ci("auth").and_then(|v| v.as_str()) {
                 account.insert("auth".into(), json!(auth));
             }
             let mut user = Map::new();
-            if let Some(email) = uobj.get("email").and_then(|v| v.as_str()) {
+            if let Some(email) = uobj.get_ci("email").and_then(|v| v.as_str()) {
                 if !email.is_empty() {
                     user.insert("email".into(), json!(email));
                 }
             }
-            if let Some(level) = uobj.get("level").and_then(|v| v.as_u64()) {
+            if let Some(level) = uobj.get_ci("level").and_then(|v| v.as_u64()) {
                 if level != 0 {
                     user.insert("level".into(), json!(level));
                 }
@@ -2161,16 +2189,16 @@ fn build_hysteria_inbound(settings: &Value) -> Result<Value, String> {
 fn build_hysteria_outbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().ok_or("hysteria settings 必须是对象")?;
     strict_keys(obj, &["version", "address", "port"], "hysteria settings")?;
-    let version = obj.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+    let version = obj.get_ci("version").and_then(|v| v.as_i64()).unwrap_or(0);
     if version != 2 {
         return Err("version != 2".to_string());
     }
     let mut server = Map::new();
-    if let Some(addr) = obj.get("address").filter(|v| !v.is_null()) {
+    if let Some(addr) = obj.get_ci("address").filter(|v| !v.is_null()) {
         let text = addr_address_text(addr)?;
         server.insert("address".into(), ip_or_domain(&text));
     }
-    if let Some(port) = obj.get("port").and_then(|v| v.as_u64()) {
+    if let Some(port) = obj.get_ci("port").and_then(|v| v.as_u64()) {
         if port != 0 {
             server.insert("port".into(), json!(port));
         }
@@ -2230,12 +2258,15 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
         ],
         "wireguard settings",
     )?;
-    let secret_raw = obj.get("secretKey").and_then(|v| v.as_str()).unwrap_or("");
+    let secret_raw = obj
+        .get_ci("secretKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let secret = parse_wireguard_key(secret_raw)
         .map_err(|e| format!("invalid WireGuard secret key: {e}"))?;
     let is_client = if is_inbound {
-        obj.get("IsClient")
-            .or_else(|| get_ci(obj, "isClient"))
+        obj.get_ci("IsClient")
+            .or_else(|| obj.get_ci("isClient"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     } else {
@@ -2243,7 +2274,7 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
     };
     let mut out = Map::new();
     out.insert("secretKey".into(), json!(secret));
-    match obj.get("address") {
+    match obj.get_ci("address") {
         None => {
             out.insert(
                 "endpoint".into(),
@@ -2261,7 +2292,7 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
         }
     }
     let peers = obj
-        .get("peers")
+        .get_ci("peers")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
@@ -2282,14 +2313,14 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
             "wireguard peer",
         )?;
         let mut peer = Map::new();
-        if let Some(pk) = pobj.get("publicKey").and_then(|v| v.as_str()) {
+        if let Some(pk) = pobj.get_ci("publicKey").and_then(|v| v.as_str()) {
             if !pk.is_empty() {
                 let v =
                     parse_wireguard_key(pk).map_err(|e| format!("invalid WireGuard key: {e}"))?;
                 peer.insert("publicKey".into(), json!(v));
             }
         }
-        if let Some(psk) = pobj.get("preSharedKey").and_then(|v| v.as_str()) {
+        if let Some(psk) = pobj.get_ci("preSharedKey").and_then(|v| v.as_str()) {
             if !psk.is_empty() {
                 let v =
                     parse_wireguard_key(psk).map_err(|e| format!("invalid WireGuard key: {e}"))?;
@@ -2297,7 +2328,7 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
             }
         }
         let mut has_endpoint = false;
-        if let Some(ep) = pobj.get("endpoint").and_then(|v| v.as_str()) {
+        if let Some(ep) = pobj.get_ci("endpoint").and_then(|v| v.as_str()) {
             if !ep.is_empty() {
                 peer.insert("endpoint".into(), json!(ep));
                 has_endpoint = true;
@@ -2309,12 +2340,12 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
         if is_client && !has_endpoint {
             return Err("proxy/wireguard: peer without endpoint".to_string());
         }
-        if let Some(ka) = pobj.get("keepAlive").and_then(|v| v.as_u64()) {
+        if let Some(ka) = pobj.get_ci("keepAlive").and_then(|v| v.as_u64()) {
             if ka != 0 {
                 peer.insert("keepAlive".into(), json!(ka.to_string()));
             }
         }
-        match pobj.get("allowedIPs") {
+        match pobj.get_ci("allowedIPs") {
             Some(Value::Null) | None => {
                 peer.insert("allowedIps".into(), json!(["0.0.0.0/0", "::0/0"]));
             }
@@ -2326,12 +2357,12 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
             peer_msgs.push(typed("xray.proxy.wireguard.PeerConfig", peer));
         } else {
             let mut user = Map::new();
-            if let Some(email) = pobj.get("email").and_then(|v| v.as_str()) {
+            if let Some(email) = pobj.get_ci("email").and_then(|v| v.as_str()) {
                 if !email.is_empty() {
                     user.insert("email".into(), json!(email));
                 }
             }
-            if let Some(level) = pobj.get("level").and_then(|v| v.as_u64()) {
+            if let Some(level) = pobj.get_ci("level").and_then(|v| v.as_u64()) {
                 if level != 0 {
                     user.insert("level".into(), json!(level));
                 }
@@ -2350,9 +2381,9 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
             out.insert("users".into(), Value::Array(peer_msgs));
         }
     }
-    let mtu = obj.get("mtu").and_then(|v| v.as_i64()).unwrap_or(0);
+    let mtu = obj.get_ci("mtu").and_then(|v| v.as_i64()).unwrap_or(0);
     out.insert("mtu".into(), json!(if mtu == 0 { 1420 } else { mtu }));
-    if let Some(res) = obj.get("reserved").filter(|v| !v.is_null()) {
+    if let Some(res) = obj.get_ci("reserved").filter(|v| !v.is_null()) {
         let bytes = match res {
             Value::Array(a) => a.clone(),
             Value::String(s) => match b64_std(s) {
@@ -2372,13 +2403,13 @@ fn build_wireguard_dir(settings: &Value, is_inbound: bool) -> Result<Value, Stri
         out.insert("isClient".into(), Value::Bool(true));
     }
     if obj
-        .get("noKernelTun")
+        .get_ci("noKernelTun")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         out.insert("noKernelTun".into(), Value::Bool(true));
     }
-    let dns = obj.get("remoteDNS").filter(|v| !v.is_null());
+    let dns = obj.get_ci("remoteDNS").filter(|v| !v.is_null());
     let dns_list = string_list(dns);
     if !dns_list.is_empty() {
         out.insert(
@@ -2552,7 +2583,7 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
         "tun settings",
     )?;
     let mut out = Map::new();
-    let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let name = obj.get_ci("name").and_then(|v| v.as_str()).unwrap_or("");
     if name.is_empty() {
         return Err(
             "tun.name 未设置时官方会随机生成 utun10-1024，无法逐字节复刻；请显式配置 name"
@@ -2560,12 +2591,12 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
         );
     }
     out.insert("name".into(), json!(name));
-    let desc = obj.get("desc").and_then(|v| v.as_str()).unwrap_or("");
+    let desc = obj.get_ci("desc").and_then(|v| v.as_str()).unwrap_or("");
     out.insert(
         "desc".into(),
         json!(if desc.is_empty() { "Wintun" } else { desc }),
     );
-    let mtu = obj.get("mtu").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mtu = obj.get_ci("mtu").and_then(|v| v.as_u64()).unwrap_or(0);
     out.insert("MTU".into(), json!(if mtu == 0 { 1500 } else { mtu }));
     for (json_key, proto_key) in [
         ("gateway", "gateway"),
@@ -2580,14 +2611,14 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
             );
         }
     }
-    if let Some(level) = obj.get("userLevel").and_then(|v| v.as_u64()) {
+    if let Some(level) = obj.get_ci("userLevel").and_then(|v| v.as_u64()) {
         if level != 0 {
             out.insert("userLevel".into(), json!(level));
         }
     }
-    let leaks = expand_wfp_block_leak(&string_list(obj.get("autoSystemWfpBlockLeak")))?;
-    let dns_set = !string_list(obj.get("dns")).is_empty();
-    let routes_set = !string_list(obj.get("autoSystemRoutingTable")).is_empty();
+    let leaks = expand_wfp_block_leak(&string_list(obj.get_ci("autoSystemWfpBlockLeak")))?;
+    let dns_set = !string_list(obj.get_ci("dns")).is_empty();
+    let routes_set = !string_list(obj.get_ci("autoSystemRoutingTable")).is_empty();
     if std::env::consts::OS == "windows" {
         if !leaks.is_empty() && !routes_set {
             return Err(
@@ -2614,10 +2645,10 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
             );
         }
     } else if obj
-        .get("autoSystemDnsToGateway")
+        .get_ci("autoSystemDnsToGateway")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-        && string_list(obj.get("gateway")).is_empty()
+        && string_list(obj.get_ci("gateway")).is_empty()
     {
         return Err("autoSystemDnsToGateway needs gateway to be set".to_string());
     }
@@ -2627,7 +2658,10 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
             Value::Array(leaks.iter().map(|s| json!(s)).collect()),
         );
     }
-    if let Some(v) = obj.get("autoOutboundsInterface").filter(|v| !v.is_null()) {
+    if let Some(v) = obj
+        .get_ci("autoOutboundsInterface")
+        .filter(|v| !v.is_null())
+    {
         if let Some(s) = v.as_str() {
             out.insert("autoOutboundsInterface".into(), json!(s));
         }
@@ -2635,7 +2669,7 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
         out.insert("autoOutboundsInterface".into(), json!("auto"));
     }
     if obj
-        .get("autoSystemDnsToGateway")
+        .get_ci("autoSystemDnsToGateway")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
@@ -2655,7 +2689,7 @@ fn build_dns_outbound(settings: &Value) -> Result<Value, String> {
     // 官方 DNSOutboundConfig 字段固定为下面 10 个，其余键被 encoding/json 静默忽略。
 
     let network_of = |key: &str| -> String {
-        get_ci(obj, key)
+        obj.get_ci(key)
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_lowercase()
@@ -2673,19 +2707,21 @@ fn build_dns_outbound(settings: &Value) -> Result<Value, String> {
         _ => "Unknown",
     };
 
-    let rewrite_address = get_ci(obj, "rewriteAddress")
+    let rewrite_address = obj
+        .get_ci("rewriteAddress")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .or_else(|| {
-            get_ci(obj, "address")
+            obj.get_ci("address")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         });
-    let rewrite_port = get_ci(obj, "rewritePort")
+    let rewrite_port = obj
+        .get_ci("rewritePort")
         .and_then(|v| v.as_u64())
         .filter(|n| *n != 0)
         .or_else(|| {
-            get_ci(obj, "port")
+            obj.get_ci("port")
                 .and_then(|v| v.as_u64())
                 .filter(|n| *n != 0)
         });
@@ -2705,14 +2741,14 @@ fn build_dns_outbound(settings: &Value) -> Result<Value, String> {
         "rewriteServer".into(),
         typed("xray.common.net.Endpoint", ep),
     );
-    if let Some(l) = get_ci(obj, "userLevel").and_then(|v| v.as_u64()) {
+    if let Some(l) = obj.get_ci("userLevel").and_then(|v| v.as_u64()) {
         if l != 0 {
             config.insert("userLevel".into(), json!(l));
         }
     }
 
-    let rules_value = get_ci(obj, "rules").filter(|v| !v.is_null());
-    let legacy = get_ci(obj, "nonIPQuery").is_some() || get_ci(obj, "blockTypes").is_some();
+    let rules_value = obj.get_ci("rules").filter(|v| !v.is_null());
+    let legacy = obj.get_ci("nonIPQuery").is_some() || obj.get_ci("blockTypes").is_some();
     if legacy {
         if rules_value.is_some() {
             return Err("legacy nonIPQuery and blockTypes cannot be mixed with rules".into());
@@ -2790,7 +2826,8 @@ fn dns_rule_of(action: &str, q_types: Vec<i64>, rcode: u32) -> Value {
 fn build_dns_outbound_rule(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("dns rules 元素必须是对象")?;
     strict_keys(obj, &["action", "qType", "domain", "rCode"], "dns rules")?;
-    let action = match get_ci(obj, "action")
+    let action = match obj
+        .get_ci("action")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase()
@@ -2803,19 +2840,19 @@ fn build_dns_outbound_rule(raw: &Value) -> Result<Value, String> {
         other => return Err(format!("unknown action: {other}")),
     };
     let mut q_types = Vec::new();
-    if let Some(q) = get_ci(obj, "qType").filter(|v| !v.is_null()) {
+    if let Some(q) = obj.get_ci("qType").filter(|v| !v.is_null()) {
         for (from, to) in port_list_ranges(q)? {
             for q_type in from..=to {
                 q_types.push(q_type as i64);
             }
         }
     }
-    let rcode = get_ci(obj, "rCode").and_then(|v| v.as_u64()).unwrap_or(0);
+    let rcode = obj.get_ci("rCode").and_then(|v| v.as_u64()).unwrap_or(0);
     if rcode > 65535 {
         return Err(format!("rCode out of range: {rcode}"));
     }
     let mut rule = dns_rule_of(action, q_types, rcode as u32);
-    if let Some(domains) = get_ci(obj, "domain").filter(|v| !v.is_null()) {
+    if let Some(domains) = obj.get_ci("domain").filter(|v| !v.is_null()) {
         let list = build_domain_rules(Some(domains))?;
         if !list.is_empty() {
             if let Some(m) = rule.as_object_mut() {
@@ -2829,7 +2866,7 @@ fn build_dns_outbound_rule(raw: &Value) -> Result<Value, String> {
 fn build_legacy_dns_rules(obj: &Map<String, Value>) -> Result<Vec<Value>, String> {
     let mut rules = Vec::new();
     let mut mode = "reject".to_string();
-    if let Some(v) = get_ci(obj, "nonIPQuery").and_then(|v| v.as_str()) {
+    if let Some(v) = obj.get_ci("nonIPQuery").and_then(|v| v.as_str()) {
         if !v.is_empty() {
             mode = v.to_string();
         }
@@ -2838,7 +2875,7 @@ fn build_legacy_dns_rules(obj: &Map<String, Value>) -> Result<Vec<Value>, String
         "" | "reject" | "drop" | "skip" => {}
         other => return Err(format!("unknown nonIPQuery: {other}")),
     }
-    if let Some(types) = get_ci(obj, "blockTypes").and_then(|v| v.as_array()) {
+    if let Some(types) = obj.get_ci("blockTypes").and_then(|v| v.as_array()) {
         if !types.is_empty() {
             let mut q = Vec::new();
             for t in types {
@@ -3062,12 +3099,16 @@ fn geo_site_rule(rest: &str) -> Result<Value, String> {
 fn geo_ip_rule(rest: &str, reverse: bool) -> Result<Value, String> {
     let (file, code) = rest
         .split_once(':')
-        .ok_or_else(|| format!("illegal ip rule: {rest}: syntax error"))?;
+        .ok_or_else(|| format!("common/geodata: illegal ip rule: {rest}: syntax error"))?;
     if file.is_empty() {
-        return Err(format!("illegal ip rule: {rest}: empty file"));
+        return Err(format!(
+            "common/geodata: illegal ip rule: {rest}: empty file"
+        ));
     }
     if code.is_empty() {
-        return Err(format!("illegal ip rule: {rest}: empty code"));
+        return Err(format!(
+            "common/geodata: illegal ip rule: {rest}: empty code"
+        ));
     }
     // 官方 parseGeoIPRule 不对 code 做 `!` 剥离（`geoip:cn!` 的 code 就是 `CN!`）。
     let code = code.to_uppercase();
@@ -3098,23 +3139,31 @@ fn parse_cidr(text: &str) -> Result<Value, String> {
         Some((a, b)) => (a, b),
         None => (text, ""),
     };
-    let ip: std::net::IpAddr = ip_str
-        .trim()
-        .parse()
-        .map_err(|_| format!("illegal ip rule: {text} (unsupported address family)"))?;
+    let ip: std::net::IpAddr = ip_str.trim().parse().map_err(|_| {
+        format!(
+            "common/geodata: illegal ip rule: {text} > common/geodata: unsupported address family"
+        )
+    })?;
     let max_prefix: u32 = if ip.is_ipv4() { 32 } else { 128 };
     let prefix = if prefix_str.is_empty() {
         max_prefix
     } else {
-        let parsed: u32 = prefix_str
-            .parse()
-            .map_err(|_| format!("illegal ip rule: {text} (invalid CIDR prefix length)"))?;
-        if parsed > max_prefix {
+        // 官方 `strconv.ParseUint(prefixStr, 10, 0)`：失败时原样带上 Go 的解析错误。
+        // 官方用 `strconv.ParseUint(prefixStr, 10, 0)`（64 位）：超 u32 的值也算合法数字，
+        // 后面再撞 `exceeds max`，所以这里先按 u64 解析。
+        let parsed_wide: u64 = prefix_str.parse().map_err(|_| {
+            format!(
+                "common/geodata: illegal ip rule: {text} > common/geodata: invalid CIDR prefix \
+length: {prefix_str} > strconv.ParseUint: parsing \"{prefix_str}\": invalid syntax"
+            )
+        })?;
+        if parsed_wide > max_prefix as u64 {
             return Err(format!(
-                "illegal ip rule: {text} (CIDR prefix length exceeds max)"
+                "common/geodata: illegal ip rule: {text} > common/geodata: CIDR prefix length \
+{parsed_wide} exceeds max {max_prefix}"
             ));
         }
-        parsed
+        parsed_wide as u32
     };
     let octets: Vec<u8> = match ip {
         std::net::IpAddr::V4(a) => a.octets().to_vec(),
@@ -3223,18 +3272,18 @@ fn build_networks(v: Option<&Value>) -> Vec<Value> {
 /// 调用方据此省略 `webhook` 键，不要退化成报错。
 fn build_webhook(v: &Value) -> Result<Option<Value>, String> {
     let obj = v.as_object().ok_or("webhook 必须是对象")?;
-    let url = obj.get("url").and_then(|x| x.as_str()).unwrap_or("");
+    let url = obj.get_ci("url").and_then(|x| x.as_str()).unwrap_or("");
     if url.is_empty() {
         return Ok(None);
     }
     let mut out = Map::new();
     out.insert("url".into(), json!(url));
-    if let Some(d) = obj.get("deduplication").and_then(|x| x.as_u64()) {
+    if let Some(d) = obj.get_ci("deduplication").and_then(|x| x.as_u64()) {
         if d > 0 {
             out.insert("deduplication".into(), json!(d));
         }
     }
-    if let Some(h) = obj.get("headers").and_then(|x| x.as_object()) {
+    if let Some(h) = obj.get_ci("headers").and_then(|x| x.as_object()) {
         if !h.is_empty() {
             out.insert("headers".into(), Value::Object(h.clone()));
         }
@@ -3258,11 +3307,11 @@ fn build_routing_rule(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("routing rule 必须是对象")?;
     let mut out = Map::new();
     let outbound_tag = obj
-        .get("outboundTag")
+        .get_ci("outboundTag")
         .and_then(|x| x.as_str())
         .unwrap_or("");
     let balancer_tag = obj
-        .get("balancerTag")
+        .get_ci("balancerTag")
         .and_then(|x| x.as_str())
         .unwrap_or("");
     if !outbound_tag.is_empty() {
@@ -3272,17 +3321,17 @@ fn build_routing_rule(raw: &Value) -> Result<Value, String> {
     } else {
         return Err("neither outboundTag nor balancerTag is specified in routing rule".into());
     }
-    if let Some(t) = obj.get("ruleTag").and_then(|x| x.as_str()) {
+    if let Some(t) = obj.get_ci("ruleTag").and_then(|x| x.as_str()) {
         if !t.is_empty() {
             out.insert("ruleTag".into(), json!(t));
         }
     }
     // domain 与 domains 是同一个字段，后写的覆盖前者（Go 里两次赋值）。
     let mut domain = None;
-    if let Some(v) = obj.get("domain") {
+    if let Some(v) = obj.get_ci("domain") {
         domain = Some(build_domain_rules(Some(v))?);
     }
-    if let Some(v) = obj.get("domains") {
+    if let Some(v) = obj.get_ci("domains") {
         domain = Some(build_domain_rules(Some(v))?);
     }
     if let Some(list) = domain {
@@ -3290,21 +3339,21 @@ fn build_routing_rule(raw: &Value) -> Result<Value, String> {
             out.insert("domain".into(), Value::Array(list));
         }
     }
-    if let Some(v) = obj.get("ip") {
+    if let Some(v) = obj.get_ci("ip") {
         let list = build_ip_rules(Some(v))?;
         if !list.is_empty() {
             out.insert("ip".into(), Value::Array(list));
         }
     }
-    if let Some(v) = obj.get("port") {
+    if let Some(v) = obj.get_ci("port") {
         out.insert("portList".into(), port_value(v)?);
     }
-    if let Some(v) = obj.get("network") {
+    if let Some(v) = obj.get_ci("network") {
         out.insert("networks".into(), Value::Array(build_networks(Some(v))));
     }
-    let source_ip = match obj.get("sourceIP") {
+    let source_ip = match obj.get_ci("sourceIP") {
         Some(v) => Some(v),
-        None => obj.get("source"),
+        None => obj.get_ci("source"),
     };
     if let Some(v) = source_ip {
         let list = build_ip_rules(Some(v))?;
@@ -3312,57 +3361,57 @@ fn build_routing_rule(raw: &Value) -> Result<Value, String> {
             out.insert("sourceIp".into(), Value::Array(list));
         }
     }
-    if let Some(v) = obj.get("sourcePort") {
+    if let Some(v) = obj.get_ci("sourcePort") {
         out.insert("sourcePortList".into(), port_value(v)?);
     }
-    if let Some(v) = obj.get("localIP") {
+    if let Some(v) = obj.get_ci("localIP") {
         let list = build_ip_rules(Some(v))?;
         if !list.is_empty() {
             out.insert("localIp".into(), Value::Array(list));
         }
     }
-    if let Some(v) = obj.get("localPort") {
+    if let Some(v) = obj.get_ci("localPort") {
         out.insert("localPortList".into(), port_value(v)?);
     }
-    if let Some(v) = obj.get("user") {
+    if let Some(v) = obj.get_ci("user") {
         let list = string_list(Some(v));
         if !list.is_empty() {
             out.insert("userEmail".into(), json!(list));
         }
     }
-    if let Some(v) = obj.get("vlessRoute") {
+    if let Some(v) = obj.get_ci("vlessRoute") {
         out.insert("vlessRouteList".into(), port_value(v)?);
     }
-    if let Some(v) = obj.get("inboundTag") {
+    if let Some(v) = obj.get_ci("inboundTag") {
         let list = string_list(Some(v));
         if !list.is_empty() {
             out.insert("inboundTag".into(), json!(list));
         }
     }
-    if let Some(v) = obj.get("protocol") {
+    if let Some(v) = obj.get_ci("protocol") {
         let list = string_list(Some(v));
         if !list.is_empty() {
             out.insert("protocol".into(), json!(list));
         }
     }
-    if let Some(v) = obj.get("attrs").and_then(|x| x.as_object()) {
+    if let Some(v) = obj.get_ci("attrs").and_then(|x| x.as_object()) {
         if !v.is_empty() {
             out.insert("attributes".into(), Value::Object(v.clone()));
         }
     }
-    if let Some(v) = obj.get("process") {
+    if let Some(v) = obj.get_ci("process") {
         let list = string_list(Some(v));
         if !list.is_empty() {
             out.insert("process".into(), json!(list));
         }
     }
-    if let Some(v) = obj.get("localOS") {
+    if let Some(v) = obj.get_ci("localOS") {
         let list = string_list(Some(v));
         if !list.is_empty() {
             out.insert("localOs".into(), json!(list));
         }
     }
-    if let Some(v) = obj.get("webhook") {
+    if let Some(v) = obj.get_ci("webhook") {
         if let Some(w) = build_webhook(v)? {
             out.insert("webhook".into(), w);
         }
@@ -3464,15 +3513,15 @@ fn build_least_load_settings(settings: Option<&Value>) -> Result<Value, String> 
 
 fn build_balancer(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("balancer 必须是对象")?;
-    let tag = obj.get("tag").and_then(|x| x.as_str()).unwrap_or("");
+    let tag = obj.get_ci("tag").and_then(|x| x.as_str()).unwrap_or("");
     if tag.is_empty() {
         return Err("empty balancer tag".into());
     }
-    let selectors = string_list(obj.get("selector"));
+    let selectors = string_list(obj.get_ci("selector"));
     if selectors.is_empty() {
         return Err("empty selector list".into());
     }
-    let strategy_obj = obj.get("strategy").and_then(|x| x.as_object());
+    let strategy_obj = obj.get_ci("strategy").and_then(|x| x.as_object());
     let mut strategy = strategy_obj
         .and_then(|x| x.get("type"))
         .and_then(|x| x.as_str())
@@ -3503,7 +3552,7 @@ fn build_balancer(raw: &Value) -> Result<Value, String> {
             ),
         );
     }
-    if let Some(f) = obj.get("fallbackTag").and_then(|x| x.as_str()) {
+    if let Some(f) = obj.get_ci("fallbackTag").and_then(|x| x.as_str()) {
         if !f.is_empty() {
             out.insert("fallbackTag".into(), json!(f));
         }
@@ -3515,20 +3564,20 @@ fn build_balancer(raw: &Value) -> Result<Value, String> {
 fn build_router(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("routing 段必须是对象")?;
     let mut out = Map::new();
-    let script = obj.get("script").and_then(|x| x.as_str()).unwrap_or("");
+    let script = obj.get_ci("script").and_then(|x| x.as_str()).unwrap_or("");
     if !script.is_empty() {
         let rules_len = obj
-            .get("rules")
+            .get_ci("rules")
             .and_then(|x| x.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
-        if obj.get("domainStrategy").is_some() || rules_len > 0 {
+        if obj.get_ci("domainStrategy").is_some() || rules_len > 0 {
             return Err("routing script cannot be used with domainStrategy or rules".into());
         }
         out.insert("script".into(), json!(script));
     }
     let strategy = obj
-        .get("domainStrategy")
+        .get_ci("domainStrategy")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_lowercase();
@@ -3541,7 +3590,7 @@ fn build_router(raw: &Value) -> Result<Value, String> {
         }
         _ => {}
     }
-    if let Some(rules) = obj.get("rules").and_then(|x| x.as_array()) {
+    if let Some(rules) = obj.get_ci("rules").and_then(|x| x.as_array()) {
         let mut list = Vec::new();
         for rule in rules {
             list.push(build_routing_rule(rule)?);
@@ -3550,7 +3599,7 @@ fn build_router(raw: &Value) -> Result<Value, String> {
             out.insert("rule".into(), Value::Array(list));
         }
     }
-    if let Some(balancers) = obj.get("balancers").and_then(|x| x.as_array()) {
+    if let Some(balancers) = obj.get_ci("balancers").and_then(|x| x.as_array()) {
         let mut list = Vec::new();
         for b in balancers {
             list.push(build_balancer(b)?);
@@ -3681,12 +3730,12 @@ fn build_tls_cert(raw: &Value) -> Result<Value, String> {
         "tlsSettings.certificates",
     )?;
     let cert_file = obj
-        .get("certificateFile")
+        .get_ci("certificateFile")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let key_file = obj.get("keyFile").and_then(|v| v.as_str()).unwrap_or("");
-    let cert_str = string_list(obj.get("certificate"));
-    let key_str = string_list(obj.get("key"));
+    let key_file = obj.get_ci("keyFile").and_then(|v| v.as_str()).unwrap_or("");
+    let cert_str = string_list(obj.get_ci("certificate"));
+    let key_str = string_list(obj.get_ci("key"));
     let cert_bytes = if !cert_file.is_empty() {
         crate::app::cli::read_cert_file(cert_file)
             .map_err(|e| format!("failed to parse certificate: {e}"))?
@@ -3715,7 +3764,7 @@ fn build_tls_cert(raw: &Value) -> Result<Value, String> {
             key_path = key_file;
         }
     }
-    let usage = match lower(obj.get("usage")).as_str() {
+    let usage = match lower(obj.get_ci("usage")).as_str() {
         "verify" => "AUTHORITY_VERIFY",
         "issue" => "AUTHORITY_ISSUE",
         _ => "ENCIPHERMENT",
@@ -3724,20 +3773,20 @@ fn build_tls_cert(raw: &Value) -> Result<Value, String> {
     let one_time = if key_path.is_empty() && cert_path.is_empty() {
         true
     } else {
-        obj.get("oneTimeLoading")
+        obj.get_ci("oneTimeLoading")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     };
     if one_time {
         out.insert("OneTimeLoading".into(), json!(true));
     }
-    if let Some(n) = obj.get("ocspStapling").and_then(|v| v.as_u64()) {
+    if let Some(n) = obj.get_ci("ocspStapling").and_then(|v| v.as_u64()) {
         if n != 0 {
             out.insert("ocspStapling".into(), json!(n));
         }
     }
     if obj
-        .get("buildChain")
+        .get_ci("buildChain")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
@@ -3774,14 +3823,14 @@ fn build_tls_config(raw: &Value) -> Result<Value, String> {
         "tlsSettings",
     )?;
     if obj
-        .get("allowInsecure")
+        .get_ci("allowInsecure")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         return Err("tlsSettings.allowInsecure 已被上游移除，请改用 pinnedPeerCertSha256 / verifyPeerCertByName".into());
     }
     let mut out = Map::new();
-    if let Some(certs) = obj.get("certificates") {
+    if let Some(certs) = obj.get_ci("certificates") {
         let arr = certs
             .as_array()
             .ok_or("tlsSettings.certificates 必须是数组")?;
@@ -3793,16 +3842,16 @@ fn build_tls_config(raw: &Value) -> Result<Value, String> {
             out.insert("certificate".into(), Value::Array(built));
         }
     }
-    if let Some(name) = obj.get("serverName").and_then(|v| v.as_str()) {
+    if let Some(name) = obj.get_ci("serverName").and_then(|v| v.as_str()) {
         if !name.is_empty() {
             out.insert("serverName".into(), json!(name));
         }
     }
-    let alpn = string_list(obj.get("alpn"));
+    let alpn = string_list(obj.get_ci("alpn"));
     if !alpn.is_empty() {
         out.insert("nextProtocol".into(), json!(alpn));
     }
-    let curves = string_list(obj.get("curvePreferences"));
+    let curves = string_list(obj.get_ci("curvePreferences"));
     if !curves.is_empty() {
         out.insert("curvePreferences".into(), json!(curves));
     }
@@ -3827,7 +3876,7 @@ fn build_tls_config(raw: &Value) -> Result<Value, String> {
             }
         }
     }
-    let fingerprint = lower(obj.get("fingerprint"));
+    let fingerprint = lower(obj.get_ci("fingerprint"));
     if !fingerprint.is_empty() {
         if fingerprint != "unsafe" && !known_fingerprint(&fingerprint) {
             return Err(format!("unknown \"fingerprint\": {fingerprint}"));
@@ -3835,13 +3884,13 @@ fn build_tls_config(raw: &Value) -> Result<Value, String> {
         out.insert("fingerprint".into(), json!(fingerprint));
     }
     if obj
-        .get("rejectUnknownSni")
+        .get_ci("rejectUnknownSni")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         out.insert("rejectUnknownSni".into(), json!(true));
     }
-    if let Some(text) = obj.get("pinnedPeerCertSha256").and_then(|v| v.as_str()) {
+    if let Some(text) = obj.get_ci("pinnedPeerCertSha256").and_then(|v| v.as_str()) {
         let mut pins = Vec::new();
         for item in text.split(',') {
             let item = item.trim();
@@ -3860,24 +3909,24 @@ fn build_tls_config(raw: &Value) -> Result<Value, String> {
             out.insert("pinnedPeerCertSha256".into(), Value::Array(pins));
         }
     }
-    let names = string_list(obj.get("verifyPeerCertByName"));
+    let names = string_list(obj.get_ci("verifyPeerCertByName"));
     if !names.is_empty() {
         out.insert("verifyPeerCertByName".into(), json!(names));
     }
-    if let Some(text) = obj.get("echServerKeys").and_then(|v| v.as_str()) {
+    if let Some(text) = obj.get_ci("echServerKeys").and_then(|v| v.as_str()) {
         if !text.is_empty() {
             let bytes = b64_std(text).ok_or_else(|| format!("invalid ECH Config {text}"))?;
             out.insert("echServerKeys".into(), bytes_value(&bytes));
         }
     }
     if obj
-        .get("useSystemCA")
+        .get_ci("useSystemCA")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         out.insert("useSystemCa".into(), json!(true));
     }
-    if let Some(ecs) = obj.get("echSockopt").filter(|v| !v.is_null()) {
+    if let Some(ecs) = obj.get_ci("echSockopt").filter(|v| !v.is_null()) {
         out.insert(
             "echSocketSettings".into(),
             build_sockopt(ecs).map_err(|e| format!("Failed to build ech sockopt. > {e}"))?,
@@ -4039,7 +4088,7 @@ fn build_limit_fallback(raw: Option<&Value>) -> Result<Option<Value>, String> {
         ("BytesPerSec", "bytesPerSec"),
         ("BurstBytesPerSec", "burstBytesPerSec"),
     ] {
-        if let Some(n) = get_ci(obj, json_key).and_then(|v| v.as_u64()) {
+        if let Some(n) = obj.get_ci(json_key).and_then(|v| v.as_u64()) {
             if n != 0 {
                 out.insert(proto_key.into(), json!(n));
             }
@@ -4069,12 +4118,13 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("realitySettings 必须是对象")?;
     // 官方 `REALITYConfig` 是普通结构体解码：未知键直接忽略，不报错。
     let mut out = Map::new();
-    if let Some(text) = get_ci(obj, "masterKeyLog").and_then(|v| v.as_str()) {
+    if let Some(text) = obj.get_ci("masterKeyLog").and_then(|v| v.as_str()) {
         if !text.is_empty() {
             out.insert("masterKeyLog".into(), json!(text));
         }
     }
-    if get_ci(obj, "show")
+    if obj
+        .get_ci("show")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
@@ -4082,7 +4132,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
     }
     // 官方：`if c.Target != nil { c.Dest = c.Target }`，然后 `if c.Dest != nil` 进服务端分支；
     // `dest` 是 `json.RawMessage`，`null` 也能进（按 uint16 解成功得 0）。
-    let dest = get_ci(obj, "target").or(get_ci(obj, "dest"));
+    let dest = obj.get_ci("target").or(obj.get_ci("dest"));
     match dest {
         Some(dest_value) => {
             // 服务端分支：dest 决定内容。
@@ -4095,7 +4145,8 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 Value::String(s) => s.clone(),
                 _ => String::new(),
             };
-            let mut ty = get_ci(obj, "type")
+            let mut ty = obj
+                .get_ci("type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
@@ -4120,15 +4171,16 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
             if ty.is_empty() {
                 return Err("please fill in a valid value for \"target\"".into());
             }
-            let xver = get_ci(obj, "xver").and_then(|v| v.as_u64()).unwrap_or(0);
+            let xver = obj.get_ci("xver").and_then(|v| v.as_u64()).unwrap_or(0);
             if xver > 2 {
                 return Err("invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2".into());
             }
-            let server_names = string_list_keep_null(get_ci(obj, "serverNames"));
+            let server_names = string_list_keep_null(obj.get_ci("serverNames"));
             if server_names.is_empty() {
                 return Err("empty \"serverNames\"".into());
             }
-            let private_key = get_ci(obj, "privateKey")
+            let private_key = obj
+                .get_ci("privateKey")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if private_key.is_empty() {
@@ -4138,7 +4190,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 .filter(|b| b.len() == 32)
                 .ok_or_else(|| format!("invalid \"privateKey\": {private_key}"))?;
             out.insert("privateKey".into(), bytes_value(&pk));
-            if let Some(min) = get_ci(obj, "minClientVer").and_then(|v| v.as_str()) {
+            if let Some(min) = obj.get_ci("minClientVer").and_then(|v| v.as_str()) {
                 if !min.is_empty() {
                     out.insert(
                         "minClientVer".into(),
@@ -4146,7 +4198,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                     );
                 }
             }
-            if let Some(max) = get_ci(obj, "maxClientVer").and_then(|v| v.as_str()) {
+            if let Some(max) = obj.get_ci("maxClientVer").and_then(|v| v.as_str()) {
                 if !max.is_empty() {
                     out.insert(
                         "maxClientVer".into(),
@@ -4154,7 +4206,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                     );
                 }
             }
-            let short_ids = string_list_keep_null(get_ci(obj, "shortIds"));
+            let short_ids = string_list_keep_null(obj.get_ci("shortIds"));
             if short_ids.is_empty() {
                 return Err("empty \"shortIds\"".into());
             }
@@ -4174,12 +4226,12 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 out.insert("xver".into(), json!(xver));
             }
             out.insert("serverNames".into(), json!(server_names));
-            if let Some(n) = get_ci(obj, "maxTimeDiff").and_then(|v| v.as_u64()) {
+            if let Some(n) = obj.get_ci("maxTimeDiff").and_then(|v| v.as_u64()) {
                 if n != 0 {
                     out.insert("maxTimeDiff".into(), json!(n));
                 }
             }
-            if let Some(seed) = get_ci(obj, "mldsa65Seed").and_then(|v| v.as_str()) {
+            if let Some(seed) = obj.get_ci("mldsa65Seed").and_then(|v| v.as_str()) {
                 if !seed.is_empty() {
                     if seed == private_key {
                         return Err(format!(
@@ -4193,16 +4245,16 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 }
             }
             // 两个 limitFallback 无论配置是否给出都会 new 出来（空消息也要写出去）。
-            let upload = build_limit_fallback(get_ci(obj, "limitFallbackUpload"))?
+            let upload = build_limit_fallback(obj.get_ci("limitFallbackUpload"))?
                 .unwrap_or_else(|| Value::Object(Map::new()));
-            let download = build_limit_fallback(get_ci(obj, "limitFallbackDownload"))?
+            let download = build_limit_fallback(obj.get_ci("limitFallbackDownload"))?
                 .unwrap_or_else(|| Value::Object(Map::new()));
             out.insert("limitFallbackUpload".into(), upload);
             out.insert("limitFallbackDownload".into(), download);
         }
         None => {
             // 客户端分支。
-            let fingerprint = lower(get_ci(obj, "fingerprint"));
+            let fingerprint = lower(obj.get_ci("fingerprint"));
             // 官方客户端分支对空指纹直接跳过（不校验）。
             if !fingerprint.is_empty() {
                 if fingerprint == "unsafe" || fingerprint == "hellogolang" {
@@ -4213,14 +4265,15 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 }
             }
             out.insert("Fingerprint".into(), json!(fingerprint));
-            if !string_list(get_ci(obj, "serverNames")).is_empty() {
+            if !string_list(obj.get_ci("serverNames")).is_empty() {
                 return Err("non-empty \"serverNames\", please use \"serverName\" instead".into());
             }
-            let mut public_key = get_ci(obj, "publicKey")
+            let mut public_key = obj
+                .get_ci("publicKey")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if let Some(password) = get_ci(obj, "password").and_then(|v| v.as_str()) {
+            if let Some(password) = obj.get_ci("password").and_then(|v| v.as_str()) {
                 if !password.is_empty() {
                     public_key = password.to_string();
                 }
@@ -4236,19 +4289,17 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 .filter(|b| b.len() == 32)
                 .ok_or_else(|| format!("invalid \"password\": {public_key}"))?;
             out.insert("publicKey".into(), bytes_value(&pk));
-            if !string_list(get_ci(obj, "shortIds")).is_empty() {
+            if !string_list(obj.get_ci("shortIds")).is_empty() {
                 return Err("non-empty \"shortIds\", please use \"shortId\" instead".into());
             }
-            let short_id = get_ci(obj, "shortId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let short_id = obj.get_ci("shortId").and_then(|v| v.as_str()).unwrap_or("");
             if short_id.len() > 16 {
                 return Err(format!("too long \"shortId\": {short_id}"));
             }
             let bytes =
                 hex_fixed(short_id, 8).ok_or_else(|| format!("invalid \"shortId\": {short_id}"))?;
             out.insert("shortId".into(), bytes_value(&bytes));
-            if let Some(verify) = get_ci(obj, "mldsa65Verify").and_then(|v| v.as_str()) {
+            if let Some(verify) = obj.get_ci("mldsa65Verify").and_then(|v| v.as_str()) {
                 if !verify.is_empty() {
                     let bytes = b64_url_raw(verify)
                         .filter(|b| b.len() == 1952)
@@ -4256,9 +4307,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                     out.insert("mldsa65Verify".into(), bytes_value(&bytes));
                 }
             }
-            let mut spider = get_ci(obj, "spiderX")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let mut spider = obj.get_ci("spiderX").and_then(|v| v.as_str()).unwrap_or("");
             if spider.is_empty() {
                 spider = "/";
             }
@@ -4271,7 +4320,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 "spiderY".into(),
                 Value::Array(spider_y.into_iter().map(|n| json!(n)).collect()),
             );
-            if let Some(name) = get_ci(obj, "serverName").and_then(|v| v.as_str()) {
+            if let Some(name) = obj.get_ci("serverName").and_then(|v| v.as_str()) {
                 if !name.is_empty() {
                     out.insert("serverName".into(), json!(name));
                 }
@@ -4405,7 +4454,7 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
     let _ = defaults;
 
     // request
-    let req_raw = obj.get("request").filter(|v| !v.is_null());
+    let req_raw = obj.get_ci("request").filter(|v| !v.is_null());
     let mut req = Map::new();
     let mut uri = vec!["/".to_string()];
     let ua = chrome_user_agent(version);
@@ -4437,7 +4486,7 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
             "tcpSettings.header.request",
         )?;
         if let Some(v) = robj
-            .get("version")
+            .get_ci("version")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
         {
@@ -4449,7 +4498,7 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
             );
         }
         if let Some(mth) = robj
-            .get("method")
+            .get_ci("method")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
         {
@@ -4460,13 +4509,13 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
                 typed("xray.transport.internet.headers.http.Method", m),
             );
         }
-        if let Some(p) = robj.get("path").filter(|v| !v.is_null()) {
+        if let Some(p) = robj.get_ci("path").filter(|v| !v.is_null()) {
             let list = str_list_values(p, "tcpSettings.header.request.path")?;
             if !list.is_empty() {
                 uri = list;
             }
         }
-        if let Some(h) = robj.get("headers").filter(|v| !v.is_null()) {
+        if let Some(h) = robj.get_ci("headers").filter(|v| !v.is_null()) {
             let hobj = h
                 .as_object()
                 .ok_or("tcpSettings.header.request.headers 必须是对象")?;
@@ -4494,7 +4543,7 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
     let req_msg = typed("xray.transport.internet.headers.http.RequestConfig", req);
 
     // response
-    let resp_raw = obj.get("response").filter(|v| !v.is_null());
+    let resp_raw = obj.get_ci("response").filter(|v| !v.is_null());
     let mut resp = Map::new();
     let mut resp_headers = vec![
         http_header_message(
@@ -4517,7 +4566,7 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
             "tcpSettings.header.response",
         )?;
         if let Some(v) = robj
-            .get("version")
+            .get_ci("version")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
         {
@@ -4528,8 +4577,8 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
                 typed("xray.transport.internet.headers.http.Version", m),
             );
         }
-        let st = robj.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        let reason = robj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        let st = robj.get_ci("status").and_then(|v| v.as_str()).unwrap_or("");
+        let reason = robj.get_ci("reason").and_then(|v| v.as_str()).unwrap_or("");
         if !st.is_empty() || !reason.is_empty() {
             let code = if st.is_empty() { "200" } else { st };
             let why = if reason.is_empty() { "OK" } else { reason };
@@ -4538,7 +4587,7 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
             m.insert("reason".into(), json!(why));
             status = Some(typed("xray.transport.internet.headers.http.Status", m));
         }
-        if let Some(h) = robj.get("headers").filter(|v| !v.is_null()) {
+        if let Some(h) = robj.get_ci("headers").filter(|v| !v.is_null()) {
             let hobj = h
                 .as_object()
                 .ok_or("tcpSettings.header.response.headers 必须是对象")?;
@@ -4577,7 +4626,7 @@ fn build_tcp_settings(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("tcpSettings 必须是对象")?;
     strict_keys(obj, &["header", "acceptProxyProtocol"], "tcpSettings")?;
     let mut out = Map::new();
-    if let Some(header) = obj.get("header").filter(|v| !v.is_null()) {
+    if let Some(header) = obj.get_ci("header").filter(|v| !v.is_null()) {
         let header_obj = header.as_object().ok_or("tcpSettings.header 必须是对象")?;
         let ty = lower(get_ci(header_obj, "type"));
         match ty.as_str() {
@@ -4594,7 +4643,7 @@ fn build_tcp_settings(raw: &Value) -> Result<Value, String> {
         }
     }
     if obj
-        .get("acceptProxyProtocol")
+        .get_ci("acceptProxyProtocol")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
@@ -4725,7 +4774,7 @@ fn build_ws_settings(raw: &Value, ctx: &str) -> Result<Value, String> {
         ctx,
     )?;
     let mut path = obj
-        .get("path")
+        .get_ci("path")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -4735,11 +4784,11 @@ fn build_ws_settings(raw: &Value, ctx: &str) -> Result<Value, String> {
         path = rebuilt;
     }
     let mut host = obj
-        .get("host")
+        .get_ci("host")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let mut headers = string_map(obj.get("headers"), &format!("{ctx}.headers"))?;
+    let mut headers = string_map(obj.get_ci("headers"), &format!("{ctx}.headers"))?;
     // headers 里的 host：warning 后挪到独立 host 字段并删除。
     if let Some(key) = headers
         .keys()
@@ -4766,13 +4815,13 @@ fn build_ws_settings(raw: &Value, ctx: &str) -> Result<Value, String> {
         out.insert("ed".into(), json!(ed));
     }
     if obj
-        .get("acceptProxyProtocol")
+        .get_ci("acceptProxyProtocol")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         out.insert("acceptProxyProtocol".into(), json!(true));
     }
-    if let Some(n) = obj.get("heartbeatPeriod").and_then(|v| v.as_u64()) {
+    if let Some(n) = obj.get_ci("heartbeatPeriod").and_then(|v| v.as_u64()) {
         if n != 0 {
             out.insert("heartbeatPeriod".into(), json!(n));
         }
@@ -4787,12 +4836,12 @@ fn build_httpupgrade_settings(raw: &Value) -> Result<Value, String> {
         &["host", "path", "headers", "acceptProxyProtocol"],
         "httpupgradeSettings",
     )?;
-    let headers = string_map(obj.get("headers"), "httpupgradeSettings.headers")?;
+    let headers = string_map(obj.get_ci("headers"), "httpupgradeSettings.headers")?;
     if headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
         return Err("\"headers\" can't contain \"host\"".into());
     }
     let mut path = obj
-        .get("path")
+        .get_ci("path")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -4805,7 +4854,7 @@ fn build_httpupgrade_settings(raw: &Value) -> Result<Value, String> {
     if !path.is_empty() {
         out.insert("path".into(), json!(path));
     }
-    if let Some(host) = obj.get("host").and_then(|v| v.as_str()) {
+    if let Some(host) = obj.get_ci("host").and_then(|v| v.as_str()) {
         if !host.is_empty() {
             out.insert("host".into(), json!(host));
         }
@@ -4817,7 +4866,7 @@ fn build_httpupgrade_settings(raw: &Value) -> Result<Value, String> {
         out.insert("ed".into(), json!(ed));
     }
     if obj
-        .get("acceptProxyProtocol")
+        .get_ci("acceptProxyProtocol")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
@@ -4855,31 +4904,31 @@ fn build_grpc_settings(raw: &Value) -> Result<Value, String> {
         }
     }
     if obj
-        .get("multiMode")
+        .get_ci("multiMode")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         out.insert("multiMode".into(), json!(true));
     }
     if obj
-        .get("permit_without_stream")
+        .get_ci("permit_without_stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         out.insert("permitWithoutStream".into(), json!(true));
     }
     // Go 把 <=0 的 idle/health 归零、<0 的 initialWindowsSize 归零，零值不写。
-    if let Some(n) = obj.get("idle_timeout").and_then(|v| v.as_i64()) {
+    if let Some(n) = obj.get_ci("idle_timeout").and_then(|v| v.as_i64()) {
         if n > 0 {
             out.insert("idleTimeout".into(), json!(n));
         }
     }
-    if let Some(n) = obj.get("health_check_timeout").and_then(|v| v.as_i64()) {
+    if let Some(n) = obj.get_ci("health_check_timeout").and_then(|v| v.as_i64()) {
         if n > 0 {
             out.insert("healthCheckTimeout".into(), json!(n));
         }
     }
-    if let Some(n) = obj.get("initial_windows_size").and_then(|v| v.as_i64()) {
+    if let Some(n) = obj.get_ci("initial_windows_size").and_then(|v| v.as_i64()) {
         if n > 0 {
             out.insert("initialWindowsSize".into(), json!(n));
         }
@@ -5033,14 +5082,14 @@ fn build_xmux_settings(raw: Option<&Value>) -> Result<Value, String> {
         }
         ranges.insert(proto_key.to_string(), range_value(from, to));
     }
-    if let Some(n) = obj.get("hKeepAlivePeriod").and_then(|v| v.as_i64()) {
+    if let Some(n) = obj.get_ci("hKeepAlivePeriod").and_then(|v| v.as_i64()) {
         h_keep_alive = n;
         if n != 0 {
             all_zero = false;
         }
     }
-    let max_conn_to = parse_range_opt(obj.get("maxConnections"), "xmux.maxConnections")?.1;
-    let max_conc_to = parse_range_opt(obj.get("maxConcurrency"), "xmux.maxConcurrency")?.1;
+    let max_conn_to = parse_range_opt(obj.get_ci("maxConnections"), "xmux.maxConnections")?.1;
+    let max_conc_to = parse_range_opt(obj.get_ci("maxConcurrency"), "xmux.maxConcurrency")?.1;
     if max_conn_to > 0 && max_conc_to > 0 {
         return Err("maxConnections cannot be specified together with maxConcurrency".into());
     }
@@ -5061,7 +5110,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     // extra：整体替换配置（官方 `c = &extra`），但 host/path/mode 一定用外层的值覆盖
     // （外层没给就是零值，会把 extra 里的同名字段清空）。
     let merged;
-    let obj = match obj.get("extra").filter(|v| !v.is_null()) {
+    let obj = match obj.get_ci("extra").filter(|v| !v.is_null()) {
         None => obj,
         Some(extra) => {
             let extra_obj = match extra {
@@ -5125,12 +5174,12 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         ],
         "xhttpSettings",
     )?;
-    let headers = string_map(obj.get("headers"), "xhttpSettings.headers")?;
+    let headers = string_map(obj.get_ci("headers"), "xhttpSettings.headers")?;
     if headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
         return Err("\"headers\" can't contain \"host\"".into());
     }
     let mut mode = obj
-        .get("mode")
+        .get_ci("mode")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5143,12 +5192,13 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     ) {
         return Err(format!("unsupported mode: {mode}"));
     }
-    let padding_bytes = parse_range_opt(obj.get("xPaddingBytes"), "xhttpSettings.xPaddingBytes")?;
+    let padding_bytes =
+        parse_range_opt(obj.get_ci("xPaddingBytes"), "xhttpSettings.xPaddingBytes")?;
     if padding_bytes != (0, 0) && (padding_bytes.0 <= 0 || padding_bytes.1 <= 0) {
         return Err("xPaddingBytes cannot be disabled".into());
     }
     let mut padding_key = obj
-        .get("xPaddingKey")
+        .get_ci("xPaddingKey")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5156,7 +5206,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         padding_key = "x_padding".to_string();
     }
     let mut padding_header = obj
-        .get("xPaddingHeader")
+        .get_ci("xPaddingHeader")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5164,7 +5214,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         padding_header = "X-Padding".to_string();
     }
     let mut padding_placement = obj
-        .get("xPaddingPlacement")
+        .get_ci("xPaddingPlacement")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5180,7 +5230,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         ));
     }
     let mut padding_method = obj
-        .get("xPaddingMethod")
+        .get_ci("xPaddingMethod")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5191,7 +5241,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         return Err(format!("unsupported padding method: {padding_method}"));
     }
     let mut uplink_data_placement = obj
-        .get("uplinkDataPlacement")
+        .get_ci("uplinkDataPlacement")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5214,7 +5264,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         }
     }
     let mut uplink_method = obj
-        .get("uplinkHTTPMethod")
+        .get_ci("uplinkHTTPMethod")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5226,7 +5276,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         return Err("uplinkHTTPMethod can be GET only in packet-up mode".into());
     }
     let mut session_placement = obj
-        .get("sessionIDPlacement")
+        .get_ci("sessionIDPlacement")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5242,7 +5292,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         ));
     }
     let mut seq_placement = obj
-        .get("seqPlacement")
+        .get_ci("seqPlacement")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5256,11 +5306,14 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         return Err(format!("unsupported seq placement: {seq_placement}"));
     }
     let mut session_table = obj
-        .get("sessionIDTable")
+        .get_ci("sessionIDTable")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let session_len = parse_range_opt(obj.get("sessionIDLength"), "xhttpSettings.sessionIDLength")?;
+    let session_len = parse_range_opt(
+        obj.get_ci("sessionIDLength"),
+        "xhttpSettings.sessionIDLength",
+    )?;
     if !session_table.is_empty() {
         session_table = match session_table.as_str() {
             "ALPHABET" => "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -5300,7 +5353,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         }
     }
     let mut session_key = obj
-        .get("sessionIDKey")
+        .get_ci("sessionIDKey")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5312,7 +5365,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         };
     }
     let mut seq_key = obj
-        .get("seqKey")
+        .get_ci("seqKey")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5324,7 +5377,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         };
     }
     let mut uplink_data_key = obj
-        .get("uplinkDataKey")
+        .get_ci("uplinkDataKey")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -5336,27 +5389,27 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         };
     }
     let server_max_header = obj
-        .get("serverMaxHeaderBytes")
+        .get_ci("serverMaxHeaderBytes")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
     if server_max_header < 0 {
         return Err("invalid negative value of maxHeaderBytes".into());
     }
-    let xmux = build_xmux_settings(obj.get("xmux").filter(|v| !v.is_null()))?;
+    let xmux = build_xmux_settings(obj.get_ci("xmux").filter(|v| !v.is_null()))?;
     let mut download = None;
-    if let Some(ds) = obj.get("downloadSettings").filter(|v| !v.is_null()) {
+    if let Some(ds) = obj.get_ci("downloadSettings").filter(|v| !v.is_null()) {
         if mode == "stream-one" {
             return Err("Can not use \"downloadSettings\" in \"stream-one\" mode.".into());
         }
         download = Some(build_stream_settings(ds)?);
     }
     let mut out = Map::new();
-    if let Some(host) = obj.get("host").and_then(|v| v.as_str()) {
+    if let Some(host) = obj.get_ci("host").and_then(|v| v.as_str()) {
         if !host.is_empty() {
             out.insert("host".into(), json!(host));
         }
     }
-    if let Some(path) = obj.get("path").and_then(|v| v.as_str()) {
+    if let Some(path) = obj.get_ci("path").and_then(|v| v.as_str()) {
         if !path.is_empty() {
             out.insert("path".into(), json!(path));
         }
@@ -5370,7 +5423,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         range_value(padding_bytes.0, padding_bytes.1),
     );
     if obj
-        .get("xPaddingObfsMode")
+        .get_ci("xPaddingObfsMode")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
@@ -5393,24 +5446,27 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     if !uplink_data_key.is_empty() {
         out.insert("uplinkDataKey".into(), json!(uplink_data_key));
     }
-    let chunk = parse_range_opt(obj.get("uplinkChunkSize"), "xhttpSettings.uplinkChunkSize")?;
+    let chunk = parse_range_opt(
+        obj.get_ci("uplinkChunkSize"),
+        "xhttpSettings.uplinkChunkSize",
+    )?;
     out.insert("uplinkChunkSize".into(), range_value(chunk.0, chunk.1));
     if obj
-        .get("noGRPCHeader")
+        .get_ci("noGRPCHeader")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         out.insert("noGRPCHeader".into(), json!(true));
     }
     if obj
-        .get("noSSEHeader")
+        .get_ci("noSSEHeader")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         out.insert("noSSEHeader".into(), json!(true));
     }
     let sc_each = parse_range_opt(
-        obj.get("scMaxEachPostBytes"),
+        obj.get_ci("scMaxEachPostBytes"),
         "xhttpSettings.scMaxEachPostBytes",
     )?;
     out.insert(
@@ -5418,20 +5474,20 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         range_value(sc_each.0, sc_each.1),
     );
     let sc_min = parse_range_opt(
-        obj.get("scMinPostsIntervalMs"),
+        obj.get_ci("scMinPostsIntervalMs"),
         "xhttpSettings.scMinPostsIntervalMs",
     )?;
     out.insert(
         "scMinPostsIntervalMs".into(),
         range_value(sc_min.0, sc_min.1),
     );
-    if let Some(n) = obj.get("scMaxBufferedPosts").and_then(|v| v.as_i64()) {
+    if let Some(n) = obj.get_ci("scMaxBufferedPosts").and_then(|v| v.as_i64()) {
         if n != 0 {
             out.insert("scMaxBufferedPosts".into(), json!(n));
         }
     }
     let sc_stream = parse_range_opt(
-        obj.get("scStreamUpServerSecs"),
+        obj.get_ci("scStreamUpServerSecs"),
         "xhttpSettings.scStreamUpServerSecs",
     )?;
     out.insert(
@@ -5452,7 +5508,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     if !session_table.is_empty() {
         out.insert("sessionIDTable".into(), json!(session_table));
     }
-    if let Some(h2) = obj.get("h2Params").filter(|v| !v.is_null()) {
+    if let Some(h2) = obj.get_ci("h2Params").filter(|v| !v.is_null()) {
         // 官方 `H2Params` 是 `json.RawMessage`：写进 pb 的是源文件原文（缩进原样保留），
         // 加载期已在 `rawjson` 登记过，这里回查不到才退回紧凑序列化。
         let compact = serde_json::to_string(h2).map_err(|e| format!("invalid h2Params: {e}"))?;
@@ -5584,25 +5640,26 @@ fn build_hysteria_settings(raw: &Value) -> Result<Value, String> {
         &["version", "auth", "udpIdleTimeout", "masquerade"],
         "hysteriaSettings",
     )?;
-    let version = get_ci(obj, "version").and_then(|v| v.as_i64()).unwrap_or(0);
+    let version = obj.get_ci("version").and_then(|v| v.as_i64()).unwrap_or(0);
     if version != 2 {
         return Err("version != 2".to_string());
     }
-    let idle = get_ci(obj, "udpIdleTimeout")
+    let idle = obj
+        .get_ci("udpIdleTimeout")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
     if idle != 0 && !(2..=600).contains(&idle) {
         return Err("UdpIdleTimeout must be between 2 and 600".to_string());
     }
     let mut out = Map::new();
-    if let Some(auth) = get_ci(obj, "auth").and_then(|v| v.as_str()) {
+    if let Some(auth) = obj.get_ci("auth").and_then(|v| v.as_str()) {
         if !auth.is_empty() {
             out.insert("auth".into(), json!(auth));
         }
     }
     let idle = if idle == 0 { 60 } else { idle };
     out.insert("udpIdleTimeout".into(), json!(idle));
-    if let Some(masq) = get_ci(obj, "masquerade").filter(|v| !v.is_null()) {
+    if let Some(masq) = obj.get_ci("masquerade").filter(|v| !v.is_null()) {
         let mobj = masq
             .as_object()
             .ok_or("hysteriaSettings.masquerade 必须是对象")?;
@@ -5697,36 +5754,43 @@ fn xmux_ranges_direct(raw: Option<&Value>, ctx: &str) -> Result<(Value, bool, i6
         }
         ranges.insert(proto_key.to_string(), range_value(from, to));
     }
-    if let Some(n) = obj.get("hKeepAlivePeriod").and_then(|v| v.as_i64()) {
+    if let Some(n) = obj.get_ci("hKeepAlivePeriod").and_then(|v| v.as_i64()) {
         if n != 0 {
             all_zero = false;
             ranges.insert("hKeepAlivePeriod".into(), json!(n));
         }
     }
-    let max_conn_to = parse_range_opt(obj.get("maxConnections"), "xmux.maxConnections")?.1;
-    let max_conc_to = parse_range_opt(obj.get("maxConcurrency"), "xmux.maxConcurrency")?.1;
+    let max_conn_to = parse_range_opt(obj.get_ci("maxConnections"), "xmux.maxConnections")?.1;
+    let max_conc_to = parse_range_opt(obj.get_ci("maxConcurrency"), "xmux.maxConcurrency")?.1;
     Ok((Value::Object(ranges), all_zero, max_conn_to, max_conc_to))
 }
 
 fn build_masque_settings(raw: &Value) -> Result<Value, String> {
+    build_masque_settings_inner(raw)
+        .map_err(|e| format!("Failed to build MASQUE config. > infra/conf: {e}"))
+}
+
+fn build_masque_settings_inner(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("masqueSettings 必须是对象")?;
     strict_keys(
         obj,
         &["host", "path", "user", "pass", "headers", "warp", "xmux"],
         "masqueSettings",
     )?;
-    let mut host = get_ci(obj, "host")
+    let mut host = obj
+        .get_ci("host")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let mut path = get_ci(obj, "path")
+    let mut path = obj
+        .get_ci("path")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let user = get_ci(obj, "user").and_then(|v| v.as_str()).unwrap_or("");
-    let pass = get_ci(obj, "pass").and_then(|v| v.as_str()).unwrap_or("");
+    let user = obj.get_ci("user").and_then(|v| v.as_str()).unwrap_or("");
+    let pass = obj.get_ci("pass").and_then(|v| v.as_str()).unwrap_or("");
     let mut warp: Option<Value> = None;
-    if let Some(w) = get_ci(obj, "warp").filter(|v| !v.is_null()) {
+    if let Some(w) = obj.get_ci("warp").filter(|v| !v.is_null()) {
         if !user.is_empty() || !pass.is_empty() {
             return Err("\"user\" and \"pass\" can't be used with \"warp\"".to_string());
         }
@@ -5783,7 +5847,7 @@ fn build_masque_settings(raw: &Value) -> Result<Value, String> {
     if !host.is_empty() && !valid_masque_host(&host) {
         return Err(format!("invalid \"host\": {host}"));
     }
-    let mut headers = string_map(get_ci(obj, "headers"), "masqueSettings.headers")?;
+    let mut headers = string_map(obj.get_ci("headers"), "masqueSettings.headers")?;
     for (k, v) in headers.clone() {
         let value = v.as_str().unwrap_or("");
         if !valid_header_name(&k) || !valid_header_value(value) {
@@ -5810,7 +5874,7 @@ fn build_masque_settings(raw: &Value) -> Result<Value, String> {
         headers.insert("Authorization".into(), json!(format!("Basic {token}")));
     }
     let (xmux, all_zero, max_conn_to, max_conc_to) =
-        xmux_ranges_direct(get_ci(obj, "xmux"), "masqueSettings.xmux")?;
+        xmux_ranges_direct(obj.get_ci("xmux"), "masqueSettings.xmux")?;
     if max_conn_to > 0 && max_conc_to > 0 {
         return Err("maxConnections cannot be specified together with maxConcurrency".to_string());
     }
@@ -5893,14 +5957,15 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
         ],
         "xdriveSettings",
     )?;
-    let mut service = get_ci(obj, "service")
+    let mut service = obj
+        .get_ci("service")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     if service == "Google Drive" {
         service = "google-drive".to_string();
     }
-    let secrets = string_list(get_ci(obj, "secrets"));
+    let secrets = string_list(obj.get_ci("secrets"));
     match service.as_str() {
         "local" => {}
         "google-drive" => {
@@ -5912,12 +5977,12 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
             }
         }
         "template" => {
-            if get_ci(obj, "template").map(|v| v.is_null()).unwrap_or(true) {
+            if obj.get_ci("template").map(|v| v.is_null()).unwrap_or(true) {
                 return Err("service \"template\" needs a \"template\" object".to_string());
             }
         }
         "s3" => {
-            if get_ci(obj, "s3").map(|v| v.is_null()).unwrap_or(true) {
+            if obj.get_ci("s3").map(|v| v.is_null()).unwrap_or(true) {
                 return Err("service \"s3\" needs an \"s3\" object".to_string());
             }
         }
@@ -5928,7 +5993,7 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
         }
     }
     let (xmux, all_zero, max_conn_to, max_conc_to) =
-        xmux_ranges_direct(get_ci(obj, "xmux"), "xdriveSettings.xmux")?;
+        xmux_ranges_direct(obj.get_ci("xmux"), "xdriveSettings.xmux")?;
     if max_conn_to > 0 && max_conc_to > 0 {
         return Err("maxConnections cannot be specified together with maxConcurrency".to_string());
     }
@@ -5944,7 +6009,7 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
     }
     let mut out = Map::new();
     for (json_key, proto_key) in [("remoteFolder", "remoteFolder"), ("service", "service")] {
-        let v = get_ci(obj, json_key).and_then(|x| x.as_str()).unwrap_or("");
+        let v = obj.get_ci(json_key).and_then(|x| x.as_str()).unwrap_or("");
         if !v.is_empty() {
             out.insert(proto_key.into(), json!(v));
         }
@@ -5971,14 +6036,15 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
             }
         }
     }
-    if let Some(t) = get_ci(obj, "template").filter(|v| !v.is_null()) {
+    if let Some(t) = obj.get_ci("template").filter(|v| !v.is_null()) {
         // 同 `h2Params`：官方 `Template` 是 `json.RawMessage`，pb 里存源文件原文。
         let compact = serde_json::to_string(t).unwrap_or_default();
         let text = crate::conf::rawjson::lookup(&compact).unwrap_or(compact);
         out.insert("template".into(), json!(text));
     }
     if service == "s3" {
-        let s3 = get_ci(obj, "s3")
+        let s3 = obj
+            .get_ci("s3")
             .and_then(|v| v.as_object())
             .ok_or("service \"s3\" needs an \"s3\" object")?;
         strict_keys(
@@ -6010,7 +6076,8 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
         if bad_bucket || bucket.contains('/') {
             return Err("S3 needs a bucket name without path separators".to_string());
         }
-        let remote_raw = get_ci(obj, "remoteFolder")
+        let remote_raw = obj
+            .get_ci("remoteFolder")
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let remote = remote_raw.trim_end_matches('/');
@@ -6456,13 +6523,13 @@ fn build_filter_mask(obj: &Map<String, Value>) -> Result<Value, String> {
             }
         }
     }
-    let blocked = match obj.get("blockedSourceIPs") {
+    let blocked = match obj.get_ci("blockedSourceIPs") {
         Some(v) => {
             build_ip_rules(Some(v)).map_err(|e| format!("invalid \"blockedSourceIPs\": {e}"))?
         }
         None => Vec::new(),
     };
-    let allowed = match obj.get("allowedSourceIPs") {
+    let allowed = match obj.get_ci("allowedSourceIPs") {
         Some(v) => {
             build_ip_rules(Some(v)).map_err(|e| format!("invalid \"allowedSourceIPs\": {e}"))?
         }
@@ -6483,7 +6550,7 @@ fn build_filter_mask(obj: &Map<String, Value>) -> Result<Value, String> {
 
 fn build_fragment_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let mut out = Map::new();
-    let packets = match obj.get("packets") {
+    let packets = match obj.get_ci("packets") {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
         Some(_) => return Err("json: cannot unmarshal value into Go value of type string".into()),
@@ -6505,7 +6572,7 @@ fn build_fragment_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         out.insert("packetsTo".into(), json!(pt));
     }
 
-    let lengths: Vec<(i32, i32)> = match obj.get("lengths") {
+    let lengths: Vec<(i32, i32)> = match obj.get_ci("lengths") {
         Some(Value::Array(arr)) if !arr.is_empty() => {
             let mut list = Vec::new();
             for item in arr {
@@ -6513,7 +6580,7 @@ fn build_fragment_mask(obj: &Map<String, Value>) -> Result<Value, String> {
             }
             list
         }
-        _ => vec![int32_range_i32(obj.get("length"))?],
+        _ => vec![int32_range_i32(obj.get_ci("length"))?],
     };
     let last_min = lengths.last().map(|x| x.0).unwrap_or(0);
     if last_min == 0 {
@@ -6528,7 +6595,7 @@ fn build_fragment_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     out.insert("lengthsMin".into(), Value::Array(min));
     out.insert("lengthsMax".into(), Value::Array(max));
 
-    let delays: Vec<(i32, i32)> = match obj.get("delays") {
+    let delays: Vec<(i32, i32)> = match obj.get_ci("delays") {
         Some(Value::Array(arr)) if !arr.is_empty() => {
             let mut list = Vec::new();
             for item in arr {
@@ -6536,7 +6603,7 @@ fn build_fragment_mask(obj: &Map<String, Value>) -> Result<Value, String> {
             }
             list
         }
-        _ => vec![int32_range_i32(obj.get("delay"))?],
+        _ => vec![int32_range_i32(obj.get_ci("delay"))?],
     };
     let mut dmin = Vec::new();
     let mut dmax = Vec::new();
@@ -6547,7 +6614,7 @@ fn build_fragment_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     out.insert("delaysMin".into(), Value::Array(dmin));
     out.insert("delaysMax".into(), Value::Array(dmax));
 
-    let (sf, st) = int32_range_i32(obj.get("maxSplit"))?;
+    let (sf, st) = int32_range_i32(obj.get_ci("maxSplit"))?;
     if sf != 0 {
         out.insert("maxSplitMin".into(), json!(sf));
     }
@@ -6571,17 +6638,29 @@ fn build_sudoku_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     if custom_table.is_empty() {
         custom_table = text("custom_table");
     }
-    let mut custom_tables = strict_string_array(obj.get("customTables"))?;
+    let mut custom_tables = strict_string_array(obj.get_ci("customTables"))?;
     if custom_tables.is_empty() {
-        custom_tables = strict_string_array(obj.get("custom_tables"))?;
+        custom_tables = strict_string_array(obj.get_ci("custom_tables"))?;
     }
-    let mut padding_min = obj.get("paddingMin").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let mut padding_min = obj
+        .get_ci("paddingMin")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
     if padding_min == 0 {
-        padding_min = obj.get("padding_min").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        padding_min = obj
+            .get_ci("padding_min")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
     }
-    let mut padding_max = obj.get("paddingMax").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let mut padding_max = obj
+        .get_ci("paddingMax")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
     if padding_max == 0 {
-        padding_max = obj.get("padding_max").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        padding_max = obj
+            .get_ci("padding_max")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
     }
     let mut out = Map::new();
     let password = text("password");
@@ -6615,11 +6694,11 @@ fn build_sudoku_mask(obj: &Map<String, Value>) -> Result<Value, String> {
 
 fn build_salamander_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let password = obj
-        .get("password")
+        .get_ci("password")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let (from, to) = int32_range_i32(obj.get("packetSize"))?;
+    let (from, to) = int32_range_i32(obj.get_ci("packetSize"))?;
     if to > 0 {
         if from <= 0 || to > 2048 {
             return Err("gecko: invalid min/max packet size".into());
@@ -6647,12 +6726,12 @@ fn build_salamander_mask(obj: &Map<String, Value>) -> Result<Value, String> {
 
 fn build_mkcp_legacy_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let header = obj
-        .get("header")
+        .get_ci("header")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     let value = obj
-        .get("value")
+        .get_ci("value")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -6700,13 +6779,17 @@ fn build_mkcp_legacy_mask(obj: &Map<String, Value>) -> Result<Value, String> {
 }
 
 fn build_xicmp_mask(obj: &Map<String, Value>) -> Result<Value, String> {
-    let ips = strict_string_array(obj.get("ips"))?;
+    let ips = strict_string_array(obj.get_ci("ips"))?;
     for ip in &ips {
         ip.parse::<std::net::IpAddr>()
             .map_err(|_| format!("invalid IP address: {ip}"))?;
     }
     let mut out = Map::new();
-    if obj.get("dgram").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if obj
+        .get_ci("dgram")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("DGRAM".into(), json!(true));
     }
     if !ips.is_empty() {
@@ -6719,7 +6802,7 @@ fn build_xicmp_mask(obj: &Map<String, Value>) -> Result<Value, String> {
 }
 
 fn build_udphop_mask(obj: &Map<String, Value>) -> Result<Value, String> {
-    let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    let mode = obj.get_ci("mode").and_then(|v| v.as_str()).unwrap_or("");
     let (mut local, mut remote, mut remote_once) = (false, false, false);
     for part in mode.split(',') {
         match part.to_lowercase().as_str() {
@@ -6729,7 +6812,7 @@ fn build_udphop_mask(obj: &Map<String, Value>) -> Result<Value, String> {
             other => return Err(format!("invalid mode {other}")),
         }
     }
-    let remote_ips = strict_string_array(obj.get("remoteIPs"))?;
+    let remote_ips = strict_string_array(obj.get_ci("remoteIPs"))?;
     let mut normalized_ips = Vec::new();
     for ip in &remote_ips {
         match ip.parse::<std::net::IpAddr>() {
@@ -6752,7 +6835,7 @@ fn build_udphop_mask(obj: &Map<String, Value>) -> Result<Value, String> {
             },
         }
     }
-    let (mut from, mut to) = int32_range_i32(obj.get("interval"))?;
+    let (mut from, mut to) = int32_range_i32(obj.get_ci("interval"))?;
     if from == 0 && to == 0 {
         from = 30;
         to = 30;
@@ -6760,7 +6843,7 @@ fn build_udphop_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     if from < 5 {
         return Err("interval must be at least 5".into());
     }
-    let ranges = port_ranges(obj.get("remotePorts"))?;
+    let ranges = port_ranges(obj.get_ci("remotePorts"))?;
     let ports = ports_expanded(&ranges);
     let mut out = Map::new();
     if local {
@@ -6827,11 +6910,11 @@ fn parse_custom_item(item: &Value, is_tcp: bool) -> Result<CustomItemRaw<'_>, St
         .as_object()
         .ok_or("json: cannot unmarshal value into Go value of type struct")?;
     let delay = if is_tcp {
-        int32_range_i32(obj.get("delay"))?
+        int32_range_i32(obj.get_ci("delay"))?
     } else {
         (0, 0)
     };
-    let rand = match obj.get("rand") {
+    let rand = match obj.get_ci("rand") {
         None | Some(Value::Null) => 0,
         Some(Value::Number(n)) => {
             let v = n
@@ -6844,22 +6927,22 @@ fn parse_custom_item(item: &Value, is_tcp: bool) -> Result<CustomItemRaw<'_>, St
         }
         Some(_) => return Err("json: cannot unmarshal value into Go value of type int32".into()),
     };
-    let rand_range = match obj.get("randRange") {
+    let rand_range = match obj.get_ci("randRange") {
         None | Some(Value::Null) => None,
         Some(v) => Some(int32_range_i32(Some(v))?),
     };
     let capture = obj
-        .get("capture")
+        .get_ci("capture")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     let typ = obj
-        .get("type")
+        .get_ci("type")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     let reuse = obj
-        .get("reuse")
+        .get_ci("reuse")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -6870,8 +6953,8 @@ fn parse_custom_item(item: &Value, is_tcp: bool) -> Result<CustomItemRaw<'_>, St
         capture,
         typ,
         reuse,
-        packet: obj.get("packet"),
-        transform: obj.get("transform").filter(|v| !v.is_null()),
+        packet: obj.get_ci("packet"),
+        transform: obj.get_ci("transform").filter(|v| !v.is_null()),
     })
 }
 
@@ -6909,11 +6992,11 @@ fn build_custom_transform(t: &Value) -> Result<Value, String> {
     let obj = t
         .as_object()
         .ok_or("json: cannot unmarshal value into Go value of type conf.CustomTransform")?;
-    let op = obj.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    let op = obj.get_ci("op").and_then(|v| v.as_str()).unwrap_or("");
     if op.is_empty() {
         return Err("transform op is required".into());
     }
-    let args = match obj.get("args") {
+    let args = match obj.get_ci("args") {
         Some(Value::Array(a)) => a.clone(),
         None | Some(Value::Null) => Vec::new(),
         Some(_) => {
@@ -6943,11 +7026,14 @@ fn build_custom_transform_arg(arg: &Value) -> Result<Value, String> {
     let obj = arg
         .as_object()
         .ok_or("json: cannot unmarshal value into Go value of type conf.CustomTransformArg")?;
-    let bytes = obj.get("bytes").filter(|v| !v.is_null());
-    let u64 = obj.get("u64").filter(|v| !v.is_null());
-    let reuse = obj.get("reuse").and_then(|v| v.as_str()).unwrap_or("");
-    let metadata = obj.get("metadata").and_then(|v| v.as_str()).unwrap_or("");
-    let transform = obj.get("transform").filter(|v| !v.is_null());
+    let bytes = obj.get_ci("bytes").filter(|v| !v.is_null());
+    let u64 = obj.get_ci("u64").filter(|v| !v.is_null());
+    let reuse = obj.get_ci("reuse").and_then(|v| v.as_str()).unwrap_or("");
+    let metadata = obj
+        .get_ci("metadata")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let transform = obj.get_ci("transform").filter(|v| !v.is_null());
     let mut kinds = 0;
     if bytes.is_some() {
         kinds += 1;
@@ -6967,7 +7053,7 @@ fn build_custom_transform_arg(arg: &Value) -> Result<Value, String> {
     if kinds != 1 {
         return Err("transform arg must set exactly one value".into());
     }
-    let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let typ = obj.get_ci("type").and_then(|v| v.as_str()).unwrap_or("");
     let value = if let Some(b) = bytes {
         json!({ "Value": { "Bytes": prase_byte_slice(Some(b), typ)? } })
     } else if let Some(u) = u64 {
@@ -7080,7 +7166,7 @@ fn build_custom_header_tcp(obj: &Map<String, Value>) -> Result<Value, String> {
 }
 
 fn build_custom_header_udp(obj: &Map<String, Value>) -> Result<Value, String> {
-    let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    let mode = obj.get_ci("mode").and_then(|v| v.as_str()).unwrap_or("");
     match mode {
         "" | "prefix" | "standalone" => {}
         _ => return Err("unknown udp mode".into()),
@@ -7287,9 +7373,9 @@ fn compile_noise_script(script: &str) -> Result<(), String> {
 }
 
 fn build_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
-    let (reset_min, reset_max) = int32_range_i32(obj.get("reset"))?;
+    let (reset_min, reset_max) = int32_range_i32(obj.get_ci("reset"))?;
     let script = obj
-        .get("script")
+        .get_ci("script")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -7302,7 +7388,7 @@ fn build_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     }
     if !script.is_empty() {
         let items = obj
-            .get("noise")
+            .get_ci("noise")
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
@@ -7316,18 +7402,18 @@ fn build_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         return Ok(typed("xray.transport.internet.finalmask.noise.Config", out));
     }
     let mut items_out = Vec::new();
-    if let Some(arr) = obj.get("noise").and_then(|v| v.as_array()) {
+    if let Some(arr) = obj.get_ci("noise").and_then(|v| v.as_array()) {
         for item in arr {
             let iobj = item
                 .as_object()
                 .ok_or("json: cannot unmarshal value into Go value of type conf.NoiseItem")?;
-            let rand = int32_range_i32(iobj.get("rand"))?;
-            let packet = iobj.get("packet").filter(|v| !v.is_null());
+            let rand = int32_range_i32(iobj.get_ci("rand"))?;
+            let packet = iobj.get_ci("packet").filter(|v| !v.is_null());
             if packet.is_some() && rand.1 > 0 {
                 return Err("len(item.Packet) > 0 && item.Rand.To > 0".into());
             }
-            let typ = iobj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let delay = int32_range_i32(iobj.get("delay"))?;
+            let typ = iobj.get_ci("type").and_then(|v| v.as_str()).unwrap_or("");
+            let delay = int32_range_i32(iobj.get_ci("delay"))?;
             if typ.to_lowercase() == "exp" {
                 let exp = match packet {
                     Some(Value::String(s)) => s.clone(),
@@ -7347,7 +7433,7 @@ fn build_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
                 items_out.push(Value::Object(it));
                 continue;
             }
-            let rr = match iobj.get("randRange") {
+            let rr = match iobj.get_ci("randRange") {
                 None | Some(Value::Null) => (0i32, 255i32),
                 Some(v) => int32_range_i32(Some(v))?,
             };
@@ -7452,28 +7538,33 @@ fn xdns_domain_cap(name: &str, len_limit: i32, label_limit: i32) -> Result<usize
 
 fn build_xdns_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let mut domains_out = Vec::new();
-    if let Some(arr) = obj.get("domains").and_then(|v| v.as_array()) {
+    if let Some(arr) = obj.get_ci("domains").and_then(|v| v.as_array()) {
         for d in arr {
             let dobj = d
                 .as_object()
                 .ok_or("json: cannot unmarshal value into Go value of type conf.XDNSDomain")?;
-            let mut len_limit = dobj.get("lenLimit").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mut len_limit = dobj
+                .get_ci("lenLimit")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
             if len_limit == 0 {
                 len_limit = 255;
             }
-            let mut label_limit =
-                dobj.get("labelLimit").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mut label_limit = dobj
+                .get_ci("labelLimit")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
             if label_limit == 0 {
                 label_limit = 63;
             }
-            let edns0 = dobj.get("edns0").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let types: Vec<i32> = match dobj.get("types") {
+            let edns0 = dobj.get_ci("edns0").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let types: Vec<i32> = match dobj.get_ci("types") {
                 Some(Value::Array(arr)) => {
                     arr.iter().map(|x| x.as_i64().unwrap_or(0) as i32).collect()
                 }
                 _ => Vec::new(),
             };
-            let names = strict_string_array(dobj.get("names"))?;
+            let names = strict_string_array(dobj.get_ci("names"))?;
             for name in &names {
                 check_xdns_domain(name, len_limit, label_limit, edns0)?;
                 // 官方 `XDNS.Build`：每个名字过 `xdns.NewDomain` 后打一条
@@ -7501,24 +7592,24 @@ fn build_xdns_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         }
     }
     let mut resolvers_out = Vec::new();
-    if let Some(arr) = obj.get("resolvers").and_then(|v| v.as_array()) {
+    if let Some(arr) = obj.get_ci("resolvers").and_then(|v| v.as_array()) {
         for r in arr {
             let robj = r
                 .as_object()
                 .ok_or("json: cannot unmarshal value into Go value of type conf.XDNSResolver")?;
-            let mut worker = robj.get("worker").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mut worker = robj.get_ci("worker").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             if worker == 0 {
                 worker = 32;
             }
-            let tls_config = match robj.get("tlsConfig").filter(|v| !v.is_null()) {
+            let tls_config = match robj.get_ci("tlsConfig").filter(|v| !v.is_null()) {
                 Some(v) => Some(build_tls_config(v)?),
                 None => None,
             };
-            let quic_config = match robj.get("quicConfig").filter(|v| !v.is_null()) {
+            let quic_config = match robj.get_ci("quicConfig").filter(|v| !v.is_null()) {
                 Some(v) => Some(build_quic_params(v)?),
                 None => None,
             };
-            let addrs = strict_string_array(robj.get("addrs"))?;
+            let addrs = strict_string_array(robj.get_ci("addrs"))?;
             for addr in &addrs {
                 let (scheme, rest) = if let Some((s, r)) = addr.split_once("://") {
                     (s.to_string(), r.to_string())
@@ -7566,7 +7657,10 @@ fn build_xdns_mask(obj: &Map<String, Value>) -> Result<Value, String> {
             }
         }
     }
-    let extra_poll = obj.get("extraPoll").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let extra_poll = obj
+        .get_ci("extraPoll")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
     if !(0..=3).contains(&extra_poll) {
         return Err("c.ExtraPoll < 0 || c.ExtraPoll > 3".into());
     }
@@ -7606,7 +7700,7 @@ fn path_unescape(text: &str) -> Result<String, String> {
 }
 
 fn build_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
-    let raw = obj.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let raw = obj.get_ci("url").and_then(|v| v.as_str()).unwrap_or("");
     let (scheme_raw, rest) = raw
         .split_once("://")
         .ok_or_else(|| "parse \"\": missing protocol scheme".to_string())?;
@@ -7657,7 +7751,7 @@ fn build_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     if id.is_empty() {
         return Err("invalid id ".into());
     }
-    let stun = strict_string_array(obj.get("stunServers"))?;
+    let stun = strict_string_array(obj.get_ci("stunServers"))?;
     if stun.is_empty() {
         return Err("empty stunServers".into());
     }
@@ -7666,7 +7760,7 @@ fn build_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
             return Err(format!("address {s}: missing port in address"));
         }
     }
-    let tls_config = match obj.get("tlsConfig").filter(|v| !v.is_null()) {
+    let tls_config = match obj.get_ci("tlsConfig").filter(|v| !v.is_null()) {
         Some(v) => Some(build_tls_config(v)?),
         None => None,
     };
@@ -7684,31 +7778,31 @@ fn build_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         out.insert("tlsConfig".into(), t);
     }
     let ip_mode = obj
-        .get("ipMode")
+        .get_ci("ipMode")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
     if !ip_mode.is_empty() {
         out.insert("IPMode".into(), json!(ip_mode));
     }
-    if let Some(pm) = obj.get("portMapping").filter(|v| !v.is_null()) {
+    if let Some(pm) = obj.get_ci("portMapping").filter(|v| !v.is_null()) {
         let pmobj = pm
             .as_object()
             .ok_or("json: cannot unmarshal value into Go value of type realm.PortMapping")?;
         let mut m = Map::new();
         if pmobj
-            .get("enabled")
+            .get_ci("enabled")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
             m.insert("enabled".into(), json!(true));
         }
-        if let Some(t) = pmobj.get("timeout").and_then(|v| v.as_i64()) {
+        if let Some(t) = pmobj.get_ci("timeout").and_then(|v| v.as_i64()) {
             if t != 0 {
                 m.insert("timeout".into(), json!(t));
             }
         }
-        if let Some(l) = pmobj.get("lifetime").and_then(|v| v.as_i64()) {
+        if let Some(l) = pmobj.get_ci("lifetime").and_then(|v| v.as_i64()) {
             if l != 0 {
                 m.insert("lifetime".into(), json!(l));
             }
@@ -7726,7 +7820,7 @@ fn build_quic_params(raw: &Value) -> Result<Value, String> {
         .as_object()
         .ok_or("json: cannot unmarshal value into Go value of type conf.QuicParamsConfig")?;
     let bbr_profile = obj
-        .get("bbrProfile")
+        .get_ci("bbrProfile")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
@@ -7735,8 +7829,8 @@ fn build_quic_params(raw: &Value) -> Result<Value, String> {
         "conservative" | "standard" | "aggressive" => bbr_profile.clone(),
         _ => return Err("unknown bbr profile".into()),
     };
-    let up = bandwidth_bps(obj.get("brutalUp"))?;
-    let down = bandwidth_bps(obj.get("brutalDown"))?;
+    let up = bandwidth_bps(obj.get_ci("brutalUp"))?;
+    let down = bandwidth_bps(obj.get_ci("brutalDown"))?;
     if up > 0 && up < 65536 {
         return Err("BrutalUp must be at least 65536 bytes per second".into());
     }
@@ -7744,7 +7838,7 @@ fn build_quic_params(raw: &Value) -> Result<Value, String> {
         return Err("BrutalDown must be at least 65536 bytes per second".into());
     }
     let congestion = obj
-        .get("congestion")
+        .get_ci("congestion")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
@@ -8104,7 +8198,7 @@ fn parse_uuid(text: &str) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
-    let profiles = match obj.get("profiles") {
+    let profiles = match obj.get_ci("profiles") {
         Some(Value::Array(a)) => a.clone(),
         None | Some(Value::Null) => Vec::new(),
         Some(_) => {
@@ -8116,7 +8210,10 @@ pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> 
     if profiles.is_empty() {
         return Err("minecraft profiles are required".into());
     }
-    let password = obj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    let password = obj
+        .get_ci("password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if password.is_empty() {
         return Err("empty password".into());
     }
@@ -8133,7 +8230,10 @@ pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> 
             p.as_object()
                 .ok_or("json: cannot unmarshal value into Go value of type conf.XMCProfile")?
         };
-        let username = pobj.get("username").and_then(|v| v.as_str()).unwrap_or("");
+        let username = pobj
+            .get_ci("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let ok_username = username.len() >= 3
             && username.len() <= 16
             && username
@@ -8145,16 +8245,16 @@ pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> 
                 username
             ));
         }
-        let uuid_text = pobj.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+        let uuid_text = pobj.get_ci("uuid").and_then(|v| v.as_str()).unwrap_or("");
         let uuid = parse_uuid(uuid_text).map_err(|e| {
             format!("build minecraft profile {idx}: invalid minecraft profile UUID: {e}")
         })?;
         let textures_value = pobj
-            .get("texturesValue")
+            .get_ci("texturesValue")
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let textures_signature = pobj
-            .get("texturesSignature")
+            .get_ci("texturesSignature")
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if textures_value.is_empty() || textures_signature.is_empty() {
@@ -8173,7 +8273,10 @@ pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> 
     out.insert("password".into(), json!(password));
     out.insert("rsaPrivateKey".into(), json!(private));
     out.insert("rsaPublicKey".into(), json!(public));
-    let hostname = obj.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
+    let hostname = obj
+        .get_ci("hostname")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if !hostname.is_empty() {
         out.insert("hostname".into(), json!(hostname));
     }
@@ -8187,11 +8290,11 @@ fn build_mask(raw: &Value, tcp: bool) -> Result<Value, String> {
         .as_object()
         .ok_or("json: cannot unmarshal value into Go value of type conf.Mask")?;
     let mask_type = obj
-        .get("type")
+        .get_ci("type")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
-    let settings = obj.get("settings").filter(|v| !v.is_null());
+    let settings = obj.get_ci("settings").filter(|v| !v.is_null());
     let settings_obj = mask_obj(settings, &mask_type)?;
     match (tcp, mask_type.as_str()) {
         (_, "filter") => build_filter_mask(settings_obj),
@@ -8216,7 +8319,7 @@ fn build_final_mask(raw: &Value) -> Result<(Vec<Value>, Vec<Value>, Option<Value
         .as_object()
         .ok_or("json: cannot unmarshal value into Go value of type conf.FinalMask")?;
     let mut tcps = Vec::new();
-    if let Some(arr) = obj.get("tcp").and_then(|v| v.as_array()) {
+    if let Some(arr) = obj.get_ci("tcp").and_then(|v| v.as_array()) {
         for mask in arr {
             let m = build_mask(mask, true).map_err(|e| {
                 format!("failed to build mask with type {}: {e}", mask_type_of(mask))
@@ -8225,7 +8328,7 @@ fn build_final_mask(raw: &Value) -> Result<(Vec<Value>, Vec<Value>, Option<Value
         }
     }
     let mut udps = Vec::new();
-    if let Some(arr) = obj.get("udp").and_then(|v| v.as_array()) {
+    if let Some(arr) = obj.get_ci("udp").and_then(|v| v.as_array()) {
         for mask in arr {
             let m = build_mask(mask, false).map_err(|e| {
                 format!("failed to build mask with type {}: {e}", mask_type_of(mask))
@@ -8233,7 +8336,7 @@ fn build_final_mask(raw: &Value) -> Result<(Vec<Value>, Vec<Value>, Option<Value
             udps.push(m);
         }
     }
-    let quic = match obj.get("quicParams").filter(|v| !v.is_null()) {
+    let quic = match obj.get_ci("quicParams").filter(|v| !v.is_null()) {
         Some(v) => Some(build_quic_params(v)?),
         None => None,
     };
@@ -8278,10 +8381,10 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     )?;
 
     let mut network = obj
-        .get("network")
+        .get_ci("network")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    if let Some(m) = obj.get("method").and_then(|v| v.as_str()) {
+    if let Some(m) = obj.get_ci("method").and_then(|v| v.as_str()) {
         network = Some(m.to_string());
     }
     let proto = match network.as_deref() {
@@ -8301,13 +8404,13 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     };
     let xdrive_h3 = proto == "xdrive"
         && obj
-            .get("tlsSettings")
+            .get_ci("tlsSettings")
             .and_then(|v| v.as_object())
             .and_then(|o| get_ci(o, "alpn"))
             .and_then(|v| v.as_array())
             .map(|a| a.len() == 1 && a[0].as_str() == Some("h3"))
             .unwrap_or(false);
-    let sec = lower(obj.get("security"));
+    let sec = lower(obj.get_ci("security"));
     let mut security_type: Option<&str> = None;
     let mut security = Vec::new();
     match sec.as_str() {
@@ -8315,7 +8418,7 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
         "tls" => {
             let empty = Value::Object(Map::new());
             let settings = obj
-                .get("tlsSettings")
+                .get_ci("tlsSettings")
                 .filter(|v| !v.is_null())
                 .unwrap_or(&empty);
             security.push(build_tls_config(settings)?);
@@ -8326,7 +8429,7 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
                 return Err("REALITY only supports RAW, XHTTP and gRPC for now.".into());
             }
             let settings = obj
-                .get("realitySettings")
+                .get_ci("realitySettings")
                 .filter(|v| !v.is_null())
                 .ok_or("REALITY: Empty \"realitySettings\".")?;
             security.push(build_reality_config(settings)?);
@@ -8339,44 +8442,44 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     }
     let mut transports = Vec::new();
     if let Some(t) = obj
-        .get("rawSettings")
+        .get_ci("rawSettings")
         .filter(|v| !v.is_null())
-        .or(obj.get("tcpSettings").filter(|v| !v.is_null()))
+        .or(obj.get_ci("tcpSettings").filter(|v| !v.is_null()))
     {
         transports.push(transport_config("tcp", build_tcp_settings(t)?));
     }
-    let mut xhttp = obj.get("xhttpSettings").filter(|v| !v.is_null());
-    if let Some(t) = obj.get("splithttpSettings").filter(|v| !v.is_null()) {
+    let mut xhttp = obj.get_ci("xhttpSettings").filter(|v| !v.is_null());
+    if let Some(t) = obj.get_ci("splithttpSettings").filter(|v| !v.is_null()) {
         xhttp = Some(t);
     }
     if let Some(t) = xhttp {
         transports.push(transport_config("splithttp", build_xhttp_settings(t)?));
     }
-    if let Some(t) = obj.get("kcpSettings").filter(|v| !v.is_null()) {
+    if let Some(t) = obj.get_ci("kcpSettings").filter(|v| !v.is_null()) {
         transports.push(transport_config("mkcp", build_kcp_settings(t)?));
     }
-    if let Some(t) = obj.get("grpcSettings").filter(|v| !v.is_null()) {
+    if let Some(t) = obj.get_ci("grpcSettings").filter(|v| !v.is_null()) {
         transports.push(transport_config("grpc", build_grpc_settings(t)?));
     }
-    if let Some(t) = obj.get("wsSettings").filter(|v| !v.is_null()) {
+    if let Some(t) = obj.get_ci("wsSettings").filter(|v| !v.is_null()) {
         transports.push(transport_config(
             "websocket",
             build_ws_settings(t, "wsSettings")?,
         ));
     }
-    if let Some(t) = obj.get("httpupgradeSettings").filter(|v| !v.is_null()) {
+    if let Some(t) = obj.get_ci("httpupgradeSettings").filter(|v| !v.is_null()) {
         transports.push(transport_config(
             "httpupgrade",
             build_httpupgrade_settings(t)?,
         ));
     }
-    if let Some(t) = obj.get("hysteriaSettings").filter(|v| !v.is_null()) {
+    if let Some(t) = obj.get_ci("hysteriaSettings").filter(|v| !v.is_null()) {
         transports.push(transport_config("hysteria", build_hysteria_settings(t)?));
     }
-    if let Some(t) = obj.get("masqueSettings").filter(|v| !v.is_null()) {
+    if let Some(t) = obj.get_ci("masqueSettings").filter(|v| !v.is_null()) {
         transports.push(transport_config("masque", build_masque_settings(t)?));
     }
-    if let Some(t) = obj.get("xdriveSettings").filter(|v| !v.is_null()) {
+    if let Some(t) = obj.get_ci("xdriveSettings").filter(|v| !v.is_null()) {
         transports.push(transport_config(
             "xdrive",
             build_xdrive_settings(t, xdrive_h3)?,
@@ -8387,7 +8490,7 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     if !transports.is_empty() {
         out.insert("transportSettings".into(), Value::Array(transports));
     }
-    if let Some(addr) = obj.get("address").filter(|v| !v.is_null()) {
+    if let Some(addr) = obj.get_ci("address").filter(|v| !v.is_null()) {
         out.insert("address".into(), ip_or_domain(&addr_address_text(addr)?));
     }
     if let Some(port) = opt_u32(obj, "port") {
@@ -8395,11 +8498,11 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
             out.insert("port".into(), json!(port));
         }
     }
-    if let Some(sockopt) = obj.get("sockopt").filter(|v| !v.is_null()) {
+    if let Some(sockopt) = obj.get_ci("sockopt").filter(|v| !v.is_null()) {
         out.insert("socketSettings".into(), build_sockopt(sockopt)?);
     }
     let mut final_mask: Option<(Vec<Value>, Vec<Value>, Option<Value>)> = None;
-    if let Some(fm) = obj.get("finalmask").filter(|v| !v.is_null()) {
+    if let Some(fm) = obj.get_ci("finalmask").filter(|v| !v.is_null()) {
         let built = build_final_mask(fm)?;
         if !built.0.is_empty() {
             out.insert("tcpmasks".into(), Value::Array(built.0.clone()));
@@ -8421,7 +8524,7 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     if xdrive_h3 {
         if let Some((_, udps, quic)) = &final_mask {
             let service = obj
-                .get("xdriveSettings")
+                .get_ci("xdriveSettings")
                 .and_then(|v| v.as_object())
                 .and_then(|o| o.get("service"))
                 .and_then(|v| v.as_str())
@@ -8463,19 +8566,19 @@ fn ip_or_domain(text: &str) -> Value {
 fn build_api(cfg: &Value) -> Result<Value, String> {
     let obj = cfg.as_object().ok_or("api 必须是对象")?;
     strict_keys(obj, &["tag", "listen", "services"], "api")?;
-    let tag = obj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+    let tag = obj.get_ci("tag").and_then(|v| v.as_str()).unwrap_or("");
     if tag.is_empty() {
         return Err("API tag can't be empty.".into());
     }
     let mut out = Map::new();
     out.insert("tag".into(), json!(tag));
-    if let Some(listen) = obj.get("listen").and_then(|v| v.as_str()) {
+    if let Some(listen) = obj.get_ci("listen").and_then(|v| v.as_str()) {
         if !listen.is_empty() {
             out.insert("listen".into(), json!(listen));
         }
     }
     let mut services = Vec::new();
-    for name in string_list(obj.get("services")) {
+    for name in string_list(obj.get_ci("services")) {
         let ty = match name.to_lowercase().as_str() {
             "reflectionservice" => "xray.app.commander.ReflectionConfig",
             "handlerservice" => "xray.app.proxyman.command.Config",
@@ -8571,7 +8674,7 @@ fn dns_policy_key(
 }
 
 fn nameserver_field_list(obj: &Map<String, Value>, key: &str) -> Vec<String> {
-    get_ci(obj, key)
+    obj.get_ci(key)
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
@@ -8616,7 +8719,8 @@ fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
                 ],
                 "dns server",
             )?;
-            let raw_address = get_ci(obj, "address")
+            let raw_address = obj
+                .get_ci("address")
                 .and_then(|v| v.as_str())
                 .ok_or("nameserver address is not specified")?;
             let addr = resolve_env_address(raw_address);
@@ -8629,18 +8733,20 @@ fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
                 }
             }
             ns.insert("address".into(), typed("xray.common.net.Endpoint", ep));
-            if let Some(id) = get_ci(obj, "id").and_then(|v| v.as_str()) {
+            if let Some(id) = obj.get_ci("id").and_then(|v| v.as_str()) {
                 if !id.is_empty() {
                     ns.insert("id".into(), json!(id));
                 }
             }
-            let client_ip = get_ci(obj, "clientIp")
+            let client_ip = obj
+                .get_ci("clientIp")
                 .and_then(|v| v.as_str())
                 .map(resolve_env_address);
             if let Some(ci) = &client_ip {
                 ns.insert("clientIp".into(), Value::Array(ip_bytes(ci)?));
             }
-            let skip = get_ci(obj, "skipFallback")
+            let skip = obj
+                .get_ci("skipFallback")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if skip {
@@ -8648,7 +8754,7 @@ fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
             }
             let domains = nameserver_field_list(obj, "domains");
             if !domains.is_empty() {
-                let rules = build_domain_rules(get_ci(obj, "domains"))?;
+                let rules = build_domain_rules(obj.get_ci("domains"))?;
                 if !rules.is_empty() {
                     ns.insert("domain".into(), Value::Array(rules));
                 }
@@ -8697,41 +8803,45 @@ fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
             if act_unprior {
                 ns.insert("actUnprior".into(), Value::Bool(true));
             }
-            let qs = get_ci(obj, "queryStrategy")
+            let qs = obj
+                .get_ci("queryStrategy")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let qs_name = resolve_dns_query_strategy(qs);
             if qs_name != "USE_IP" {
                 ns.insert("queryStrategy".into(), json!(qs_name));
             }
-            if let Some(tag) = get_ci(obj, "tag").and_then(|v| v.as_str()) {
+            if let Some(tag) = obj.get_ci("tag").and_then(|v| v.as_str()) {
                 if !tag.is_empty() {
                     ns.insert("tag".into(), json!(tag));
                 }
             }
-            if let Some(t) = get_ci(obj, "timeoutMs").and_then(|v| v.as_u64()) {
+            if let Some(t) = obj.get_ci("timeoutMs").and_then(|v| v.as_u64()) {
                 if t != 0 {
                     ns.insert("timeoutMs".into(), json!(t));
                 }
             }
-            if get_ci(obj, "disableCache")
+            if obj
+                .get_ci("disableCache")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
                 ns.insert("disableCache".into(), Value::Bool(true));
             }
-            if get_ci(obj, "serveStale")
+            if obj
+                .get_ci("serveStale")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
                 ns.insert("serveStale".into(), Value::Bool(true));
             }
-            if let Some(ttl) = get_ci(obj, "serveExpiredTTL").and_then(|v| v.as_u64()) {
+            if let Some(ttl) = obj.get_ci("serveExpiredTTL").and_then(|v| v.as_u64()) {
                 if ttl != 0 {
                     ns.insert("serveExpiredTTL".into(), json!(ttl));
                 }
             }
-            if get_ci(obj, "finalQuery")
+            if obj
+                .get_ci("finalQuery")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
@@ -8741,7 +8851,7 @@ fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
                 client_ip.as_deref(),
                 skip,
                 qs,
-                get_ci(obj, "tag").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get_ci("tag").and_then(|v| v.as_str()).unwrap_or(""),
                 &domains,
                 &expected_raw,
                 &expect_raw,
@@ -8865,15 +8975,18 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
         ],
         "dns",
     )?;
-    let script = obj.get("script").and_then(|v| v.as_str()).unwrap_or("");
+    let script = obj.get_ci("script").and_then(|v| v.as_str()).unwrap_or("");
     if !script.is_empty() {
-        let conflict = get_ci(obj, "disableFallback")
+        let conflict = obj
+            .get_ci("disableFallback")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-            || get_ci(obj, "disableFallbackIfMatch")
+            || obj
+                .get_ci("disableFallbackIfMatch")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
-            || get_ci(obj, "enableParallelQuery")
+            || obj
+                .get_ci("enableParallelQuery")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
         if conflict {
@@ -8884,13 +8997,13 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
         }
     }
     let mut out = Map::new();
-    if let Some(qs) = get_ci(obj, "queryStrategy").and_then(|v| v.as_str()) {
+    if let Some(qs) = obj.get_ci("queryStrategy").and_then(|v| v.as_str()) {
         let name = resolve_dns_query_strategy(qs);
         if name != "USE_IP" {
             out.insert("queryStrategy".into(), json!(name));
         }
     }
-    if let Some(servers) = obj.get("servers").filter(|v| !v.is_null()) {
+    if let Some(servers) = obj.get_ci("servers").filter(|v| !v.is_null()) {
         let arr = servers.as_array().ok_or("dns.servers 必须是数组")?;
         let mut list = Vec::new();
         let mut policy: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
@@ -8931,18 +9044,19 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
             out.insert("nameServer".into(), Value::Array(list));
         }
     }
-    if let Some(hosts) = obj.get("hosts").filter(|v| !v.is_null()) {
+    if let Some(hosts) = obj.get_ci("hosts").filter(|v| !v.is_null()) {
         let list = build_dns_hosts(hosts)?;
         if !list.is_empty() {
             out.insert("staticHosts".into(), Value::Array(list));
         }
     }
-    if get_ci(obj, "useSystemHosts")
+    if obj
+        .get_ci("useSystemHosts")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         let mut list: Vec<Value> = obj
-            .get("hosts")
+            .get_ci("hosts")
             .filter(|v| !v.is_null())
             .and_then(|v| build_dns_hosts(v).ok())
             .unwrap_or_default();
@@ -8951,7 +9065,7 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
             out.insert("staticHosts".into(), Value::Array(list));
         }
     }
-    if let Some(ci) = get_ci(obj, "clientIp").and_then(|v| v.as_str()) {
+    if let Some(ci) = obj.get_ci("clientIp").and_then(|v| v.as_str()) {
         out.insert(
             "clientIp".into(),
             Value::Array(ip_bytes(&resolve_env_address(ci))?),
@@ -8978,7 +9092,7 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
             _ => {}
         }
     }
-    if let Some(n) = obj.get("serveExpiredTTL").and_then(|v| v.as_u64()) {
+    if let Some(n) = obj.get_ci("serveExpiredTTL").and_then(|v| v.as_u64()) {
         if n != 0 {
             out.insert("serveExpiredTTL".into(), json!(n));
         }
@@ -8999,7 +9113,7 @@ fn build_mux(cfg: &Value) -> Result<Value, String> {
         "mux",
     )?;
     let mut relay = obj
-        .get("xudpProxyUDP443")
+        .get_ci("xudpProxyUDP443")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -9011,18 +9125,18 @@ fn build_mux(cfg: &Value) -> Result<Value, String> {
     }
     let mut out = Map::new();
     if obj
-        .get("enabled")
+        .get_ci("enabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         out.insert("enabled".into(), json!(true));
     }
-    if let Some(n) = obj.get("concurrency").and_then(|v| v.as_i64()) {
+    if let Some(n) = obj.get_ci("concurrency").and_then(|v| v.as_i64()) {
         if n != 0 {
             out.insert("concurrency".into(), json!(n));
         }
     }
-    if let Some(n) = obj.get("xudpConcurrency").and_then(|v| v.as_i64()) {
+    if let Some(n) = obj.get_ci("xudpConcurrency").and_then(|v| v.as_i64()) {
         if n != 0 {
             out.insert("xudpConcurrency".into(), json!(n));
         }
@@ -9064,12 +9178,12 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
     )?;
     // receiveOriginalDestAddress：conf.SocketConfig 没有这个字段，官方静默忽略。
     let mut out = Map::new();
-    if let Some(n) = get_ci(obj, "mark").and_then(|v| v.as_i64()) {
+    if let Some(n) = obj.get_ci("mark").and_then(|v| v.as_i64()) {
         if n != 0 {
             out.insert("mark".into(), json!(n));
         }
     }
-    let tfo = match get_ci(obj, "tcpFastOpen") {
+    let tfo = match obj.get_ci("tcpFastOpen") {
         None | Some(Value::Null) => 0i64,
         Some(Value::Bool(true)) => 256,
         Some(Value::Bool(false)) => -1,
@@ -9082,13 +9196,13 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
     if tfo != 0 {
         out.insert("tfo".into(), json!(tfo));
     }
-    let tproxy = match lower(get_ci(obj, "tproxy")).as_str() {
+    let tproxy = match lower(obj.get_ci("tproxy")).as_str() {
         "tproxy" => "TProxy",
         "redirect" => "Redirect",
         _ => "Off",
     };
     out.insert("tproxy".into(), json!(tproxy));
-    let strategy = match lower(get_ci(obj, "domainStrategy")).as_str() {
+    let strategy = match lower(obj.get_ci("domainStrategy")).as_str() {
         "" | "asis" => "AS_IS",
         "useip" => "USE_IP",
         "useipv4" => "USE_IP4",
@@ -9104,7 +9218,7 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
     };
     out.insert("domainStrategy".into(), json!(strategy));
     if obj
-        .get("acceptProxyProtocol")
+        .get_ci("acceptProxyProtocol")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
@@ -9115,7 +9229,7 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
         ("tcpCongestion", "tcpCongestion"),
         ("interface", "interface"),
     ] {
-        if let Some(text) = get_ci(obj, json_key).and_then(|v| v.as_str()) {
+        if let Some(text) = obj.get_ci(json_key).and_then(|v| v.as_str()) {
             if !text.is_empty() {
                 out.insert(proto_key.into(), json!(text));
             }
@@ -9128,7 +9242,7 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
         ("tcpMaxSeg", "tcpMaxSeg"),
         ("tcpUserTimeout", "tcpUserTimeout"),
     ] {
-        if let Some(n) = get_ci(obj, json_key).and_then(|v| v.as_i64()) {
+        if let Some(n) = obj.get_ci(json_key).and_then(|v| v.as_i64()) {
             if n != 0 {
                 out.insert(proto_key.into(), json!(n));
             }
@@ -9139,14 +9253,15 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
         ("v6only", "v6only"),
         ("tcpMptcp", "tcpMptcp"),
     ] {
-        if get_ci(obj, json_key)
+        if obj
+            .get_ci(json_key)
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
             out.insert(proto_key.into(), json!(true));
         }
     }
-    let aps = match lower(get_ci(obj, "addressPortStrategy")).as_str() {
+    let aps = match lower(obj.get_ci("addressPortStrategy")).as_str() {
         "" | "none" => "None",
         "srvportonly" => "SrvPortOnly",
         "srvaddressonly" => "SrvAddressOnly",
@@ -9157,7 +9272,7 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
         other => return Err(format!("unsupported address and port strategy: {other}")),
     };
     out.insert("addressPortStrategy".into(), json!(aps));
-    if let Some(list) = get_ci(obj, "customSockopt").and_then(|v| v.as_array()) {
+    if let Some(list) = obj.get_ci("customSockopt").and_then(|v| v.as_array()) {
         let mut opts = Vec::new();
         for item in list {
             let o = item
@@ -9189,7 +9304,7 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
             out.insert("customSockopt".into(), Value::Array(opts));
         }
     }
-    let names = string_list(get_ci(obj, "trustedXForwardedFor"));
+    let names = string_list(obj.get_ci("trustedXForwardedFor"));
     if !names.is_empty() {
         out.insert("trustedXForwardedFor".into(), json!(names));
     }
@@ -9199,7 +9314,7 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
     let mut interleave = 1u64;
     let mut max_try = 4u64;
     let mut delay = 0u64;
-    if let Some(h) = get_ci(obj, "happyEyeballs").filter(|v| !v.is_null()) {
+    if let Some(h) = obj.get_ci("happyEyeballs").filter(|v| !v.is_null()) {
         let hobj = h.as_object().ok_or("sockopt.happyEyeballs 必须是对象")?;
         strict_keys(
             hobj,
@@ -9212,7 +9327,7 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
             "sockopt.happyEyeballs",
         )?;
         v6 = hobj
-            .get("prioritizeIPv6")
+            .get_ci("prioritizeIPv6")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if let Some(n) = get_ci(hobj, "interleave").and_then(|v| v.as_u64()) {
@@ -9245,12 +9360,12 @@ fn build_loopback(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().ok_or("loopback settings 必须是对象")?;
     strict_keys(obj, &["inboundTag", "sniffing"], "loopback settings")?;
     let mut out = Map::new();
-    if let Some(tag) = obj.get("inboundTag").and_then(|v| v.as_str()) {
+    if let Some(tag) = obj.get_ci("inboundTag").and_then(|v| v.as_str()) {
         if !tag.is_empty() {
             out.insert("inboundTag".into(), json!(tag));
         }
     }
-    if let Some(sn) = obj.get("sniffing").filter(|v| !v.is_null()) {
+    if let Some(sn) = obj.get_ci("sniffing").filter(|v| !v.is_null()) {
         out.insert(
             "sniffing".into(),
             build_sniffing(sn).map_err(|e| format!("failed to build sniffing config: {e}"))?,
@@ -9278,17 +9393,20 @@ fn build_dokodemo(settings: &Value) -> Result<Value, String> {
         ],
         "dokodemo-door settings",
     )?;
-    let mut networks = obj.get("allowedNetwork");
-    if let Some(n) = obj.get("network") {
+    let mut networks = obj.get_ci("allowedNetwork");
+    if let Some(n) = obj.get_ci("network") {
         networks = Some(n);
     }
-    let mut address = obj.get("address").and_then(|v| v.as_str());
-    if let Some(a) = obj.get("rewriteAddress").and_then(|v| v.as_str()) {
+    let mut address = obj.get_ci("address").and_then(|v| v.as_str());
+    if let Some(a) = obj.get_ci("rewriteAddress").and_then(|v| v.as_str()) {
         address = Some(a);
     }
-    let mut port = obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
     if port == 0 {
-        port = obj.get("rewritePort").and_then(|v| v.as_u64()).unwrap_or(0);
+        port = obj
+            .get_ci("rewritePort")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
     }
     let mut out = Map::new();
     // 官方 `NetworkList.Build()` 在 nil 时返回 `[TCP]`，所以不写 network 也要落 TCP。
@@ -9305,7 +9423,7 @@ fn build_dokodemo(settings: &Value) -> Result<Value, String> {
     if port != 0 {
         out.insert("rewritePort".into(), json!(port));
     }
-    if let Some(pm) = obj.get("portMap").filter(|v| !v.is_null()) {
+    if let Some(pm) = obj.get_ci("portMap").filter(|v| !v.is_null()) {
         let pmap = string_map(Some(pm), "dokodemo-door settings.portMap")?;
         for (k, v) in &pmap {
             let text = v.as_str().unwrap_or("");
@@ -9319,13 +9437,13 @@ fn build_dokodemo(settings: &Value) -> Result<Value, String> {
         }
     }
     if obj
-        .get("followRedirect")
+        .get_ci("followRedirect")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
         out.insert("followRedirect".into(), json!(true));
     }
-    if let Some(n) = obj.get("userLevel").and_then(|v| v.as_u64()) {
+    if let Some(n) = obj.get_ci("userLevel").and_then(|v| v.as_u64()) {
         if n != 0 {
             out.insert("userLevel".into(), json!(n));
         }
@@ -9348,13 +9466,14 @@ fn build_sniffing(v: &Value) -> Result<Value, String> {
         "sniffing",
     )?;
     let mut out = Map::new();
-    if get_ci(obj, "enabled")
+    if obj
+        .get_ci("enabled")
         .and_then(|x| x.as_bool())
         .unwrap_or(false)
     {
         out.insert("enabled".into(), Value::Bool(true));
     }
-    if let Some(list) = get_ci(obj, "destOverride").filter(|x| !x.is_null()) {
+    if let Some(list) = obj.get_ci("destOverride").filter(|x| !x.is_null()) {
         let arr = list.as_array().ok_or("destOverride 必须是数组")?;
         let mut protocols = Vec::new();
         for item in arr {
@@ -9372,25 +9491,27 @@ fn build_sniffing(v: &Value) -> Result<Value, String> {
             out.insert("destinationOverride".into(), Value::Array(protocols));
         }
     }
-    if let Some(d) = get_ci(obj, "domainsExcluded").filter(|x| !x.is_null()) {
+    if let Some(d) = obj.get_ci("domainsExcluded").filter(|x| !x.is_null()) {
         let rules = build_domain_rules(Some(d))?;
         if !rules.is_empty() {
             out.insert("domainsExcluded".into(), Value::Array(rules));
         }
     }
-    if let Some(i) = get_ci(obj, "ipsExcluded").filter(|x| !x.is_null()) {
+    if let Some(i) = obj.get_ci("ipsExcluded").filter(|x| !x.is_null()) {
         let rules = build_ip_rules(Some(i))?;
         if !rules.is_empty() {
             out.insert("ipsExcluded".into(), Value::Array(rules));
         }
     }
-    if get_ci(obj, "metadataOnly")
+    if obj
+        .get_ci("metadataOnly")
         .and_then(|x| x.as_bool())
         .unwrap_or(false)
     {
         out.insert("metadataOnly".into(), Value::Bool(true));
     }
-    if get_ci(obj, "routeOnly")
+    if obj
+        .get_ci("routeOnly")
         .and_then(|x| x.as_bool())
         .unwrap_or(false)
     {
@@ -9464,23 +9585,23 @@ fn address_text_of(v: &Value) -> Option<String> {
 
 fn vless_facts(settings: &Value) -> Option<(String, String, String, bool, u32)> {
     let obj = settings.as_object()?;
-    if let Some(addr) = obj.get("address").filter(|v| !v.is_null()) {
+    if let Some(addr) = obj.get_ci("address").filter(|v| !v.is_null()) {
         let address = address_text_of(addr)?;
         let encryption = obj
-            .get("encryption")
+            .get_ci("encryption")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
         let flow = obj
-            .get("flow")
+            .get_ci("flow")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let reverse = obj.get("reverse").map(|v| !v.is_null()).unwrap_or(false);
-        let testpre = obj.get("testpre").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let reverse = obj.get_ci("reverse").map(|v| !v.is_null()).unwrap_or(false);
+        let testpre = obj.get_ci("testpre").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         return Some((address, encryption, flow, reverse, testpre));
     }
-    let vnext = obj.get("vnext").and_then(|v| v.as_array())?;
+    let vnext = obj.get_ci("vnext").and_then(|v| v.as_array())?;
     let first = vnext.first()?;
     let address = first.get("address").and_then(address_text_of)?;
     let user = first
@@ -9510,10 +9631,10 @@ fn vless_facts(settings: &Value) -> Option<(String, String, String, bool, u32)> 
 
 fn trojan_address(settings: &Value) -> Option<String> {
     let obj = settings.as_object()?;
-    if let Some(addr) = obj.get("address").filter(|v| !v.is_null()) {
+    if let Some(addr) = obj.get_ci("address").filter(|v| !v.is_null()) {
         return address_text_of(addr);
     }
-    let servers = obj.get("servers").and_then(|v| v.as_array())?;
+    let servers = obj.get_ci("servers").and_then(|v| v.as_array())?;
     servers
         .first()
         .and_then(|s| s.get("address"))
@@ -9570,7 +9691,7 @@ fn validate_xdrive_inbound(
     }
     let obj = settings.as_object().ok_or("VLESS settings 必须是对象")?;
     let decryption = obj
-        .get("decryption")
+        .get_ci("decryption")
         .and_then(|v| v.as_str())
         .unwrap_or("none");
     if decryption == "none" {
@@ -9580,8 +9701,8 @@ fn validate_xdrive_inbound(
         );
     }
     let users = obj
-        .get("users")
-        .or_else(|| obj.get("clients"))
+        .get_ci("users")
+        .or_else(|| obj.get_ci("clients"))
         .and_then(|v| v.as_array());
     if let Some(list) = users {
         for u in list {
@@ -9770,37 +9891,37 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
         ],
         "inbound",
     )?;
-    let protocol = lower(obj.get("protocol"));
+    let protocol = lower(obj.get_ci("protocol"));
     if protocol.is_empty() {
         return Err("inbound 缺少 protocol".into());
     }
     let mut receiver = Map::new();
-    let listen = obj.get("listen").and_then(|v| v.as_str()).unwrap_or("");
+    let listen = obj.get_ci("listen").and_then(|v| v.as_str()).unwrap_or("");
     if protocol != "tun" {
         if listen.is_empty() {
             let port = obj
-                .get("port")
+                .get_ci("port")
                 .ok_or("Listen on AnyIP but no Port(s) set in InboundDetour.")?;
             receiver.insert("portList".into(), port.clone());
         } else {
             receiver.insert("listen".into(), json!(listen));
             if is_ip_or_localhost(listen) {
                 let port = obj
-                    .get("port")
+                    .get_ci("port")
                     .ok_or("Listen on specific ip without port in InboundDetour.")?;
                 receiver.insert("portList".into(), port.clone());
             }
         }
     }
-    if let Some(ss) = obj.get("streamSettings").filter(|v| !v.is_null()) {
+    if let Some(ss) = obj.get_ci("streamSettings").filter(|v| !v.is_null()) {
         let stream = build_stream_settings(ss)?;
         receiver.insert("streamSettings".into(), stream);
     }
-    if let Some(sn) = obj.get("sniffing").filter(|v| !v.is_null()) {
+    if let Some(sn) = obj.get_ci("sniffing").filter(|v| !v.is_null()) {
         receiver.insert("sniffingSettings".into(), build_sniffing(sn)?);
     }
     let empty = Value::Object(Map::new());
-    let settings = obj.get("settings").unwrap_or(&empty);
+    let settings = obj.get_ci("settings").unwrap_or(&empty);
     let proxy = build_protocol_settings(&protocol, true, settings)?;
     let proto_name = receiver
         .get("streamSettings")
@@ -9814,7 +9935,7 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
         validate_xdrive_inbound(&protocol, settings, receiver.get("portList"))?;
     }
     let mut out = Map::new();
-    if let Some(tag) = obj.get("tag").and_then(|v| v.as_str()) {
+    if let Some(tag) = obj.get_ci("tag").and_then(|v| v.as_str()) {
         if !tag.is_empty() {
             out.insert("tag".into(), json!(tag));
         }
@@ -9892,13 +10013,13 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
         ],
         "outbound",
     )?;
-    let protocol = lower(obj.get("protocol"));
+    let protocol = lower(obj.get_ci("protocol"));
     if protocol.is_empty() {
         return Err("outbound 缺少 protocol".into());
     }
-    let target_num = strategy_number(&lower(obj.get("targetStrategy")))?;
+    let target_num = strategy_number(&lower(obj.get_ci("targetStrategy")))?;
     let mut sender = Map::new();
-    if let Some(v) = obj.get("sendThrough").filter(|v| !v.is_null()) {
+    if let Some(v) = obj.get_ci("sendThrough").filter(|v| !v.is_null()) {
         let text = v.as_str().ok_or("outbound sendThrough 必须是字符串")?;
         let (addr_text, cidr) = match text.split_once('/') {
             Some((a, b)) => (a, Some(b.to_string())),
@@ -9913,23 +10034,48 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
             sender.insert("viaCidr".into(), json!(c));
         }
     }
-    if let Some(ss) = obj.get("streamSettings").filter(|v| !v.is_null()) {
-        let stream = build_stream_settings(ss)?;
+    if let Some(ss) = obj.get_ci("streamSettings").filter(|v| !v.is_null()) {
+        // 官方 `OutboundDetourConfig.Build` 会把 stream 侧的错误包成两层：
+        // `failed to build outbound config with tag … > failed to build stream settings for outbound detour`。
+        let tag = obj.get_ci("tag").and_then(|v| v.as_str()).unwrap_or("");
+        let stream = build_stream_settings(ss).map_err(|e| {
+            format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: {e}"
+            )
+        })?;
         sender.insert("streamSettings".into(), stream);
     }
-    if let Some(mux) = obj.get("mux").filter(|v| !v.is_null()) {
+    if let Some(mux) = obj.get_ci("mux").filter(|v| !v.is_null()) {
         sender.insert("multiplexSettings".into(), build_mux(mux)?);
     }
     let empty = Value::Object(Map::new());
-    let settings = obj.get("settings").unwrap_or(&empty);
-    let proxy = build_protocol_settings(&protocol, false, settings)?;
+    let settings = obj.get_ci("settings").unwrap_or(&empty);
+    let tag = obj.get_ci("tag").and_then(|v| v.as_str()).unwrap_or("");
+    let proxy = build_protocol_settings(&protocol, false, settings).map_err(|e| {
+        // 官方 handler 层再包一层；`common/geodata:` 这类自带包名的错误不再叠 `infra/conf:`。
+        let inner = if e.starts_with("common/") {
+            e
+        } else {
+            format!("infra/conf: {e}")
+        };
+        format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol {protocol} > {inner}"
+        )
+    })?;
     let proto_name = sender
         .get("streamSettings")
         .and_then(|s| s.get("protocolName"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if proto_name == "xdrive" {
-        validate_xdrive_outbound(&protocol, settings, obj.get("mux").filter(|v| !v.is_null()))?;
+        validate_xdrive_outbound(
+            &protocol,
+            settings,
+            obj.get_ci("mux").filter(|v| !v.is_null()),
+        )?;
     }
     let has_security = sender
         .get("streamSettings")
@@ -9982,7 +10128,7 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
         }
     }
     let mut out = Map::new();
-    if let Some(tag) = obj.get("tag").and_then(|v| v.as_str()) {
+    if let Some(tag) = obj.get_ci("tag").and_then(|v| v.as_str()) {
         if !tag.is_empty() {
             out.insert("tag".into(), json!(tag));
         }
@@ -9997,13 +10143,13 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
 
 /// 复刻 `infra/conf.Config.Build()` 的主干（暂只覆盖 log + inbounds + outbounds）。
 fn opt_u32(obj: &Map<String, Value>, key: &str) -> Option<u32> {
-    get_ci(obj, key)
+    obj.get_ci(key)
         .filter(|v| !v.is_null())
         .and_then(|v| v.as_u64().map(|n| n as u32))
 }
 
 fn opt_i64(obj: &Map<String, Value>, key: &str) -> Option<i64> {
-    get_ci(obj, key)
+    obj.get_ci(key)
         .filter(|v| !v.is_null())
         .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
 }
@@ -10086,8 +10232,8 @@ fn duration_field(v: &Value) -> Result<i64, String> {
 fn build_metrics(v: &Value) -> Result<Value, String> {
     let obj = v.as_object().ok_or("metrics 必须是对象")?;
     strict_keys(obj, &["tag", "listen"], "metrics")?;
-    let tag = get_ci(obj, "tag").and_then(|x| x.as_str()).unwrap_or("");
-    let listen = get_ci(obj, "listen").and_then(|x| x.as_str()).unwrap_or("");
+    let tag = obj.get_ci("tag").and_then(|x| x.as_str()).unwrap_or("");
+    let listen = obj.get_ci("listen").and_then(|x| x.as_str()).unwrap_or("");
     if tag.is_empty() && listen.is_empty() {
         return Err("Metrics must have a tag or listen address.".to_string());
     }
@@ -10151,7 +10297,8 @@ fn build_policy_level(v: &Value) -> Result<Value, String> {
         ("statsUserDownlink", "userDownlink"),
         ("statsUserOnline", "userOnline"),
     ] {
-        if get_ci(obj, json_key)
+        if obj
+            .get_ci(json_key)
             .and_then(|x| x.as_bool())
             .unwrap_or(false)
         {
@@ -10181,7 +10328,7 @@ fn build_policy(v: &Value) -> Result<Value, String> {
     let obj = v.as_object().ok_or("policy 必须是对象")?;
     strict_keys(obj, &["levels", "system"], "policy")?;
     let mut out = Map::new();
-    if let Some(levels) = get_ci(obj, "levels").filter(|x| !x.is_null()) {
+    if let Some(levels) = obj.get_ci("levels").filter(|x| !x.is_null()) {
         let map = levels.as_object().ok_or("policy.levels 必须是对象")?;
         let mut level = Map::new();
         for (k, pv) in map {
@@ -10197,7 +10344,7 @@ fn build_policy(v: &Value) -> Result<Value, String> {
             out.insert("level".into(), Value::Object(level));
         }
     }
-    if let Some(system) = get_ci(obj, "system").filter(|x| !x.is_null()) {
+    if let Some(system) = obj.get_ci("system").filter(|x| !x.is_null()) {
         let s = system.as_object().ok_or("policy.system 必须是对象")?;
         strict_keys(
             s,
@@ -10247,7 +10394,7 @@ fn build_fakedns_pool(ip_pool: &str, lru_size: i64) -> Value {
 fn fakedns_element(v: &Value) -> Result<(String, i64), String> {
     let obj = v.as_object().ok_or("fakedns 元素必须是对象")?;
     // 官方 `FakeDNSPoolElementConfig` 无 `DisallowUnknownFields`：多余键直接忽略。
-    let ip = get_ci(obj, "ipPool").and_then(|x| x.as_str()).unwrap_or("");
+    let ip = obj.get_ci("ipPool").and_then(|x| x.as_str()).unwrap_or("");
     let size = opt_i64(obj, "poolSize").unwrap_or(0);
     Ok((ip.to_string(), size))
 }
@@ -10278,7 +10425,7 @@ fn build_fakedns(v: &Value) -> Result<Value, String> {
 }
 
 fn string_list_field(obj: &Map<String, Value>, key: &str) -> Vec<Value> {
-    get_ci(obj, key)
+    obj.get_ci(key)
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
@@ -10305,18 +10452,19 @@ fn build_observatory(v: &Value) -> Result<Value, String> {
     if !subjects.is_empty() {
         out.insert("subjectSelector".into(), Value::Array(subjects));
     }
-    if let Some(url) = get_ci(obj, "probeURL").and_then(|x| x.as_str()) {
+    if let Some(url) = obj.get_ci("probeURL").and_then(|x| x.as_str()) {
         if !url.is_empty() {
             out.insert("probeUrl".into(), json!(url));
         }
     }
-    if let Some(interval) = get_ci(obj, "probeInterval").filter(|x| !x.is_null()) {
+    if let Some(interval) = obj.get_ci("probeInterval").filter(|x| !x.is_null()) {
         let ns = duration_field(interval)?;
         if ns != 0 {
             out.insert("probeInterval".into(), json!(ns));
         }
     }
-    if get_ci(obj, "enableConcurrency")
+    if obj
+        .get_ci("enableConcurrency")
         .and_then(|x| x.as_bool())
         .unwrap_or(false)
     {
@@ -10328,7 +10476,8 @@ fn build_observatory(v: &Value) -> Result<Value, String> {
 fn build_burst_observatory(v: &Value) -> Result<Value, String> {
     let obj = v.as_object().ok_or("burstObservatory 必须是对象")?;
     strict_keys(obj, &["subjectSelector", "pingConfig"], "burstObservatory")?;
-    let ping = get_ci(obj, "pingConfig")
+    let ping = obj
+        .get_ci("pingConfig")
         .filter(|x| !x.is_null())
         .ok_or("BurstObservatory requires a valid pingConfig")?;
     let p = ping.as_object().ok_or("pingConfig 必须是对象")?;
@@ -10397,7 +10546,7 @@ fn build_version(v: &Value) -> Result<Value, String> {
     // 官方用编译期常量拼出 core_version；26.11.9 固定为 26.11.9。
     out.insert("coreVersion".into(), json!("26.11.9"));
     for (json_key, proto_key) in [("min", "minVersion"), ("max", "maxVersion")] {
-        if let Some(text) = get_ci(obj, json_key).and_then(|x| x.as_str()) {
+        if let Some(text) = obj.get_ci(json_key).and_then(|x| x.as_str()) {
             if !text.is_empty() {
                 out.insert(proto_key.into(), json!(text));
             }
@@ -10429,17 +10578,17 @@ fn build_geodata(v: &Value) -> Result<Value, String> {
     let obj = v.as_object().ok_or("geodata 必须是对象")?;
     strict_keys(obj, &["cron", "outbound", "assets"], "geodata")?;
     let mut out = Map::new();
-    if let Some(cron) = get_ci(obj, "cron").filter(|x| !x.is_null()) {
+    if let Some(cron) = obj.get_ci("cron").filter(|x| !x.is_null()) {
         let text = cron.as_str().ok_or("geodata.cron 必须是字符串")?;
         validate_cron(text)?;
         out.insert("cron".into(), json!(text));
     }
-    if let Some(ob) = get_ci(obj, "outbound").and_then(|x| x.as_str()) {
+    if let Some(ob) = obj.get_ci("outbound").and_then(|x| x.as_str()) {
         if !ob.is_empty() {
             out.insert("outbound".into(), json!(ob));
         }
     }
-    if let Some(assets) = get_ci(obj, "assets").filter(|x| !x.is_null()) {
+    if let Some(assets) = obj.get_ci("assets").filter(|x| !x.is_null()) {
         let list = assets.as_array().ok_or("geodata.assets 必须是数组")?;
         let mut built = Vec::new();
         for item in list {
@@ -10467,7 +10616,7 @@ fn build_geodata(v: &Value) -> Result<Value, String> {
 fn apply_fakedns_postprocess(obj: &mut Map<String, Value>) {
     let mut in_use = false;
     let mut query_strategy = String::new();
-    if let Some(dns) = get_ci(obj, "dns").and_then(|v| v.as_object()) {
+    if let Some(dns) = obj.get_ci("dns").and_then(|v| v.as_object()) {
         if let Some(servers) = get_ci(dns, "servers").and_then(|v| v.as_array()) {
             for s in servers {
                 if let Some(text) = s.as_str() {
@@ -10496,14 +10645,15 @@ fn apply_fakedns_postprocess(obj: &mut Map<String, Value>) {
     };
     // 官方在注入池之后统一检查：没有任何 inbound 开 `fakedns`/`fakedns+others`
     // 的 destOverride 就打这条 Warning（`FakeDNSPostProcessingStage` 末尾）。
-    let sniff_enabled = get_ci(obj, "inbounds")
+    let sniff_enabled = obj
+        .get_ci("inbounds")
         .and_then(|v| v.as_array())
         .map(|items| {
             items.iter().any(|ib| {
                 let Some(obj) = ib.as_object() else {
                     return false;
                 };
-                let Some(sn) = get_ci(obj, "sniffing").and_then(|v| v.as_object()) else {
+                let Some(sn) = obj.get_ci("sniffing").and_then(|v| v.as_object()) else {
                     return false;
                 };
                 let enabled = get_ci(sn, "enabled")
@@ -10569,7 +10719,7 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
     let mut obj = cfg.as_object().ok_or("配置根必须是对象")?.clone();
 
     // env：Build 最开始就把键值写进进程环境（官方 os.Setenv）。
-    if let Some(v) = obj.get("env").filter(|v| !v.is_null()) {
+    if let Some(v) = obj.get_ci("env").filter(|v| !v.is_null()) {
         let env = v
             .as_object()
             .ok_or("failed to apply environment configuration: env must be an object")?;
@@ -10586,7 +10736,7 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
     // PostProcessConfigureFile：fakeDNS 自动注入。
     apply_fakedns_postprocess(&mut obj);
 
-    if let Some(t) = obj.get("transport").filter(|v| !v.is_null()) {
+    if let Some(t) = obj.get_ci("transport").filter(|v| !v.is_null()) {
         let empty = t.as_object().map(|o| o.is_empty()).unwrap_or(true);
         if !empty {
             return Err(removed_feature(
@@ -10595,7 +10745,7 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
             ));
         }
     }
-    if obj.get("reverse").map(|v| !v.is_null()).unwrap_or(false) {
+    if obj.get_ci("reverse").map(|v| !v.is_null()).unwrap_or(false) {
         return Err(removed_feature(
             "\"legacy reverse\"",
             "\"VLESS Reverse Proxy\"",
@@ -10606,40 +10756,40 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
         typed_empty("xray.app.dispatcher.Config"),
         typed_empty("xray.app.proxyman.OutboundConfig"),
     ];
-    if let Some(api) = obj.get("api").filter(|v| !v.is_null()) {
+    if let Some(api) = obj.get_ci("api").filter(|v| !v.is_null()) {
         app.push(build_api(api)?);
     }
-    if let Some(metrics) = obj.get("metrics").filter(|v| !v.is_null()) {
+    if let Some(metrics) = obj.get_ci("metrics").filter(|v| !v.is_null()) {
         app.push(build_metrics(metrics)?);
     }
-    if obj.get("stats").map(|v| !v.is_null()).unwrap_or(false) {
+    if obj.get_ci("stats").map(|v| !v.is_null()).unwrap_or(false) {
         app.push(build_stats());
     }
-    let log = build_log(obj.get("log"))?;
+    let log = build_log(obj.get_ci("log"))?;
     app.insert(0, log);
-    if let Some(routing) = obj.get("routing").filter(|v| !v.is_null()) {
+    if let Some(routing) = obj.get_ci("routing").filter(|v| !v.is_null()) {
         app.push(build_router(routing)?);
     }
-    if let Some(dns) = obj.get("dns").filter(|v| !v.is_null()) {
+    if let Some(dns) = obj.get_ci("dns").filter(|v| !v.is_null()) {
         app.push(build_dns(dns)?);
     }
-    if let Some(policy) = obj.get("policy").filter(|v| !v.is_null()) {
+    if let Some(policy) = obj.get_ci("policy").filter(|v| !v.is_null()) {
         app.push(build_policy(policy)?);
     }
     // 官方字段名是 `fakeDns`（`json:"fakeDns"`），Go 侧大小写不敏感，两种写法都要认。
-    if let Some(fakedns) = get_ci(&obj, "fakeDns").filter(|v| !v.is_null()) {
+    if let Some(fakedns) = obj.get_ci("fakeDns").filter(|v| !v.is_null()) {
         app.insert(0, build_fakedns(fakedns)?);
     }
-    if let Some(observatory) = obj.get("observatory").filter(|v| !v.is_null()) {
+    if let Some(observatory) = obj.get_ci("observatory").filter(|v| !v.is_null()) {
         app.push(build_observatory(observatory)?);
     }
-    if let Some(burst) = get_ci(&obj, "burstObservatory").filter(|v| !v.is_null()) {
+    if let Some(burst) = obj.get_ci("burstObservatory").filter(|v| !v.is_null()) {
         app.push(build_burst_observatory(burst)?);
     }
-    if let Some(version) = obj.get("version").filter(|v| !v.is_null()) {
+    if let Some(version) = obj.get_ci("version").filter(|v| !v.is_null()) {
         app.push(build_version(version)?);
     }
-    if let Some(geodata) = obj.get("geodata").filter(|v| !v.is_null()) {
+    if let Some(geodata) = obj.get_ci("geodata").filter(|v| !v.is_null()) {
         app.push(build_geodata(geodata)?);
     }
     app.push(typed_empty("xray.app.proxyman.InboundConfig"));
@@ -10647,14 +10797,14 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
     let mut core = Map::new();
     core.insert("app".into(), Value::Array(app));
 
-    if let Some(inbounds) = obj.get("inbounds").and_then(|v| v.as_array()) {
+    if let Some(inbounds) = obj.get_ci("inbounds").and_then(|v| v.as_array()) {
         let mut list = Vec::new();
         for raw in inbounds {
             list.push(build_inbound(raw)?);
         }
         core.insert("inbound".into(), Value::Array(list));
     }
-    if let Some(outbounds) = obj.get("outbounds").and_then(|v| v.as_array()) {
+    if let Some(outbounds) = obj.get_ci("outbounds").and_then(|v| v.as_array()) {
         let mut list = Vec::new();
         for raw in outbounds {
             list.push(build_outbound(raw)?);
@@ -12007,10 +12157,10 @@ mod strict_keys_gap_tests {
     }
 
     #[test]
-    fn sk_unknown_non_empty_key_errors_with_ctx() {
+    fn sk_unknown_non_empty_key_ignored() {
+        // 官方 json.Unmarshal 忽略未知键，这里同样不报错。
         let o = obj(&[("unknown", serde_json::json!(42))]);
-        let err = strict_keys(&o, &["a"], "tlsSettings").unwrap_err();
-        assert_eq!(err, "tlsSettings.unknown 暂未实现");
+        assert_eq!(strict_keys(&o, &["a"], "tlsSettings"), Ok(()));
     }
 
     #[test]
@@ -12034,7 +12184,7 @@ mod strict_keys_gap_tests {
     }
 
     #[test]
-    fn sk_non_empty_values_still_error() {
+    fn sk_non_empty_unknown_values_ignored() {
         for (k, v) in [
             ("o", serde_json::json!({"x": 1})),
             ("a", serde_json::json!([1])),
@@ -12043,9 +12193,10 @@ mod strict_keys_gap_tests {
             ("n", serde_json::json!(1)),
         ] {
             let o = obj(&[(k, v)]);
-            assert!(
-                strict_keys(&o, &["allowed"], "ctx").is_err(),
-                "键 {k} 的非空值应报错"
+            assert_eq!(
+                strict_keys(&o, &["allowed"], "ctx"),
+                Ok(()),
+                "键 {k} 的未知值应忽略"
             );
         }
     }
@@ -14328,7 +14479,7 @@ mod dns_rule_of_gap_tests {
         let v = dns_rule_of("Direct", vec![5], 0);
         let obj = v.as_object().unwrap();
         assert!(!obj.contains_key("action"));
-        assert_eq!(obj.get("qType"), Some(&json!([5])));
+        assert_eq!(obj.get_ci("qType"), Some(&json!([5])));
         assert!(!obj.contains_key("rCode"));
     }
 
@@ -15063,7 +15214,9 @@ mod parse_cidr_gap_tests {
             let err = parse_cidr(text).unwrap_err();
             assert_eq!(
                 err,
-                format!("illegal ip rule: {text} (unsupported address family)")
+                format!(
+                    "common/geodata: illegal ip rule: {text} > common/geodata: unsupported address family"
+                )
             );
         }
     }
@@ -15077,10 +15230,16 @@ mod parse_cidr_gap_tests {
             "1.2.3.4/24/extra",
         ] {
             let err = parse_cidr(text).unwrap_err();
-            assert_eq!(
-                err,
-                format!("illegal ip rule: {text} (invalid CIDR prefix length)")
-            );
+            let expect = if text.ends_with("/999999999999") {
+                // 64 位数字合法，撞的是上限而不是语法。
+                format!("common/geodata: illegal ip rule: {text} > common/geodata: CIDR prefix length 999999999999 exceeds max 32")
+            } else {
+                let part = text.split_once('/').map(|x| x.1).unwrap_or(text);
+                format!(
+                    "common/geodata: illegal ip rule: {text} > common/geodata: invalid CIDR prefix length: {part} > strconv.ParseUint: parsing \"{part}\": invalid syntax"
+                )
+            };
+            assert_eq!(err, expect);
         }
     }
 
@@ -15088,11 +15247,11 @@ mod parse_cidr_gap_tests {
     fn pc_prefix_exceeds_max_reports_exceeded() {
         assert_eq!(
             parse_cidr("1.2.3.4/33").unwrap_err(),
-            "illegal ip rule: 1.2.3.4/33 (CIDR prefix length exceeds max)"
+            "common/geodata: illegal ip rule: 1.2.3.4/33 > common/geodata: CIDR prefix length 33 exceeds max 32"
         );
         assert_eq!(
             parse_cidr("::1/129").unwrap_err(),
-            "illegal ip rule: ::1/129 (CIDR prefix length exceeds max)"
+            "common/geodata: illegal ip rule: ::1/129 > common/geodata: CIDR prefix length 129 exceeds max 128"
         );
     }
 }
@@ -15712,15 +15871,15 @@ mod geo_ip_rule_gap_tests {
     fn gir_syntax_and_empty_fields_rejected_before_file_check() {
         assert_eq!(
             geo_ip_rule("geoip.dat", false).unwrap_err(),
-            "illegal ip rule: geoip.dat: syntax error"
+            "common/geodata: illegal ip rule: geoip.dat: syntax error"
         );
         assert_eq!(
             geo_ip_rule(":cn", false).unwrap_err(),
-            "illegal ip rule: :cn: empty file"
+            "common/geodata: illegal ip rule: :cn: empty file"
         );
         assert_eq!(
             geo_ip_rule("geoip.dat:", false).unwrap_err(),
-            "illegal ip rule: geoip.dat:: empty code"
+            "common/geodata: illegal ip rule: geoip.dat:: empty code"
         );
     }
 
@@ -17735,23 +17894,23 @@ mod typed_getci_gap_tests {
     #[test]
     fn gc_exact_key_hit() {
         let obj = json!({"foo": 1}).as_object().unwrap().clone();
-        assert_eq!(get_ci(&obj, "foo"), Some(&json!(1)));
+        assert_eq!(obj.get_ci("foo"), Some(&json!(1)));
     }
 
     #[test]
     fn gc_case_insensitive_fallback() {
         let obj = json!({"FooBar": 2}).as_object().unwrap().clone();
-        assert_eq!(get_ci(&obj, "foobar"), Some(&json!(2)));
-        assert_eq!(get_ci(&obj, "FOOBAR"), Some(&json!(2)));
-        assert_eq!(get_ci(&obj, "fOoBaR"), Some(&json!(2)));
+        assert_eq!(obj.get_ci("foobar"), Some(&json!(2)));
+        assert_eq!(obj.get_ci("FOOBAR"), Some(&json!(2)));
+        assert_eq!(obj.get_ci("fOoBaR"), Some(&json!(2)));
     }
 
     #[test]
     fn gc_exact_match_takes_precedence() {
         let obj = json!({"key": 1, "KEY": 2}).as_object().unwrap().clone();
         // 精确键优先于大小写回退。
-        assert_eq!(get_ci(&obj, "key"), Some(&json!(1)));
-        assert_eq!(get_ci(&obj, "KEY"), Some(&json!(2)));
+        assert_eq!(obj.get_ci("key"), Some(&json!(1)));
+        assert_eq!(obj.get_ci("KEY"), Some(&json!(2)));
     }
 
     #[test]
@@ -17759,7 +17918,7 @@ mod typed_getci_gap_tests {
         let empty = Map::new();
         assert_eq!(get_ci(&empty, "a"), None);
         let obj = json!({"a": 1}).as_object().unwrap().clone();
-        assert_eq!(get_ci(&obj, "b"), None);
+        assert_eq!(obj.get_ci("b"), None);
     }
 
     #[test]
@@ -17767,7 +17926,7 @@ mod typed_getci_gap_tests {
         let mut obj = Map::new();
         let nested = json!({"x": [1, 2, 3]});
         obj.insert("k".into(), nested.clone());
-        let got = get_ci(&obj, "K").unwrap();
+        let got = obj.get_ci("K").unwrap();
         assert_eq!(got, &nested);
     }
 
@@ -17775,7 +17934,7 @@ mod typed_getci_gap_tests {
     fn gc_empty_key() {
         let mut obj = Map::new();
         obj.insert(String::new(), json!("x"));
-        assert_eq!(get_ci(&obj, ""), Some(&json!("x")));
+        assert_eq!(obj.get_ci(""), Some(&json!("x")));
         assert_eq!(get_ci(&Map::new(), ""), None);
     }
 }
@@ -31055,7 +31214,10 @@ mod ip_rule_build_gap_tests {
     #[test]
     fn ip_illegal_address_errors() {
         let err = build_ip_rule("bogus").unwrap_err();
-        assert!(err.contains("illegal ip rule: bogus"), "{err}");
+        assert!(
+            err.contains("common/geodata: illegal ip rule: bogus"),
+            "{err}"
+        );
     }
 
     #[test]

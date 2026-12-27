@@ -1448,6 +1448,10 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
         read_input(&positional[0])?
     } else {
         let mut files: Vec<(String, Value)> = Vec::with_capacity(positional.len());
+        // 单文件时把原文留给 `Config::load_text`：官方 Build 报错会回显配置里的**原始片段**
+        // （如 `unknown format of a string list: ["a", "b"]` 的逗号空格），
+        // 重新序列化成紧凑 JSON 会把这些空格丢掉。
+        let mut single_raw: Option<String> = None;
         for path in positional.iter() {
             let f = if path == "stdin:" {
                 "json"
@@ -1470,6 +1474,9 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
             // stdout 上（`convert pb a.json nope.json` 实测与 `-test` 同）。
             crate::app::log::print_serial_log(path);
             let parsed = crate::configfmt::load_config_value(path)?;
+            if positional.len() == 1 && f == "json" {
+                single_raw = std::fs::read_to_string(path).ok();
+            }
             files.push((path.clone(), parsed));
         }
         // 官方 convert 与 `-test` 共用 `mergeConfigs`：合并语义、以及 `appended/updated/
@@ -1482,13 +1489,29 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
         // 官方 convert 与 `-test` 共用 `Config.Build`：Build 期错误链除最外层
         // `failed to load config: ` 与 `-test` 完全一致。这里先跑一遍 `-test` 的
         // 整条 Build 校验，命中 Build 期错误就直接用它（解码期错误上一步已报过）。
-        let build_text = serde_json::to_string(&cfg).unwrap_or_default();
-        if let Err(e) = crate::conf::config::Config::load_text(build_text, &positional[0]) {
+        let build_text =
+            single_raw.unwrap_or_else(|| serde_json::to_string(&cfg).unwrap_or_default());
+        let loaded = crate::conf::config::Config::load_text(build_text, &positional[0]);
+        // 官方 convert 与 `-test` 共用 `Config.Build`，Build 期压着的告警（REALITY Choosing /
+        // 非 443 端口等）同样会打出来；错误时也先打告警再报错。
+        // 官方 convert 与 `-test` 共用 `Config.Build`：REALITY Choosing 这类 Build 期告警
+        // 也要照发；错误文案仍以 `build_config` 为准，所以这里只取告警副作用。
+        if let Ok(c) = &loaded {
+            let _ = crate::app::validate::validate_config(c);
+        }
+        crate::app::log::flush_create_phase_warnings();
+        crate::app::log::flush_pending_warnings();
+        if let Err(e) = loaded {
             if !e.contains("failed to decode config") && !e.starts_with("parse ") {
                 return Err(format!("failed to load config: {e}"));
             }
         }
-        super::confpb::build_config(&cfg).map_err(|e| format!("failed to load config: {e}"))?
+        let built =
+            super::confpb::build_config(&cfg).map_err(|e| format!("failed to load config: {e}"));
+        // Build 期压着的告警（REALITY Choosing 等）在官方也是这时才刷出来。
+        crate::app::log::flush_create_phase_warnings();
+        crate::app::log::flush_pending_warnings();
+        built?
     };
 
     if debug {

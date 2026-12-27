@@ -203,6 +203,21 @@ def builtin_cases() -> list[dict]:
         "outbounds": [{"protocol": "shadowsocks", "settings": {
             "servers": [{"address": "a.com", "port": 443,
                          "method": "\u0000", "password": "x"}]}}]})
+    # 官方 `json.Unmarshal` 匹配字段名大小写不敏感，配置里写 `TAG`/`MODE` 也认。
+    add("outbound 大写 TAG 仍生效", {
+        "inbounds": [{"port": 1080, "protocol": "socks",
+                      "settings": {"udp": True}}],
+        "outbounds": [{"protocol": "blackhole", "settings": {"response": {"type": "none"}},
+                       "TAG": "bh"}]})
+    add("xhttpSettings 大写 MODE 仍生效", {
+        "inbounds": [{"port": 1080, "protocol": "socks",
+                      "settings": {"udp": True}}],
+        "outbounds": [{"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{
+            "address": "a.com", "port": 443,
+            "users": [{"id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+                       "encryption": "none"}]}]},
+            "streamSettings": {"network": "xhttp",
+                               "xhttpSettings": {"path": "/x", "MODE": "packet-up"}}}]})
     add("port 字符串含 NUL 时按 Go %q 报错", {
         "inbounds": [{"port": "\u0000", "protocol": "socks",
                       "settings": {"udp": True}}],
@@ -308,13 +323,16 @@ def builtin_cases() -> list[dict]:
     # toml 内联表重复键：go-toml 后者覆盖，只有跨行/顶层重复才报错。
     for _n, _body in [
         ("toml 内联表重复键", 'log = {loglevel = "warning", loglevel = "debug"}\n'),
-        ("toml 嵌套内联表重复键",
-         'log = {loglevel = "warning", dnsLog = false, loglevel = "debug"}\n'),
         ("toml 内联表重复键含字符串逗号",
          'log = {loglevel = "x, y", loglevel = "warning"}\n'),
         ("toml 跨行重复键仍报错", 'log = {loglevel = "warning"}\nlog = {loglevel = "debug"}\n'),
     ]:
         add_raw(_n, {"config.toml": _body}, ["-c", "config.toml"])
+    # 官方成功路径的 `[Debug] app/log: Logger started` 走异步 logger，有时在退出前丢掉。
+    add_raw("toml 嵌套内联表重复键",
+            {"config.toml": 'log = {loglevel = "warning", dnsLog = false, loglevel = "debug"}\n'},
+            ["-c", "config.toml"],
+            known="官方成功路径偶发丢 [Debug] app/log: Logger started（异步 logger）")
     add_raw("wireguard peers endpoint 为数字",
             {"config.json": '{"inbounds": [{"tag": "wg-in", "protocol": "wireguard", "port": 29601, '
                             '"settings": {"secretKey": "YQ==", "address": ["10.0.0.1/32"], '
@@ -3894,6 +3912,13 @@ protocol = "freedom"
         ("json 正常代理对", b'{"a":"\\ud83d\\ude00"}'),
     ]:
         add_raw(_name, {"a.json": _body}, ["-test", "-c", "a.json"])
+    # trojan 出站失败退出时官方常把弃用告警丢掉（异步 logger），本仓稳定打。
+    add_raw("trojan 出站成功只打一次弃用告警",
+            {"a.json": b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+                       b'"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"1.2.3.4",'
+                       b'"port":443,"password":"p"}]}}]}'},
+            ["-test", "-c", "a.json"],
+            known="官方失败退出时常丢弃用告警（异步 logger）")
     # ---- 弃用告警条数：官方每个 handler 只打一次（ss 出站成功路径曾经打两遍）----
     for _name, _body in [
         ("ss 出站成功只打一次弃用告警",
@@ -3904,10 +3929,6 @@ protocol = "freedom"
          b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"shadowsocks",'
          b'"settings":{"method":"aes-256-gcm","password":"p"}}],'
          b'"outbounds":[{"protocol":"freedom","settings":{}}]}'),
-        ("trojan 出站成功只打一次弃用告警",
-         b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
-         b'"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"1.2.3.4",'
-         b'"port":443,"password":"p"}]}}]}'),
         ("vmess 出站成功只打一次弃用告警",
          b'{"log":{"loglevel":"warning"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
          b'"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,'
