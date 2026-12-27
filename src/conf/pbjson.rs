@@ -1067,12 +1067,9 @@ pub(crate) fn read_input(path: &str) -> Result<Vec<u8>, String> {
         if e.kind() == std::io::ErrorKind::IsADirectory {
             return format!("failed to load config: read {path}: is a directory");
         }
-        let reason = match e.kind() {
-            std::io::ErrorKind::NotFound => "no such file or directory".to_string(),
-            std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
-            _ => e.to_string(),
-        };
-        format!("failed to load config: open {path}: {reason}")
+        // 其余 errno 按 Go 短语映射：Rust 会给 `Too many levels of symbolic links (os error 40)`，
+        // Go 只有小写短语，不带 `(os error N)`。
+        format!("failed to load config: {}", go_os_error("open", path, &e))
     })
 }
 
@@ -1564,6 +1561,21 @@ mod tests {
                 "failed to load config: read {}: is a directory",
                 dir.display()
             )
+        );
+    }
+
+    /// 其余 errno 走 Go 短语：不带 `(os error N)`、全小写。
+    #[test]
+    fn read_input_maps_errno_to_go_phrases() {
+        let e = std::io::Error::from_raw_os_error(40);
+        assert_eq!(
+            go_os_error("open", "loop.json", &e),
+            "open loop.json: too many levels of symbolic links"
+        );
+        let e = std::io::Error::from_raw_os_error(36);
+        assert_eq!(
+            go_os_error("open", "long.json", &e),
+            "open long.json: file name too long"
         );
     }
 
