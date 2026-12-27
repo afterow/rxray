@@ -305,14 +305,28 @@ fn check_api_reachable(server: &str) -> Result<(), String> {
     } else {
         server.to_string()
     };
-    match std::net::TcpStream::connect_timeout(
+    let mut sock = std::net::TcpStream::connect_timeout(
         &addr
             .parse()
             .map_err(|_| format!("failed to dial {server}"))?,
         std::time::Duration::from_secs(2),
-    ) {
-        Ok(_) => Ok(()),
-        Err(_) => Err(format!("failed to dial {server}")),
+    )
+    .map_err(|_| format!("failed to dial {server}"))?;
+    // 仅有 TCP accept 不等于 gRPC 可用：官方 `grpc.WithBlock` 要握手成功才算连上，
+    // 端口被普通 HTTP 服务（例如 caddy）占着时同样是 `failed to dial`。
+    // 这里发 HTTP/2 客户端 preface + 空 SETTINGS，要求对端回一个 SETTINGS 帧。
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .map_err(|_| format!("failed to dial {server}"))?;
+    let probe = (|| -> std::io::Result<bool> {
+        use std::io::{Read, Write};
+        sock.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")?;
+        let mut hdr = [0u8; 9];
+        sock.read_exact(&mut hdr)?;
+        Ok(hdr[3] == 4)
+    })();
+    match probe {
+        Ok(true) => Ok(()),
+        _ => Err(format!("failed to dial {server}")),
     }
 }
 
