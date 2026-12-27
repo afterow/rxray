@@ -241,16 +241,21 @@ impl Sessions {
                     Arc::clone(s)
                 }
                 None => {
-                    let target = format!("{host}:{port}");
+                    // 官方先解析再拨号，回封用的地址是**解析后的 IP**（实测域名目标
+                    // 客户端收到 ATYP=1 而不是域名），所以这里也先解析。
+                    let Some((target_ip, target_port)) = resolve_target(host, port).await else {
+                        return false;
+                    };
+                    let target = SocketAddr::new(target_ip, target_port);
                     let Ok(up0) = UdpSocket::bind("0.0.0.0:0").await else {
                         return false;
                     };
-                    if up0.connect(&target).await.is_err() {
+                    if up0.connect(target).await.is_err() {
                         return false;
                     }
                     let up = Arc::new(up0);
                     let srv = Arc::clone(server);
-                    let host2 = host.to_string();
+                    let host2 = target_ip.to_string();
                     let pass2 = password.to_string();
                     let up2 = Arc::clone(&up);
                     let sess = Arc::new(Session {

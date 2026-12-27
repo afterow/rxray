@@ -103,7 +103,9 @@ def split_addr(d: bytes):
 
 
 def ss_send(sock, method, key, host, port, payload, salt=None):
-    salt = salt or os.urandom(32)
+    # SIP002/SIP004：salt 长度等于该方法密钥长度（aes-128-gcm 是 16 字节，
+    # 不是 32），这里此前固定 32 会让 aes-128-gcm 用例两侧都解不动。
+    salt = salt or os.urandom(KEY_LEN[method])
     sub = hkdf_sha1(key, salt, b"ss-subkey", KEY_LEN[method])
     ct = aead(method, sub).encrypt(b"\x00" * 12, addr_header(host, port) + payload, None)
     sock.send(salt + ct)
@@ -118,9 +120,10 @@ def ss_recv(sock, method, key, timeout=1.5):
     except ConnectionRefusedError:
         # 端口还没起来时 ICMP 不可达会以 ECONNREFUSED 冒出来，按「未起来」处理
         return {"stage": "timeout"}
-    if len(data) < 33:
+    klen = KEY_LEN[method]
+    if len(data) < klen + 17:
         return {"stage": "short", "len": len(data)}
-    salt, ct = data[:32], data[32:]
+    salt, ct = data[:klen], data[klen:]
     sub = hkdf_sha1(key, salt, b"ss-subkey", KEY_LEN[method])
     try:
         pt = aead(method, sub).decrypt(b"\x00" * 12, ct, None)
