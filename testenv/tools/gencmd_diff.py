@@ -79,7 +79,6 @@ COMMANDS = [
     # 位置参数与 -- 终止符：生成类命令一律忽略
     ["mldsa65", "--", "-i"],
     ["mlkem768", "extra"],
-    ["wlkem768", "x"],
     ["vlessenc", "x"],
     # 非法 seed 的报错文案
     ["mldsa65", "-i", "bogus"],
