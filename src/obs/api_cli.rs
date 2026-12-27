@@ -367,8 +367,8 @@ fn usage_line(method: &str) -> String {
 /// `xray api <command> [args]` 入口；返回 Ok 时已经打印完所有输出。
 pub async fn run(args: &[String]) -> Result<(), ApiFail> {
     let Some(method) = args.first() else {
-        // 官方 `base.Command`：没有子命令时打印帮助并以 2 退出。
-        print!("{}", crate::cmdhelp_api::api_help(&[]).unwrap_or_default());
+        // 官方 `base.Command.Run`：没有子命令时 `PrintUsage(os.Stderr, cmd)` 并退 2。
+        eprint!("{}", crate::cmdhelp_api::api_help(&[]).unwrap_or_default());
         return Err(ApiFail {
             text: String::new(),
             code: 2,
@@ -1036,6 +1036,8 @@ async fn remove_side(args: &[String], inbound: bool) -> Result<(), String> {
         println!("removing inbounds: [{}]", tags.join(" "));
     }
     let (server, timeout) = (server_of(&f), timeout_of(&f));
+    // 官方 `dialAPIServer()` 在循环外先连，连不上就退，逐条 `removing: <tag>` 不会打出来。
+    check_api_reachable(&server)?;
     for tag in tags {
         println!("removing: {tag}");
         let (path, req_type, resp_type, err_ctx) = if inbound {
