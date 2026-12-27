@@ -1028,7 +1028,10 @@ impl Ctx {
                                 crate::logsink::fmt_addr(peer.ip(), peer.port())
                             ),
                         );
-                        if let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) {
+                        // 官方空载荷在 `proxy/socks/server.go` 就丢弃，不会打这些行。
+                        if let Some((host, port, payload)) =
+                            socks::parse_udp(&buf[..n]).filter(|(_, _, p)| !p.is_empty())
+                        {
                             crate::log_line(
                                 crate::LogLevel::Debug,
                                 &format!(

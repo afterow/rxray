@@ -73,6 +73,10 @@ pub(crate) async fn handle_udp(
             r = socket.recv_from(&mut buf) => {
                 let (n, peer) = r?;
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
+                // 官方 `proxy/socks/server.go`：空载荷直接丢弃。
+                if payload.is_empty() {
+                    continue;
+                }
                 let key = (host.clone(), port);
                 // 官方 `proxy/socks/server.go:246/266`：首次包打一次 `client UDP connection from`，
                 // 之后每包一条 `send packet to …`，再一条 `transport/internet/udp: dispatch request to`。

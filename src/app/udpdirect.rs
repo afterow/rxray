@@ -78,6 +78,10 @@ pub(crate) async fn handle_udp_direct(
                     *client_peer.lock_ok() = Some(peer);
                 }
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
+                // 官方 `proxy/socks/server.go`：`payload.IsEmpty()` 直接丢弃（不回包、不打日志）。
+                if payload.is_empty() {
+                    continue;
+                }
                 // 官方 `proxy/socks/server.go:266`：每个包一条 Debug（`payload.Len()` 只算载荷）。
                 crate::log_line(
                     crate::LogLevel::Debug,
@@ -523,7 +527,9 @@ pub(crate) async fn handle_udp_direct(
                     let client_peer = Arc::clone(&client_peer);
                     let itag_d = in_tag.clone();
                     let otag_d = out_tag.clone();
-                    let dst_host = addr.ip().to_string();
+                    // 官方 socks 服务端回封时用的是**原始目标地址**（域名就回 ATYP=3 域名），
+                    // 不是解析后的 IP；实测域名目标回包头保持 `\x03<n>host`。
+                    let dst_host = host.clone();
                     tokio::spawn(async move {
                         let mut rbuf = vec![0u8; 65536];
                         loop {
@@ -532,8 +538,8 @@ pub(crate) async fn handle_udp_direct(
                                 Err(_) => return,
                             };
                             let Some(peer) = *client_peer.lock_ok() else { continue };
-                            let mut framed = socks::udp_header(&dst_host, addr.port());
-                            // header already carries the exact ip:port of this target
+                            let mut framed = socks::udp_header(&dst_host, port);
+                            // header 用原始目标地址形态（IP 或域名）+ 原端口
                             framed.extend_from_slice(&rbuf[..n]);
                             // 批次 b468：官方 socks 服务端每把回包写回客户端前打一行，
                             // 字节数只算载荷（不含 socks UDP header）。

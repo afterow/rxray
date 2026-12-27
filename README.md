@@ -139,6 +139,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | 多配置与 run 开关组合对拍（重复 `-c`/`-confdir`/`-dump`+`-test`/`stdin:` 混用） | `python3 testenv/tools/flagcombo_diff.py --rxray target/debug/rxray` |
 | 启动/运行日志与 `log` 配置对拍（级别/access/error/dnsLog/maskAddress/启动顺序/重试日志） | `python3 testenv/tools/logdiff_diff.py --rxray target/debug/rxray` |
 | 启动失败路径对拍（端口被占/地址不可用/协议未知/证书错误/`metrics` 冲突/Unix socket `listen`） | `python3 testenv/tools/runfail_diff.py --rxray target/debug/rxray` |
+| UDP 数据面对拍（socks5 UDP associate 回环/域名目标回封 ATYP/FRAG 丢弃/空载荷丢弃/大包/同目标多包/IPv6 目标、dokodemo udp 与 tcp,udp 双栈、dns 出站查询，12 条） | `python3 testenv/tools/udp_data_diff.py --rxray target/debug/rxray` |
 | 日志文件与级别边界对拍（追加不截断 / 新文件 0600 / 目录不存在与只读文件报错文案 / `access=error` 同路径 / 相对路径 / `-loglevel` 覆盖 config，14 条） | `python3 testenv/tools/logfile_edge_diff.py --rxray target/debug/rxray` |
 | 运行期非正常路径对拍（socks 方法协商/口令错/BIND/未知命令/非法 ATYP/版本号异常/UDP 未启用、`freedom` 拨号失败、域名解析失败、http 垃圾字节与 407、trojan 垃圾字节、`blackhole`，18 条） | `python3 testenv/tools/runtime_diff.py --rxray target/debug/rxray` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
