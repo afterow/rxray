@@ -70,6 +70,22 @@ COMMANDS = [
     ["mldsa65"],
     ["vlessenc"],
     ["vlessenc", "auth"],
+    # 确定性种子：全零 32 字节 seed 让 mldsa65 / mlkem768 / wg / x25519 输出可逐字比
+    ["mldsa65", "-i", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+    ["mlkem768", "-i", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+    ["wg", "-i", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+    ["x25519", "-i", "SHJK7Ck1bVkFhL0r4N9xW0mATwC5m2PZFYpzWx1Q2R8"],
+    ["uuid", "-i", "example"],
+    # 位置参数与 -- 终止符：生成类命令一律忽略
+    ["mldsa65", "--", "-i"],
+    ["mlkem768", "extra"],
+    ["wlkem768", "x"],
+    ["vlessenc", "x"],
+    # 非法 seed 的报错文案
+    ["mldsa65", "-i", "bogus"],
+    ["mlkem768", "-i", "bogus"],
+    ["wg", "-i", "bogus"],
+    ["x25519", "-i", "bogus"],
     ["base64"],
     ["base64", "encode"],
     ["base64", "decode"],
