@@ -791,6 +791,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         .filter(|i| matches!(i.protocol.as_str(), "vless" | "vmess" | "trojan"))
         .cloned()
         .collect();
+    // 官方 `core: Xray … started` 打在所有入站 listen 行之后，所以代理入站的监听
+    // 就绪要作为一个门闸：`run_server` 每 bind 好一个就 `mark_listening()`。
+    crate::app::startup::expect(proxy_inbounds.len());
     if !proxy_inbounds.is_empty() {
         for i in &cfg.inbounds {
             if !matches!(i.protocol.as_str(), "vless" | "vmess" | "trojan") {
@@ -825,6 +828,15 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
     for inb in &cfg.inbounds {
         tasks.extend(spawn_inbound_listeners(ctx.clone(), &cfg, inb, &api_gateways, false).await?);
     }
+    // 监听全部就绪后才打 `core: Xray … started`（官方顺序：Logger started → 入站 listen → started）。
+    crate::app::startup::wait_started().await;
+    log_line(
+        LogLevel::Warning,
+        &format!(
+            "core: Xray {} started",
+            crate::app::log::XRAY_COMPAT_VERSION
+        ),
+    );
     let had_tasks = !tasks.is_empty();
     for t in tasks {
         let _ = t.await;

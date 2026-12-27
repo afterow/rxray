@@ -218,7 +218,8 @@ pub(crate) async fn async_main() {
                 cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
             ));
             if let Some(e) = crate::app::validate::log_mask_create_error(&cfg) {
-                eprintln!("Failed to start: {e}");
+                // 官方 `core.CreateServer` 的失败由 `main` 用 `fmt.Println` 打到 stdout。
+                println!("Failed to start: {e}");
                 std::process::exit(23);
             }
             // 官方 `log.New` 在 `core.New` 之前：`access`/`error` 在这里落到文件句柄。
@@ -268,10 +269,8 @@ transport/internet: failed to listen on address: {addr} > {inner}"
             // 同样要可见，官方顺序是在 `core: Xray … started` 之前输出。
             flush_create_phase_warnings();
             flush_pending_warnings();
-            log_line(
-                LogLevel::Warning,
-                &format!("core: Xray {XRAY_COMPAT_VERSION} started"),
-            );
+            // `core: Xray … started` 不在 boot 里打：官方是在全部入站 feature `Start()` 完成
+            // （listen 行都打完）之后才打，交给 `run()` 在监听就绪后输出。
             let raw_cfg = if paths.len() <= 1 {
                 crate::configfmt::load_config_value(&paths[0]).ok()
             } else {

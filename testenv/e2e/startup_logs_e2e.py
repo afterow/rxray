@@ -140,6 +140,11 @@ def main():
         check(f"{which} listen 行共 4 条", len(listen_tcp) + len(listen_udp) == 4,
               str(listen_tcp) + str(listen_udp))
         check(f"{which} core started", len(started) == 1, str(started))
+        # 顺序：官方 `core.Start` 先起全部入站 feature（listen 行），最后才打 started。
+        listens = [i for i, l in enumerate(lines) if "listening tcp on" in l or "listening UDP on" in l]
+        if started and listens:
+            check(f"{which} started 在全部 listen 之后", lines.index(started[0]) > max(listens),
+                  f"started@{lines.index(started[0])} listens@{listens}")
         check(f"{which} Logger closing", len(closing) == 1, str(one(lines, "Logger")))
         check(f"{which} 不再有 rxray: 自有文案", len(one(lines, "rxray: ")) == 0, str(one(lines, "rxray: ")))
     print(f"RESULT ok={ok} fail={fail}")

@@ -84,6 +84,9 @@ pub(crate) mod router;
 pub(crate) mod policy;
 pub(crate) mod socksout;
 
+/// 启动就绪门闸（`core: Xray … started` 的打印时机）。
+pub(crate) mod startup;
+
 /// 单连接服务入口 handle()。
 pub(crate) mod serve;
 

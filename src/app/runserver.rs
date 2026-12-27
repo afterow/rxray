@@ -356,6 +356,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
             LogLevel::Info,
             &format!("transport/internet/splithttp: listening QUIC for XHTTP/3 on {listen}"),
         );
+        crate::app::startup::mark_listening();
         let h3_obfs = http_obfs_enabled(ss);
         if let Some(hub) = xhttp_hub.clone() {
             let trusted = Arc::new(
@@ -519,6 +520,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             }
         };
         log_udp_listening(&listen);
+        crate::app::startup::mark_listening();
         let hy_obfs = http_obfs_enabled(ss);
         let on_tcp = {
             let users = users.clone();
@@ -580,6 +582,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             LogLevel::Info,
             &format!("transport/internet/kcp: listening on {listen}"),
         );
+        crate::app::startup::mark_listening();
         let http_obfs = http_obfs_enabled(ss);
         let udp_layers = crate::transport::finalmask_udp::layers_from_chain(
             &ss.finalmask
@@ -678,6 +681,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         ProxyKind::Vmess => "vmess",
     };
     log_transport_listening(ss.network.as_deref(), &listen);
+    crate::app::startup::mark_listening();
     let local = listener.local_addr().ok();
     let accept_proxy = inbound
         .stream_settings
