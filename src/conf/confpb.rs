@@ -26287,9 +26287,9 @@ mod trojan_outbound_build_gap_tests {
 
     #[test]
     fn to_strict_unknown_key_errors() {
-        // 未知键被忽略，剩下缺 servers，先撞官方「trojan 必须走 TLS」的检查。
+        // 未知键被忽略，剩下缺 servers，仍报官方「address 未设置」。
         let err = build_trojan_outbound(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("trojan without TLS is prohibited"), "{err}");
+        assert_eq!(err, "Trojan server address is not set.");
     }
 
     #[test]
