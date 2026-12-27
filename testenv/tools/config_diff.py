@@ -193,6 +193,16 @@ def builtin_cases() -> list[dict]:
                       "settings": {"udp": True}}],
         "outbounds": [{"tag": "t", "protocol": "vless", "settings": {
             "VNEXT": [{"address": "a.com", "PORT": "x"}]}}]})
+    add("protocol 字符串含转义换行时回显真实字符", {
+        "inbounds": [{"port": 1080, "protocol": "socks",
+                      "settings": {"udp": True}}],
+        "outbounds": [{"protocol": "\n"}]})
+    add("shadowsocks method 含 NUL 时回显真实字符", {
+        "inbounds": [{"port": 1080, "protocol": "socks",
+                      "settings": {"udp": True}}],
+        "outbounds": [{"protocol": "shadowsocks", "settings": {
+            "servers": [{"address": "a.com", "port": 443,
+                         "method": "\u0000", "password": "x"}]}}]})
     add("port 字符串含 NUL 时按 Go %q 报错", {
         "inbounds": [{"port": "\u0000", "protocol": "socks",
                       "settings": {"udp": True}}],

@@ -2676,7 +2676,9 @@ fn inbound_settings_type(proto: &str) -> Option<&'static str> {
 
 fn node_str(raw: &str, n: &Node) -> Option<String> {
     if matches!(n.kind, Kind::Leaf("string")) {
-        Some(raw[n.start + 1..n.end - 1].to_string())
+        // 官方解出来的是**反转义后**的 string（`"\\n"` 是换行、`"\\u0000"` 是 NUL），
+        // 后续比较与错误回显都基于它，所以这里统一还原转义。
+        Some(json_unescape(&raw[n.start + 1..n.end - 1]))
     } else {
         None
     }
@@ -13062,6 +13064,14 @@ mod node_helper_tests {
 
         let raw = r#"{"v":""}"#;
         assert_eq!(node_str(raw, &value_node(raw)), Some(String::new()));
+
+        // JSON 转义按官方口径还原：`\n` 是换行、`\u0000` 是 NUL、`\"` 是引号。
+        let raw = r#"{"v":"a\nb"}"#;
+        assert_eq!(node_str(raw, &value_node(raw)), Some("a\nb".to_string()));
+        let raw = r#"{"v":"\u0000"}"#;
+        assert_eq!(node_str(raw, &value_node(raw)), Some("\u{0}".to_string()));
+        let raw = r#"{"v":"q\"q"}"#;
+        assert_eq!(node_str(raw, &value_node(raw)), Some("q\"q".to_string()));
 
         // 非字符串叶子返回 None。
         let raw = r#"{"v":123}"#;
