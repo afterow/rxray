@@ -265,6 +265,7 @@ transport/internet: failed to listen on address: {addr} > {inner}"
             crate::app::policy::install(&cfg);
             emit_dns_clients(&cfg);
             emit_inbound_debug(&cfg);
+            start_metrics(&cfg).await;
             // 建 server 期的告警（如 wireguard「Using built-in TCP/IP stack」）在 `run` 里
             // 同样要可见，官方顺序是在 `core: Xray … started` 之前输出。
             flush_create_phase_warnings();
@@ -281,6 +282,36 @@ transport/internet: failed to listen on address: {addr} > {inner}"
                 eprintln!("rxray: {e}");
                 std::process::exit(1);
             }
+        }
+    }
+}
+
+/// 官方 `app/metrics` 的启动：绑定失败是致命错误（`Failed to start: listen tcp
+/// <addr>: bind: …` 打 stdout、退出码 255），成功则先打 `app/metrics: Metrics
+/// server listening on <addr>`（Info，位置在入站 `creating stream worker` 之后、
+/// `listening tcp` 之前）再把 listener 交给后台任务。
+async fn start_metrics(cfg: &Config) {
+    let Some(listen) = cfg.metrics.as_ref().and_then(|m| m.listen.clone()) else {
+        return;
+    };
+    match tokio::net::TcpListener::bind(&listen).await {
+        Ok(l) => {
+            log_line(
+                LogLevel::Info,
+                &format!("app/metrics: Metrics server listening on {listen}"),
+            );
+            tokio::spawn(async move {
+                if let Err(e) = crate::obs::metrics::serve_listener(l).await {
+                    eprintln!("rxray: metrics: {e}");
+                }
+            });
+        }
+        Err(e) => {
+            println!(
+                "Failed to start: listen tcp {listen}: {}",
+                crate::app::run::go_bind_reason(&e)
+            );
+            std::process::exit(255);
         }
     }
 }

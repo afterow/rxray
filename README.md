@@ -138,6 +138,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | `base64` 子命令 CLI 面对拍（输入形式/`--`/`-gzip` 取值） | `python3 testenv/tools/base64_cli_diff.py --rxray target/debug/rxray` |
 | 多配置与 run 开关组合对拍（重复 `-c`/`-confdir`/`-dump`+`-test`/`stdin:` 混用） | `python3 testenv/tools/flagcombo_diff.py --rxray target/debug/rxray` |
 | 启动/运行日志与 `log` 配置对拍（级别/access/error/dnsLog/maskAddress/启动顺序/重试日志） | `python3 testenv/tools/logdiff_diff.py --rxray target/debug/rxray` |
+| 启动失败路径对拍（端口被占/地址不可用/协议未知/证书错误/`metrics` 冲突/Unix socket `listen`） | `python3 testenv/tools/runfail_diff.py --rxray target/debug/rxray` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
 
 前四项提交前在本机跑一遍。端到端 280 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
@@ -185,6 +186,9 @@ CI 故意不用镜像：runner 在海外，绕到国内反而更慢，依赖已�
 - `dokodemo-door` 的 `followRedirect` 在 TCP 上完整可用；UDP 侧代码与 `cmsg` 单测都齐了，但要内核在 `REDIRECT` 后回填 `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR`，托管 runner 与本机都只给到监听地址本身，所以那个 e2e 段会 SKIP。
 - `tun` 的数据面已经接了（Linux 与 Windows 都是），运行时要 `/dev/net/tun` 和 root；`xdrive` 默认打真实 S3 / GDrive，CI 里用进程内的假服务。
 - `base64 encode -gzip` / `convert` 里的 gzip 压缩体在**位级**上与官方不同：两边都是 level 9（gzip 头 XFL 都是 2）、解压后 payload 完全一致，但 Go 的 flate 与 flate2 在码长/块边界上的选择不同，压出来字节不等。要对拍就比解压后的内容，别比 base64 串。要位级一致需要移植 Go 的 flate 实现。
+- 入站监听的 socket 选项按官方补齐：官方 `transport/internet/system_listener.go` 对每个入站监听无条件 `setReusePort`，所以同一端口可以被多个入站各绑一次（两个 socks 入站同端口，官方打两行 `listening tcp on` 并照常 started）。rxray 在 bind 前同样设 `SO_REUSEADDR` + `SO_REUSEPORT`；端口被**没有** SO_REUSEPORT 的进程占用时依旧是 `address already in use`，与官方一致。
+- `listen` 写成绝对路径（或 `@` 开头）时，官方按 Unix Domain Socket 处理并把 `PortList` 置空，结果**没有任何监听、也不报错**（只打 started）；rxray 行为一致：跳过该入站。
+- 证书/私钥配对失败（比如把证书同时填进 `keyFile`）官方只打 `[Warning] transport/internet/tls: ignoring invalid X509 key pair > …` 并跳过这对证书、进程照常启动，rxray 同样按 Warning 跳过；区别在后续握手：官方是「没有证书」，rxray 会退回 REALITY 证书路径，两边客户端都会握手失败。
 - `app/log: Logger closing` 这条是官方自己抖的：`Close()` 里 `errors.LogDebug` 之后紧接着关日志句柄，落不落盘取决于异步写协程有没有抢到（实测 file 目标 1/6、Console 3/6 出现）。rxray 固定打一次，对拍工具按「可选行」剔除。
 - xicmp 在 Windows 上只能建 raw、发出去、剥 IP 头解包，无法单机自测：Windows 在 ICMP 层就消费掉 loopback 的 echo request，服务端 raw 收不到，真验收要两台机器。
 

@@ -479,6 +479,11 @@ pub(crate) fn emit_dns_clients(cfg: &Config) {
 pub(crate) fn emit_inbound_debug(cfg: &Config) {
     let stats = cfg.stats.is_some();
     for inbound in &cfg.inbounds {
+        // Unix Domain Socket 形式的 `listen` 官方连 handler 都不建（无
+        // `creating stream worker` 行），这里一并跳过。
+        if crate::app::validate::listen_is_unix_socket(inbound) {
+            continue;
+        }
         let listen = inbound
             .listen
             .clone()

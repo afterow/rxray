@@ -63,6 +63,30 @@ impl Key {
     }
 }
 
+/// 把「证书/私钥配对失败」的本地报错映射成 Go `crypto/tls.X509KeyPair` 的文案，
+/// 供 `[Warning] transport/internet/tls: ignoring invalid X509 key pair > …` 逐字对齐。
+fn go_x509_key_pair_error(cert_pem: &[u8], key_pem: &[u8], local: &str) -> String {
+    let cert_has_pem = cert_pem.windows(11).any(|w| w == b"-----BEGIN ");
+    let key_has_pem = key_pem.windows(11).any(|w| w == b"-----BEGIN ");
+    let key_has_cert_block = key_pem
+        .windows(27)
+        .any(|w| w == b"-----BEGIN CERTIFICATE-----");
+    if local.contains("has no CERTIFICATE block") || !cert_has_pem {
+        return "tls: failed to find any PEM data in certificate input".to_string();
+    }
+    if local.contains("has no PRIVATE KEY block") {
+        if key_has_cert_block {
+            return "tls: found a certificate rather than a key in the PEM for the private key"
+                .to_string();
+        }
+        if !key_has_pem {
+            return "tls: failed to find any PEM data in key input".to_string();
+        }
+        return "tls: failed to find any PEM data in key input".to_string();
+    }
+    format!("tls: {local}")
+}
+
 impl ServerCert {
     pub fn load(cert_path: &str, key_path: &str) -> io::Result<Arc<ServerCert>> {
         Self::load_with_usage(cert_path, key_path, None, false)
@@ -402,6 +426,34 @@ fn build_kx_provider(curve_groups: &[u16]) -> Arc<rustls::crypto::CryptoProvider
 /// feature 后通过自定义 `SupportedKxGroup` 支持纯 P-521(0x0019)。
 /// SecP384r1MLKEM1024(0x11ed) 因 rustls `NamedGroup` 无对应变体（无法在 wire 编码），
 /// 暂不支持。
+/// 官方 `transport/internet/tls.Config.BuildCertificates` 的语义：证书/私钥按
+/// `tls.X509KeyPair` 配对，**配对失败只打 Warning 并跳过这对证书**，进程照常启动
+/// （实测 vless+tls 给 certificateFile==keyFile 时官方 rc 不变、照常 `started`，
+/// 只有客户端握手会失败）。读文件的错误仍然是致命的（官方 `infra/conf` 阶段就报）。
+pub fn load_pair_or_warn(
+    cert_path: &str,
+    key_path: &str,
+    usage: Option<&str>,
+    build_chain: bool,
+) -> io::Result<Option<Arc<ServerCert>>> {
+    let cert_pem = std::fs::read(cert_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("read {cert_path}: {e}")))?;
+    let key_pem = std::fs::read(key_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("read {key_path}: {e}")))?;
+    match ServerCert::load_with_usage(cert_path, key_path, usage, build_chain) {
+        Ok(c) => Ok(Some(c)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            let inner = go_x509_key_pair_error(&cert_pem, &key_pem, &e.to_string());
+            crate::log_line(
+                crate::LogLevel::Warning,
+                &format!("transport/internet/tls: ignoring invalid X509 key pair > {inner}"),
+            );
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn rustls_server_config(
     cert_path: &str,
     key_path: &str,
@@ -455,6 +507,31 @@ pub fn rustls_server_config(
     };
     cfg.alpn_protocols = alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod pair_error_tests {
+    use super::go_x509_key_pair_error;
+
+    const CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+
+    /// 官方 `tls.X509KeyPair` 的三种失败文案要逐字对上：
+    /// 证书缺 PEM / 私钥位置给的是证书 / 私钥缺 PEM。
+    #[test]
+    fn go_x509_key_pair_messages() {
+        assert_eq!(
+            go_x509_key_pair_error(b"", CERT, "certificate file has no CERTIFICATE block"),
+            "tls: failed to find any PEM data in certificate input"
+        );
+        assert_eq!(
+            go_x509_key_pair_error(CERT, CERT, "key file has no PRIVATE KEY block"),
+            "tls: found a certificate rather than a key in the PEM for the private key"
+        );
+        assert_eq!(
+            go_x509_key_pair_error(CERT, b"", "key file has no PRIVATE KEY block"),
+            "tls: failed to find any PEM data in key input"
+        );
+    }
 }
 
 #[cfg(test)]

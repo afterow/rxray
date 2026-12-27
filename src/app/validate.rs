@@ -725,6 +725,22 @@ pub(crate) fn check_uuid_official(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 官方 `infra/conf/xray.go` 的监听地址分类：`listen` 是绝对路径（或以 `@` 开头的
+/// 抽象 socket 名）时走 Unix Domain Socket 分支，此时官方把 `PortList` 置空，
+/// proxyman 没有端口可监听 —— **既不建 listener、也不打 `creating stream worker`、
+/// 不报错**（实测 `listen: "/nonexist/dir/x.sock"` 只打 started）。这里同样跳过。
+pub(crate) fn listen_is_unix_socket(inbound: &crate::config::Inbound) -> bool {
+    listen_is_unix_socket_addr(inbound.listen.as_deref())
+}
+
+/// 上面的纯字符串判定（便于单测）。官方判据是 `filepath.IsAbs(domain) || domain[0] == '@'`。
+pub(crate) fn listen_is_unix_socket_addr(listen: Option<&str>) -> bool {
+    match listen {
+        Some(l) => l.starts_with('/') || l.starts_with('@'),
+        None => false,
+    }
+}
+
 /// 官方 `Address.Build()` 前的 domain strategy 白名单（`OutboundDetourConfig` 与 freedom 共用）。
 /// `sockopt.domainStrategy` 的入站侧校验（官方 `transport_sockopt.go`，先于
 /// `addressPortStrategy`；错误链比出站少一层 `failed to build stream settings`）。
@@ -4842,5 +4858,22 @@ mod check_stream_gap_tests {
         // REALITY 大写也能命中分派（先过传输白名单，再落到空 settings）。
         let err = check_stream("in", "p", &cs_stream(Some("tcp"), Some("REALITY"))).unwrap_err();
         assert!(err.contains("Empty \"realitySettings\""), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod listen_addr_tests {
+    use super::*;
+
+    /// 官方 `infra/conf/xray.go`：绝对路径 / `@` 开头才算 Unix Domain Socket。
+    #[test]
+    fn listen_addr_uds_detection() {
+        assert!(listen_is_unix_socket_addr(Some("/nonexist/dir/x.sock")));
+        assert!(listen_is_unix_socket_addr(Some("@abstract")));
+        assert!(!listen_is_unix_socket_addr(Some("127.0.0.1")));
+        assert!(!listen_is_unix_socket_addr(Some("::1")));
+        assert!(!listen_is_unix_socket_addr(Some("localhost")));
+        assert!(!listen_is_unix_socket_addr(Some("example.com")));
+        assert!(!listen_is_unix_socket_addr(None));
     }
 }

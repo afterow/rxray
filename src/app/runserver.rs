@@ -6,6 +6,16 @@ use crate::util::lockok::LockOk;
 use crate::*;
 
 pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String> {
+    run_server_dyn(cfg, ctx, false).await
+}
+
+/// `dynamic` 为真时（`xray api adi` 动态加入）监听失败只作为错误返回给 API，
+/// 不像启动期那样直接 `Failed to start:` + 255 退出。
+pub(crate) async fn run_server_dyn(
+    cfg: &Config,
+    ctx: std::sync::Arc<Ctx>,
+    dynamic: bool,
+) -> Result<(), String> {
     // `finalrule` 策略在 `run()` 里对所有服务端式配置统一安装
     // （包括纯 shadowsocks / dokodemo），因此这里已经就位。
     if let Some(inbound) = cfg.trojan_inbound() {
@@ -105,15 +115,15 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
             .key_file
             .clone()
             .ok_or_else(|| "security tls: keyFile required".to_string())?;
-        Some(
-            tls_cert::ServerCert::load_with_usage(
-                &cert_file,
-                &key_file,
-                cert.usage.as_deref(),
-                cert.build_chain,
-            )
-            .map_err(|e| e.to_string())?,
+        // 官方 `BuildCertificates`：配对失败只告警并跳过（进程照常监听），
+        // 见 `tls_cert::load_pair_or_warn`。
+        tls_cert::load_pair_or_warn(
+            &cert_file,
+            &key_file,
+            cert.usage.as_deref(),
+            cert.build_chain,
         )
+        .map_err(|e| e.to_string())?
     } else {
         None
     };
@@ -673,9 +683,9 @@ transport/internet: failed to listen on address: {addr} > {inner}",
     }
 
     let mask = maskfilter::from_inbound(inbound, true)?;
-    let listener = TcpListener::bind(&listen)
-        .await
-        .map_err(|e| format!("bind {listen}: {e}"))?;
+    // 监听失败按官方错误链（`app/proxyman/inbound: failed to listen TCP on …`）
+    let listener =
+        crate::app::run::bind_inbound_tcp(&listen, inbound.port.unwrap_or(0), dynamic).await?;
     let _kind_label = match kind {
         ProxyKind::Vless => "vless",
         ProxyKind::Vmess => "vmess",

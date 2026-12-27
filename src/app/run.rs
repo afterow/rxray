@@ -12,15 +12,8 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     // 之后所有 ws 出站的拨号都转交页面里的浏览器。
     crate::transport::browser_dialer::init_from_env();
     stats::configure(&cfg);
-    // `/debug/vars`（v2rayN 的流量显示）在客户端与服务端配置下都会
-    // 提供，因此在下面任何分支之前就要启动它。
-    if let Some(listen) = cfg.metrics.as_ref().and_then(|m| m.listen.clone()) {
-        tokio::spawn(async move {
-            if let Err(e) = metrics::serve(&listen).await {
-                eprintln!("rxray: metrics: {e}");
-            }
-        });
-    }
+    // `/debug/vars`（v2rayN 的流量显示）由 `app::boot` 在启动期绑定并拉起
+    // （listen 失败是致命错误，见 `boot::start_metrics`），这里不再重复启动。
     // Stats gRPC（`xray api statsquery`）在客户端与服务端
     // 配置下都可用 —— 官方把它当作通用能力，而不是仅服务端路径。
     //
@@ -788,7 +781,10 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
     let proxy_inbounds: Vec<crate::config::Inbound> = cfg
         .inbounds
         .iter()
-        .filter(|i| matches!(i.protocol.as_str(), "vless" | "vmess" | "trojan"))
+        .filter(|i| {
+            matches!(i.protocol.as_str(), "vless" | "vmess" | "trojan")
+                && !crate::app::validate::listen_is_unix_socket(i)
+        })
         .cloned()
         .collect();
     // 官方 `core: Xray … started` 打在所有入站 listen 行之后，所以代理入站的监听
@@ -826,6 +822,10 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
     // 每个入站一个监听；socks 与 http 共用同一个分发器。
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     for inb in &cfg.inbounds {
+        // Unix Domain Socket 形式的 `listen`：官方无监听（见 `listen_is_unix_socket`）。
+        if crate::app::validate::listen_is_unix_socket(inb) {
+            continue;
+        }
         tasks.extend(spawn_inbound_listeners(ctx.clone(), &cfg, inb, &api_gateways, false).await?);
     }
     // 监听全部就绪后才打 `core: Xray … started`（官方顺序：Logger started → 入站 listen → started）。
@@ -857,6 +857,78 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
 /// `Start()` 这个 handler 并绑定端口，rxray 早先只往 API 快照里塞一条，`lsi` 能看到、
 /// 端口却没人听。`dynamic` 为真时，`vless`/`vmess`/`trojan` 这类由 `run_server`
 /// 负责的协议也在这里单独起一个。
+
+/// Go `net.Listen` 失败时 `OpError.Err` 的措辞（`syscall` 错误号 → 官方文案）。
+pub(crate) fn go_bind_reason(e: &std::io::Error) -> String {
+    let base = match e.raw_os_error() {
+        Some(98) if cfg!(target_os = "linux") => "address already in use".to_string(),
+        Some(99) => "cannot assign requested address".to_string(),
+        Some(13) => "permission denied".to_string(),
+        _ => e.to_string(),
+    };
+    format!("bind: {base}")
+}
+
+/// 官方入站 TCP 监听失败时的错误链：`app/proxyman/inbound` → `transport/internet` →
+/// `transport/internet/tcp` → 系统 `net.Listen`。启动期由 `main` 用 `fmt.Println`
+/// 打到 stdout 前缀 `Failed to start: `，退出码 255（`os.Exit(-1)`）；动态添加
+/// （`xray api adi`）时作为错误返回给 API。
+pub(crate) fn tcp_listen_fail_chain(listen: &str, port: u16, e: &std::io::Error) -> String {
+    format!(
+        "app/proxyman/inbound: failed to listen TCP on {port} > \
+transport/internet: failed to listen on address: {listen} > \
+transport/internet/tcp: failed to listen tcp on {listen} > \
+listen tcp {listen}: {}",
+        go_bind_reason(e)
+    )
+}
+
+/// 官方 `transport/internet/system_listener.go` 的 `getControlFunc` 对**每个**入站
+/// 监听都无条件 `setReusePort(fd)`，所以同一端口能被多个入站各绑一次（实测：
+/// 两个 socks 入站同端口，官方打两行 `listening tcp on`、照常 started）。
+/// 这里同样在 bind 前设 `SO_REUSEADDR` + `SO_REUSEPORT`；端口已被**没有**设
+/// SO_REUSEPORT 的进程占用时仍然会 `address already in use`（与官方一致）。
+async fn bind_tcp_reuse(listen: &str) -> std::io::Result<tokio::net::TcpListener> {
+    let addr = tokio::net::lookup_host(listen)
+        .await?
+        .next()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("no address for {listen}"),
+            )
+        })?;
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.set_reuseport(true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
+}
+
+/// 入站 TCP 监听：失败时按官方行为分流（启动期直接打 stdout + 255 退出，
+/// 动态添加则返回错误链）。
+pub(crate) async fn bind_inbound_tcp(
+    listen: &str,
+    port: u16,
+    dynamic: bool,
+) -> Result<tokio::net::TcpListener, String> {
+    match bind_tcp_reuse(listen).await {
+        Ok(l) => Ok(l),
+        Err(e) => {
+            let chain = tcp_listen_fail_chain(listen, port, &e);
+            if dynamic {
+                return Err(chain);
+            }
+            println!("Failed to start: {chain}");
+            std::process::exit(255);
+        }
+    }
+}
+
 pub(crate) async fn spawn_inbound_listeners(
     ctx: std::sync::Arc<crate::app::router::Ctx>,
     cfg: &Config,
@@ -865,6 +937,11 @@ pub(crate) async fn spawn_inbound_listeners(
     dynamic: bool,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
     let mut out: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // Unix Domain Socket 形式的 `listen`：官方把 PortList 置空后不建任何 listener
+    // （连 `creating stream worker` 都不打），这里同样直接返回。
+    if crate::app::validate::listen_is_unix_socket(inb) {
+        return Ok(out);
+    }
     // vless/vmess/trojan 入站由 `run_server` 跑：启动时 `run` 里已经按子 config 排好队，
     // 动态添加（`xray api adi`）时这里自己起一个 —— 否则新加的节点根本不会监听。
     if matches!(inb.protocol.as_str(), "vless" | "vmess" | "trojan") {
@@ -873,7 +950,7 @@ pub(crate) async fn spawn_inbound_listeners(
             sub.inbounds = vec![inb.clone()];
             let ctx_srv = ctx.clone();
             out.push(tokio::spawn(async move {
-                if let Err(e) = crate::app::runserver::run_server(&sub, ctx_srv).await {
+                if let Err(e) = crate::app::runserver::run_server_dyn(&sub, ctx_srv, true).await {
                     eprintln!("rxray: server: {e}");
                 }
             }));
@@ -889,9 +966,7 @@ pub(crate) async fn spawn_inbound_listeners(
     }
     match inb.protocol.as_str() {
         "socks" => {
-            let l = TcpListener::bind(&listen)
-                .await
-                .map_err(|e| format!("bind {listen}: {e}"))?;
+            let l = bind_inbound_tcp(&listen, inb.port.unwrap_or(0), dynamic).await?;
             log_line(
                 LogLevel::Info,
                 &format!("transport/internet/tcp: listening tcp on {listen}"),
@@ -1067,9 +1142,7 @@ health check connection"
         // xray 的 `mixed`：同一端口先按首字节分流，0x05 走 SOCKS5，其余按 HTTP 代理。
         // v2rayN 生成的客户端配置默认就是 `protocol: "mixed"`。
         "mixed" => {
-            let l = TcpListener::bind(&listen)
-                .await
-                .map_err(|e| format!("bind {listen}: {e}"))?;
+            let l = bind_inbound_tcp(&listen, inb.port.unwrap_or(0), dynamic).await?;
             log_tcp_listening(&listen);
             let accounts: Vec<(String, String)> = inb
                 .settings
@@ -1293,9 +1366,7 @@ health check connection"
                 log_udp_listening(&listen);
             }
             if network.contains("tcp") || network.is_empty() {
-                let l = TcpListener::bind(&listen)
-                    .await
-                    .map_err(|e| format!("bind {listen}: {e}"))?;
+                let l = bind_inbound_tcp(&listen, inb.port.unwrap_or(0), dynamic).await?;
                 log_tcp_listening(&listen);
                 let mask = maskfilter::from_inbound(inb, true)?;
                 let ctx = ctx.clone();
@@ -1473,9 +1544,7 @@ health check connection"
                     }
                 }
             }
-            let l = TcpListener::bind(&listen)
-                .await
-                .map_err(|e| format!("bind {listen}: {e}"))?;
+            let l = bind_inbound_tcp(&listen, inb.port.unwrap_or(0), dynamic).await?;
             // 官方 `filter` 在 tcp 链上包 `Listener`：shadowsocks 走 tcp 传输，同样适用。
             let mask = maskfilter::from_inbound(inb, true)?;
             log_tcp_listening(&listen);

@@ -41,10 +41,13 @@ pub fn stats_json() -> serde_json::Value {
     })
 }
 
-/// 在 `listen` 上提供 expvar 端点，直到进程退出。
-pub async fn serve(listen: &str) -> io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    println!("rxray: metrics listening on {listen}");
+/// 在已绑定好的 `listener` 上提供 expvar 端点，直到进程退出。
+///
+/// 绑定由 `app::boot` 在启动期同步完成：官方 `app/metrics` 的 listen 失败是致命
+/// 错误（`Failed to start: listen tcp <addr>: bind: …`，退出码 255），
+/// 所以这里不再自己 bind；`Metrics server listening on` 那行也由调用点打，
+/// 保证与官方顺序一致（在入站 `creating stream worker` 之后、`listening tcp` 之前）。
+pub async fn serve_listener(listener: tokio::net::TcpListener) -> io::Result<()> {
     loop {
         let (client, _) = listener.accept().await?;
         tokio::spawn(async move {
