@@ -772,9 +772,11 @@ mod tests {
             parse_args_from(vec!["-h".into()]),
             Ok(Command::Help(Vec::new()))
         );
+        // 官方：`--help` 命中未定义的 -help 直接返回 ["help"]，后面的 `x` 被丢弃，
+        // 于是打的是顶层 usage 而不是 `help x`（实测 rc=0、stdout 为 usage）。
         assert_eq!(
             parse_args_from(vec!["--help".into(), "x".into()]),
-            Ok(Command::Help(vec!["x".into()]))
+            Ok(Command::Help(Vec::new()))
         );
     }
 
@@ -1011,10 +1013,10 @@ mod tests {
         );
         // 首个 flag 未定义时整体交给 run：报 `-dump` 未定义。
         assert!(parse_args_from(vec!["-dump".into(), "-version".into()]).is_err());
-        // `--` 是终止符：run 拿到它之后没有配置，按 stdin 处理。
+        // `--` 是终止符：被消费掉后 run 无位置参数，按 stdin 处理。
         assert_eq!(
             parse_args_from(vec!["--".into()]),
-            Ok(Command::Run(vec!["--".into()]))
+            Ok(Command::Run(Vec::new()))
         );
         // `-` 是普通位置参数，等价于 run 后面跟一个被忽略的位置参数。
         assert_eq!(

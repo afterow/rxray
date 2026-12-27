@@ -296,10 +296,24 @@ pub fn help_for(path: &[String]) -> Option<&'static str> {
 }
 
 /// 官方未知主题的提示文案。
+///
+/// 官方 `base.Help` 逐层匹配子命令，失败时把「能匹配上的最长前缀」拼回提示里：
+/// `help tls certchain` → `Run 'xray help tls'`，`help uuid extra` → `Run 'xray help uuid'`，
+/// 顶层就不认识则是 `Run 'xray help'`。
 pub fn unknown_topic(path: &[String]) -> String {
+    let mut ok = 0;
+    while ok < path.len() && help_for(&path[..ok + 1]).is_some() {
+        ok += 1;
+    }
+    let success = if ok == 0 {
+        "xray help".to_string()
+    } else {
+        format!("xray help {}", path[..ok].join(" "))
+    };
     format!(
-        "xray help {}: unknown help topic. Run 'xray help'.",
-        path.join(" ")
+        "xray help {}: unknown help topic. Run '{}'.",
+        path.join(" "),
+        success
     )
 }
 
@@ -367,8 +381,16 @@ mod tests {
             "xray help : unknown help topic. Run 'xray help'."
         );
         assert_eq!(
-            unknown_topic(&args(&["tls", "cert"])),
-            "xray help tls cert: unknown help topic. Run 'xray help'."
+            unknown_topic(&args(&["tls", "certchain"])),
+            "xray help tls certchain: unknown help topic. Run 'xray help tls'."
+        );
+        assert_eq!(
+            unknown_topic(&args(&["uuid", "extra"])),
+            "xray help uuid extra: unknown help topic. Run 'xray help uuid'."
+        );
+        assert_eq!(
+            unknown_topic(&args(&["nonexistent"])),
+            "xray help nonexistent: unknown help topic. Run 'xray help'."
         );
         assert!(unknown_topic(&args(&["foo"])).contains("foo"));
     }

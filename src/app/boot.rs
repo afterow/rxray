@@ -22,7 +22,8 @@ pub(crate) async fn async_main() {
             } else if let Some(text) = cmdhelp::help_for(&path) {
                 print!("{text}");
             } else {
-                println!("{}", cmdhelp::unknown_topic(&path));
+                // 官方走 `fmt.Fprintf(os.Stderr, ...)`。
+                eprintln!("{}", cmdhelp::unknown_topic(&path));
                 std::process::exit(2);
             }
         }
