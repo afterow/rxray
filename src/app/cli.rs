@@ -72,9 +72,31 @@ pub(crate) fn flag_err(cmd: &str, usage_line: &str, msg: String) -> String {
 
 /// 官方 `cmd` 包对未知子命令的报错：`xray <path>: unknown command` + `Run 'xray help[ topic]' for usage.`。
 pub(crate) fn unknown_command_err(path: &str, topic: Option<&str>) -> String {
+    // 官方 `base.Execute` 的 helpArg 取「cmdName 里最后一个空格之前」的部分：
+    // `convert convert json` → `Run 'xray help convert convert'`，
+    // `convert pb` → `Run 'xray help convert'`，顶层 `foo` → `Run 'xray help'`。
+    let _ = topic;
+    match path.rfind(' ').map(|i| &path[..i]) {
+        Some(prefix) => {
+            format!("xray {path}: unknown command\nRun 'xray help {prefix}' for usage.")
+        }
+        None => format!("xray {path}: unknown command\nRun 'xray help' for usage."),
+    }
+}
+
+#[allow(dead_code)]
+fn unknown_command_err_legacy(path: &str, topic: Option<&str>) -> String {
     match topic {
         Some(t) => format!("xray {path}: unknown command\nRun 'xray help {t}' for usage."),
-        None => format!("xray {path}: unknown command\nRun 'xray help' for usage."),
+        // 官方 `base.Execute`：未知命令含空格时提示取最后一个空格前的部分
+        // （`xray "convert pb"` → `Run 'xray help convert'`）。
+        None => match path.rfind(' ') {
+            Some(i) => format!(
+                "xray {path}: unknown command\nRun 'xray help {}' for usage.",
+                &path[..i]
+            ),
+            None => format!("xray {path}: unknown command\nRun 'xray help' for usage."),
+        },
     }
 }
 
@@ -142,6 +164,23 @@ pub(crate) fn parse_gen_flags(
     let mut i = 0usize;
     while i < argv.len() {
         let a = argv[i].as_str();
+        if a == "--" || a == "-" {
+            break;
+        }
+        let after_dashes = if let Some(rest) = a.strip_prefix("--") {
+            rest
+        } else if let Some(rest) = a.strip_prefix('-') {
+            rest
+        } else {
+            a
+        };
+        if a.starts_with('-') && (after_dashes.starts_with('-') || after_dashes.starts_with('=')) {
+            return Err(flag_err(
+                cmd,
+                gen_usage_line(cmd),
+                format!("bad flag syntax: {a}"),
+            ));
+        }
         let (flag, inline) = match a.split_once('=') {
             Some((f, v)) => (f, Some(v.to_string())),
             None => (a, None),
@@ -187,6 +226,25 @@ pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command
     let mut i = 0usize;
     while i < argv.len() {
         let a = argv[i].as_str();
+        // Go `flag` 语义：`--` 终止 flag 解析、`-` 是普通位置参数，两者都让后续内容忽略；
+        // 去掉 1~2 个前导 `-` 后仍以 `-` 或 `=` 开头则是 `bad flag syntax`。
+        if a == "--" || a == "-" {
+            break;
+        }
+        let after_dashes = if let Some(rest) = a.strip_prefix("--") {
+            rest
+        } else if let Some(rest) = a.strip_prefix('-') {
+            rest
+        } else {
+            a
+        };
+        if a.starts_with('-') && (after_dashes.starts_with('-') || after_dashes.starts_with('=')) {
+            return Err(flag_err(
+                "run",
+                RUN_USAGE_LINE,
+                format!("bad flag syntax: {a}"),
+            ));
+        }
         let (flag, inline) = match a.split_once('=') {
             Some((f, v)) => (f, Some(v.to_string())),
             None => (a, None),
@@ -236,8 +294,79 @@ pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command
     })
 }
 
+/// 官方 `getArgsV4Compatible`：首个参数以 `-` 开头时，先用一个**只定义了 `-version`
+/// 的静默 FlagSet** 解析一遍，再按结果改写子命令。
+///
+/// 关键点（都能实测到）：
+/// - `-h` / `-help` 未定义 → Go 返回 `flag.ErrHelp`，整条命令改成 `help`（先于 version 判断）；
+/// - `-version` 置 true → 改成 `version`，后面未定义的 flag 不再报错（`-version -dump`
+///   只打版本横幅）；
+/// - 其余情况（含未定义 flag、`--`、`-`、位置参数）→ 原参数整体当成 `run` 的参数，
+///   由 run 自己的 FlagSet 再报一次错（`-dump -version` 因此报 `-version` 未定义）。
+fn v4_compat_args(argv: Vec<String>) -> Vec<String> {
+    let Some(first) = argv.first() else {
+        return argv;
+    };
+    // 官方只在首个参数以 `-` 开头时进兼容分支（`-` 单独出现不算，Go 视为位置参数）。
+    if !first.starts_with('-') || first == "-" {
+        return argv;
+    }
+    let mut version = false;
+    let mut help = false;
+    for tok in argv.iter() {
+        if tok.len() < 2 {
+            break;
+        }
+        let body = if let Some(rest) = tok.strip_prefix("--") {
+            if rest.is_empty() {
+                break; // `--` 终止解析
+            }
+            rest
+        } else if let Some(rest) = tok.strip_prefix('-') {
+            rest
+        } else {
+            break; // 位置参数：Go `flag` 遇首个非 flag 即停止
+        };
+        if body.starts_with('-') || body.starts_with('=') {
+            break; // `bad flag syntax`，留给 run 报
+        }
+        let (name, value) = match body.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (body, None),
+        };
+        match name {
+            "version" => {
+                match value {
+                    None => version = true,
+                    Some(v) => match v {
+                        "1" | "t" | "T" | "TRUE" | "true" | "True" => version = true,
+                        "0" | "f" | "F" | "FALSE" | "false" | "False" => version = false,
+                        // 非法布尔值：Go 中止解析并交给 run 报错。
+                        _ => break,
+                    },
+                }
+            }
+            "h" | "help" => {
+                help = true;
+                break;
+            }
+            _ => break, // 未定义 flag：Go 返回 error，解析中止
+        }
+    }
+    if help {
+        return vec!["help".to_string()];
+    }
+    if version {
+        return vec!["version".to_string()];
+    }
+    let mut out = vec!["run".to_string()];
+    out.extend(argv);
+    out
+}
+
 /// 解析 argv（不含程序名）。
 pub(crate) fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
+    let argv = v4_compat_args(argv);
     let Some(first) = argv.first().cloned() else {
         // 官方行为：无参数等同于 `xray run`，配置从当前目录发现。
         return Ok(Command::Run(Vec::new()));
@@ -848,7 +977,52 @@ mod tests {
 
     #[test]
     fn collect_confdir_missing_dir_errors() {
+        // 官方 `readConfDir` 失败走 `log.Fatal`：错误本身是 `open <dir>: <Go 短语>`，
+        // 由前缀标记让 boot 打成 stderr 并退 1（不是 `confdir …: …` 的 23）。
         let err = collect_confdir("/nonexistent/rxray-cli-test-dir", &["json"]).unwrap_err();
-        assert!(err.contains("confdir"), "{err}");
+        assert_eq!(
+            err,
+            format!(
+                "{FATAL_LOG_PREFIX}open /nonexistent/rxray-cli-test-dir: no such file or directory"
+            )
+        );
+    }
+
+    #[test]
+    fn args_v4_compat_rewrites_switches() {
+        // 官方 `getArgsV4Compatible`：首个参数带 `-` 时先按「只认 -version」解析。
+        assert_eq!(
+            parse_args_from(vec!["-version".into()]),
+            Ok(Command::Version)
+        );
+        // `-version` 之后的未定义 flag 不再报错。
+        assert_eq!(
+            parse_args_from(vec!["-version".into(), "-dump".into()]),
+            Ok(Command::Version)
+        );
+        // `-h` 优先于 version（Go 返回 ErrHelp）。
+        assert_eq!(
+            parse_args_from(vec!["-version".into(), "-h".into()]),
+            Ok(Command::Help(Vec::new()))
+        );
+        assert_eq!(
+            parse_args_from(vec!["-h".into(), "-version".into()]),
+            Ok(Command::Help(Vec::new()))
+        );
+        // 首个 flag 未定义时整体交给 run：报 `-dump` 未定义。
+        assert!(parse_args_from(vec!["-dump".into(), "-version".into()]).is_err());
+        // `--` 是终止符：run 拿到它之后没有配置，按 stdin 处理。
+        assert_eq!(
+            parse_args_from(vec!["--".into()]),
+            Ok(Command::Run(vec!["--".into()]))
+        );
+        // `-` 是普通位置参数，等价于 run 后面跟一个被忽略的位置参数。
+        assert_eq!(
+            parse_args_from(vec!["-".into()]),
+            Ok(Command::Run(vec!["-".into()]))
+        );
+        // 非法语法 `---x` 由 run 报 bad flag syntax。
+        let err = parse_args_from(vec!["-test".into(), "---x".into()]).unwrap_err();
+        assert!(err.contains("bad flag syntax: ---x"), "{err}");
     }
 }
