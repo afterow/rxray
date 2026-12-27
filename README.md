@@ -135,6 +135,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | `convert pb` 的 wire 层边界与字节变异对拍 | `python3 testenv/tools/pb_wire_edge_diff.py --rxray target/debug/rxray` |
 | `api` 子命令 CLI 面对拍（解析/参数/连接失败路径） | `python3 testenv/tools/api_cli_diff.py --rxray target/debug/rxray` |
 | `tls` 子命令 CLI 面对拍（参数校验/错误文案/文件缺失） | `python3 testenv/tools/tls_cli_diff.py --rxray target/debug/rxray` |
+| `base64` 子命令 CLI 面对拍（输入形式/`--`/`-gzip` 取值） | `python3 testenv/tools/base64_cli_diff.py --rxray target/debug/rxray` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
 
 前四项提交前在本机跑一遍。端到端 280 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
@@ -181,6 +182,7 @@ CI 故意不用镜像：runner 在海外，绕到国内反而更慢，依赖已�
 - 入站用户表按官方的两张 `sync.Map` 复刻（vless/vmess 的键是 `ProcessUUID` 后的 UUID，trojan 是口令的 sha224）：同一个 UUID 挂两个 email 时，认证落在后加的那条上，`rmu` 删掉任一个会让这个 UUID 整条失效，另一个人仍留在 email 索引里被 `inbounduser` 看到、`inboundusercount` 仍算他——官方 26.11.9 实测就是这个行为。只在这两个字节上不同的 UUID（`ProcessUUID` 清掉版本/变体位）视为同一个人，两种写法都能登录。
 - `dokodemo-door` 的 `followRedirect` 在 TCP 上完整可用；UDP 侧代码与 `cmsg` 单测都齐了，但要内核在 `REDIRECT` 后回填 `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR`，托管 runner 与本机都只给到监听地址本身，所以那个 e2e 段会 SKIP。
 - `tun` 的数据面已经接了（Linux 与 Windows 都是），运行时要 `/dev/net/tun` 和 root；`xdrive` 默认打真实 S3 / GDrive，CI 里用进程内的假服务。
+- `base64 encode -gzip` / `convert` 里的 gzip 压缩体在**位级**上与官方不同：两边都是 level 9（gzip 头 XFL 都是 2）、解压后 payload 完全一致，但 Go 的 flate 与 flate2 在码长/块边界上的选择不同，压出来字节不等。要对拍就比解压后的内容，别比 base64 串。要位级一致需要移植 Go 的 flate 实现。
 - xicmp 在 Windows 上只能建 raw、发出去、剥 IP 头解包，无法单机自测：Windows 在 ICMP 层就消费掉 loopback 的 echo request，服务端 raw 收不到，真验收要两台机器。
 
 ## 仓库结构

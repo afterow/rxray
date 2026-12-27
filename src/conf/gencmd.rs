@@ -372,22 +372,51 @@ fn run_base64_sub(args: &[String], sub: &str, line: &str) -> Result<(), String> 
     use std::io::Read as _;
     let mut gzip = false;
     let mut positional: Vec<String> = Vec::new();
-    for a in &args[1..] {
-        match a.as_str() {
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        // Go `flag`：`--` 被消费后剩余全算位置参数；`-` 或首个非 flag 参数起停止解析，
+        // 之后的 `-gzip` 也变成位置参数（`base64 encode f -gzip` 因此是「参数过多」）。
+        if a == "--" {
+            positional.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if a == "-" || !a.starts_with('-') {
+            positional.extend(args[i..].iter().cloned());
+            break;
+        }
+        if let Some(v) = a
+            .strip_prefix("-gzip=")
+            .or_else(|| a.strip_prefix("--gzip="))
+        {
+            gzip = match v {
+                "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
+                "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
+                _ => {
+                    return Err(flag_err(
+                        &format!("base64 {sub}"),
+                        line,
+                        format!("invalid boolean value {v:?} for -gzip: parse error"),
+                    ))
+                }
+            };
+            i += 1;
+            continue;
+        }
+        match a {
             "-gzip" | "--gzip" => gzip = true,
-            "-" => positional.push("-".to_string()),
             other if crate::app::cli::is_help_flag(other) => {
                 return Err(usage_error(&format!("base64 {sub}"), line))
             }
-            other if other.starts_with('-') => {
+            other => {
                 return Err(flag_err(
                     &format!("base64 {sub}"),
                     line,
                     undefined_flag(other),
                 ))
             }
-            other => positional.push(other.to_string()),
         }
+        i += 1;
     }
     match sub {
         "encode" => {
