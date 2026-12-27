@@ -204,6 +204,19 @@ def builtin_cases() -> list[dict]:
             "servers": [{"address": "a.com", "port": 443,
                          "method": "\u0000", "password": "x"}]}}]})
     # 官方 `json.Unmarshal` 匹配字段名大小写不敏感，配置里写 `TAG`/`MODE` 也认。
+    # 同一字段大小写两种写法同时出现：Go 逐字段解码、后者覆盖，取最后一个的语义。
+    add("outbound settings 重复键取后者按类型错报", {
+        "inbounds": [{"port": 1080, "protocol": "socks",
+                      "settings": {"udp": True}}],
+        "outbounds": [{"tag": "proxy", "protocol": "vless",
+                       "SETTINGS": {"vnext": [{"address": "a.com", "port": 443,
+                                               "users": [{"id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+                                                          "encryption": "none"}]}]},
+                       "settings": 0}]})
+    add("inbound settings 重复键取后者按类型错报", {
+        "inbounds": [{"port": 1080, "protocol": "socks", "SETTINGS": {"udp": True},
+                      "settings": 0}],
+        "outbounds": [{"protocol": "freedom"}]})
     add("outbound 大写 TAG 仍生效", {
         "inbounds": [{"port": 1080, "protocol": "socks",
                       "settings": {"udp": True}}],

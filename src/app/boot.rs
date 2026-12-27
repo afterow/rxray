@@ -28,7 +28,9 @@ pub(crate) async fn async_main() {
         }
         Command::Convert(args) => {
             if let Err(e) = pbjson::run_cli(&args) {
-                emit_line(&e);
+                // 官方 convert 用 `fmt.Fprintln(os.Stderr, err)`：即便文案自带尾换行也再补一个，
+                // 于是 `unknown transport protocol: ` 拼上含换行的 network 原文时会多出空行。
+                eprintln!("{e}");
                 std::process::exit(cli_err_code(&e));
             }
         }

@@ -6771,9 +6771,10 @@ infra/conf: unknown config id: {proto_lc}"
             }
         }
         if let Some(go) = inbound_settings_type(&proto_lc) {
+            // 同上：重复键以最后一个为准。
             if let Some(f) = fields
                 .iter()
-                .find(|f| f.key.eq_ignore_ascii_case("settings"))
+                .rfind(|f| f.key.eq_ignore_ascii_case("settings"))
             {
                 if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
                     return Some(format!(
@@ -7625,9 +7626,10 @@ infra/conf: unknown config id: {proto_lc}"
             return Some(msg);
         }
         if let Some(go) = outbound_settings_type(&proto_lc) {
+            // 重复键（如同时写 `settings` 与 `SETTINGS`）时 Go 是后者覆盖，取最后一个。
             if let Some(f) = fields
                 .iter()
-                .find(|f| f.key.eq_ignore_ascii_case("settings"))
+                .rfind(|f| f.key.eq_ignore_ascii_case("settings"))
             {
                 if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
                     emit_stream_warning(raw, fields);
