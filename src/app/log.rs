@@ -421,6 +421,10 @@ pub(crate) fn transport_listening_line(net: Option<&str>, listen: &str) -> Optio
 
 pub(crate) fn log_transport_listening(net: Option<&str>, listen: &str) {
     if let Some(line) = transport_listening_line(net, listen) {
+        // 与 `log_tcp_listening` / `log_udp_listening` 同一口径：这一行也是 `listening …`，
+        // 要计入 started 行的门槛（否则 trojan 这类走 transport 文案的入站会让
+        // `wait_started` 空等 500ms，把 started 推到第一条连接的日志之后）。
+        crate::app::startup::note_listen_line();
         log_line(LogLevel::Info, &line);
     }
 }

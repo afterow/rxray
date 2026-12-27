@@ -259,6 +259,9 @@ transport/internet: failed to listen on address: {addr} > {inner}"
                 println!("Failed to start: {e}");
                 std::process::exit(23);
             }
+            // 官方在 `proxy/*/config.go` 的 `Build` 里就同步写出弃用提示，早于
+            // `app/log: Logger started`（实测 stdout 顺序：Warning → Debug Logger started）。
+            flush_pending_warnings();
             log_line(LogLevel::Debug, "app/log: Logger started");
             // `policy.levels.*` 的超时（官方 `features/policy`）：先装好，入站/UDP
             // 会话回收都从这里取，缺省值与官方 `SessionDefault()` 一致。

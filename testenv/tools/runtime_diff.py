@@ -180,7 +180,8 @@ def run_case(binary, cfg, action, port):
             time.sleep(0.02)
     if not ready:
         p.kill()
-        return "", "", ["<NOT READY>"]
+        so, se = p.communicate()
+        return so, se, ["<NOT READY>"], tmp
     time.sleep(0.25)
     acted = action(port)
     time.sleep(1.2)
@@ -353,6 +354,96 @@ def cases():
                 }
             ),
             lambda p: http_raw(p, b"\x16\x03\x01\x00\x50\xff\xff hello\r\n\r\n"),
+        )
+    )
+    # 10. socks UDP ASSOCIATE 但入站没开 udp
+    out.append(
+        (
+            "socks UDP 未启用",
+            emit(
+                {
+                    "listen": "127.0.0.1",
+                    "port": "$PORT",
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth"},
+                }
+            ),
+            lambda p: socks_raw(
+                p,
+                b"\x05\x01\x00",
+                b"\x05\x03\x00\x01" + socket.inet_aton("0.0.0.0") + (0).to_bytes(2, "big"),
+            ),
+        )
+    )
+    # 11. socks 未知命令（0x09）
+    out.append(
+        (
+            "socks 未知命令",
+            emit(
+                {
+                    "listen": "127.0.0.1",
+                    "port": "$PORT",
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth"},
+                }
+            ),
+            lambda p: socks_raw(
+                p,
+                b"\x05\x01\x00",
+                b"\x05\x09\x00\x01" + socket.inet_aton("127.0.0.1") + (9).to_bytes(2, "big"),
+            ),
+        )
+    )
+    # 12. socks 非法地址类型（ATYP=0x09）
+    out.append(
+        (
+            "socks 非法地址类型",
+            emit(
+                {
+                    "listen": "127.0.0.1",
+                    "port": "$PORT",
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth"},
+                }
+            ),
+            lambda p: socks_raw(
+                p,
+                b"\x05\x01\x00",
+                b"\x05\x01\x00\x09\x7f\x00\x00\x01\x00\x09",
+            ),
+        )
+    )
+    # 13. http 入站配了账号但请求不带 Proxy-Authorization
+    out.append(
+        (
+            "http 入站要口令但未提供",
+            emit(
+                {
+                    "listen": "127.0.0.1",
+                    "port": "$PORT",
+                    "protocol": "http",
+                    "settings": {"accounts": [{"user": "u", "pass": "p"}]},
+                }
+            ),
+            lambda p: http_raw(
+                p,
+                b"GET http://no-such-host.invalid/ HTTP/1.1\r\nHost: no-such-host.invalid\r\n\r\n",
+            ),
+        )
+    )
+    # 14. trojan 入站收到垃圾字节（非 56 字节哈希）
+    out.append(
+        (
+            "trojan 握手垃圾字节",
+            emit(
+                {
+                    "listen": "127.0.0.1",
+                    "port": "$PORT",
+                    "protocol": "trojan",
+                    "settings": {"password": "pw"},
+                }
+            ),
+            lambda p: http_raw(p, b"GET / HTTP/1.0\r\n\r\n"),
         )
     )
     # 9. routing 把流量丢给 blackhole

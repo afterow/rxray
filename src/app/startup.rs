@@ -54,7 +54,12 @@ pub(crate) fn note_listen_line() {
 /// 的 bind 与 `listening UDP on` 发生在派生任务里，mark 可能先于该行落盘。
 /// 稳定判据是连续 3 次 15ms 轮询数量不变（最多 500ms 兜底），保证 started 行排在
 /// 所有 listening 行之后，与官方 `core.Start` 的顺序一致。
-pub(crate) async fn wait_listen_lines_settled() {
+pub(crate) async fn wait_listen_lines_settled(expected: usize) {
+    // 监听行已经全部落盘时直接返回：此时再让出 CPU 会把「刚 accept 到的第一条连接」
+    // 的日志排到 started 之前，而官方是在同一 goroutine 里紧接 listen 行打 started。
+    if LISTEN_LINES.load(Ordering::SeqCst) >= expected {
+        return;
+    }
     // 用 `yield_now` 让派生任务跑完第一次 poll（bind + 打日志都在里面），
     // 连续 3 次让出后计数不变即认为稳定；最多让出 100 次兜底。
     // 不睡墙钟：这段时间里不能有客户端请求插到 started 之前。

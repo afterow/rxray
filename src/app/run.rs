@@ -830,8 +830,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
     }
     // 监听全部就绪后才打 `core: Xray … started`（官方顺序：Logger started → 入站 listen → started）。
     crate::app::startup::wait_started().await;
-    // 派生任务里的 listen 行（如 ss 的 UDP 侧）可能晚于 mark 落盘，等它们稳定再打 started。
-    crate::app::startup::wait_listen_lines_settled().await;
+    // 派生任务里的 listen 行（如 ss 的 UDP 侧）可能晚于 mark 落盘，等它们稳定再打 started；
+    // 每个入站监听任务对应一行 `listening …`，都已落盘时这个等待直接跳过。
+    crate::app::startup::wait_listen_lines_settled(tasks.len()).await;
     log_line(
         LogLevel::Warning,
         &format!(

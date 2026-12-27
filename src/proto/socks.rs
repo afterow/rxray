@@ -321,6 +321,7 @@ pub async fn handshake_ex(
         }
         other => {
             let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            close_after_reply(&mut s).await;
             return Err(err(format!("unknown command {other}")));
         }
     }
@@ -356,9 +357,12 @@ pub async fn handshake_ex(
             std::net::Ipv6Addr::from(a).to_string()
         }
         other => {
+            // 官方 `addrParser.ReadAddressPort` 遇未知 ATYP 直接返回错误、不回报文；
+            // 本仓同样不回报文，但要把对端剩余的字节读掉再关，否则 close 变成 RST。
+            close_after_reply(&mut s).await;
             return Err(err(format!(
                 "failed to read address > common/protocol: unknown address type: {other}"
-            )))
+            )));
         }
     };
     let mut p = [0u8; 2];

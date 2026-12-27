@@ -76,9 +76,9 @@ pub(crate) async fn run_trojan_server(
                 .collect()
         })
         .unwrap_or_default();
-    if passwords.is_empty() {
-        return Err("trojan inbound: no clients".to_string());
-    }
+    // 官方 `TrojanServerConfig.Build` 只按 `users`/`clients` 建表，两者都缺时**不报错**，
+    // 入站照常起监听、连接一律按 `invalid protocol or invalid user` 拒（实测）。
+    // 早期这里按「空表即配置错误」返回 `trojan inbound: no clients`，与官方相反。
     // 运行期可增删：`xray api adu/rmu` 改的就是这一份，监听循环每接一条连接取快照。
     // 装表与官方 `infra/conf` 同一步：email 重复直接让入站起不来，同口令后写覆盖认证。
     let passwords: trojan_server::TrojanUserTable = std::sync::Arc::new(std::sync::RwLock::new(
@@ -504,6 +504,8 @@ pub(crate) async fn run_trojan_server(
     let listener =
         crate::app::run::bind_inbound_tcp(&listen, inbound.port.unwrap_or(0), false).await?;
     log_transport_listening(ss.network.as_deref(), &listen);
+    // 这条监听已就绪：登记给 `wait_started` 的门闸（官方 started 行在所有 listen 行之后）。
+    crate::app::startup::mark_listening();
     let accept_proxy = inbound
         .stream_settings
         .as_ref()
@@ -615,9 +617,9 @@ pub(crate) async fn run_trojan_server(
                     .await
                 }
             };
-            if let Err(e) = res {
-                eprintln!("rxray: trojan error: {e}");
-            }
+            // 官方这条路径只写入站日志（access/connection ends 两行），不额外打自有文案；
+            // 这里的错误已经在上面的协议层记过日志，静默丢弃。
+            let _ = res;
         });
     }
 }

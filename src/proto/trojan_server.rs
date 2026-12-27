@@ -209,6 +209,17 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     })
     .await?;
+    // 官方 `first.ReadFrom(conn)` 一个字节都没读到（对端连上就关，如健康检查探活）时
+    // 直接返回 `failed to read first request`，由入站层打成
+    // `connection ends > proxy/trojan: failed to read first request > EOF`，且**不**打
+    // `firstLen = 0`。
+    if n == 0 {
+        crate::session::log_info(
+            sid,
+            "app/proxyman/inbound: connection ends > proxy/trojan: failed to read first request > EOF",
+        );
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
+    }
     crate::session::log_info(sid, &format!("proxy/trojan: firstLen = {n}"));
     if n < 58 || first[56] != b'\r' {
         rejected("proxy/trojan: not trojan protocol");
@@ -225,6 +236,12 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             )
             .await;
         }
+        // 官方无 fallbacks 时返回 `invalid protocol or invalid user`，入站层打成
+        // `connection ends > proxy/trojan: invalid protocol or invalid user`。
+        crate::session::log_info(
+            sid,
+            "app/proxyman/inbound: connection ends > proxy/trojan: invalid protocol or invalid user",
+        );
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "trojan: not trojan protocol",
