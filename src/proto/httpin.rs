@@ -143,20 +143,18 @@ impl Handler {
             // 会变成 `failed to read http request > EOF`（完全没读到字节）或
             // `> unexpected EOF`（读到半截），**不是** malformed。这两种都不是解析失败，
             // 也都不回任何报文。
-            if let Some(e) = read_err {
-                read_failed(sid, &e.to_string());
-                return Ok(None);
-            }
-            if eof && !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                read_failed(
-                    sid,
-                    if head.is_empty() {
-                        "EOF"
-                    } else {
-                        "unexpected EOF"
-                    },
-                );
-                return Ok(None);
+            // 只有「一个字节都没读到」才算读失败（官方 `http.ReadRequest` 此时报 `EOF`）。
+            // 读到内容但没收全（客户端先发半截再关）时，官方 bufio 会把这半截当成一行返回，
+            // 由请求行解析报 `malformed HTTP request "<首行>"`，所以这里继续往下解析。
+            if head.is_empty() {
+                if let Some(e) = read_err {
+                    read_failed(sid, &e.to_string());
+                    return Ok(None);
+                }
+                if eof {
+                    read_failed(sid, "EOF");
+                    return Ok(None);
+                }
             }
             // D1：mixed HTTP 回退的官方首行（O-min:16 / O-min:24 / O-full:24 / O-full:33）。
             // 必须在拿到同一个 `sid` 后立刻打，下游 malformed / 407 /
