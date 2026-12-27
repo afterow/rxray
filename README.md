@@ -139,6 +139,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | 多配置与 run 开关组合对拍（重复 `-c`/`-confdir`/`-dump`+`-test`/`stdin:` 混用） | `python3 testenv/tools/flagcombo_diff.py --rxray target/debug/rxray` |
 | 启动/运行日志与 `log` 配置对拍（级别/access/error/dnsLog/maskAddress/启动顺序/重试日志） | `python3 testenv/tools/logdiff_diff.py --rxray target/debug/rxray` |
 | 启动失败路径对拍（端口被占/地址不可用/协议未知/证书错误/`metrics` 冲突/Unix socket `listen`） | `python3 testenv/tools/runfail_diff.py --rxray target/debug/rxray` |
+| 运行期非正常路径对拍（socks 方法协商/口令错/BIND/版本号异常/`freedom` 拨号失败/域名解析失败/http 垃圾字节/`blackhole`） | `python3 testenv/tools/runtime_diff.py --rxray target/debug/rxray` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
 
 前四项提交前在本机跑一遍。端到端 280 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
@@ -190,6 +191,8 @@ CI 故意不用镜像：runner 在海外，绕到国内反而更慢，依赖已�
 - `listen` 写成绝对路径（或 `@` 开头）时，官方按 Unix Domain Socket 处理并把 `PortList` 置空，结果**没有任何监听、也不报错**（只打 started）；rxray 行为一致：跳过该入站。
 - 证书/私钥配对失败（比如把证书同时填进 `keyFile`）官方只打 `[Warning] transport/internet/tls: ignoring invalid X509 key pair > …` 并跳过这对证书、进程照常启动，rxray 同样按 Warning 跳过；区别在后续握手：官方是「没有证书」，rxray 会退回 REALITY 证书路径，两边客户端都会握手失败。
 - `app/log: Logger closing` 这条是官方自己抖的：`Close()` 里 `errors.LogDebug` 之后紧接着关日志句柄，落不落盘取决于异步写协程有没有抢到（实测 file 目标 1/6、Console 3/6 出现）。rxray 固定打一次，对拍工具按「可选行」剔除。
+- socks 入站的认证方法只由 `settings.auth`（官方 `SocksServerConfig.AuthMethod`，`"noauth"` / `"password"`，其它值落 default 当免认证）决定，**与 `accounts` 是否配置无关**：只配账号而没写 `auth` 时，官方仍按免认证协商（客户端只提供 `0x02` 会收到 `0x05 0xff` 与 `no matching auth method`）。rxray 已按此对齐，同一个 `accounts` 上客户端把 `0x00` 也列进问候就能正常免认证转发。
+- 运行期对拍（`runtime_diff.py`）里有三处按环境噪声归一化，不是实现差异：`freedom` 重试列表 `common/retry: [...]` 里官方会把「同一句解析失败但换了 nameserver」的平台各列一条（本机 `/etc/resolv.conf` 有多个 nameserver 时 2～5 条，rxray 只保留去重后的 1 条）；DNS 错误里的 `on <resolver>:53` 具体是哪台机器每次不同；access 行与带级别日志出自两个异步 logger，相互交错顺序不稳定（工具按多种集比较）。
 - xicmp 在 Windows 上只能建 raw、发出去、剥 IP 头解包，无法单机自测：Windows 在 ICMP 层就消费掉 loopback 的 echo request，服务端 raw 收不到，真验收要两台机器。
 
 ## 仓库结构
