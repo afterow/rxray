@@ -44,6 +44,22 @@ pub(crate) async fn wait_started() {
     }
 }
 
+/// 当前已打出的监听行数，供启动阶段精确等待某一行落盘。
+pub(crate) fn listen_line_count() -> usize {
+    LISTEN_LINES.load(Ordering::SeqCst)
+}
+
+/// 等到计数超过 `before`（即至少又多打了一行 listen），最多 250ms 兜底。
+/// 用事件通知而不是固定睡眠：派生任务一 bind 完就返回，started 紧跟着打。
+pub(crate) async fn wait_listen_line_after(before: usize) {
+    for _ in 0..250 {
+        if LISTEN_LINES.load(Ordering::SeqCst) > before {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
 /// 每打一行 `…: listening …` 就记一次（`log_tcp_listening` / `log_udp_listening` 调用）。
 pub(crate) fn note_listen_line() {
     LISTEN_LINES.fetch_add(1, Ordering::SeqCst);
@@ -55,29 +71,11 @@ pub(crate) fn note_listen_line() {
 /// 稳定判据是连续 3 次 15ms 轮询数量不变（最多 500ms 兜底），保证 started 行排在
 /// 所有 listening 行之后，与官方 `core.Start` 的顺序一致。
 pub(crate) async fn wait_listen_lines_settled(expected: usize) {
-    // 监听行已经全部落盘时直接返回：此时再让出 CPU 会把「刚 accept 到的第一条连接」
-    // 的日志排到 started 之前，而官方是在同一 goroutine 里紧接 listen 行打 started。
-    if LISTEN_LINES.load(Ordering::SeqCst) >= expected {
-        return;
-    }
-    // 用 `yield_now` 让派生任务跑完第一次 poll（bind + 打日志都在里面），
-    // 连续 3 次让出后计数不变即认为稳定；最多让出 100 次兜底。
-    // 不睡墙钟：这段时间里不能有客户端请求插到 started 之前。
-    let mut last = LISTEN_LINES.load(Ordering::SeqCst);
-    let mut stable = 0;
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-        let now = LISTEN_LINES.load(Ordering::SeqCst);
-        if now == last {
-            stable += 1;
-            if stable >= 3 {
-                return;
-            }
-        } else {
-            last = now;
-            stable = 0;
-        }
-    }
+    // 派生任务里的 listen 行（如 shadowsocks 的 UDP 侧）由各自的分支用
+    // `wait_listen_line_after` 精确等到落盘，这里只需让出一轮让它们有机会跑起来。
+    let _ = expected;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
 }
 
 #[cfg(test)]

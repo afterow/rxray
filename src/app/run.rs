@@ -830,9 +830,18 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
     }
     // 监听全部就绪后才打 `core: Xray … started`（官方顺序：Logger started → 入站 listen → started）。
     crate::app::startup::wait_started().await;
-    // 派生任务里的 listen 行（如 ss 的 UDP 侧）可能晚于 mark 落盘，等它们稳定再打 started；
-    // 每个入站监听任务对应一行 `listening …`，都已落盘时这个等待直接跳过。
-    crate::app::startup::wait_listen_lines_settled(tasks.len()).await;
+    // 派生任务里的 listen 行（如 ss 的 UDP 侧）可能晚于 mark 落盘，等它们稳定再打 started。
+    // 期望行数 = 监听任务数 + shadowsocks 开启 `udp` 时同一个任务里多打的一行 UDP listen。
+    let ss_udp_lines = cfg
+        .inbounds
+        .iter()
+        .filter(|i| !crate::app::validate::listen_is_unix_socket(i))
+        .filter(|i| {
+            // ss 的 udp 选项缺省即为开启，只有显式关闭才不打 UDP listen 行
+            i.protocol == "shadowsocks" && i.settings.as_ref().and_then(|s| s.udp).unwrap_or(true)
+        })
+        .count();
+    crate::app::startup::wait_listen_lines_settled(tasks.len() + ss_udp_lines).await;
     log_line(
         LogLevel::Warning,
         &format!(
@@ -1498,6 +1507,7 @@ health check connection"
                 .as_deref()
                 .map(|n| n.split(',').any(|x| x.trim() == "udp"))
                 .unwrap_or(false);
+            let udp_before_lines = crate::app::startup::listen_line_count();
             if wants_udp {
                 // 入站 UDP 的 routing 上下文（与 vless/vmess/trojan 共用同一个判定器）。
                 // ctx.proxies 是五类代理出站；隧道型（wireguard/hysteria/masque）从
@@ -1564,6 +1574,11 @@ health check connection"
                         });
                     }
                 }
+            }
+            if wants_udp {
+                // ss 的 UDP 侧在派生任务里 bind 完才打 `listening UDP on`，
+                // 官方是在 Start 里同步打完再返回，所以这里等这一行落盘再继续。
+                crate::app::startup::wait_listen_line_after(udp_before_lines).await;
             }
             let l = bind_inbound_tcp(&listen, inb.port.unwrap_or(0), dynamic).await?;
             // 官方 `filter` 在 tcp 链上包 `Listener`：shadowsocks 走 tcp 传输，同样适用。
