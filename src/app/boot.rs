@@ -224,7 +224,8 @@ pub(crate) async fn async_main() {
             }
             // 官方 `log.New` 在 `core.New` 之前：`access`/`error` 在这里落到文件句柄。
             if let Err(e) = crate::logsink::configure(cfg.log.as_ref()) {
-                eprintln!("Failed to start: main: failed to create server > {e}");
+                // 官方 `main/run.go` 的 `fmt.Println("Failed to start:", err)` 走 stdout。
+                println!("Failed to start: main: failed to create server > {e}");
                 std::process::exit(23);
             }
             // DNS 客户端 dispatch 的默认出站 tag（access 行 Detour 用）。

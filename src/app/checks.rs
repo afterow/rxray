@@ -1002,13 +1002,13 @@ pub(crate) fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpC
                     &merged
                 }
                 Err(e) => {
-                    eprintln!("Failed to start: Failed to build XHTTP config. > Failed to unmarshal \"extra\". > {e}");
+                    println!("Failed to start: Failed to build XHTTP config. > Failed to unmarshal \"extra\". > {e}");
                     std::process::exit(1);
                 }
             }
         }
         Some(_) => {
-            eprintln!("Failed to start: Failed to build XHTTP config. > Failed to unmarshal \"extra\". > json: cannot unmarshal non-object into Go value of type conf.SplitHTTPConfig");
+            println!("Failed to start: Failed to build XHTTP config. > Failed to unmarshal \"extra\". > json: cannot unmarshal non-object into Go value of type conf.SplitHTTPConfig");
             std::process::exit(1);
         }
         None => outer,
