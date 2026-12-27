@@ -169,11 +169,29 @@ fn mask_enabled() -> bool {
     MASK4.load(Ordering::Relaxed) >= 0
 }
 
-/// 官方 `MaskedMsgWrapper.String()`：先按 IPv4 正则逐段打码，再对 IPv6 片段做 CIDR 掩码。
+/// 官方 `MaskedMsgWrapper` 包的是 `log.Message.String()`，也就是**只有消息体**：
+/// `<ts> [Level] ` 前缀由 logger 的格式层加，不参与打码（否则 `23:44:08.388277`
+/// 里的 `44:08` 会被 IPv6 正则吃掉）。
 pub fn mask_line(line: &str) -> String {
     if !mask_enabled() {
         return line.to_string();
     }
+    // 拆出 `<ts> [Level] ` / `<ts> ` 前缀，只对后面的正文打码。
+    static TS_PREFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = TS_PREFIX.get_or_init(|| {
+        regex::Regex::new(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{6} (?:\[[A-Za-z]+\] )?)")
+            .unwrap()
+    });
+    if let Some(c) = re.captures(line) {
+        let prefix = c.get(1).unwrap().as_str();
+        let body = &line[prefix.len()..];
+        return format!("{prefix}{}", mask_body(body));
+    }
+    mask_body(line)
+}
+
+/// 正文打码（官方 `MaskedMsgWrapper.String()` 的实现）。
+fn mask_body(line: &str) -> String {
     let m4 = MASK4.load(Ordering::Relaxed);
     let m6 = MASK6.load(Ordering::Relaxed);
     let v4 = regex::Regex::new(r"([0-9]{1,3}\.){3}[0-9]{1,3}").unwrap();
@@ -940,6 +958,22 @@ mod tests {
         }))
         .unwrap();
         assert!(mask_line(line).contains("[Masked IPv4]"));
+        // 打码只作用于消息体：`<ts>` 前缀里的 `14:44` 命中过 IPv6 正则，曾被换成
+        // `Masked IPv6`（官方 `MaskedMsgWrapper` 只包 `Message.String()`）。
+        assert!(
+            mask_line(line).starts_with("2026/12/02 14:44:11.278989 from tcp:"),
+            "{}",
+            mask_line(line)
+        );
+        assert!(
+            !mask_line(line).contains("Masked IPv6"),
+            "{}",
+            mask_line(line)
+        );
+        assert_eq!(
+            mask_line("2026/12/02 14:44:11.278989 [Info] dialing to tcp:10.1.2.3:443"),
+            "2026/12/02 14:44:11.278989 [Info] dialing to tcp:[Masked IPv4]:443"
+        );
         configure(Some(&crate::config::LogSettings {
             mask_address: Some("/32+/128".to_string()),
             ..Default::default()

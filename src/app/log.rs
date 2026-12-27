@@ -441,6 +441,9 @@ pub(crate) fn install_shutdown_logger() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        // 官方 `log.Instance.Close()` 先 `errors.LogDebug("Logger closing")` 再关句柄；
+        // 日志是异步的，这条落不落盘/落不落屏本身是随机的（实测官方 file 目标 1/6、
+        // Console 3/6 出现），rxray 固定打一次（对拍工具里按「可选行」处理）。
         log_line(LogLevel::Debug, "app/log: Logger closing");
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         {
