@@ -125,6 +125,14 @@ SOCKS 入站，VLESS + REALITY 出站：
 | 端到端 | `python3 testenv/run_e2e.py -j 6` |
 | 全部示例配置对拍（`-test`） | `python3 testenv/tools/configs_stdin_diff.py --rxray target/debug/rxray` |
 | 同上，比 `-dump` 输出 | `python3 testenv/tools/configs_stdin_diff.py --rxray target/debug/rxray --mode dump` |
+| 配置变异对拍（随机改字段/类型，含抖动重试） | `python3 testenv/tools/config_fuzz_diff.py --rxray target/debug/rxray --mode both --rounds 300 --seed 950001` |
+| `-confdir` 目录边界对拍（不存在/是文件/空目录/扩展名/符号链接/权限） | `python3 testenv/tools/confdir_edge_diff.py` |
+| 配置文件 I/O 与编码边界对拍（BOM/非 UTF-8/超长名/符号链接自环） | `python3 testenv/tools/io_edge_diff.py` |
+| `-format` 取值边界对拍 | `python3 testenv/tools/format_edge_diff.py` |
+| 生成类子命令结构对拍（UUID/密钥抹随机串后比结构） | `python3 testenv/tools/gencmd_diff.py --rxray target/debug/rxray` |
+| 命令行参数随机组合对拍（rc 与输出） | `python3 testenv/tools/cli_fuzz_diff.py --rxray target/debug/rxray --rounds 150` |
+| help / usage 文本逐字对拍 | `python3 testenv/tools/help_diff.py --rxray target/debug/rxray` |
+| 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
 
 前四项提交前在本机跑一遍。端到端 280 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
 
