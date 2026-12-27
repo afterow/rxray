@@ -735,6 +735,8 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
     };
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     sock.set_reuse_address(true)?;
+    // 官方 `getControlFunc` 对每个入站监听无条件 `setReusePort`（同端口可被多个入站各绑一次）。
+    let _ = sock.set_reuse_port(true);
     apply_inbound(&sock, opts, addr)?;
     sock.bind(&addr.into())?;
     sock.listen(1024)?;

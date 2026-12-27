@@ -501,9 +501,8 @@ pub(crate) async fn run_trojan_server(
         .map_err(|e| format!("kcp serve {listen}: {e}"));
     }
     let mask = maskfilter::from_inbound(inbound, true)?;
-    let listener = TcpListener::bind(&listen)
-        .await
-        .map_err(|e| format!("bind {listen}: {e}"))?;
+    let listener =
+        crate::app::run::bind_inbound_tcp(&listen, inbound.port.unwrap_or(0), false).await?;
     log_transport_listening(ss.network.as_deref(), &listen);
     let accept_proxy = inbound
         .stream_settings

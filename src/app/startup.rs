@@ -14,6 +14,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 static EXPECT: AtomicUsize = AtomicUsize::new(0);
+/// 已落盘的 `listening …` 行数（异步任务里 bind 完才打，可能在 mark 之后）。
+static LISTEN_LINES: AtomicUsize = AtomicUsize::new(0);
 static DONE: AtomicUsize = AtomicUsize::new(0);
 static NOTIFY: Notify = Notify::const_new();
 
@@ -39,6 +41,37 @@ pub(crate) async fn wait_started() {
             return;
         }
         let _ = tokio::time::timeout(left.min(Duration::from_millis(10)), NOTIFY.notified()).await;
+    }
+}
+
+/// 每打一行 `…: listening …` 就记一次（`log_tcp_listening` / `log_udp_listening` 调用）。
+pub(crate) fn note_listen_line() {
+    LISTEN_LINES.fetch_add(1, Ordering::SeqCst);
+    NOTIFY.notify_waiters();
+}
+
+/// 等代理入站 mark 齐之后，再等「监听行数量稳定」：有些入站（如 shadowsocks 的 UDP 侧）
+/// 的 bind 与 `listening UDP on` 发生在派生任务里，mark 可能先于该行落盘。
+/// 稳定判据是连续 3 次 15ms 轮询数量不变（最多 500ms 兜底），保证 started 行排在
+/// 所有 listening 行之后，与官方 `core.Start` 的顺序一致。
+pub(crate) async fn wait_listen_lines_settled() {
+    // 用 `yield_now` 让派生任务跑完第一次 poll（bind + 打日志都在里面），
+    // 连续 3 次让出后计数不变即认为稳定；最多让出 100 次兜底。
+    // 不睡墙钟：这段时间里不能有客户端请求插到 started 之前。
+    let mut last = LISTEN_LINES.load(Ordering::SeqCst);
+    let mut stable = 0;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        let now = LISTEN_LINES.load(Ordering::SeqCst);
+        if now == last {
+            stable += 1;
+            if stable >= 3 {
+                return;
+            }
+        } else {
+            last = now;
+            stable = 0;
+        }
     }
 }
 

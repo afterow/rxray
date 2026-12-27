@@ -384,6 +384,7 @@ pub(crate) fn network_has_stream(net: Option<&str>) -> bool {
 
 /// 官方 `transport/internet/tcp` 绑定成功后的一行（Info）。
 pub(crate) fn log_tcp_listening(listen: &str) {
+    crate::app::startup::note_listen_line();
     log_line(
         LogLevel::Info,
         &format!("transport/internet/tcp: listening tcp on {listen}"),
@@ -392,6 +393,7 @@ pub(crate) fn log_tcp_listening(listen: &str) {
 
 /// 官方 `transport/internet/udp` 绑定成功后的一行（Info）。
 pub(crate) fn log_udp_listening(listen: &str) {
+    crate::app::startup::note_listen_line();
     log_line(
         LogLevel::Info,
         &format!("transport/internet/udp: listening UDP on {listen}"),

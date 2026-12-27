@@ -830,6 +830,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
     }
     // 监听全部就绪后才打 `core: Xray … started`（官方顺序：Logger started → 入站 listen → started）。
     crate::app::startup::wait_started().await;
+    // 派生任务里的 listen 行（如 ss 的 UDP 侧）可能晚于 mark 落盘，等它们稳定再打 started。
+    crate::app::startup::wait_listen_lines_settled().await;
     log_line(
         LogLevel::Warning,
         &format!(
@@ -1271,10 +1273,11 @@ health check connection"
                 })
                 .unwrap_or_default();
             let h = std::sync::Arc::new(
-                httpin::Handler::bind(&listen, users)
-                    .await
-                    .map_err(|e| format!("bind {listen}: {e}"))?
-                    .with_filter(maskfilter::from_inbound(inb, true)?.map(std::sync::Arc::new)),
+                httpin::Handler::from_listener(
+                    bind_inbound_tcp(&listen, inb.port.unwrap_or(0), dynamic).await?,
+                    users,
+                )
+                .with_filter(maskfilter::from_inbound(inb, true)?.map(std::sync::Arc::new)),
             );
             log_tcp_listening(&listen);
             let ctx = ctx.clone();

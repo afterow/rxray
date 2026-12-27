@@ -35,11 +35,20 @@ impl Handler {
     }
 
     pub async fn bind(listen: &str, users: Vec<(String, String)>) -> io::Result<Handler> {
-        Ok(Handler {
-            listener: TcpListener::bind(listen).await?,
+        Ok(Handler::from_listener(
+            TcpListener::bind(listen).await?,
+            users,
+        ))
+    }
+
+    /// 用调用点已经绑好的 listener 构造（入站侧要按官方补 `SO_REUSEPORT`，
+    /// 见 `app::run::bind_inbound_tcp`）。
+    pub fn from_listener(listener: TcpListener, users: Vec<(String, String)>) -> Handler {
+        Handler {
+            listener,
             users,
             filter: None,
-        })
+        }
     }
 
     /// 接受一个客户端：返回请求目标、该怎么应答，
