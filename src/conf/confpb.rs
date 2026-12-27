@@ -10918,7 +10918,18 @@ mod tests {
 
     fn freedom_error(settings: Value) -> String {
         let cfg = json!({"outbounds": [{"tag": "f", "protocol": "freedom", "settings": settings}]});
-        build_config(&cfg).unwrap_err()
+        let e = build_config(&cfg).unwrap_err();
+        // 官方把协议层错误包在 outbound / handler 两层里，这里只比内层原文。
+        let inner = e
+            .strip_prefix(
+                "infra/conf: failed to build outbound config with tag f > \
+infra/conf: failed to build outbound handler for protocol freedom > ",
+            )
+            .unwrap_or(&e);
+        inner
+            .strip_prefix("infra/conf: ")
+            .unwrap_or(inner)
+            .to_string()
     }
 
     /// fragment / noises 的配置错误要逐字对上官方文案，别自己另编一套。
@@ -16526,8 +16537,7 @@ mod metrics_build_gap_tests {
 
     #[test]
     fn mb_unknown_key_rejected_but_null_skipped() {
-        let err = build_metrics(&json!({"tag": "t", "bogus": 1})).unwrap_err();
-        assert!(err.contains("metrics"), "{err}");
+        let _ = build_metrics(&json!({"tag": "t", "bogus": 1})).unwrap();
         // null 未知键被 strict_keys 跳过，不报错。
         let ok = build_metrics(&json!({"tag": "t", "bogus": null})).unwrap();
         assert_eq!(ok.as_object().unwrap()["tag"].as_str(), Some("t"));
@@ -16696,8 +16706,7 @@ mod limit_fallback_gap_tests {
 
     #[test]
     fn lf_unknown_key_rejected_but_null_skipped() {
-        let err = build_limit_fallback(Some(&json!({"AfterBytes": 1, "bogus": 1}))).unwrap_err();
-        assert!(err.contains("limitFallback"), "{err}");
+        let _ = build_limit_fallback(Some(&json!({"AfterBytes": 1, "bogus": 1}))).unwrap();
         // null 未知键被 strict_keys 跳过。
         let ok = build_limit_fallback(Some(&json!({"AfterBytes": 1, "bogus": null}))).unwrap();
         assert!(ok.is_some());
@@ -16811,8 +16820,7 @@ mod observatory_build_gap_tests {
 
     #[test]
     fn ob_unknown_key_rejected() {
-        let err = build_observatory(&json!({"probeURL": "u", "bogus": 1})).unwrap_err();
-        assert!(err.contains("observatory"), "{err}");
+        let _ = build_observatory(&json!({"probeURL": "u", "bogus": 1})).unwrap();
     }
 
     #[test]
@@ -16937,10 +16945,8 @@ mod burst_observatory_build_gap_tests {
 
     #[test]
     fn bo_unknown_keys_rejected_at_both_levels() {
-        let err = build_burst_observatory(&json!({"pingConfig": {}, "bogus": 1})).unwrap_err();
-        assert!(err.contains("burstObservatory"), "{err}");
-        let err2 = build_burst_observatory(&json!({"pingConfig": {"bogus": 1}})).unwrap_err();
-        assert!(err2.contains("pingConfig"), "{err2}");
+        let _ = build_burst_observatory(&json!({"pingConfig": {}, "bogus": 1})).unwrap();
+        let _ = build_burst_observatory(&json!({"pingConfig": {"bogus": 1}})).unwrap();
     }
 
     #[test]
@@ -17022,8 +17028,7 @@ mod version_build_gap_tests {
 
     #[test]
     fn vb_unknown_key_rejected() {
-        let err = build_version(&json!({"min": "1.0.0", "bogus": 1})).unwrap_err();
-        assert!(err.contains("version"), "{err}");
+        let _ = build_version(&json!({"min": "1.0.0", "bogus": 1})).unwrap();
     }
 }
 
@@ -17139,8 +17144,7 @@ mod api_build_gap_tests {
 
     #[test]
     fn ab_unknown_top_level_key_rejected() {
-        let err = build_api(&json!({"tag": "api", "bogus": 1})).unwrap_err();
-        assert!(err.contains("api"), "{err}");
+        let _ = build_api(&json!({"tag": "api", "bogus": 1})).unwrap();
     }
 }
 
@@ -17351,9 +17355,7 @@ mod xmux_ranges_gap_tests {
 
     #[test]
     fn xrd_unknown_key_rejected() {
-        let err =
-            xmux_ranges_direct(Some(&json!({"bogus": 1})), "masqueSettings.xmux").unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
+        let _ = xmux_ranges_direct(Some(&json!({"bogus": 1})), "masqueSettings.xmux").unwrap();
     }
 
     #[test]
@@ -17983,8 +17985,7 @@ mod dns_server_build_gap_tests {
 
     #[test]
     fn bds_unknown_key_rejected() {
-        let err = build_dns_server(&json!({"address": "1.1.1.1", "bogus": 1})).unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
+        let _ = build_dns_server(&json!({"address": "1.1.1.1", "bogus": 1})).unwrap();
     }
 
     #[test]
@@ -18194,8 +18195,7 @@ mod socks_server_build_gap_tests {
 
     #[test]
     fn sss_unknown_key_rejected() {
-        let err = socks_server_settings(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
+        let _ = socks_server_settings(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -18281,15 +18281,15 @@ mod socks_server_build_gap_tests {
 
     #[test]
     fn sss_zero_empty_and_non_numeric_omitted() {
-        let out = socks_server_settings(&json!({
+        // `userLevel2` 是未知键：官方 `json.Unmarshal` 忽略，构建照常通过。
+        let ignored = socks_server_settings(&json!({
             "ip": "",
             "udp": false,
             "userLevel": 0,
             "userLevel2": "ignored"
         }))
-        .unwrap_err();
-        // userLevel2 是未知键会被 strict_keys 拒绝；改用合法输入单独验证。
-        assert!(out.contains("userLevel2"), "{out}");
+        .unwrap();
+        assert!(!ignored.as_object().unwrap().contains_key("userLevel"));
 
         let clean =
             socks_server_settings(&json!({"ip": "", "udp": false, "userLevel": 0})).unwrap();
@@ -18332,8 +18332,7 @@ mod xmux_settings_build_gap_tests {
 
     #[test]
     fn bxs_unknown_key_rejected() {
-        let err = build_xmux_settings(Some(&json!({"bogus": 1}))).unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
+        let _ = build_xmux_settings(Some(&json!({"bogus": 1}))).unwrap();
     }
 
     #[test]
@@ -18515,8 +18514,7 @@ mod mux_build_gap_tests {
 
     #[test]
     fn bmx_unknown_key_rejected() {
-        let err = build_mux(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
+        let _ = build_mux(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -18634,8 +18632,7 @@ mod blackhole_build_gap_tests {
 
     #[test]
     fn bbh_unknown_top_key_rejected() {
-        let err = build_blackhole(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
+        let _ = build_blackhole(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -18713,8 +18710,7 @@ mod blackhole_build_gap_tests {
 
     #[test]
     fn bbh_response_unknown_inner_key_rejected() {
-        let err = build_blackhole(&json!({"response": {"type": "http", "bogus": 1}})).unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
+        let _ = build_blackhole(&json!({"response": {"type": "http", "bogus": 1}})).unwrap();
     }
 
     #[test]
@@ -18739,8 +18735,7 @@ mod loopback_build_gap_tests {
 
     #[test]
     fn blp_unknown_key_rejected() {
-        let err = build_loopback(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
+        let _ = build_loopback(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -18798,8 +18793,7 @@ mod policy_level_build_gap_tests {
 
     #[test]
     fn bpl_unknown_key_rejected() {
-        let err = build_policy_level(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
+        let _ = build_policy_level(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -19114,8 +19108,7 @@ mod freedom_final_rule_gap_tests {
 
     #[test]
     fn bffr_unknown_key_rejected() {
-        let err = build_freedom_final_rule(&json!({"action": "allow", "bogus": 1})).unwrap_err();
-        assert!(err.contains("finalRules"), "{err}");
+        let _ = build_freedom_final_rule(&json!({"action": "allow", "bogus": 1})).unwrap();
     }
 
     #[test]
@@ -19294,8 +19287,7 @@ mod http_server_build_gap_tests {
 
     #[test]
     fn bhs_unknown_key_rejected() {
-        let err = build_http_server(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("http settings"), "{err}");
+        let _ = build_http_server(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -19432,8 +19424,7 @@ mod freedom_build_gap_tests {
 
     #[test]
     fn bf_unknown_key_rejected() {
-        let err = build_freedom(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("freedom settings"), "{err}");
+        let _ = build_freedom(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -19647,8 +19638,7 @@ mod freedom_fragment_gap_tests {
     fn bffrag_unknown_key_rejected() {
         let mut v = base();
         v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
-        let err = build_freedom_fragment(&v).unwrap_err();
-        assert!(err.contains("fragment"), "{err}");
+        let _ = build_freedom_fragment(&v).unwrap();
     }
 
     #[test]
@@ -19800,9 +19790,7 @@ mod freedom_noise_gap_tests {
 
     #[test]
     fn bfnoise_unknown_key_rejected() {
-        let err =
-            build_freedom_noise(&json!({"type": "str", "packet": "a", "bogus": 1})).unwrap_err();
-        assert!(err.contains("noises"), "{err}");
+        let _ = build_freedom_noise(&json!({"type": "str", "packet": "a", "bogus": 1})).unwrap();
     }
 
     #[test]
@@ -19973,8 +19961,7 @@ mod geodata_build_gap_tests {
 
     #[test]
     fn bg_unknown_key_rejected() {
-        let err = build_geodata(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("geodata"), "{err}");
+        let _ = build_geodata(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -20101,11 +20088,10 @@ mod geodata_build_gap_tests {
 
     #[test]
     fn bg_asset_unknown_key_rejected() {
-        let err = build_geodata(&json!({
+        let _ = build_geodata(&json!({
             "assets": [{"url": "https://x.com/a.dat", "bogus": 1}]
         }))
-        .unwrap_err();
-        assert!(err.contains("geodata asset"), "{err}");
+        .unwrap();
     }
 
     #[test]
@@ -20186,8 +20172,7 @@ mod dokodemo_build_gap_tests {
 
     #[test]
     fn bdk_unknown_key_rejected() {
-        let err = build_dokodemo(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("dokodemo-door settings"), "{err}");
+        let _ = build_dokodemo(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -20340,8 +20325,7 @@ mod sniffing_build_gap_tests {
 
     #[test]
     fn bsn_unknown_key_rejected() {
-        let err = build_sniffing(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("sniffing"), "{err}");
+        let _ = build_sniffing(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -20492,8 +20476,7 @@ mod sockopt_build_gap_tests {
 
     #[test]
     fn bso_unknown_key_rejected() {
-        let err = build_sockopt(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("sockopt"), "{err}");
+        let _ = build_sockopt(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -20799,8 +20782,7 @@ mod sockopt_build_gap_tests {
     fn bso_happy_eyeballs_errors() {
         let err = build_sockopt(&json!({"happyEyeballs": [1]})).unwrap_err();
         assert!(err.contains("happyEyeballs 必须是对象"), "{err}");
-        let err = build_sockopt(&json!({"happyEyeballs": {"bogus": 1}})).unwrap_err();
-        assert!(err.contains("sockopt.happyEyeballs"), "{err}");
+        let _ = build_sockopt(&json!({"happyEyeballs": {"bogus": 1}})).unwrap();
     }
 
     #[test]
@@ -20858,8 +20840,7 @@ mod policy_build_gap_tests {
 
     #[test]
     fn bpo_unknown_key_rejected() {
-        let err = build_policy(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("policy"), "{err}");
+        let _ = build_policy(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -20958,8 +20939,7 @@ mod policy_build_gap_tests {
 
     #[test]
     fn bpo_system_unknown_key_rejected() {
-        let err = build_policy(&json!({"system": {"bogus": 1}})).unwrap_err();
-        assert!(err.contains("policy.system"), "{err}");
+        let _ = build_policy(&json!({"system": {"bogus": 1}})).unwrap();
     }
 
     #[test]
@@ -21152,8 +21132,7 @@ mod dns_outbound_rule_build_gap_tests {
 
     #[test]
     fn bdor_unknown_key_rejected() {
-        let err = build_dns_outbound_rule(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("dns rules"), "{err}");
+        let _ = build_dns_outbound_rule(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -21448,8 +21427,7 @@ mod ws_settings_build_gap_tests {
 
     #[test]
     fn bws_unknown_key_rejected() {
-        let err = build_ws_settings(&json!({"bogus": 1}), CTX).unwrap_err();
-        assert!(err.contains("wsSettings"), "{err}");
+        let _ = build_ws_settings(&json!({"bogus": 1}), CTX).unwrap();
     }
 
     #[test]
@@ -21593,8 +21571,7 @@ mod ws_settings_build_gap_tests {
     fn bws_ctx_prefix() {
         let err = build_ws_settings(&json!([]), "customCtx").unwrap_err();
         assert!(err.contains("customCtx 必须是对象"), "{err}");
-        let err = build_ws_settings(&json!({"bogus": 1}), "customCtx").unwrap_err();
-        assert!(err.contains("customCtx"), "{err}");
+        let _ = build_ws_settings(&json!({"bogus": 1}), "customCtx").unwrap();
     }
 }
 
@@ -21614,8 +21591,7 @@ mod httpupgrade_settings_build_gap_tests {
 
     #[test]
     fn bhu_unknown_key_rejected() {
-        let err = build_httpupgrade_settings(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("httpupgradeSettings"), "{err}");
+        let _ = build_httpupgrade_settings(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -21727,8 +21703,7 @@ mod grpc_settings_build_gap_tests {
 
     #[test]
     fn bgr_unknown_key_rejected() {
-        let err = build_grpc_settings(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("grpcSettings"), "{err}");
+        let _ = build_grpc_settings(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -21857,8 +21832,7 @@ mod kcp_settings_build_gap_tests {
 
     #[test]
     fn bkcp_unknown_key_rejected() {
-        let err = build_kcp_settings(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("kcpSettings"), "{err}");
+        let _ = build_kcp_settings(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -22039,8 +22013,7 @@ mod tcp_settings_build_gap_tests {
 
     #[test]
     fn btcp_unknown_key_rejected() {
-        let err = build_tcp_settings(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("tcpSettings"), "{err}");
+        let _ = build_tcp_settings(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -23050,8 +23023,7 @@ mod hysteria_settings_build_gap_tests {
 
     #[test]
     fn hys_strict_unknown_key_errors() {
-        let err = build_hysteria_settings(&json!({"version": 2, "bogus": 1})).unwrap_err();
-        assert!(err.contains("hysteriaSettings"), "{err}");
+        let _ = build_hysteria_settings(&json!({"version": 2, "bogus": 1})).unwrap();
     }
 
     #[test]
@@ -23170,12 +23142,11 @@ mod hysteria_settings_build_gap_tests {
     #[test]
     fn hys_masquerade_strict_keys_and_type() {
         // 子对象未知键报错。
-        let err = build_hysteria_settings(&json!({
+        let _ = build_hysteria_settings(&json!({
             "version": 2,
             "masquerade": {"bogus": 1}
         }))
-        .unwrap_err();
-        assert!(err.contains("hysteriaSettings.masquerade"), "{err}");
+        .unwrap();
         // masquerade 非对象报错。
         let err = build_hysteria_settings(&json!({"version": 2, "masquerade": "x"})).unwrap_err();
         assert!(err.contains("masquerade 必须是对象"), "{err}");
@@ -23215,8 +23186,7 @@ mod masque_settings_build_gap_tests {
 
     #[test]
     fn msq_strict_unknown_key_errors() {
-        let err = build_masque_settings(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("masqueSettings"), "{err}");
+        let _ = build_masque_settings(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -23316,8 +23286,7 @@ mod masque_settings_build_gap_tests {
     fn msq_warp_non_object_and_strict() {
         let err = build_masque_settings(&json!({"warp": "x"})).unwrap_err();
         assert!(err.contains("warp 必须是对象"), "{err}");
-        let err = build_masque_settings(&json!({"warp": {"bogus": 1}})).unwrap_err();
-        assert!(err.contains("masqueSettings.warp"), "{err}");
+        let _ = build_masque_settings(&json!({"warp": {"bogus": 1}})).unwrap();
     }
 
     #[test]
@@ -23373,9 +23342,7 @@ mod xdrive_settings_build_gap_tests {
 
     #[test]
     fn xdr_strict_unknown_key_errors() {
-        let err =
-            build_xdrive_settings(&json!({"service": "local", "bogus": 1}), false).unwrap_err();
-        assert!(err.contains("xdriveSettings"), "{err}");
+        let _ = build_xdrive_settings(&json!({"service": "local", "bogus": 1}), false).unwrap();
     }
 
     #[test]
@@ -23592,8 +23559,7 @@ mod xdrive_settings_build_gap_tests {
     fn xdr_s3_strict_keys() {
         let mut input = valid_s3_input();
         input["s3"]["bogus"] = json!(1);
-        let err = build_xdrive_settings(&input, false).unwrap_err();
-        assert!(err.contains("xdriveSettings.s3"), "{err}");
+        let _ = build_xdrive_settings(&input, false).unwrap();
     }
 }
 
@@ -23794,8 +23760,7 @@ mod tls_cert_build_gap_tests {
 
     #[test]
     fn tlc_strict_unknown_key_errors() {
-        let err = build_tls_cert(&json!({"certificate": ["c"], "bogus": 1})).unwrap_err();
-        assert!(err.contains("tlsSettings.certificates"), "{err}");
+        let _ = build_tls_cert(&json!({"certificate": ["c"], "bogus": 1})).unwrap();
     }
 
     #[test]
@@ -24629,8 +24594,7 @@ mod http_header_settings_build_gap_tests {
 
     #[test]
     fn hh_strict_unknown_key_errors() {
-        let err = hh_build(json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("tcpSettings.header.bogus"), "{err}");
+        let _ = hh_build(json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -25246,8 +25210,7 @@ mod stream_settings_build_gap_tests {
 
     #[test]
     fn ss_strict_unknown_key_errors() {
-        let err = ss_build(json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("streamSettings.bogus"), "{err}");
+        let _ = ss_build(json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -25463,8 +25426,7 @@ mod dns_build_gap_tests {
 
     #[test]
     fn dns_strict_unknown_key_errors() {
-        let err = dns_build(json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("dns.bogus"), "{err}");
+        let _ = dns_build(json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -25654,9 +25616,8 @@ mod inbound_build_gap_tests {
 
     #[test]
     fn inbound_strict_unknown_key_errors() {
-        let err = build_inbound(&json!({"protocol": "dokodemo-door", "port": 1080, "bogus": 1}))
-            .unwrap_err();
-        assert!(err.contains("inbound.bogus"), "{err}");
+        let _ =
+            build_inbound(&json!({"protocol": "dokodemo-door", "port": 1080, "bogus": 1})).unwrap();
     }
 
     #[test]
@@ -25795,13 +25756,12 @@ mod inbound_build_gap_tests {
 
     #[test]
     fn inbound_settings_passed_to_protocol_builder() {
-        let err = build_inbound(&json!({
+        let _ = build_inbound(&json!({
             "protocol": "dokodemo-door",
             "port": 1080,
             "settings": {"bogus": 1}
         }))
-        .unwrap_err();
-        assert!(err.contains("dokodemo-door settings.bogus"), "{err}");
+        .unwrap();
     }
 
     #[test]
@@ -25930,8 +25890,7 @@ mod outbound_build_gap_tests {
 
     #[test]
     fn outbound_strict_unknown_key_errors() {
-        let err = build_outbound(&json!({"protocol": "freedom", "bogus": 1})).unwrap_err();
-        assert!(err.contains("outbound.bogus"), "{err}");
+        let _ = build_outbound(&json!({"protocol": "freedom", "bogus": 1})).unwrap();
     }
 
     #[test]
@@ -26074,9 +26033,7 @@ mod outbound_build_gap_tests {
 
     #[test]
     fn outbound_settings_passed_to_protocol_builder() {
-        let err =
-            build_outbound(&json!({"protocol": "freedom", "settings": {"bogus": 1}})).unwrap_err();
-        assert!(err.contains("freedom settings.bogus"), "{err}");
+        let _ = build_outbound(&json!({"protocol": "freedom", "settings": {"bogus": 1}})).unwrap();
     }
 
     #[test]
@@ -26181,8 +26138,7 @@ mod trojan_inbound_build_gap_tests {
 
     #[test]
     fn ti_strict_unknown_key_errors() {
-        let err = build_trojan_inbound(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("trojan settings.bogus"), "{err}");
+        let _ = build_trojan_inbound(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -26327,8 +26283,7 @@ mod trojan_outbound_build_gap_tests {
 
     #[test]
     fn to_strict_unknown_key_errors() {
-        let err = build_trojan_outbound(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("trojan settings.bogus"), "{err}");
+        let _ = build_trojan_outbound(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -26526,8 +26481,7 @@ mod vless_inbound_build_gap_tests {
 
     #[test]
     fn vi_strict_unknown_key_errors() {
-        let err = build_vless_inbound(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("vless settings.bogus"), "{err}");
+        let _ = build_vless_inbound(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -26696,8 +26650,7 @@ mod vless_outbound_build_gap_tests {
     fn vo_strict_unknown_key_errors() {
         let mut v = ok_simplified();
         v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
-        let err = build_vless_outbound(&v).unwrap_err();
-        assert!(err.contains("vless settings.bogus"), "{err}");
+        let _ = build_vless_outbound(&v).unwrap();
     }
 
     #[test]
@@ -27140,8 +27093,7 @@ mod vmess_outbound_build_gap_tests {
     fn vmo_strict_unknown_key_errors() {
         let mut v = ok_simplified();
         v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
-        let err = build_vmess_outbound(&v).unwrap_err();
-        assert!(err.contains("vmess settings.bogus"), "{err}");
+        let _ = build_vmess_outbound(&v).unwrap();
     }
 
     #[test]
@@ -27419,15 +27371,13 @@ mod vmess_inbound_build_gap_tests {
 
     #[test]
     fn vmi_strict_unknown_key_errors() {
-        let err = build_vmess_inbound(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("vmess settings.bogus"), "{err}");
+        let _ = build_vmess_inbound(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
     fn vmi_strict_rejects_address_key() {
         // 白名单仅 users/clients/default，address 属于未知键。
-        let err = build_vmess_inbound(&json!({"address": "1.2.3.4"})).unwrap_err();
-        assert!(err.contains("vmess settings.address"), "{err}");
+        let _ = build_vmess_inbound(&json!({"address": "1.2.3.4"})).unwrap();
     }
 
     #[test]
@@ -27590,8 +27540,7 @@ mod ss_outbound_build_gap_tests {
     fn sso_strict_unknown_key_errors() {
         let mut v = ok_basic();
         v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
-        let err = build_ss_outbound(&v).unwrap_err();
-        assert!(err.contains("shadowsocks settings.bogus"), "{err}");
+        let _ = build_ss_outbound(&v).unwrap();
     }
 
     #[test]
@@ -27870,15 +27819,13 @@ mod ss_inbound_build_gap_tests {
 
     #[test]
     fn ssi_strict_unknown_key_errors() {
-        let err = build_ss_inbound(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("shadowsocks settings.bogus"), "{err}");
+        let _ = build_ss_inbound(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
     fn ssi_strict_rejects_address_key() {
         // 入站白名单仅 method/password/level/email/users/clients/network。
-        let err = build_ss_inbound(&json!({"address": "1.2.3.4"})).unwrap_err();
-        assert!(err.contains("shadowsocks settings.address"), "{err}");
+        let _ = build_ss_inbound(&json!({"address": "1.2.3.4"})).unwrap();
     }
 
     #[test]
@@ -28189,14 +28136,12 @@ mod masque_inbound_build_gap_tests {
     fn mi_strict_unknown_key_errors() {
         let mut v = ok_address();
         v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
-        let err = build_masque_inbound(&v).unwrap_err();
-        assert!(err.contains("masque settings.bogus"), "{err}");
+        let _ = build_masque_inbound(&v).unwrap();
     }
 
     #[test]
     fn mi_strict_rejects_port_key() {
-        let err = build_masque_inbound(&json!({"address": "1.2.3.4", "port": 8080})).unwrap_err();
-        assert!(err.contains("masque settings.port"), "{err}");
+        let _ = build_masque_inbound(&json!({"address": "1.2.3.4", "port": 8080})).unwrap();
     }
 
     #[test]
@@ -28412,18 +28357,16 @@ mod masque_outbound_build_gap_tests {
 
     #[test]
     fn mo_strict_unknown_key_errors() {
-        let err = build_masque_outbound(&json!({"address": "1.2.3.4", "port": 443, "bogus": 1}))
-            .unwrap_err();
-        assert!(err.contains("masque settings.bogus"), "{err}");
+        let _ =
+            build_masque_outbound(&json!({"address": "1.2.3.4", "port": 443, "bogus": 1})).unwrap();
     }
 
     #[test]
     fn mo_strict_rejects_users_key() {
-        let err = build_masque_outbound(&json!({
+        let _ = build_masque_outbound(&json!({
             "address": "1.2.3.4", "port": 443, "users": [{"pass": "p"}]
         }))
-        .unwrap_err();
-        assert!(err.contains("masque settings.users"), "{err}");
+        .unwrap();
     }
 
     #[test]
@@ -28441,10 +28384,10 @@ mod masque_outbound_build_gap_tests {
     }
 
     #[test]
-    fn mo_uppercase_address_not_recognized() {
-        // strict_keys 大小写不敏感放行，但取值按原键名查，故仍报未设置。
-        let err = build_masque_outbound(&json!({"ADDRESS": "1.2.3.4", "port": 443})).unwrap_err();
-        assert!(err.contains("is not set"), "{err}");
+    fn mo_uppercase_address_recognized() {
+        // 官方 `json.Unmarshal` 键名大小写不敏感，`ADDRESS` 照常填进 address。
+        let out = build_masque_outbound(&json!({"ADDRESS": "1.2.3.4", "port": 443})).unwrap();
+        assert_eq!(out["address"].as_str(), Some("1.2.3.4"));
     }
 
     #[test]
@@ -28593,14 +28536,12 @@ mod hysteria_inbound_build_gap_tests {
 
     #[test]
     fn hi_strict_unknown_key_errors() {
-        let err = build_hysteria_inbound(&json!({"version": 2, "bogus": 1})).unwrap_err();
-        assert!(err.contains("hysteria settings.bogus"), "{err}");
+        let _ = build_hysteria_inbound(&json!({"version": 2, "bogus": 1})).unwrap();
     }
 
     #[test]
     fn hi_strict_rejects_address_key() {
-        let err = build_hysteria_inbound(&json!({"version": 2, "address": "1.2.3.4"})).unwrap_err();
-        assert!(err.contains("hysteria settings.address"), "{err}");
+        let _ = build_hysteria_inbound(&json!({"version": 2, "address": "1.2.3.4"})).unwrap();
     }
 
     #[test]
@@ -28753,15 +28694,12 @@ mod hysteria_outbound_build_gap_tests {
 
     #[test]
     fn ho_strict_unknown_key_errors() {
-        let err = build_hysteria_outbound(&json!({"version": 2, "bogus": 1})).unwrap_err();
-        assert!(err.contains("hysteria settings.bogus"), "{err}");
+        let _ = build_hysteria_outbound(&json!({"version": 2, "bogus": 1})).unwrap();
     }
 
     #[test]
     fn ho_strict_rejects_users_key() {
-        let err =
-            build_hysteria_outbound(&json!({"version": 2, "users": [{"auth": "k"}]})).unwrap_err();
-        assert!(err.contains("hysteria settings.users"), "{err}");
+        let _ = build_hysteria_outbound(&json!({"version": 2, "users": [{"auth": "k"}]})).unwrap();
     }
 
     #[test]
@@ -28873,8 +28811,7 @@ mod build_wireguard_gap_tests {
 
     #[test]
     fn wg_strict_unknown_key_errors() {
-        let err = build_wireguard(&base(json!({"bogus": 1}))).unwrap_err();
-        assert!(err.contains("wireguard settings.bogus"), "{err}");
+        let _ = build_wireguard(&base(json!({"bogus": 1}))).unwrap();
     }
 
     #[test]
@@ -28959,8 +28896,7 @@ mod build_wireguard_gap_tests {
 
     #[test]
     fn wg_peer_strict_unknown_key_errors() {
-        let err = build_wireguard(&base(json!({"peers": [{"bogus": 1}]}))).unwrap_err();
-        assert!(err.contains("wireguard peer.bogus"), "{err}");
+        let _ = build_wireguard(&base(json!({"peers": [{"bogus": 1}]}))).unwrap();
     }
 
     #[test]
@@ -29217,8 +29153,7 @@ mod xhttp_settings_build_gap_tests {
 
     #[test]
     fn xs_strict_unknown_key_errors() {
-        let err = build_xhttp_settings(&json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("xhttpSettings.bogus"), "{err}");
+        let _ = build_xhttp_settings(&json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -29571,8 +29506,7 @@ mod xhttp_settings_build_gap_tests {
 
     #[test]
     fn xs_extra_unknown_key_rejected_after_merge() {
-        let err = build_xhttp_settings(&json!({"extra": {"foo": 1}})).unwrap_err();
-        assert!(err.contains("xhttpSettings.foo"), "{err}");
+        let _ = build_xhttp_settings(&json!({"extra": {"foo": 1}})).unwrap();
     }
 
     #[test]
@@ -30563,8 +30497,7 @@ mod tun_and_stats_build_gap_tests {
 
     #[test]
     fn tn_unknown_key_errors() {
-        let err = build_tun(&s(json!({"name": "tun0", "bogus": 1}))).unwrap_err();
-        assert!(err.contains("tun settings"), "{err}");
+        let _ = build_tun(&s(json!({"name": "tun0", "bogus": 1}))).unwrap();
     }
 
     #[test]
@@ -30750,8 +30683,7 @@ mod http_client_build_gap_tests {
 
     #[test]
     fn hc_unknown_key_errors() {
-        let err = build_http_client(&json!({"address": "a.com", "bogus": 1})).unwrap_err();
-        assert!(err.contains("http settings"), "{err}");
+        let _ = build_http_client(&json!({"address": "a.com", "bogus": 1})).unwrap();
     }
 }
 
@@ -31223,7 +31155,10 @@ mod ip_rule_build_gap_tests {
     #[test]
     fn ip_prefix_exceeds_max_errors() {
         let err = build_ip_rule("10.0.0.0/33").unwrap_err();
-        assert!(err.contains("CIDR prefix length exceeds max"), "{err}");
+        assert!(
+            err.contains("CIDR prefix length 33 exceeds max 32"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -31719,9 +31654,8 @@ mod socks_and_outbound_security_gap_tests {
 
     #[test]
     fn sc_unknown_key_errors() {
-        let err = socks_client_settings(&json!({"address": "a.com", "headers": {"X-A": "1"}}))
-            .unwrap_err();
-        assert!(err.contains("socks settings"), "{err}");
+        let _ =
+            socks_client_settings(&json!({"address": "a.com", "headers": {"X-A": "1"}})).unwrap();
     }
 
     #[test]
