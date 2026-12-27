@@ -28,9 +28,14 @@ pub(crate) async fn async_main() {
         }
         Command::Convert(args) => {
             if let Err(e) = pbjson::run_cli(&args) {
-                // 官方 convert 用 `fmt.Fprintln(os.Stderr, err)`：即便文案自带尾换行也再补一个，
-                // 于是 `unknown transport protocol: ` 拼上含换行的 network 原文时会多出空行。
-                eprintln!("{e}");
+                // 官方错误路径是 `fmt.Fprintln(os.Stderr, err)`：即便文案自带尾换行也再补一个，
+                // 于是 `unknown transport protocol: ` 拼上含换行的 network 原文时会多出空行；
+                // 但裸 `xray convert` 的 usage 走 `fmt.Fprint`，不能再补。
+                if pbjson::is_usage_text(&e) {
+                    eprint!("{e}");
+                } else {
+                    eprintln!("{e}");
+                }
                 std::process::exit(cli_err_code(&e));
             }
         }

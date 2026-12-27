@@ -1326,6 +1326,12 @@ const CONVERT_PB_USAGE: &str =
     "xray convert pb [-outpbfile file] [-debug] [-type] [json file] [json file] ...";
 const CONVERT_JSON_USAGE: &str = "xray convert json [-type] [stdin:] [typedMessage file] ";
 
+/// 官方裸 `xray convert` 的 usage 是 `fmt.Fprint`（不补换行），与错误路径的
+/// `fmt.Fprintln` 不同，CLI 层据此决定是否再补一个换行。
+pub fn is_usage_text(e: &str) -> bool {
+    e == CONVERT_USAGE || e.starts_with(CONVERT_PB_USAGE) || e.starts_with(CONVERT_JSON_USAGE)
+}
+
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let sub = args.first().cloned().unwrap_or_default();
     let (path, line) = match sub.as_str() {
