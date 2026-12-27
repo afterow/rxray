@@ -983,6 +983,14 @@ pub(crate) async fn spawn_inbound_listeners(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            // 官方 `AuthType` 只看 `settings.auth`（`socks.go` 的 switch，其它值落 noauth），
+            // 与 `accounts` 是否配置无关。
+            let auth_required = inb
+                .settings
+                .as_ref()
+                .and_then(|s| s.auth.as_deref())
+                .map(|a| a == "password")
+                .unwrap_or(false);
             // 官方 `inbound.Gateway` = 监听配置，CONNECT 成功响应直接回它（listen 缺省 0.0.0.0）。
             let bnd = listen.parse::<std::net::SocketAddr>().ok();
             // 官方 `filter` 包的是 tcp `Listener`：socks 入站同样适用。
@@ -1053,7 +1061,7 @@ health check connection"
                                 }
                                 continue;
                             }
-                            match socks::handshake_ex(c, &accounts, udp_ok).await {
+                            match socks::handshake_ex(c, &accounts, auth_required, udp_ok).await {
                                 Ok(v) => Ok(v),
                                 Err(e) => {
                                     // 官方 `server.go` processTCP：握手失败且 source 有效 → rejected 行
@@ -1134,7 +1142,8 @@ health check connection"
                         }
                         Err(e) => {
                             if e.kind() != io::ErrorKind::PermissionDenied {
-                                eprintln!("rxray: socks accept error: {e}");
+                                // 官方这里不额外打自有文案（只有 access rejected
+                                // 与 `connection ends` 两行），rxray 保持同样的静默。
                             }
                         }
                     }
@@ -1156,6 +1165,14 @@ health check connection"
                         .collect()
                 })
                 .unwrap_or_default();
+            // mixed 的 socks 部分：`settings.auth == "password"` 才算要口令；未配置
+            // `auth` 时按「有 accounts 就要口令」兜底（本仓历史行为，官方 mixed 未实测）。
+            let auth_required = inb
+                .settings
+                .as_ref()
+                .and_then(|s| s.auth.as_deref())
+                .map(|a| a == "password")
+                .unwrap_or_else(|| !accounts.is_empty());
             let h = std::sync::Arc::new(
                 httpin::Handler::detached(accounts.clone())
                     .await
@@ -1197,7 +1214,7 @@ health check connection"
                                     }
                                     if first[0] == 0x05 || first[0] == 0x04 {
                                         let peer = s.peer_addr().ok();
-                                        match socks::handshake_ex(s, &accounts, udp_ok).await {
+                                        match socks::handshake_ex(s, &accounts, auth_required, udp_ok).await {
                                             // D2：mixed 的 socks 部分与 standalone socks 同形态
                                             // （官方 O-min:13 `from tcp:<peer> accepted tcp:<dest>`）：
                                             // From 带 `tcp:` 前缀、To 为 `tcp:host:port`，不是 `//host:port`。

@@ -171,9 +171,57 @@ pub fn go_dial_err(dest: &str, e: &std::io::Error) -> String {
         Some(113) => "connect: no route to host",
         Some(110) => "connect: connection timed out",
         Some(101) => "connect: network is unreachable",
-        _ => return format!("dial tcp {dest}: {e}"),
+        _ => {
+            // 域名解析失败：Go 的 `net.DNSError` 走 `OpError{Op:"dial", Net:..., Err:DNS}`，
+            // 文本形如 `dial tcp: lookup <host> on <ns>:53: no such host`（注意 `dial tcp` 后
+            // 没有 ` <addr>`，因为 DNS 错误没有远端地址）。这里按系统 resolver 拼同样文本。
+            if is_lookup_failure(e) {
+                return format!(
+                    "dial tcp: lookup {} on {}:53: no such host",
+                    host_of(dest),
+                    system_nameserver()
+                );
+            }
+            return format!("dial tcp {dest}: {e}");
+        }
     };
     format!("dial tcp {dest}: {op}")
+}
+
+/// `std::io::Error` 里「名字解析不出来」的形态（`getaddrinfo` 失败没有 errno）。
+fn is_lookup_failure(e: &std::io::Error) -> bool {
+    if e.raw_os_error().is_some() {
+        return false;
+    }
+    let t = e.to_string();
+    t.contains("failed to lookup address information") || t.contains("Name or service not known")
+}
+
+/// `host:port` / `[v6]:port` / `host` 里的 host 部分。
+fn host_of(dest: &str) -> String {
+    if let Some(rest) = dest.strip_prefix('[') {
+        if let Some((h, _)) = rest.split_once(']') {
+            return h.to_string();
+        }
+    }
+    match dest.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h.to_string(),
+        _ => dest.to_string(),
+    }
+}
+
+/// 系统 resolver 的第一个 nameserver（Go 的纯 Go resolver 读 `/etc/resolv.conf` 同一个值）。
+fn system_nameserver() -> String {
+    let txt = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    for line in txt.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("nameserver") {
+            if let Some(ns) = rest.split_whitespace().next() {
+                return ns.to_string();
+            }
+        }
+    }
+    "127.0.0.1".to_string()
 }
 
 /// 官方出站拨号错误的完整内层文本：`transport/internet/tcp: failed to dial to dest > dial tcp ...`
@@ -187,7 +235,8 @@ pub fn go_dial_err_wrapped(dest: &str, e: &std::io::Error) -> String {
 
 /// 官方 `retry.ExponentialBackoff(5, 100)` 的通用版：最多 5 次，失败后 sleep
 /// 0/100/200/300/400ms（最后一次失败后也 sleep），相邻相同错误只保留一条。
-/// 失败文本与 `common/retry` 一致：`common/retry: [<e1>, <e2>] > common/retry: all retry attempts failed`。
+/// 失败文本与 `common/retry` 一致：`common/retry: [<e1> <e2>] > common/retry: all retry attempts failed`（官方
+/// `errors.New(accumulatedError)` 走 `fmt.Sprint([]error)`，元素之间只有一个空格）。
 pub async fn retry<T, F, Fut>(attempt_fn: F) -> std::io::Result<T>
 where
     F: FnMut() -> Fut,
@@ -228,7 +277,7 @@ where
     let _ = last.as_ref().map(|e| e.kind());
     Err(std::io::Error::other(format!(
         "common/retry: [{}] > common/retry: all retry attempts failed",
-        errs.join(", ")
+        errs.join(" ")
     )))
 }
 
@@ -456,4 +505,25 @@ mod tests {
             .await
             .is_err());
     }
+}
+
+#[test]
+fn go_dial_err_dns_lookup_shape() {
+    // 与官方 Go resolver 的 `dial tcp: lookup <host> on <ns>:53: no such host` 同形
+    let e = std::io::Error::new(
+        std::io::ErrorKind::Other,
+        "failed to lookup address information: Name or service not known",
+    );
+    let t = go_dial_err("no-such-host.invalid:80", &e);
+    assert!(
+        t.starts_with("dial tcp: lookup no-such-host.invalid on "),
+        "{t}"
+    );
+    assert!(t.ends_with(":53: no such host"), "{t}");
+    // 有 errno 的连接错误仍走原来的 connect: 映射
+    let e = std::io::Error::from_raw_os_error(111);
+    assert_eq!(
+        go_dial_err("127.0.0.1:9", &e),
+        "dial tcp 127.0.0.1:9: connect: connection refused"
+    );
 }

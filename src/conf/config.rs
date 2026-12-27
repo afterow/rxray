@@ -1063,6 +1063,12 @@ pub struct InSettings {
     pub users: Vec<User>,
     #[serde(default, deserialize_with = "de_lenient_string")]
     pub dest: Option<String>,
+    /// socks 入站 `settings.auth`（官方 `SocksServerConfig.AuthMethod`：`"noauth"` /
+    /// `"password"`，其它值官方 `switch` 落 default 一律当免认证）。它和 `accounts`
+    /// 是**独立**的两件事：只配了 `accounts` 但 `auth` 不是 `"password"` 时，官方
+    /// 仍然按免认证协商（客户端只提供 0x02 → 回 `0x05 0xff`，实测）。
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub auth: Option<String>,
     /// HTTP 代理入站账号（`{"user": "...", "pass": "..."}`）。
     #[serde(default, deserialize_with = "de_null_vec_accounts")]
     pub accounts: Vec<Account>,

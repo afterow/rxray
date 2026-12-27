@@ -112,25 +112,52 @@ impl Handler {
         )>,
     > {
         {
+            // mixed 回退复用 main.rs mixed 臂提前分配的 conn_sid（D1/D9 同源）；
+            // 纯 http / standalone 回退传 None，这里照旧新分配。sid 在读头**之前**拿到，
+            // 因为读头阶段的 EOF 也要按官方打 `connection ends > … failed to read http request`。
+            let sid = fallback_sid.unwrap_or_else(crate::session::new_id);
             let mut head = Vec::new();
             let mut buf = [0u8; 1024];
             // 官方 `proxy/http`：读请求头前设 `Handshake`（level 0）读超时。
-            crate::app::policy::handshake_read(async {
+            let mut eof = false;
+            let read_err: Option<std::io::Error> = crate::app::policy::handshake_read(async {
                 loop {
-                    let n = s.read(&mut buf).await?;
-                    if n == 0 {
-                        break Ok(());
-                    }
-                    head.extend_from_slice(&buf[..n]);
-                    if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 16 * 1024 {
-                        break Ok(());
+                    match s.read(&mut buf).await {
+                        Ok(0) => {
+                            eof = true;
+                            return Ok(());
+                        }
+                        Ok(n) => {
+                            head.extend_from_slice(&buf[..n]);
+                            if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 16 * 1024 {
+                                return Ok(());
+                            }
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
             })
-            .await?;
-            // mixed 回退复用 main.rs mixed 臂提前分配的 conn_sid（D1/D9 同源）；
-            // 纯 http / standalone 回退传 None，这里照旧新分配。
-            let sid = fallback_sid.unwrap_or_else(crate::session::new_id);
+            .await
+            .err();
+            // 官方 `proxy/http/server.go` 直接用 `http.ReadRequest(bufio)`：读头阶段的对端关闭
+            // 会变成 `failed to read http request > EOF`（完全没读到字节）或
+            // `> unexpected EOF`（读到半截），**不是** malformed。这两种都不是解析失败，
+            // 也都不回任何报文。
+            if let Some(e) = read_err {
+                read_failed(sid, &e.to_string());
+                return Ok(None);
+            }
+            if eof && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                read_failed(
+                    sid,
+                    if head.is_empty() {
+                        "EOF"
+                    } else {
+                        "unexpected EOF"
+                    },
+                );
+                return Ok(None);
+            }
             // D1：mixed HTTP 回退的官方首行（O-min:16 / O-min:24 / O-full:24 / O-full:33）。
             // 必须在拿到同一个 `sid` 后立刻打，下游 malformed / 407 /
             // `proxy/http: request to Method` 全部复用该 sid，禁止另开 sid。
@@ -314,6 +341,15 @@ fn go_quote_bytes(bytes: &[u8]) -> String {
 
 /// 官方 `http.ReadRequest` 失败时的收尾：不写响应，只打 info（`connection ends` 在入站层）。
 /// D3：直接对 `head` 原始字节切首行并按字节转义，保证 `\xff\xfe...` 逐字输出。
+fn read_failed(sid: u32, msg: &str) {
+    crate::log_line(
+        crate::LogLevel::Info,
+        &format!(
+            "[{sid}] app/proxyman/inbound: connection ends > proxy/http: failed to read http request > {msg}"
+        ),
+    );
+}
+
 fn malformed(sid: u32, head: &[u8]) {
     let line = first_request_line_bytes(head);
     crate::session::log_info(

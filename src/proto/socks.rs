@@ -1,7 +1,7 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 /// 握手阶段的读写字节计数：官方 `inbound>>>tag>>>traffic>>>uplink/downlink`
@@ -159,16 +159,35 @@ pub async fn handshake(
     s: TcpStream,
     auth: &[(String, String)],
 ) -> io::Result<(TcpStream, Request, u64, u64)> {
-    handshake_ex(s, auth, true).await
+    handshake_ex(s, auth, !auth.is_empty(), true).await
 }
 
 /// `udp_enabled` 对应官方 `ServerConfig.UdpEnabled`：`mixed` 的 socks 部分与 `socks` 入站
 /// 各按自己的配置传；false 时 UDP ASSOCIATE 回 0x07 并报 `UDP is not enabled.`。
 /// 返回 `(流, 请求, 已读字节, 已写字节)`：后两个是握手阶段的计数，调用方把它累加进
 /// 入站流量统计（官方口径含握手与请求报文字节）。
+/// 官方在写出失败应答（0xFF 等方法不匹配、口令错、BIND 不支持…）后直接 `conn.Close()`。
+/// 本仓如果还有对端已发的字节没读，内核会把 close 变成 RST，客户端拿到
+/// `ConnectionResetError` 而不是官方的干净 EOF。这里先短暂（100ms）把可读字节读掉，
+/// 再半关写方向，保证对端看到的是 FIN。
+async fn close_after_reply<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) {
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+        let mut sink = [0u8; 512];
+        loop {
+            match s.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    let _ = s.shutdown().await;
+}
+
 pub async fn handshake_ex(
     s: TcpStream,
     auth: &[(String, String)],
+    auth_required: bool,
     udp_enabled: bool,
 ) -> io::Result<(TcpStream, Request, u64, u64)> {
     let mut s = Counting::new(s);
@@ -180,7 +199,7 @@ pub async fn handshake_ex(
     let version = hdr[0];
     if version == 4 {
         // 官方 `handshake4`：auth 模式直接回 socks4 rejected（CD=91）。
-        if !auth.is_empty() {
+        if auth_required {
             let _ = s.write_all(&[0, 91, 0, 0, 0, 0, 0, 0]).await;
             return Err(err("socks 4 is not allowed when auth is required."));
         }
@@ -230,10 +249,13 @@ pub async fn handshake_ex(
     if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut methods).await {
         return Err(err(format!("failed to read auth methods > {e}")));
     }
-    // 官方 `auth5`：只接受服务端配置的那一种方法，否则回 0xFF 并报 no matching auth method。
-    let expected: u8 = if auth.is_empty() { 0 } else { 2 };
+    // 官方 `auth5`：`expectedAuth` 只由 `settings.auth`（`AuthType`）决定，不是由
+    // `accounts` 是否存在决定；只接受配置的那一种方法，否则回 0xFF 并报
+    // no matching auth method。
+    let expected: u8 = if auth_required { 2 } else { 0 };
     if !methods.contains(&expected) {
         let _ = s.write_all(&[5, 0xff]).await;
+        close_after_reply(&mut s).await;
         return Err(err("no matching auth method"));
     }
     let _ = s.write_all(&[5, expected]).await;
@@ -246,6 +268,7 @@ pub async fn handshake_ex(
         }
         if head[0] != 1 {
             let _ = s.write_all(&[1, 0xff]).await;
+            close_after_reply(&mut s).await;
             return Err(err("invalid username or password"));
         }
         let mut user = vec![0u8; head[1] as usize];
@@ -270,6 +293,7 @@ pub async fn handshake_ex(
         let pw = String::from_utf8_lossy(&pass).to_string();
         if !auth.iter().any(|(eu, ep)| *eu == u && *ep == pw) {
             let _ = s.write_all(&[1, 0xff]).await;
+            close_after_reply(&mut s).await;
             return Err(err("invalid username or password"));
         }
         let _ = s.write_all(&[1, 0]).await;
@@ -286,11 +310,13 @@ pub async fn handshake_ex(
         3 => {
             if !udp_enabled {
                 let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                close_after_reply(&mut s).await;
                 return Err(err("UDP is not enabled."));
             }
         }
         2 => {
             let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            close_after_reply(&mut s).await;
             return Err(err("TCP bind is not supported."));
         }
         other => {
@@ -481,7 +507,10 @@ mod tests {
             let addr = l.local_addr().unwrap();
             let h = tokio::spawn(async move {
                 let (s, _) = l.accept().await.unwrap();
-                handshake_ex(s, &[], udp).await.err().map(|e| e.to_string())
+                handshake_ex(s, &[], false, udp)
+                    .await
+                    .err()
+                    .map(|e| e.to_string())
             });
             let mut c = TcpStream::connect(addr).await.unwrap();
             let _ = c.write_all(&bytes).await;
@@ -679,7 +708,7 @@ mod tests {
             let addr = l.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 let (s, _) = l.accept().await.unwrap();
-                handshake_ex(s, &[], true).await
+                handshake_ex(s, &[], false, true).await
             });
             let mut c = TcpStream::connect(addr).await.unwrap();
             c.write_all(&[5, 1, 0]).await.unwrap(); // 方法协商：仅 0x00
@@ -710,7 +739,7 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (s, _) = l.accept().await.unwrap();
-            handshake_ex(s, &[], true).await
+            handshake_ex(s, &[], false, true).await
         });
         let mut c = TcpStream::connect(addr).await.unwrap();
         c.write_all(&[4, 1, 0, 80, 127, 0, 0, 1, b'u', 0])
@@ -731,7 +760,7 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (s, _) = l.accept().await.unwrap();
-            handshake_ex(s, &[], true).await
+            handshake_ex(s, &[], false, true).await
         });
         let mut c = TcpStream::connect(addr).await.unwrap();
         let mut pkt = vec![4, 1, 0, 80, 0, 0, 0, 1, b'u', 0];
@@ -744,5 +773,48 @@ mod tests {
         assert_eq!(req.host, "example.com");
         assert_eq!(req.port, 80);
         assert!(req.socks4);
+    }
+    /// `settings.auth` 决定协商方法，与 `accounts` 是否配置无关（官方 `socks.go` 的
+    /// `AuthMethod` + `protocol.go` 的 `auth5`）：只配 accounts 时客户端发「只支持口令」
+    /// 的问候应得 `0x05 0xff`，而不是进入口令子协商。
+    #[tokio::test]
+    async fn auth_type_follows_settings_not_accounts() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let auth = vec![("u".to_string(), "p".to_string())];
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            handshake_ex(s, &auth, false, false)
+                .await
+                .err()
+                .map(|e| e.to_string())
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(&[5, 1, 2]).await.unwrap();
+        let mut reply = [0u8; 2];
+        c.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 0xff]);
+        let err = h.await.unwrap().unwrap_or_default();
+        assert!(err.contains("no matching auth method"), "{err}");
+
+        // 同一份 accounts、客户端把 0x00 也列进来 → 官方选 0x00 并进入请求阶段
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let auth = vec![("u".to_string(), "p".to_string())];
+        let h = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            handshake_ex(s, &auth, false, true).await
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(&[5, 2, 0, 2]).await.unwrap();
+        let mut reply = [0u8; 2];
+        c.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 0]);
+        c.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+            .await
+            .unwrap();
+        let (_s, req, _, _) = h.await.unwrap().unwrap();
+        assert_eq!(req.port, 80);
     }
 }
