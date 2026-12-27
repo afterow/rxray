@@ -2184,7 +2184,7 @@ fn scan_number(seg: &str) -> Result<u64, TErr> {
         return Err(TErr::Json(
             format!(
                 "invalid character '{}' looking for beginning of value",
-                b[i] as char
+                go_rune_lit(b[i])
             ),
             (i + 1) as u32,
         ));
@@ -2193,7 +2193,7 @@ fn scan_number(seg: &str) -> Result<u64, TErr> {
         return Err(TErr::Json(
             format!(
                 "invalid character '{}' after top-level value",
-                b[i + 1] as char
+                go_rune_lit(b[i + 1])
             ),
             (i + 2) as u32,
         ));
@@ -2254,6 +2254,69 @@ fn env_flag_value(name: &str) -> String {
         }
     }
     String::new()
+}
+
+/// Go `fmt` 的 `%q` 对单个字节/rune 的转义表（不含外层引号）。`encoding/json` 的
+/// `invalid character %q ...` 就用它，控制字符会写成 `\x00` 这类短转义。
+fn go_rune_lit(c: u8) -> String {
+    match c {
+        b'\'' => "\\'".to_string(),
+        b'\\' => "\\\\".to_string(),
+        0x07 => "\\a".to_string(),
+        0x08 => "\\b".to_string(),
+        b'\t' => "\\t".to_string(),
+        b'\n' => "\\n".to_string(),
+        0x0b => "\\v".to_string(),
+        0x0c => "\\f".to_string(),
+        b'\r' => "\\r".to_string(),
+        c if c < 0x20 || c == 0x7f => format!("\\x{c:02x}"),
+        c => (c as char).to_string(),
+    }
+}
+
+/// JSON 字符串体（不含外层引号）的转义还原。官方 `PortList.UnmarshalJSON` 先把字节
+/// `json.Unmarshal` 成 `string`，后续拆段用的都是**还原后**的文本（`"\\u0000"` 取到 NUL）。
+fn json_unescape(body: &str) -> String {
+    let mut out = String::new();
+    let mut it = body.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let mut hex = String::new();
+                for _ in 0..4 {
+                    match it.next() {
+                        Some(h) => hex.push(h),
+                        None => break,
+                    }
+                }
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(ch) => out.push(ch),
+                    None => {
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// 单段（不含逗号）的 PortRange 解析，返回官方外层文案 + 内层文案 + 可选 char。
@@ -2463,7 +2526,7 @@ pub fn inbound_port_error(raw: &str) -> Option<(usize, Option<u32>, String)> {
         };
         match &f.value.kind {
             Kind::Leaf("string") => {
-                let s = raw[f.value.start + 1..f.value.end - 1].to_string();
+                let s = json_unescape(&raw[f.value.start + 1..f.value.end - 1]);
                 if let Err((outer, inner, c)) = parse_port_string(&s) {
                     return Some((f.value.start, c, format!("infra/conf: {outer} > {inner}")));
                 }
@@ -8267,7 +8330,10 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
             if is_null(&f.value) {
                 continue;
             }
-            let key = f.key.to_ascii_lowercase();
+            let key_lc = f.key.to_ascii_lowercase();
+            // Go 的 `UnmarshalTypeError.Field` 用**输入键原文**（`VNEXT`、`PORT`、`USERS`
+            // 各回显自己），只有 `match` 查表用规范小写。
+            let key_text = f.key.clone();
             let num_lit = |want_u: &str| -> Option<String> {
                 let ok = matches!(f.value.kind, Kind::Leaf("number"))
                     && match want_u {
@@ -8284,7 +8350,7 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                     (other, _) => kind_name(other).to_string(),
                 };
                 Some(load(&format!(
-                    "json: cannot unmarshal {shown} into Go struct field VLessOutboundConfig.{key} of type {want_u}"
+                    "json: cannot unmarshal {shown} into Go struct field VLessOutboundConfig.{key_text} of type {want_u}"
                 )))
             };
             let str_err = || {
@@ -8292,12 +8358,12 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                     None
                 } else {
                     Some(load(&format!(
-                        "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.{key} of type string",
+                        "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.{key_text} of type string",
                         kind_name(&f.value.kind)
                     )))
                 }
             };
-            match key.as_str() {
+            match key_lc.as_str() {
                 "reverse" => {
                     if !matches!(f.value.kind, Kind::Object(_)) {
                         return Some(load(&format!(
@@ -8410,13 +8476,13 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                                 ref other => kind_name(other).to_string(),
                             };
                             return Some(load(&format!(
-                                "json: cannot unmarshal {shown} into VLessOutboundConfig.testseed.{j} of type uint32"
+                                "json: cannot unmarshal {shown} into VLessOutboundConfig.{key_text}.{j} of type uint32"
                             )));
                         }
                     }
                     other => {
                         return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.testseed of type []uint32",
+                            "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.{key_text} of type []uint32",
                             kind_name(other)
                         )))
                     }
@@ -8426,6 +8492,9 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
         }
     }
     let found = sf.iter().find(|f| f.key.eq_ignore_ascii_case(key));
+    let key_text = found
+        .map(|f| f.key.clone())
+        .unwrap_or_else(|| key.to_string());
     let Some(node) = found.filter(|f| !is_null(&f.value)).map(|f| &f.value) else {
         // 简化写法（顶层 `address` 非 null）下官方把 receivers 覆盖成单个 target，
         // `vnext` / `servers` 不参与校验。
@@ -8456,7 +8525,7 @@ Multiple endpoints in \"{what}\" should use multiple {label} outbounds and routi
     };
     let Kind::Array(items) = &node.kind else {
         return Some(load(&format!(
-            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key} of type []*{elem_ty}",
+            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text} of type []*{elem_ty}",
             kind_name(&node.kind)
         )));
     };
@@ -8465,7 +8534,7 @@ Multiple endpoints in \"{what}\" should use multiple {label} outbounds and routi
     for (i, item) in items.iter().enumerate() {
         if !is_null(item) && !matches!(item.kind, Kind::Object(_)) {
             return Some(load(&format!(
-                "json: cannot unmarshal {} into {struct_ty}.{key}.{i} of type {elem_ty}",
+                "json: cannot unmarshal {} into {struct_ty}.{key_text}.{i} of type {elem_ty}",
                 kind_name(&item.kind)
             )));
         }
@@ -8491,15 +8560,17 @@ Multiple endpoints in \"{what}\" should use multiple {label} outbounds and routi
                         "port" => {
                             if !kind_matches(raw, &f.value, "uint16") {
                                 return Some(load(&format!(
-                                    "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.port of type uint16",
-                                    go_kind_text(raw, &f.value, "uint16")
+                                    "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type uint16",
+                                    go_kind_text(raw, &f.value, "uint16"),
+                                    f.key
                                 )));
                             }
                         }
                         "users" if !matches!(f.value.kind, Kind::Array(_)) => {
                             return Some(load(&format!(
-                                "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.users of type []jsontext.Value",
-                                kind_name(&f.value.kind)
+                                "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type []jsontext.Value",
+                                kind_name(&f.value.kind),
+                                f.key
                             )));
                         }
                         _ => {}
@@ -8538,7 +8609,7 @@ Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routin
         }
         let Kind::Object(ef) = &item.kind else {
             return Some(load(&format!(
-                "json: cannot unmarshal {} into {struct_ty}.{key}.{i} of type {elem_ty}",
+                "json: cannot unmarshal {} into {struct_ty}.{key_text}.{i} of type {elem_ty}",
                 kind_name(&item.kind)
             )));
         };
@@ -8563,15 +8634,16 @@ Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routin
                     let ok = kind_matches(raw, &f.value, "uint16");
                     if !ok {
                         return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.port of type uint16",
-                            go_kind_text(raw, &f.value, "uint16")
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type uint16",
+                            go_kind_text(raw, &f.value, "uint16"),
+                            f.key
                         )));
                     }
                 }
                 "method" | "password" if proto == "shadowsocks" => {
                     if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
                         return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.{} of type string",
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type string",
                             kind_name(&f.value.kind),
                             f.key
                         )));
@@ -8580,7 +8652,7 @@ Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routin
                 "password" | "email" if proto == "trojan" => {
                     if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
                         return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.{} of type string",
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type string",
                             kind_name(&f.value.kind),
                             f.key
                         )));
@@ -8589,16 +8661,18 @@ Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routin
                 "email" if proto == "shadowsocks" => {
                     if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
                         return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.email of type string",
-                            kind_name(&f.value.kind)
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type string",
+                            kind_name(&f.value.kind),
+                            f.key
                         )));
                     }
                 }
                 "level" if matches!(proto, "shadowsocks" | "trojan") => {
                     if !is_null(&f.value) && !kind_matches(raw, &f.value, "uint8") {
                         return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.level of type uint8",
-                            go_kind_text(raw, &f.value, "uint8")
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type uint8",
+                            go_kind_text(raw, &f.value, "uint8"),
+                            f.key
                         )));
                     }
                 }
@@ -8610,8 +8684,9 @@ Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routin
                     // address 检查更早；address 前置只用来压过 `users[].id` 这类 Build 期错误。
                     let Kind::Array(users) = &f.value.kind else {
                         return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.users of type []jsontext.Value",
-                            kind_name(&f.value.kind)
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type []jsontext.Value",
+                            kind_name(&f.value.kind),
+                            f.key
                         )));
                     };
                     // 两个协议的 Build 顺序不同：vmess 先断言 `len(Users) == 1` 再判
@@ -9360,7 +9435,7 @@ infra/conf: invalid field rule > {inner}"
             let msg = match &f.value.kind {
                 Kind::Leaf("null") => None,
                 Kind::Leaf("string") => {
-                    let sv = raw[f.value.start + 1..f.value.end - 1].to_string();
+                    let sv = json_unescape(&raw[f.value.start + 1..f.value.end - 1]);
                     parse_port_string(&sv)
                         .err()
                         .map(|(outer, inner, _)| format!("infra/conf: {outer} > {inner}"))
@@ -12843,6 +12918,52 @@ mod settings_type_tests {
         let nul = r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"users":[null]}]}}]}"#;
         let msg = outbound_settings_error(nul).unwrap();
         assert!(msg.ends_with("common/uuid: invalid UUID: "), "{msg}");
+    }
+
+    /// 结构体路径里的字段名回显**输入键原文**（Go `UnmarshalTypeError.Field` 用
+    /// `FieldStack` 拼接），`match` 仍按小写查表。
+    #[test]
+    fn struct_field_path_keeps_input_key_case() {
+        let e = outbound_settings_error(
+            r#"{"outbounds":[{"tag":"t","protocol":"vless","settings":{"VNEXT":[{"address":"a.com","PORT":"x"}]}}]}"#,
+        )
+        .unwrap();
+        assert!(
+            e.ends_with("VLessOutboundConfig.VNEXT.0.PORT of type uint16"),
+            "{e}"
+        );
+        let e = outbound_settings_error(
+            r#"{"outbounds":[{"tag":"t","protocol":"vmess","settings":{"VNext":true}}]}"#,
+        )
+        .unwrap();
+        assert!(
+            e.ends_with("VMessOutboundConfig.VNext of type []*conf.VMessOutboundTarget"),
+            "{e}"
+        );
+        // 小写输入照旧回显小写
+        let e = outbound_settings_error(
+            r#"{"outbounds":[{"tag":"t","protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"USERS":1}]}}]}"#,
+        )
+        .unwrap();
+        assert!(
+            e.ends_with("VLessOutboundConfig.vnext.0.USERS of type []jsontext.Value"),
+            "{e}"
+        );
+    }
+
+    /// port 段用 JSON 还原后的文本：`"\u0000"` 取到 NUL，报错按 Go `%q` 写 `\x00`。
+    #[test]
+    fn port_segment_uses_unescaped_text() {
+        assert_eq!(json_unescape(r"a\u0000b"), "a\0b");
+        assert_eq!(json_unescape(r#"q\"q"#), "q\"q");
+        assert_eq!(go_rune_lit(0), "\\x00");
+        assert_eq!(go_rune_lit(b'\n'), "\\n");
+        let cfg = "{\"inbounds\":[{\"port\":\"\\u0000\",\"protocol\":\"socks\",\"settings\":{}}]}";
+        let e = inbound_port_error(cfg).unwrap().2;
+        assert_eq!(
+            e,
+            "infra/conf: invalid port: \u{0} > invalid character '\\x00' looking for beginning of value"
+        );
     }
 
     /// 官方 `Protocol.Build` 查表用 `strings.ToLower`，所以 `SOCKS` / `Socks` 都能过

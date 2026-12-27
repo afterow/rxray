@@ -188,6 +188,15 @@ def builtin_cases() -> list[dict]:
                       "settings": {"udp": True}}],
         "outbounds": [{"protocol": "vmess", "settings": {"vnext": [{
             "address": "a.com", "port": 443, "users": [[]]}]}}]})
+    add("vless vnext 大写键的类型错回显输入原文", {
+        "inbounds": [{"port": 1080, "protocol": "socks",
+                      "settings": {"udp": True}}],
+        "outbounds": [{"tag": "t", "protocol": "vless", "settings": {
+            "VNEXT": [{"address": "a.com", "PORT": "x"}]}}]})
+    add("port 字符串含 NUL 时按 Go %q 报错", {
+        "inbounds": [{"port": "\u0000", "protocol": "socks",
+                      "settings": {"udp": True}}],
+        "outbounds": [{"protocol": "freedom"}]})
     # `-test` 成功退出前官方异步 logger 几乎总是丢掉 burst 的这条 Warning（实测 3 次
     # 只出现 1 次），本仓按「多数情况」不打；`run` 路径会打（见 app/run.rs）。
     add("burstObservatory interval 小于 10s 不打告警", {
