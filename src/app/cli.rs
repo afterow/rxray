@@ -1018,10 +1018,16 @@ mod tests {
             parse_args_from(vec!["--".into()]),
             Ok(Command::Run(Vec::new()))
         );
-        // `-` 是普通位置参数，等价于 run 后面跟一个被忽略的位置参数。
+        // `-` 在 Go flag 里也是位置参数（解析到它就停），run 不使用位置参数，
+        // 于是与本仓「直接终止解析、后续开关一并忽略」等价：二者都回到 stdin 配置。
         assert_eq!(
             parse_args_from(vec!["-".into()]),
-            Ok(Command::Run(vec!["-".into()]))
+            Ok(Command::Run(Vec::new()))
+        );
+        // 停解析后 `-c` 变成位置参数而不生效，官方实测同样是 stdin。
+        assert_eq!(
+            parse_args_from(vec!["-".into(), "-c".into(), "x.json".into()]),
+            Ok(Command::Run(Vec::new()))
         );
         // 非法语法 `---x` 由 run 报 bad flag syntax。
         let err = parse_args_from(vec!["-test".into(), "---x".into()]).unwrap_err();
