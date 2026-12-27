@@ -312,13 +312,18 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
     // 选项（mark/interface/tcp*/domainStrategy/happyEyeballs/customSockopt），所以这条
     // 直连必须走 `sockopt::dial_tcp_opts`，不能再绕开它自己拨。
     // 官方 freedom 的拨号是 `retry.ExponentialBackoff(5, 100)`（批次 389），三条路径都套上。
+    // 每次尝试都要打 `dialing TCP to <原目标>` + `dialing to <实际拨号地址>` 两行。
+    let dest_disp = format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port));
     let up = if let Some(tag) = dialer_tag {
         // 官方 `dialer.go`：`redirect()` 会把 `redirecting request <dest> to <tag>` 打出来。
         match hop {
             Some(h) => {
                 eprintln!("rxray: redirecting request {addr} to {tag}");
                 let dest = dial_addr.clone();
+                let mut attempt = 0u32;
                 send_through::retry(|| {
+                    log_retry_dial_attempt(sid, &dest_disp, &dial_addr, attempt);
+                    attempt += 1;
                     let dest = dest.clone();
                     let dial_host = dial_host.clone();
                     async move {
@@ -353,7 +358,10 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
         match opts {
             Some(o) => {
                 let dest = dial_addr.clone();
+                let mut attempt = 0u32;
                 send_through::retry(|| {
+                    log_retry_dial_attempt(sid, &dest_disp, &dial_addr, attempt);
+                    attempt += 1;
                     let dest = dest.clone();
                     let dial_host = dial_host.clone();
                     async move {
@@ -380,7 +388,10 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
             }
             None => {
                 let dest = dial_addr.clone();
+                let mut attempt = 0u32;
                 send_through::retry(|| {
+                    log_retry_dial_attempt(sid, &dest_disp, &dial_addr, attempt);
+                    attempt += 1;
                     let dest = dest.clone();
                     async move {
                         dial_retry_once(
@@ -538,6 +549,25 @@ pub(crate) fn direct_dial_lines(sid: u32, dest: &str, hit: bool) -> Vec<(LogLeve
         ));
     }
     out
+}
+
+/// 官方每次拨号尝试都打两行：`transport/internet/tcp/dialer.go` 的
+/// `dialing TCP to <dest>`（Info）与 `transport/internet/system_dialer.go` 的
+/// `dialing to <dest>`（Debug）。官方 freedom 的拨号包在
+/// `retry.ExponentialBackoff(5, 100)` 里，所以重试的每一次都会重复这两行。
+/// `attempt` 从 0 计；第 0 次的两行已由 dispatcher / DNS 改写段打出，这里只补后续尝试。
+fn log_retry_dial_attempt(sid: u32, dest: &str, dial_addr: &str, attempt: u32) {
+    if attempt == 0 {
+        return;
+    }
+    crate::session::log_info(
+        sid,
+        &format!("transport/internet/tcp: dialing TCP to {dest}"),
+    );
+    crate::log_line(
+        crate::LogLevel::Debug,
+        &format!("[{sid}] transport/internet: dialing to tcp:{dial_addr}"),
+    );
 }
 
 /// access 的 detour 文案：官方 `isPickRoute` 命中规则写 `->`，默认出站写 `>>`。

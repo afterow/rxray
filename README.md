@@ -137,6 +137,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | `tls` 子命令 CLI 面对拍（参数校验/错误文案/文件缺失） | `python3 testenv/tools/tls_cli_diff.py --rxray target/debug/rxray` |
 | `base64` 子命令 CLI 面对拍（输入形式/`--`/`-gzip` 取值） | `python3 testenv/tools/base64_cli_diff.py --rxray target/debug/rxray` |
 | 多配置与 run 开关组合对拍（重复 `-c`/`-confdir`/`-dump`+`-test`/`stdin:` 混用） | `python3 testenv/tools/flagcombo_diff.py --rxray target/debug/rxray` |
+| 启动/运行日志与 `log` 配置对拍（级别/access/error/dnsLog/maskAddress/启动顺序/重试日志） | `python3 testenv/tools/logdiff_diff.py --rxray target/debug/rxray` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
 
 前四项提交前在本机跑一遍。端到端 280 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
@@ -184,6 +185,7 @@ CI 故意不用镜像：runner 在海外，绕到国内反而更慢，依赖已�
 - `dokodemo-door` 的 `followRedirect` 在 TCP 上完整可用；UDP 侧代码与 `cmsg` 单测都齐了，但要内核在 `REDIRECT` 后回填 `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR`，托管 runner 与本机都只给到监听地址本身，所以那个 e2e 段会 SKIP。
 - `tun` 的数据面已经接了（Linux 与 Windows 都是），运行时要 `/dev/net/tun` 和 root；`xdrive` 默认打真实 S3 / GDrive，CI 里用进程内的假服务。
 - `base64 encode -gzip` / `convert` 里的 gzip 压缩体在**位级**上与官方不同：两边都是 level 9（gzip 头 XFL 都是 2）、解压后 payload 完全一致，但 Go 的 flate 与 flate2 在码长/块边界上的选择不同，压出来字节不等。要对拍就比解压后的内容，别比 base64 串。要位级一致需要移植 Go 的 flate 实现。
+- `app/log: Logger closing` 这条是官方自己抖的：`Close()` 里 `errors.LogDebug` 之后紧接着关日志句柄，落不落盘取决于异步写协程有没有抢到（实测 file 目标 1/6、Console 3/6 出现）。rxray 固定打一次，对拍工具按「可选行」剔除。
 - xicmp 在 Windows 上只能建 raw、发出去、剥 IP 头解包，无法单机自测：Windows 在 ICMP 层就消费掉 loopback 的 echo request，服务端 raw 收不到，真验收要两台机器。
 
 ## 仓库结构
