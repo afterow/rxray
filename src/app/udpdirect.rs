@@ -371,7 +371,6 @@ pub(crate) async fn handle_udp_direct(
                     // 官方 freedom 的内置 `defaultBlockPrivateRule` 同样作用于 UDP：
                     // 代理类入站（vless/vmess/trojan/shadowsocks*/wireguard/hysteria/masque）
                     // 往私网/保留地址发 UDP 时会被 blackhole 并打 Warning。
-                    let mut udp_target = udp_target;
                     if matches!(udp_target, Target::Direct | Target::DirectTag(_)) {
                         let screened =
                             ctx.direct_target(&host, port, "udp", inbound_tag, None).await;

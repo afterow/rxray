@@ -486,6 +486,11 @@ where
             Ok(v) => v,
             Err(_) => return Ok(()),
         };
+        // 官方 `PacketReader` 长度为 0 时返回空 MultiBuffer，`requestDone` 里
+        // `SplitFirst` 得到 nil 直接 `continue`：既不写 access、也不发数据报。
+        if payload.is_empty() {
+            continue;
+        }
         // 官方 trojan 入站 UDP 走 `udp.NewDispatcher` 全量路由；这里至少让 `routing`
         // 的 block / direct 判定生效（proxy 转发在服务端路径尚未接线）。
         let meta = crate::route::RouteMeta {
@@ -621,12 +626,20 @@ where
             }
         }
         if !sessions.contains_key(&key) {
+            // 先解析再拨号：回帧里的来源地址是**解析后的 IP**（官方回包 `Source`
+            // 来自真实 UDP 对端），实测域名目标官方回 ATYP=1 而不是域名。
+            let Ok(Some(target)) = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map(|mut it| it.next())
+            else {
+                continue;
+            };
             let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-            sock.connect((host.as_str(), port)).await?;
+            sock.connect(target).await?;
             let sock = Arc::new(sock);
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
             let wr2 = wr.clone();
-            let host2 = host.clone();
+            let host2 = target.ip().to_string();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
                 loop {
