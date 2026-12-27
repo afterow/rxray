@@ -80,6 +80,7 @@ def main():
     diffs = 0
     skipped = 0
     flaky = 0
+    off_panics = 0
     for i in range(args.rounds):
         seed = args.seed + i
         rng = random.Random(seed)
@@ -113,6 +114,13 @@ def main():
 
         a, b, cfg_path, work = check()
         same, warn_only = compare(a, b)
+        if not same and not warn_only and "panic: " in a[1]:
+            # 官方自己 panic（如 `vnext: [null]` 触发 nil deref）：栈里含运行地址，
+            # 本仓不可能逐字符复刻，按已知差异跳过。
+            off_panics += 1
+            print(f"OFF_PANIC seed={seed} src={os.path.basename(src)}")
+            shutil.rmtree(work, ignore_errors=True)
+            continue
         if not same and not warn_only:
             # 官方异步 logger 在失败退出时常丢 Warning / Debug 行，重跑一轮再看。
             a2, b2, _, work2 = check()
@@ -148,7 +156,7 @@ def main():
             print("  saved:", keep)
         shutil.rmtree(work, ignore_errors=True)
 
-    print(f"\n共 {args.rounds} 轮（跳过 {skipped} 份非 JSON），差异 {diffs} 条，FLAKY {flaky} 条")
+    print(f"\n共 {args.rounds} 轮（跳过 {skipped} 份非 JSON），差异 {diffs} 条，FLAKY {flaky} 条，官方 panic {off_panics} 条")
     return 0 if diffs == 0 else 1
 
 

@@ -6708,6 +6708,44 @@ json: cannot unmarshal {} into Go value of type conf.TunConfig",
                 }
             }
         }
+        // 官方 `infra/conf/tun.go` 的 Build 期平台校验：Linux/FreeBSD 下
+        // `autoSystemDnsToGateway` 为真却没给 `gateway` 直接报错，压过后面 outbound 的错。
+        if proto_lc == "tun" {
+            if let Some(st) = fields
+                .iter()
+                .rfind(|f| f.key.eq_ignore_ascii_case("settings"))
+            {
+                if let Kind::Object(tf) = &st.value.kind {
+                    let flag = tf
+                        .iter()
+                        .rfind(|f| f.key.eq_ignore_ascii_case("autoSystemDnsToGateway"))
+                        .map(|f| {
+                            matches!(f.value.kind, Kind::Leaf("bool"))
+                                && &raw[f.value.start..f.value.end] == "true"
+                        })
+                        .unwrap_or(false);
+                    let gw_empty = tf
+                        .iter()
+                        .rfind(|f| f.key.eq_ignore_ascii_case("gateway"))
+                        .map(|f| match &f.value.kind {
+                            Kind::Array(items) => items.is_empty(),
+                            Kind::Leaf("null") => true,
+                            _ => false,
+                        })
+                        .unwrap_or(true);
+                    if flag
+                        && gw_empty
+                        && (cfg!(target_os = "linux") || cfg!(target_os = "freebsd"))
+                    {
+                        return Some(format!(
+                            "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol tun > \
+infra/conf: autoSystemDnsToGateway needs gateway to be set"
+                        ));
+                    }
+                }
+            }
+        }
         // `protocol` 为 null/缺失：detour 解析阶段（stream 之后）找不到配置 id（批次 324 调整顺序）
         let proto_null = fields
             .iter()
@@ -10133,6 +10171,31 @@ Config.routing.balancers.0.strategy.type of type string"
         // 合法形态放行。
         let ok = r#"{"outbounds":[{"protocol":"wireguard","settings":{"secretKey":"aGVsbG8=","address":["10.0.0.1/32"],"peers":[{"publicKey":"aGVsbG8=","endpoint":"1.2.3.4:51820","allowedIPs":["0.0.0.0/0"]}]}}]}"#;
         assert!(outbound_settings_error(ok).is_none());
+    }
+
+    #[test]
+    fn tun_auto_system_dns_to_gateway_needs_gateway() {
+        // 官方 `infra/conf/tun.go` 的 Linux 分支：`autoSystemDnsToGateway` 为真但
+        // `gateway` 空 → Build 期报错，且这层错误压过出站的错。
+        let bad = r#"{"inbounds":[{"tag":"tun-in","protocol":"tun","settings":{"autoSystemDnsToGateway":true,"gateway":[]}}],"outbounds":[{"settings":5}]}"#;
+        let e = inbound_build_error(bad).expect("tun gateway");
+        assert!(
+            e.ends_with(
+                "failed to build inbound handler for protocol tun > infra/conf: autoSystemDnsToGateway needs gateway to be set"
+            ),
+            "{e}"
+        );
+        // `gateway` 缺失同样算空。
+        let absent =
+            r#"{"inbounds":[{"protocol":"tun","settings":{"AUTOSYSTEMDNSTOGATEWAY":true}}]}"#;
+        assert!(inbound_build_error(absent)
+            .expect("gateway absent")
+            .contains("needs gateway to be set"));
+        // 给了 gateway 就放行；flag 为假也放行。
+        let ok = r#"{"inbounds":[{"protocol":"tun","settings":{"autoSystemDnsToGateway":true,"gateway":["10.10.0.1"]}}]}"#;
+        assert!(inbound_build_error(ok).is_none());
+        let ok2 = r#"{"inbounds":[{"protocol":"tun","settings":{"autoSystemDnsToGateway":false,"gateway":[]}}]}"#;
+        assert!(inbound_build_error(ok2).is_none());
     }
 
     #[test]
