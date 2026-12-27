@@ -110,7 +110,10 @@ pub(crate) fn usage_error_with(path: &str, usage_line: &str, msg: String) -> Str
 }
 
 fn is_flag_error(msg: &str) -> bool {
-    msg.starts_with("flag provided but not defined:") || msg.starts_with("flag needs an argument:")
+    msg.starts_with("flag provided but not defined:")
+        || msg.starts_with("flag needs an argument:")
+        // Go `flag` 对取值无法解析时的报错：`invalid value "x" for flag -expire: parse error`
+        || msg.starts_with("invalid value \"")
 }
 
 /// 把子命令里裸的 flag 报错补成官方三行（运行期错误原样放行）。

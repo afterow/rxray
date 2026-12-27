@@ -561,6 +561,10 @@ async fn run_tls_sub(argv: &[String], sub: &str) -> Result<(), String> {
             let mut i = 1usize;
             while i < argv.len() {
                 let a = argv[i].as_str();
+                if a == "--" || a == "-" || !a.starts_with('-') {
+                    // Go `flag`：`--` 消费后剩余全当位置参数；子命令不使用位置参数，直接忽略。
+                    break;
+                }
                 let (flag, inline) = match a.split_once('=') {
                     Some((f, v)) => (f, Some(v.to_string())),
                     None => (a, None),
@@ -577,7 +581,8 @@ async fn run_tls_sub(argv: &[String], sub: &str) -> Result<(), String> {
                 }
                 i += 1;
             }
-            print!("{}", cmd_tls_hash(&path));
+            // 官方 `fmt.Println`：末尾带换行。
+            println!("{}", cmd_tls_hash(&path));
             Ok(())
         }
         "cert" => {
@@ -585,6 +590,10 @@ async fn run_tls_sub(argv: &[String], sub: &str) -> Result<(), String> {
             let mut i = 1usize;
             while i < argv.len() {
                 let a = argv[i].as_str();
+                if a == "--" || a == "-" || !a.starts_with('-') {
+                    // 同上：位置参数一律忽略（`xray tls cert extra` 照常生成证书）。
+                    break;
+                }
                 let (flag, inline) = match a.split_once('=') {
                     Some((f, v)) => (f, Some(v.to_string())),
                     None => (a, None),
@@ -602,7 +611,10 @@ async fn run_tls_sub(argv: &[String], sub: &str) -> Result<(), String> {
                     "-file" | "--file" => opts.file = flag_value(argv, &mut i, inline, flag)?,
                     "-expire" | "--expire" => {
                         let v = flag_value(argv, &mut i, inline, flag)?;
-                        opts.expire_secs = parse_duration(&v)?;
+                        // Go `flag` 在解析失败时就报：`invalid value "x" for flag -expire: parse error`
+                        opts.expire_secs = parse_duration(&v).map_err(|_| {
+                            format!("invalid value {v:?} for flag -expire: parse error")
+                        })?;
                     }
                     "-ca" | "--ca" => {
                         opts.is_ca = match inline {
