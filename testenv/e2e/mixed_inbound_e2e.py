@@ -289,6 +289,10 @@ def main():
     stop = threading.Event()
     threading.Thread(target=echo_srv, args=(ECHO_PORT, stop), daemon=True).start()
     threading.Thread(target=web_srv, args=(WEB_PORT, stop), daemon=True).start()
+    # 后端回显 / web 服务都是线程里起的，必须等它真的 listen 才能让 freedom 出站连上，
+    # 否则 http-abs 会拿到 mixed 的 503（CI 上曾因此偶发失败）。
+    wait_port(ECHO_PORT)
+    wait_port(WEB_PORT)
     for which in ("official", "rxray"):
         out, lines = run(which)
         assert_side(which, out, lines)
