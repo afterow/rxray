@@ -510,10 +510,8 @@ mod tests {
 #[test]
 fn go_dial_err_dns_lookup_shape() {
     // 与官方 Go resolver 的 `dial tcp: lookup <host> on <ns>:53: no such host` 同形
-    let e = std::io::Error::new(
-        std::io::ErrorKind::Other,
-        "failed to lookup address information: Name or service not known",
-    );
+    let e =
+        std::io::Error::other("failed to lookup address information: Name or service not known");
     let t = go_dial_err("no-such-host.invalid:80", &e);
     assert!(
         t.starts_with("dial tcp: lookup no-such-host.invalid on "),

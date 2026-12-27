@@ -860,7 +860,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
 /// `Start()` 这个 handler 并绑定端口，rxray 早先只往 API 快照里塞一条，`lsi` 能看到、
 /// 端口却没人听。`dynamic` 为真时，`vless`/`vmess`/`trojan` 这类由 `run_server`
 /// 负责的协议也在这里单独起一个。
-
+///
 /// Go `net.Listen` 失败时 `OpError.Err` 的措辞（`syscall` 错误号 → 官方文案）。
 pub(crate) fn go_bind_reason(e: &std::io::Error) -> String {
     let base = match e.raw_os_error() {

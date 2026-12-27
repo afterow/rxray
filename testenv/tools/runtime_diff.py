@@ -446,6 +446,66 @@ def cases():
             lambda p: http_raw(p, b"GET / HTTP/1.0\r\n\r\n"),
         )
     )
+    # 15. shadowsocks 入站收到乱码（AEAD 校验必失败）
+    out.append(
+        (
+            "shadowsocks 乱码",
+            emit(
+                {
+                    "listen": "127.0.0.1",
+                    "port": "$PORT",
+                    "protocol": "shadowsocks",
+                    "settings": {"method": "aes-128-gcm", "password": "pw"},
+                }
+            ),
+            lambda p: http_raw(p, b"\x00\x11\x22\x33\x44\x55\x66\x77" * 6),
+        )
+    )
+    # 16. vless 入站收到乱码（版本号/长度都不对）
+    out.append(
+        (
+            "vless 乱码",
+            emit(
+                {
+                    "listen": "127.0.0.1",
+                    "port": "$PORT",
+                    "protocol": "vless",
+                    "settings": {"clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]},
+                }
+            ),
+            lambda p: http_raw(p, b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09"),
+        )
+    )
+    # 17. vmess 入站收到乱码（请求头长度异常）
+    out.append(
+        (
+            "vmess 乱码",
+            emit(
+                {
+                    "listen": "127.0.0.1",
+                    "port": "$PORT",
+                    "protocol": "vmess",
+                    "settings": {"clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]},
+                }
+            ),
+            lambda p: http_raw(p, b"\xff\xfe\xfd\xfc\xfb\xfa\xf9\xf8"),
+        )
+    )
+    # 18. http 入站缺 Host 的绝对路径请求
+    out.append(
+        (
+            "http 缺 Host",
+            emit(
+                {
+                    "listen": "127.0.0.1",
+                    "port": "$PORT",
+                    "protocol": "http",
+                    "settings": {},
+                }
+            ),
+            lambda p: http_raw(p, b"GET / HTTP/1.1\r\n\r\n"),
+        )
+    )
     # 9. routing 把流量丢给 blackhole
     cfg = emit(
         {
