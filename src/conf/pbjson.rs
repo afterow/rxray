@@ -1169,7 +1169,7 @@ fn go_json_kind(v: &Value) -> &'static str {
 ///
 /// Rust 的 `io::Error` display 是 `Permission denied (os error 13)`，Go 是小写短语，
 /// 且带系统调用动词与路径。这里按 errno 映射，未覆盖的 errno 退回原样描述。
-fn go_os_error(verb: &str, path: &str, e: &std::io::Error) -> String {
+pub(crate) fn go_os_error(verb: &str, path: &str, e: &std::io::Error) -> String {
     let reason = match e.raw_os_error() {
         Some(2) => "no such file or directory",
         Some(13) => "permission denied",

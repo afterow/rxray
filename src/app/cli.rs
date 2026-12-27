@@ -406,7 +406,16 @@ pub(crate) fn exe_dir() -> String {
 /// 官方 `readConfDir`：`os.ReadDir` 结果本身按文件名排序。
 pub(crate) fn collect_confdir(dir: &str, exts: &[&str]) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
-    for e in std::fs::read_dir(dir).map_err(|e| format!("confdir {dir}: {e}"))? {
+    // 官方 `readConfDir` 失败走 `log.Fatal`：错误只带 `open <dir>: <Go 短语>`，
+    // 输出到 stderr 并以 1 退出（不是 `Failed to start:` 的 23）。用前缀把这种
+    // 「直接致命退出」的错误与普通配置错误区分开。
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        format!(
+            "{FATAL_LOG_PREFIX}{}",
+            crate::pbjson::go_os_error("open", dir, &e)
+        )
+    })?;
+    for e in entries {
         let p = e.map_err(|e| format!("confdir {dir}: {e}"))?.path();
         // 官方 `getRegepxByFormat` 的正则区分大小写：`U.JSON` 不会被 `-confdir` 收录
         // （单文件 `-c U.JSON` 仍按 `GetFormat` 的 `ToLower` 识别为 json）。
@@ -419,6 +428,9 @@ pub(crate) fn collect_confdir(dir: &str, exts: &[&str]) -> Result<Vec<String>, S
     Ok(found)
 }
 
+/// 前缀标记：错误要按官方 `log.Fatal` 处理（stderr + rc=1），不走 `Failed to start:` 的 23。
+pub(crate) const FATAL_LOG_PREFIX: &str = "\u{1}fatal:";
+
 /// 官方 `log.Println` 的行：`YYYY/MM/DD HH:MM:SS.ffffff <msg>`，输出 stderr。
 pub(crate) fn print_std_log(msg: &str) {
     eprintln!("{} {msg}", serial_timestamp());
@@ -430,20 +442,22 @@ pub(crate) fn pick_configs(paths: Vec<String>, verbose: bool) -> Result<Vec<Stri
     let mut used_confdir = false;
     if let Some(dir) = CONF_DIR_ARG.lock_ok().clone() {
         if std::path::Path::new(&dir).is_dir() {
-            out.extend(collect_confdir(&dir, exts)?);
+            // 官方先打 `Using confdir from arg`，再 `readConfDir`：目录不可读时
+            // 探测行也在致命错误之前。
             if verbose {
                 print_std_log(&format!("Using confdir from arg: {dir}"));
             }
+            out.extend(collect_confdir(&dir, exts)?);
             used_confdir = true;
         }
     }
     if !used_confdir {
         if let Some(dir) = env_flag(&["xray.location.confdir", "XRAY_LOCATION_CONFDIR"]) {
             if std::path::Path::new(&dir).is_dir() {
-                out.extend(collect_confdir(&dir, exts)?);
                 if verbose {
                     print_std_log(&format!("Using confdir from env: {dir}"));
                 }
+                out.extend(collect_confdir(&dir, exts)?);
                 used_confdir = true;
             }
         }

@@ -70,10 +70,11 @@ pub(crate) async fn async_main() {
                 std::process::exit(cli_err_code(&e));
             }
         }
+
         Command::Dump(paths) => {
             // 官方 `executeRun` 先看 dump flag：只做文件解码 + `Config.Override` 合并，
             // 不走 Build 期校验；失败把错误打到 stdout 并以 23 退出（批次 312）。
-            let paths = match pick_configs(paths, false) {
+            let paths = match pick_configs_or_fatal(paths, false) {
                 Ok(p) => p,
                 Err(e) => {
                     println!("{e}");
@@ -103,7 +104,7 @@ pub(crate) async fn async_main() {
         Command::Test(paths) => {
             // 官方 `executeRun`：先版本横幅，再 `startXray`（内部 `getConfigFilePath(true)` 打 `Using …`）
             println!("{}", version_statement());
-            let paths = match pick_configs(paths, true) {
+            let paths = match pick_configs_or_fatal(paths, true) {
                 Ok(p) => p,
                 Err(e) => {
                     println!("Failed to start: {e}");
@@ -190,7 +191,7 @@ pub(crate) async fn async_main() {
         Command::Run(paths) => {
             // 官方 `run` 与 `-test` 同序：先版本横幅，再 `Using …` 探测行，再逐文件 `Reading config`。
             println!("{}", version_statement());
-            let paths = match pick_configs(paths, true) {
+            let paths = match pick_configs_or_fatal(paths, true) {
                 Ok(p) => p,
                 Err(e) => {
                     println!("Failed to start: {e}");
@@ -290,5 +291,20 @@ fn emit_line(text: &str) {
         eprint!("{text}");
     } else {
         eprintln!("{text}");
+    }
+}
+
+/// `pick_configs` 的官方 `log.Fatal` 分支：目录读不出来时直接给 stderr + rc=1，
+/// 其余错误原样交给调用点（`Failed to start:` + 23）。
+fn pick_configs_or_fatal(paths: Vec<String>, verbose: bool) -> Result<Vec<String>, String> {
+    match pick_configs(paths, verbose) {
+        Ok(p) => Ok(p),
+        Err(e) => {
+            if let Some(msg) = e.strip_prefix(crate::app::cli::FATAL_LOG_PREFIX) {
+                crate::app::cli::print_std_log(msg);
+                std::process::exit(1);
+            }
+            Err(e)
+        }
     }
 }
