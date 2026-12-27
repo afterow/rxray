@@ -1259,6 +1259,16 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
+        // Go `flag`：`--` 终止 flag 解析（自身被消费），`-` 起即当作位置参数。
+        if a == "--" {
+            i += 1;
+            positional.extend(args[i..].iter().cloned());
+            break;
+        }
+        if a == "-" {
+            positional.extend(args[i..].iter().cloned());
+            break;
+        }
         let (flag, inline) = match a.split_once('=') {
             Some((f, v)) => (f, Some(v.to_string())),
             None => (a, None),
@@ -1407,6 +1417,16 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
+        // Go `flag`：`--` 终止 flag 解析（自身被消费），`-` 起即当作位置参数。
+        if a == "--" {
+            i += 1;
+            positional.extend(args[i..].iter().cloned());
+            break;
+        }
+        if a == "-" {
+            positional.extend(args[i..].iter().cloned());
+            break;
+        }
         let (flag, inline) = match a.split_once('=') {
             Some((f, v)) => (f, Some(v.to_string())),
             None => (a, None),
