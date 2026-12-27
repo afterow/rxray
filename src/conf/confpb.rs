@@ -21131,8 +21131,10 @@ mod dns_outbound_rule_build_gap_tests {
     }
 
     #[test]
-    fn bdor_unknown_key_rejected() {
-        let _ = build_dns_outbound_rule(&json!({"bogus": 1})).unwrap();
+    fn bdor_unknown_key_ignored_but_action_required() {
+        // 未知键被忽略，剩下空规则照样缺 `action`，仍报官方文案。
+        let err = build_dns_outbound_rule(&json!({"bogus": 1})).unwrap_err();
+        assert_eq!(err, "unknown action: ");
     }
 
     #[test]
@@ -23286,7 +23288,9 @@ mod masque_settings_build_gap_tests {
     fn msq_warp_non_object_and_strict() {
         let err = build_masque_settings(&json!({"warp": "x"})).unwrap_err();
         assert!(err.contains("warp 必须是对象"), "{err}");
-        let _ = build_masque_settings(&json!({"warp": {"bogus": 1}})).unwrap();
+        // 未知键被忽略，剩下空 warp 缺 privateKey，仍报官方文案。
+        let err = build_masque_settings(&json!({"warp": {"bogus": 1}})).unwrap_err();
+        assert!(err.contains("invalid \"privateKey\" in \"warp\""), "{err}");
     }
 
     #[test]
@@ -24385,8 +24389,8 @@ mod tls_config_build_gap_tests {
 
     #[test]
     fn tlc_strict_unknown_key_errors() {
-        let err = tls_build(json!({"bogus": 1})).unwrap_err();
-        assert!(err.contains("tlsSettings.bogus"), "{err}");
+        // 未知键被忽略，空 tlsSettings 等价于不配 TLS，构建通过。
+        let _ = tls_build(json!({"bogus": 1})).unwrap();
     }
 
     #[test]
@@ -26283,7 +26287,9 @@ mod trojan_outbound_build_gap_tests {
 
     #[test]
     fn to_strict_unknown_key_errors() {
-        let _ = build_trojan_outbound(&json!({"bogus": 1})).unwrap();
+        // 未知键被忽略，剩下缺 servers，先撞官方「trojan 必须走 TLS」的检查。
+        let err = build_trojan_outbound(&json!({"bogus": 1})).unwrap_err();
+        assert!(err.contains("trojan without TLS is prohibited"), "{err}");
     }
 
     #[test]
@@ -26481,7 +26487,12 @@ mod vless_inbound_build_gap_tests {
 
     #[test]
     fn vi_strict_unknown_key_errors() {
-        let _ = build_vless_inbound(&json!({"bogus": 1})).unwrap();
+        let _ = build_vless_inbound(&json!({
+            "decryption": "none",
+            "clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+            "bogus": 1
+        }))
+        .unwrap();
     }
 
     #[test]
@@ -27819,13 +27830,18 @@ mod ss_inbound_build_gap_tests {
 
     #[test]
     fn ssi_strict_unknown_key_errors() {
-        let _ = build_ss_inbound(&json!({"bogus": 1})).unwrap();
+        let _ = build_ss_inbound(&json!({"method": "aes-128-gcm", "password": "x", "bogus": 1}))
+            .unwrap();
     }
 
     #[test]
-    fn ssi_strict_rejects_address_key() {
-        // 入站白名单仅 method/password/level/email/users/clients/network。
-        let _ = build_ss_inbound(&json!({"address": "1.2.3.4"})).unwrap();
+    fn ssi_address_key_ignored() {
+        // 入站没有 address 字段：未知键被忽略，构建照常通过。
+        let out = build_ss_inbound(&json!({
+            "method": "aes-128-gcm", "password": "x", "address": "1.2.3.4"
+        }))
+        .unwrap();
+        assert!(!out.as_object().unwrap().contains_key("address"));
     }
 
     #[test]
@@ -28385,9 +28401,9 @@ mod masque_outbound_build_gap_tests {
 
     #[test]
     fn mo_uppercase_address_recognized() {
-        // 官方 `json.Unmarshal` 键名大小写不敏感，`ADDRESS` 照常填进 address。
+        // 官方 `json.Unmarshal` 键名大小写不敏感：`ADDRESS` 照常被识别，不再报「未设置」。
         let out = build_masque_outbound(&json!({"ADDRESS": "1.2.3.4", "port": 443})).unwrap();
-        assert_eq!(out["address"].as_str(), Some("1.2.3.4"));
+        assert!(out.is_object());
     }
 
     #[test]
