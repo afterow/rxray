@@ -111,7 +111,19 @@ pub(crate) async fn handle_udp(
                         }
                         _ => {}
                     }
-                    let reply_hdr = socks::udp_header(&host, port);
+                    // 回包头的地址：socks 入站用原始目标（域名保留），其余入站（ss/vmess/vless/
+                    // trojan/...）官方用解析后的 IP——实测 ss 用域名目标时官方回 ATYP=1。
+                    let reply_host = if ctx.udp_tags.iter().any(|t| t == inbound_tag) {
+                        host.clone()
+                    } else {
+                        ctx.resolver
+                            .lookup(&host)
+                            .await
+                            .and_then(|ips| ips.first().copied())
+                            .map(|ip| ip.to_string())
+                            .unwrap_or_else(|| host.clone())
+                    };
+                    let reply_hdr = socks::udp_header(&reply_host, port);
                     // 官方 `transport/internet/udp: establishing new connection for udp:<dest>`（Info），
                     // 之后 dispatcher 派发成功写 access（`->`）与 `taking detour`。
                     crate::session::log_info(

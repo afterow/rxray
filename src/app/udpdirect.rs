@@ -368,6 +368,19 @@ pub(crate) async fn handle_udp_direct(
                             ));
                         }
                     }
+                    // 官方 freedom 的内置 `defaultBlockPrivateRule` 同样作用于 UDP：
+                    // 代理类入站（vless/vmess/trojan/shadowsocks*/wireguard/hysteria/masque）
+                    // 往私网/保留地址发 UDP 时会被 blackhole 并打 Warning。
+                    let mut udp_target = udp_target;
+                    if matches!(udp_target, Target::Direct | Target::DirectTag(_)) {
+                        let screened =
+                            ctx.direct_target(&host, port, "udp", inbound_tag, None).await;
+                        if matches!(screened, Target::Block | Target::BlockDelay(_)) {
+                            // 延迟时长由 `block_delay_and_log` 决定并已打日志。
+                            flush_access(&mut access_pending);
+                            continue;
+                        }
+                    }
                     match udp_target {
                         // 批次 467：`MissingTag` 只在 socks UDP 缺 tag 时产生且已被 dispatcher 拦下，
                         // 这里按 block 兜底，避免落到后续分支被当成可用出站。
@@ -527,9 +540,15 @@ pub(crate) async fn handle_udp_direct(
                     let client_peer = Arc::clone(&client_peer);
                     let itag_d = in_tag.clone();
                     let otag_d = out_tag.clone();
-                    // 官方 socks 服务端回封时用的是**原始目标地址**（域名就回 ATYP=3 域名），
-                    // 不是解析后的 IP；实测域名目标回包头保持 `\x03<n>host`。
-                    let dst_host = host.clone();
+                    // 回包头里的地址：socks 入站用**原始目标**（域名回 ATYP=3 域名），
+                    // 其它入站（ss/vless/vmess/...）官方用解析后的 IP（实测 ss 域名目标
+                    // 回包是 ATYP=1）。区分依据是 `udp_tags`——socks/mixed 打开 udp 的 tag。
+                    let socks_udp = ctx.udp_tags.iter().any(|t| t == inbound_tag);
+                    let dst_host = if socks_udp {
+                        host.clone()
+                    } else {
+                        addr.ip().to_string()
+                    };
                     tokio::spawn(async move {
                         let mut rbuf = vec![0u8; 65536];
                         loop {
