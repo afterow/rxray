@@ -53,7 +53,20 @@ def server_config(case, port):
 
 
 def client_config(case, socks_port, server_port):
-    return {
+    outbound = {
+        "protocol": "shadowsocks",
+        "settings": {
+            "servers": [
+                {
+                    "address": "127.0.0.1",
+                    "port": server_port,
+                    "method": case["method"],
+                    "password": case.get("client_psw", case["password"]),
+                }
+            ]
+        },
+    }
+    cfg = {
         "log": {"loglevel": "warning"},
         "inbounds": [
             {
@@ -63,22 +76,26 @@ def client_config(case, socks_port, server_port):
                 "settings": {"udp": False},
             }
         ],
-        "outbounds": [
-            {
-                "protocol": "shadowsocks",
-                "settings": {
-                    "servers": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": server_port,
-                            "method": case["method"],
-                            "password": case.get("client_psw", case["password"]),
-                        }
-                    ]
-                },
-            }
-        ],
+        "outbounds": [outbound],
     }
+    if case.get("mux"):
+        # 官方 mux 是出站级开关（`app/proxyman/outbound` 统一包装），ss 也一样：
+        # 首条 worker 是到 `v1.mux.cool:9527` 的普通 ss 隧道。
+        outbound["mux"] = {"enabled": True, "concurrency": 8}
+    return cfg
+
+
+def probe_mux(port, backend, silent, case):
+    """同一 mux carrier 上顺序开三条子流，验证复用而不是每条新建隧道。"""
+    datas = []
+    for i in range(3):
+        up, data, err = V.probe_socks(
+            port, "127.0.0.1", backend.port, delay_ok=8.0 if i == 0 else 4.0
+        )
+        if not up:
+            return {"up": False, "round": i, "err": err}
+        datas.append(data)
+    return {"up": True, "data": datas}
 
 
 def build_cases():
@@ -114,6 +131,8 @@ def build_cases():
             "client_psw": "wrong-password",
             **base,
         },
+        {"name": "mux 回环", "final_rules": allow, "probe": probe_mux,
+         "mux": True, **base},
         {"name": "默认私网阻断", "final_rules": [], "probe": S22.probe_block, **base},
     ]
     return cases

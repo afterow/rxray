@@ -1343,6 +1343,67 @@ pub(crate) async fn mux_acquire_trojan(
     Ok(worker)
 }
 
+/// 与 `mux_acquire` 相同，但 worker 连接是 shadowsocks 的（经典 AEAD 与 2022 都支持）。
+/// 官方 mux 客户端对 shadowsocks 出站同样生效：首个请求就是一条到
+/// `v1.mux.cool:9527` 的普通隧道（ss 没有响应头），之后才是 smux 帧。
+pub(crate) async fn mux_acquire_ss(
+    server: &str,
+    method: &SsMethod,
+    password: &str,
+    concurrency: usize,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<std::sync::Arc<mux::Worker>> {
+    const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
+    let ss = StreamSettings::default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(password, &mut hasher);
+    let key = format!(
+        "ss|{}|{}|{:?}",
+        mux_pool_key(server, &[0u8; 16], None, &ss, via),
+        std::hash::Hasher::finish(&hasher),
+        method
+    );
+    {
+        let pool = mux_pool().lock().await;
+        if let Some(list) = pool.get(&key) {
+            for entry in list {
+                if entry.worker.is_alive()
+                    && entry.worker.active() < concurrency
+                    && entry.created.elapsed() < WORKER_LIFETIME
+                {
+                    return Ok(std::sync::Arc::clone(&entry.worker));
+                }
+            }
+        }
+    }
+
+    let (host, port) = split_host_port(server)?;
+    let tcp = crate::sockopt::dial_tcp(host, port, &ss, via).await?;
+    tcp.set_nodelay(true).ok();
+    // ss 的 salt / AEAD tag 只有 socket 层看得到，和前台的 ss 出站一致地套计数。
+    let tcp = crate::stats::outbound_meter(tcp, &crate::logsink::default_out_tag().unwrap_or_default());
+    let mut stream: crate::app::stream::SsStream<_> = match method {
+        SsMethod::Legacy(m) => {
+            crate::app::stream::SsStream::Legacy(crate::shadowsocks::client(tcp, *m, password).await?)
+        }
+        SsMethod::V2022(m) => {
+            crate::app::stream::SsStream::V2022(crate::ss2022::client_chain(tcp, *m, password)?)
+        }
+    };
+    stream
+        .write_request_header(mux::MUX_COOL_HOST, mux::MUX_COOL_PORT, &[])
+        .await?;
+    let worker = mux::Worker::new(stream, 0).await?;
+    let mut pool = mux_pool().lock().await;
+    let list = pool.entry(key).or_default();
+    list.retain(|e| e.worker.is_alive());
+    list.push(std::sync::Arc::new(MuxPoolEntry {
+        worker: std::sync::Arc::clone(&worker),
+        created: std::time::Instant::now(),
+    }));
+    Ok(worker)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

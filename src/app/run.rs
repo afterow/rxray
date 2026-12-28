@@ -1786,6 +1786,45 @@ health check connection"
                                     };
                                     match header {
                                         Ok((host, port)) => {
+                                            // 官方入站把 dispatcher 包在 `common/mux.Server` 里：
+                                            // 目标地址是 `v1.mux.cool` 的请求按 mux 载波处理
+                                            // （ss 出站开 mux 时首包请求头就指向 `v1.mux.cool:9527`，
+                                            // 随后是 smux 帧）。日志仍是普通 access 行。
+                                            if host == crate::mux::MUX_COOL_HOST
+                                                && port == crate::mux::MUX_COOL_PORT
+                                            {
+                                                crate::log_line(
+                                                    crate::LogLevel::Info,
+                                                    &format!(
+                                                        "from {} accepted tcp:{}:{}",
+                                                        crate::logsink::fmt_addr(
+                                                            ss_peer.ip(),
+                                                            ss_peer.port()
+                                                        ),
+                                                        crate::mux::MUX_COOL_HOST,
+                                                        crate::mux::MUX_COOL_PORT
+                                                    ),
+                                                );
+                                                let mux_access = crate::mux::MuxAccess {
+                                                    from: format!("tcp:{ss_peer}"),
+                                                    in_tag: tag.to_string(),
+                                                    email: if email.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(email.clone())
+                                                    },
+                                                    out_tag: crate::logsink::default_out_tag()
+                                                        .unwrap_or_else(|| "direct".to_string()),
+                                                    sid,
+                                                };
+                                                let stream =
+                                                    crate::stats::meter(io, email.clone(), level);
+                                                let _ = crate::mux::serve(
+                                                    stream, None, Some(mux_access), None,
+                                                )
+                                                .await;
+                                                return;
+                                            }
                                             // 与服务端 vless/vmess/trojan 保持一致：shadowsocks
                                             // 入站的拨号也必须过 freedom finalRules 这道门。
                                             if let Some(peer) = tokio::net::lookup_host((host.as_str(), port))

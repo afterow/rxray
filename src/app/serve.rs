@@ -117,6 +117,12 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         // 官方 mux 客户端对 trojan 出站也生效：载波先写 trojan 头到 `v1.mux.cool:9527`。
         // trojan 与 vmess 的配置不会同时出现，但这里按「trojan 优先」兜底。
         let acquired = match (trojan_password.as_deref(), vmess_security) {
+            // ss 出站的 mux 载波：一条到 `v1.mux.cool:9527` 的 ss 隧道。
+            (None, None) if ss_server.is_some() => {
+                // ss 的服务端地址在 `settings.servers[0]` 里，不在通用的 `server` 参数上。
+                let (addr, method, password) = ss_server.as_ref().expect("ss_server");
+                mux_acquire_ss(addr, method, password, mux_concurrency, via).await
+            }
             (Some(password), _) => {
                 mux_acquire_trojan(
                     server,
