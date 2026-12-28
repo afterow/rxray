@@ -3063,6 +3063,7 @@ mod route_summary_once_tests {
             send_throughs: Default::default(),
             freedom_sockopts: Default::default(),
             freedom_obfs: Default::default(),
+            freedom_proxyproto: Default::default(),
             freedom_dialers: Default::default(),
             freedom_dialer_tags: vec![],
             sniffings: Default::default(),

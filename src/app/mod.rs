@@ -71,6 +71,7 @@ pub(crate) mod runserver;
 /// 传输层构建期校验：warp/kcp/xhttp/tls 等。
 pub(crate) mod checks;
 
+pub(crate) mod proxyprotocol;
 /// 出站传输拨号：xmux、mux 池、http2/http3/grpc/ws。
 pub(crate) mod transport;
 

@@ -882,6 +882,7 @@ mod finalrule_addr_gap_tests {
             block_delay: None,
             delay: None,
             log_level: None,
+            reply: None,
         }]);
         assert!(!one.is_empty());
     }

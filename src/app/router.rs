@@ -49,6 +49,10 @@ impl Ctx {
         self.freedom_obfs.get(tag)
     }
 
+    pub(crate) fn freedom_proxyproto(&self, tag: &str) -> Option<u8> {
+        self.freedom_proxyproto.get(tag).copied()
+    }
+
     pub(crate) fn freedom_hop(&self, tag: &str) -> Option<&crate::sockopt::DialerHop> {
         self.freedom_dialers.get(tag).and_then(|h| h.as_ref())
     }
@@ -94,6 +98,8 @@ pub(crate) struct Ctx {
     /// freedom 出站的 `streamSettings.tcpSettings.header.type=http`（tag → request 原值）；
     /// 键存在即表示该出站要加 HTTP 伪装头，值 `None` 表示用内置模板。
     pub(crate) freedom_obfs: std::collections::HashMap<String, Option<serde_json::Value>>,
+    /// freedom 出站 `streamSettings.finalmask.tcp` 里 `proxy-protocol` 的版本（按 tag）。
+    pub(crate) freedom_proxyproto: std::collections::HashMap<String, u8>,
     /// freedom 出站里写了 `sockopt.dialerProxy` 的 tag → 解析好的跳板（`None` = tag 找不到）。
     pub(crate) freedom_dialers:
         std::collections::HashMap<String, Option<crate::sockopt::DialerHop>>,
@@ -1202,6 +1208,7 @@ impl Ctx {
                         ctx.freedom_hop("direct"),
                         ctx.freedom_dialer_tag("direct"),
                         ctx.freedom_obfs("direct"),
+                        ctx.freedom_proxyproto("direct"),
                         http_fwd,
                         Some(conn_sid),
                         Some(&ctx.resolver),
@@ -1222,6 +1229,7 @@ impl Ctx {
                         ctx.freedom_hop(&tag),
                         ctx.freedom_dialer_tag(&tag),
                         ctx.freedom_obfs(&tag),
+                        ctx.freedom_proxyproto(&tag),
                         http_fwd,
                         Some(conn_sid),
                         Some(&ctx.resolver),
@@ -2040,6 +2048,7 @@ mod tests {
             send_throughs: Default::default(),
             freedom_sockopts: Default::default(),
             freedom_obfs: Default::default(),
+            freedom_proxyproto: Default::default(),
             freedom_dialers: Default::default(),
             freedom_dialer_tags: vec![],
             sniffings: Default::default(),

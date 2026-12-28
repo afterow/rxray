@@ -667,6 +667,22 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         }
         crate::logsink::set_display_tags(in_display, out_display);
     }
+    // freedom 出站 `streamSettings.finalmask.tcp` 里的 `proxy-protocol`（26.12.22）：
+    // 官方在该出站拨号成功后立刻把 PROXY 头写进 socket。
+    let freedom_proxyproto: std::collections::HashMap<String, u8> = cfg
+        .outbounds
+        .iter()
+        .filter(|o| o.protocol == "freedom")
+        .filter_map(|o| {
+            let st = o.stream_settings.as_ref()?;
+            let fm = st.finalmask.as_ref()?;
+            let e = fm.tcp.iter().find(|e| e.kind == "proxy-protocol")?;
+            Some((
+                o.tag.clone().unwrap_or_else(|| "direct".to_string()),
+                crate::app::proxyprotocol::version_of(e.settings.as_ref()),
+            ))
+        })
+        .collect();
     let ctx = std::sync::Arc::new(Ctx {
         proxies,
         misc,
@@ -678,6 +694,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         send_throughs,
         freedom_sockopts,
         freedom_obfs,
+        freedom_proxyproto,
         freedom_dialers,
         freedom_dialer_tags,
         freedom_tags,

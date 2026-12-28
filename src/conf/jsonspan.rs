@@ -4387,6 +4387,7 @@ infra/conf: Failed to unmarshal \"extra\". > "
                 (
                     "tcp",
                     &[
+                        ("proxy-protocol", "conf.ProxyProtocol"),
                         ("fragment", "conf.FragmentMask"),
                         ("sudoku", "conf.Sudoku"),
                         ("header-custom", "conf.HeaderCustomTCP"),
@@ -4642,6 +4643,44 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                             return Some(format!(
                                                 "{mask_head}infra/conf: unknown type"
                                             ))
+                                        }
+                                    }
+                                }
+                            }
+                            ("tcp", "proxy-protocol") => {
+                                // 官方 `conf.ProxyProtocol`：`version` 是 `uint32`，
+                                // 解码期的类型/溢出错误先于 Build 期的 1/2 校验。
+                                if let Some(f) = sub("version") {
+                                    if !matches!(f.value.kind, Kind::Leaf("null")) {
+                                        let bad_num = |txt: &str| {
+                                            format!(
+                                                "{mask_head}json: cannot unmarshal number {txt} into Go struct field ProxyProtocol.version of type uint32"
+                                            )
+                                        };
+                                        match &f.value.kind {
+                                            Kind::Leaf("number") => {
+                                                let txt = raw
+                                                    [f.value.start..f.value.end]
+                                                    .to_string();
+                                                let n: f64 = txt.parse().unwrap_or(f64::NAN);
+                                                if !(n.is_finite()
+                                                    && n.fract() == 0.0
+                                                    && (0.0..=u32::MAX as f64).contains(&n))
+                                                {
+                                                    return Some(bad_num(&txt));
+                                                }
+                                                if n != 0.0 && n != 1.0 && n != 2.0 {
+                                                    return Some(format!(
+                                                        "{mask_head}infra/conf: PROXY protocol version must be 1 or 2"
+                                                    ));
+                                                }
+                                            }
+                                            k => {
+                                                return Some(format!(
+                                                    "{mask_head}json: cannot unmarshal {} into Go struct field ProxyProtocol.version of type uint32",
+                                                    kind_name(k)
+                                                ))
+                                            }
                                         }
                                     }
                                 }

@@ -83,8 +83,14 @@ pub(crate) fn validate_fallbacks(fallbacks: &[config::Fallback]) -> Result<(), S
 }
 
 /// 官方 `tcpmaskLoader` / `udpmaskLoader` 注册的类型表（`infra/conf/transport_finalmask.go`）。
-pub(crate) const TCP_MASK_KINDS: &[&str] =
-    &["filter", "header-custom", "fragment", "sudoku", "xmc"];
+pub(crate) const TCP_MASK_KINDS: &[&str] = &[
+    "filter",
+    "header-custom",
+    "proxy-protocol",
+    "fragment",
+    "sudoku",
+    "xmc",
+];
 pub(crate) const UDP_MASK_KINDS: &[&str] = &[
     "filter",
     "header-custom",
@@ -148,6 +154,24 @@ pub(crate) async fn wrap_tcp_mask_chain(
     port: u16,
     addrs: (Option<std::net::SocketAddr>, Option<std::net::SocketAddr>),
 ) -> Result<Transport, String> {
+    // 官方 `addProxyProtocolMask`：头**直接写 socket**，在其它 mask 之前，
+    // 与它在链里的位置无关。
+    for entry in chain.iter() {
+        if entry.kind == "proxy-protocol" {
+            if let (Some(local), Some(peer)) = (addrs.0, addrs.1) {
+                use tokio::io::AsyncWriteExt as _;
+                let hdr = crate::app::proxyprotocol::header(
+                    crate::app::proxyprotocol::version_of(entry.settings.as_ref()),
+                    local,
+                    peer,
+                );
+                base.write_all(&hdr).await.map_err(|e| {
+                    format!("proxyprotocol finalmask: failed to write PROXY protocol header: {e}")
+                })?;
+            }
+            break;
+        }
+    }
     for entry in chain.iter().rev() {
         match entry.kind.as_str() {
             "fragment" => {
@@ -242,6 +266,55 @@ pub(crate) fn validate_mask_chain(
             finalmask_udp::SalamanderMask::from_settings(entry.settings.as_ref()).map_err(|e| {
                 format!("{mask_prefix} > infra/conf: failed to build mask with type salamander > infra/conf: {e}")
             })?;
+            continue;
+        }
+        if entry.kind == "proxy-protocol" {
+            // 官方 `infra/conf.ProxyProtocol.Build`：`version` 缺省/0 取 2，只接受 1、2；
+            // 反序列化错（字符串/小数/负数/bool）来自 `encoding/json`，不带 `infra/conf: `。
+            let pfx = format!(
+                "{mask_prefix} > infra/conf: failed to build mask with type proxy-protocol > "
+            );
+            match entry.settings.as_ref() {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::Object(obj)) => {
+                    if let Some(v) = obj.get("version") {
+                        match v {
+                            serde_json::Value::Null => {}
+                            serde_json::Value::Number(n) => {
+                                let ok = n.as_u64().map(|x| x == 1 || x == 2).unwrap_or(false);
+                                if !ok && !n.as_u64().map(|x| x <= 2).unwrap_or(false) {
+                                    // `0` 是合法（默认 2），其余数值按 Go uint32 解码规则报错。
+                                    match n.as_u64() {
+                                        Some(0) => {}
+                                        Some(x) if x <= u32::MAX as u64 => {
+                                            return Err(format!(
+                                                "{pfx}infra/conf: PROXY protocol version must be 1 or 2"
+                                            ))
+                                        }
+                                        _ => {
+                                            return Err(format!(
+                                                "{pfx}json: cannot unmarshal number {n} into Go struct field ProxyProtocol.version of type uint32"
+                                            ))
+                                        }
+                                    }
+                                }
+                            }
+                            other => {
+                                return Err(format!(
+                                    "{pfx}json: cannot unmarshal {} into Go struct field ProxyProtocol.version of type uint32",
+                                    go_json_kind(other)
+                                ))
+                            }
+                        }
+                    }
+                }
+                Some(v) => {
+                    return Err(format!(
+                        "{pfx}json: cannot unmarshal {} into Go value of type conf.ProxyProtocol",
+                        go_json_kind(v)
+                    ))
+                }
+            }
             continue;
         }
         if entry.kind == "sudoku" {

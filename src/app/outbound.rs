@@ -254,6 +254,8 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
     hop: Option<&crate::sockopt::DialerHop>,
     dialer_tag: Option<&str>,
     obfs: Option<&Option<serde_json::Value>>,
+    // freedom 出站 `streamSettings.finalmask.tcp` 的 `proxy-protocol` 版本（None = 无该 mask）。
+    proxy_proto: Option<u8>,
     // HTTP 入站 forward 模式：官方 `proxy/http` 会把响应头改写成 keep-alive 三件套。
     rewrite_http_resp: bool,
     // 本连接的 ctx id（与入站其余日志行共用；None 时现取）。
@@ -330,7 +332,7 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
     // 官方 freedom 的拨号是 `retry.ExponentialBackoff(5, 100)`（批次 389），三条路径都套上。
     // 每次尝试都要打 `dialing TCP to <原目标>` + `dialing to <实际拨号地址>` 两行。
     let dest_disp = format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port));
-    let up = if let Some(tag) = dialer_tag {
+    let mut up = if let Some(tag) = dialer_tag {
         // 官方 `dialer.go`：`redirect()` 会把 `redirecting request <dest> to <tag>` 打出来。
         match hop {
             Some(h) => {
@@ -457,6 +459,15 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
             crate::LogLevel::Debug,
             &format!("[{sid}] proxy: CopyRawConn splice"),
         );
+    }
+    // 官方 `proxyprotocol.WrapConnClient`：拨号成功后立刻把 PROXY 头写进 socket，
+    // 源地址取本地端点（`dialer.Source` 优先），目标取对端。
+    if let Some(ver) = proxy_proto {
+        if let (Ok(local), Ok(peer)) = (up.local_addr(), up.peer_addr()) {
+            use tokio::io::AsyncWriteExt as _;
+            let hdr = crate::app::proxyprotocol::header(ver, local, peer);
+            up.write_all(&hdr).await?;
+        }
     }
     let mut up: Transport = Transport::Tcp(up);
     if let Some(req) = obfs {
