@@ -1745,9 +1745,15 @@ finalmask 的是 `infra/conf: failed to build mask with type <t> > <inner>`（�
 不叠前缀）。缺 id / 空 id 不再有单独的 `missing id` 文案，官方一律走 uuid 报
 `common/uuid: invalid UUID: `（注意末尾空格）。
 
+`-test` / `-dump` 这两条入口原先只有出站会校验 id（`check_uuid_official` 还是旧的宽松
+语义：接受 `urn:` 前缀、dash 位置任意、1..=30 一律放行），入站侧 vless 只判空串、vmess
+完全不判。现在 `check_uuid_official` 直接复用 `confpb::normalize_uuid`，vless/vmess 入站
+在 Build 期逐用户过一遍（错误链 `… with tag <tag> > … inbound handler for protocol <p> >`），
+`-dump` 不做 Build，因此两条入口下 21 种 id 形态全部与官方一致。
+
 工具 `testenv/tools/uuid_normalize_diff.py` 把 21 种 id 形态 × 4 个位置（vless/vmess 的
-入站与出站）共 84 项逐字对拍，当前 84/84 一致；`convert_fuzz_diff.py --seed 20261228
---rounds 60` 也回到 0 差异。
+入站与出站）× 3 个入口（convert / `-test` / `-dump`）共 252 项逐字对拍，当前 252/252
+一致；`convert_fuzz_diff.py --seed 20261228 --rounds 60` 也回到 0 差异。
 
 ## mux / xudp 侧的已知差异（2026-12-28）
 

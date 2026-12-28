@@ -95,13 +95,19 @@ def make_config(where, ident, missing=False):
     return cfg
 
 
-def run(binary, cfg, work, name, env):
+def run(binary, cfg, work, name, env, mode="convert"):
     cfg_path = os.path.join(work, f"{name}.json")
     pb_path = os.path.join(work, f"{name}.pb")
     with open(cfg_path, "w") as fh:
         json.dump(cfg, fh, ensure_ascii=False)
+    argv = {
+        "convert": ["convert", "pb", "-outpbfile", pb_path, cfg_path],
+        # `-test` 与 `-dump` 走同一条 Build 链，正好用来核对「id 派生后」两种输出。
+        "test": ["-test", "-c", cfg_path],
+        "dump": ["-dump", "-c", cfg_path],
+    }[mode]
     proc = subprocess.run(
-        [binary, "convert", "pb", "-outpbfile", pb_path, cfg_path],
+        [binary] + argv,
         capture_output=True,
         text=True,
         env=env,
@@ -151,28 +157,30 @@ def main():
         ("缺 id", None),
     ]
     wheres = ["vless-out", "vmess-out", "vless-in", "vmess-in"]
+    modes = ["convert", "test", "dump"]
     total = 0
     bad = 0
-    for where in wheres:
+    for mode in modes:
+      for where in wheres:
         for label, ident in ids:
             total += 1
             cfg = make_config(where, ident, missing=ident is None)
             work_o = tempfile.mkdtemp()
             work_r = tempfile.mkdtemp()
             try:
-                a = run(args.official, cfg, work_o, "c", env)
-                b = run(args.rxray, cfg, work_r, "c", env)
+                a = run(args.official, cfg, work_o, "c", env, mode)
+                b = run(args.rxray, cfg, work_r, "c", env, mode)
             finally:
                 shutil.rmtree(work_o, ignore_errors=True)
                 shutil.rmtree(work_r, ignore_errors=True)
-            same = a[0] == b[0] and a[1] == b[1] and a[2] == b[2]
+            # `convert` 还要比 .pb 字节；`-test`/`-dump` 只比文本。
+            same = a[0] == b[0] and a[1] == b[1] and (mode != "convert" or a[2] == b[2])
             if not same:
                 bad += 1
-                print(f"DIFF {where}/{label}")
-                if args.verbose or True:
-                    print(f"  官 rc={a[0]} {a[1][:400]!r} pb={len(a[2])}B")
-                    print(f"  本 rc={b[0]} {b[1][:400]!r} pb={len(b[2])}B")
-    print(f"{total - bad}/{total} 一致")
+                print(f"DIFF [{mode}] {where}/{label}")
+                print(f"  官 rc={a[0]} {a[1][-400:]!r} pb={len(a[2])}B")
+                print(f"  本 rc={b[0]} {b[1][-400:]!r} pb={len(b[2])}B")
+    print(f"{total - bad}/{total} 一致（convert / -test / -dump × 4 个位置 × {len(ids)} 种 id）")
     return 0 if bad == 0 else 1
 
 

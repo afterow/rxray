@@ -858,7 +858,7 @@ fn build_http_client(settings: &Value) -> Result<Value, String> {
 ///   包裹、首尾空白这些写法官方都不接受，长度对不上就直接报错。
 ///
 /// 错误文案自带 `common/uuid: ` 包名，外层拼错误链时据此判断是否再叠 `infra/conf: `。
-fn normalize_uuid(text: &str) -> Result<String, String> {
+pub(crate) fn normalize_uuid(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
     let n = bytes.len();
     if !(32..=36).contains(&n) {

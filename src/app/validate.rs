@@ -692,37 +692,11 @@ pub(crate) fn check_masque_servers(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// 官方 `common/uuid.ParseString`：长度 <32 或 >36 时，空串、超长（>30）报
-/// `invalid UUID: <str>`，其余 1..=30 用 SHA1 派生（合法）；32..=36 按
-/// 8-4-4-4-12 分组做 hex 解码，解码失败直接透出 `encoding/hex: invalid byte: …`。
-/// 错误带包路径前缀，因此调用方拼链时不能再加 `infra/conf: `。
+/// 官方 `common/uuid.ParseString` 的校验版：直接复用 convert 侧的规范化实现
+/// （短名 UUIDv5 派生、32..=36 逐字节 hex、其余 `invalid UUID`），错误文案自带
+/// `common/uuid:` / `encoding/hex:` 包名，调用方拼链时不再叠 `infra/conf: `。
 pub(crate) fn check_uuid_official(raw: &str) -> Result<(), String> {
-    let text = raw.as_bytes();
-    let l = text.len();
-    if !(32..=36).contains(&l) {
-        if l == 0 || l > 30 {
-            return Err(format!("common/uuid: invalid UUID: {raw}"));
-        }
-        return Ok(());
-    }
-    let mut rest = text;
-    for group in [8usize, 4, 4, 4, 12] {
-        if rest.first() == Some(&b'-') {
-            rest = &rest[1..];
-        }
-        if rest.len() < group {
-            return Err(format!("common/uuid: invalid UUID: {raw}"));
-        }
-        let (head, tail) = rest.split_at(group);
-        if let Some(bad) = head.iter().find(|c| !c.is_ascii_hexdigit()) {
-            return Err(format!(
-                "encoding/hex: invalid byte: U+{:04X} '{}'",
-                *bad as u32, *bad as char
-            ));
-        }
-        rest = tail;
-    }
-    Ok(())
+    crate::confpb::normalize_uuid(raw).map(|_| ())
 }
 
 /// 官方 `infra/conf/xray.go` 的监听地址分类：`listen` 是绝对路径（或以 `@` 开头的
@@ -2445,15 +2419,14 @@ infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}
                 }
             }
             for u in st.users.iter().chain(st.clients.iter()) {
-                if u.id.is_empty() {
-                    // 官方这条不带 `infra/conf: ` 前缀（uuid 包的错误直接冒上来），
-                    // 且把空串接在冒号后面（`invalid UUID: `）。
-                    return Err(format!(
+                // 官方每个用户都过 `uuid.ParseString`：短名派生、32..=36 解析、其余报
+                // `common/uuid: invalid UUID: `（空串也是这条，末尾带空格）。
+                check_uuid_official(&u.id).map_err(|e| {
+                    format!(
                         "infra/conf: failed to build inbound config with tag {tag} > \
-infra/conf: failed to build inbound handler for protocol vless > common/uuid: invalid UUID: {}",
-                        u.id
-                    ));
-                }
+infra/conf: failed to build inbound handler for protocol vless > {e}"
+                    )
+                })?;
                 if u.flow.is_empty() || u.flow == "xtls-rprx-vision" {
                 } else {
                     return Err(handler_err(&format!(
@@ -2521,6 +2494,20 @@ infra/conf: the xdrive transport needs VLESS \"decryption\", run \"xray vlessenc
         }
         // trojan 入站：官方 `TrojanServerConfig.Build` 先打弃用提示，再逐 client 拒 `flow`
         // （`Flow for Trojan` 已移除），错误链只到 handler 层。
+        // 官方 VMess 入站在 Build 期同样逐用户解析 id（`uuid.ParseString`），
+        // 错误链比 vless 少一层 flow/encryption 校验。
+        if i.protocol_is("vmess") {
+            let tag = i.tag.clone().unwrap_or_default();
+            let st = i.settings.clone().unwrap_or_default();
+            for u in st.users.iter().chain(st.clients.iter()) {
+                check_uuid_official(&u.id).map_err(|e| {
+                    format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol vmess > {e}"
+                    )
+                })?;
+            }
+        }
         if i.protocol_is("trojan") {
             let tag = i.tag.clone().unwrap_or_default();
             let st = i.settings.clone().unwrap_or_default();
