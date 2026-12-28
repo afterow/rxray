@@ -1734,6 +1734,15 @@ socksout / mux / trojan_server / `socks_connect_line`）统一改走它，源地
   不是「第二个目标」。本仓按 `(host, port)` 拆子流，于是 received=N、hit=N-1。端到端行为
   等价（N 个目标全通）。要改成官方那样得重做 xudp 的帧头与分发。
   见 `testenv/tools/xudp_multi_target_diff.py`。
+- **vmess / trojan 载波断开时缺一行收尾日志**：官方在四个协议上都会打
+  `common/mux: failed to handler mux client connection > <pkg>: connection ends > [...] write tcp
+  <local>-><peer>: write: broken pipe`（vless、trojan 带 `failed to transfer request payload`
+  段，vmess、ss 不带；trojan 打的是 TLS **底层** socket 的地址）。本仓 vless 与经典 ss 已逐字
+  对齐；vmess 与 trojan 的载波各自带一层内部写任务（VMess body 分块、TLS 记录），帧写进队列
+  就返回，载波断开那一刻没有「一次失败的写」可以上报，于是没有这一行。已给两条流的写任务加
+  失败标志（失败后 `poll_write` 报 `BrokenPipe`，不再静默丢数据），但只在「断开后还有写」时
+  才会打到。见 `testenv/tools/mux_carrier_drop_diff.py`。
+
 - **xhttp 上的 mux 载波**：官方与本仓都不通（三条请求都没回显），但官方客户端会多打三条
   `common/mux: failed to read metadata > io: read/write on closed pipe`，本仓没有。本仓协议层
   没有「子流建立时读回程 metadata」这一步，凭空补这行不严谨，先记着。

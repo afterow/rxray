@@ -283,6 +283,13 @@ pub struct Tls13Stream {
     kex_group: Option<u16>,
     /// 主动关闭信号：通知读侧任务放弃 socket（否则读半端会让 TCP 一直 ESTABLISHED）。
     close: Arc<tokio::sync::Notify>,
+    /// 底层 TCP 的本端 / 对端地址。官方在 TLS 载波上打「写失败」那一行时用的正是底层
+    /// socket 的地址（`write tcp <local>-><peer>`），所以握手前由调用方把地址存进来。
+    /// 服务端握手产生的流、以及非 TCP 底层的流都留空。
+    carrier: Option<Box<(String, String)>>,
+    /// 写任务在底层 socket 上写失败后置位：此后 poll_write 直接报 `BrokenPipe`，
+    /// 而不是把数据丢进队列静默丢掉。上层（mux 载波写循环）需要一次真正的写错误。
+    write_dead: Arc<AtomicBool>,
 }
 
 impl Tls13Stream {
@@ -400,6 +407,8 @@ impl Tls13Stream {
             }
         });
 
+        let wf = Arc::new(AtomicBool::new(false));
+        let wf_task = Arc::clone(&wf);
         tokio::spawn(async move {
             if std::env::var_os("RXRAY_DBG").is_some() {
                 eprintln!("CDBG writer task started");
@@ -412,6 +421,7 @@ impl Tls13Stream {
                     if std::env::var_os("RXRAY_DBG").is_some() {
                         eprintln!("CDBG writer error: {e}");
                     }
+                    wf_task.store(true, Ordering::Relaxed);
                     break;
                 }
             }
@@ -430,7 +440,19 @@ impl Tls13Stream {
             peer_certs: Vec::new(),
             kex_group: None,
             close,
+            carrier: None,
+            write_dead: wf,
         }
+    }
+
+    /// 记下底层 TCP 的本端 / 对端地址（拨号方在握手前调用）。
+    pub(crate) fn set_carrier_addrs(&mut self, local: String, peer: String) {
+        self.carrier = Some(Box::new((local, peer)));
+    }
+
+    /// 取底层 TCP 的本端 / 对端地址；未记录时返回 `None`。
+    pub(crate) fn carrier_addrs(&self) -> Option<(String, String)> {
+        self.carrier.as_ref().map(|b| (**b).clone())
     }
 
     /// 主动关闭：让读侧任务退出，从而释放底层 socket。
@@ -474,6 +496,12 @@ impl AsyncWrite for Tls13Stream {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.write_dead.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tls: write failed",
+            )));
+        }
         let Some(tx) = self.tx.as_ref() else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,

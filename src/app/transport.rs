@@ -249,7 +249,13 @@ pub(crate) async fn dial_h2_conn(
                 }
                 None => Default::default(),
             };
-            Transport::Tls(tls13::connect_policy(tcp, &server_name, None, &policy, alpn).await?)
+            // 官方 TLS 载波写失败时打的是底层 socket 的地址，先把拨号后的地址存进流里。
+            let addrs = (tcp.local_addr().ok(), tcp.peer_addr().ok());
+            let mut tls = tls13::connect_policy(tcp, &server_name, None, &policy, alpn).await?;
+            if let (Some(l), Some(p)) = addrs {
+                tls.set_carrier_addrs(l.to_string(), p.to_string());
+            }
+            Transport::Tls(tls)
         }
         "" => Transport::Tcp(tcp),
         other => {
@@ -1264,19 +1270,8 @@ pub(crate) async fn mux_acquire(
         });
         stream = Transport::Enc(plain);
     }
-    // 载波本端/对端地址：只有裸 TCP 载波拿得到，TLS / ws 等封装后取不到（传 None 不打）。
-    let carrier = match &stream {
-        Transport::Tcp(t) => match (t.local_addr(), t.peer_addr()) {
-            (Ok(l), Ok(p)) => Some(mux::CarrierFail {
-                pkg: "proxy/vless/outbound".to_string(),
-                local: l.to_string(),
-                peer: p.to_string(),
-                nested: true,
-            }),
-            _ => None,
-        },
-        _ => None,
-    };
+    // 载波本端/对端地址：裸 TCP 与 TLS 底层拿得到，ws 等再封装一层后取不到（传 None 不打）。
+    let carrier = carrier_fail(&stream, "proxy/vless/outbound", true);
     vless::write_mux_request(&mut stream, uuid, flow).await?;
     log_mux_carrier_tunnel("proxy/vless/outbound", server);
     let worker = mux::Worker::new_with_carrier(stream, 2, carrier).await?;
@@ -1288,6 +1283,31 @@ pub(crate) async fn mux_acquire(
         created: std::time::Instant::now(),
     }));
     Ok(worker)
+}
+
+/// 从传输层取裸 TCP 载波的本端 / 对端地址：`Transport::Tcp` 直接问 socket，
+/// `Transport::Tls` 用它握手前记下的底层地址（官方在 TLS 载波上打的也是底层 socket 地址）。
+/// ws / httpupgrade / grpc 这类再往上封装的传输取不到，返回 `None`，也就不打那一行。
+fn carrier_addrs(stream: &Transport) -> Option<(String, String)> {
+    match stream {
+        Transport::Tcp(t) => match (t.local_addr(), t.peer_addr()) {
+            (Ok(l), Ok(p)) => Some((l.to_string(), p.to_string())),
+            _ => None,
+        },
+        Transport::Tls(t) => t.carrier_addrs(),
+        _ => None,
+    }
+}
+
+/// 与该载波配套的 `CarrierFail`：`pkg` 是官方日志里那一段包名，`nested` 决定是否带
+/// `failed to transfer request payload`（vless、trojan 带，vmess、shadowsocks 不带）。
+fn carrier_fail(stream: &Transport, pkg: &str, nested: bool) -> Option<mux::CarrierFail> {
+    carrier_addrs(stream).map(|(local, peer)| mux::CarrierFail {
+        pkg: pkg.to_string(),
+        local,
+        peer,
+        nested,
+    })
 }
 
 /// 与 `mux_acquire` 相同，但 worker 连接是 VMess 的：mux
@@ -1339,9 +1359,12 @@ pub(crate) async fn mux_acquire_vmess(
         crate::vmess::CMD_MUX,
     )
     .await?;
+    // vmess 载波的收尾文案没有 `failed to transfer request payload` 这一段（实测）。
+    let carrier = carrier_fail(&stream, "proxy/vmess/outbound", false);
     log_mux_carrier_tunnel("proxy/vmess/outbound", server);
     let framed = vmess_stream::VmessStream::spawn(stream, &keys, security, option)?;
-    let worker = mux::Worker::new(Transport::Vmess(Box::new(framed)), 0).await?;
+    let worker =
+        mux::Worker::new_with_carrier(Transport::Vmess(Box::new(framed)), 0, carrier).await?;
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
     list.retain(|e| e.worker.is_alive());
@@ -1454,9 +1477,11 @@ pub(crate) async fn mux_acquire_trojan(
         mux::MUX_COOL_PORT,
     )
     .await?;
+    // trojan 载波是 TLS 封装，官方那一行打的是底层 socket 地址；文案带 nested 段（实测）。
+    let carrier = carrier_fail(&stream, "proxy/trojan", true);
     log_mux_carrier_tunnel("proxy/trojan", server);
     // trojan 载波没有 vless 那种 2 字节响应头，skip = 0。
-    let worker = mux::Worker::new(stream, 0).await?;
+    let worker = mux::Worker::new_with_carrier(stream, 0, carrier).await?;
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
     list.retain(|e| e.worker.is_alive());

@@ -8,6 +8,8 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -20,6 +22,9 @@ pub struct VmessStream {
     down: UnboundedReceiver<Vec<u8>>,
     pending: Option<Vec<u8>>,
     eof: bool,
+    /// 写任务在底层 socket 上写失败后置位：此时再往上交数据只会被静默丢弃，
+    /// 上层（例如 mux 载波写循环）需要看到一次真正的写错误才能打官方那条收尾日志。
+    write_failed: Arc<AtomicBool>,
 }
 
 impl VmessStream {
@@ -42,12 +47,16 @@ impl VmessStream {
         let (mut rd, mut wr) = tokio::io::split(stream);
 
         let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+        let write_failed = Arc::new(AtomicBool::new(false));
+        let wf_task = Arc::clone(&write_failed);
         tokio::spawn(async move {
             while let Some(data) = up_rx.recv().await {
                 if writer.write_chunk(&mut wr, &data).await.is_err() {
+                    wf_task.store(true, Ordering::Relaxed);
                     break;
                 }
                 if wr.flush().await.is_err() {
+                    wf_task.store(true, Ordering::Relaxed);
                     break;
                 }
             }
@@ -79,6 +88,7 @@ impl VmessStream {
             down: down_rx,
             pending: None,
             eof: false,
+            write_failed,
         })
     }
 }
@@ -131,6 +141,12 @@ impl AsyncWrite for VmessStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
+        if me.write_failed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            )));
+        }
         match me.up.send(buf.to_vec()) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
             Err(_) => Poll::Ready(Err(io::Error::new(
@@ -197,6 +213,7 @@ mod tests {
             down: down_rx,
             pending: None,
             eof: false,
+            write_failed: Arc::new(AtomicBool::new(false)),
         };
         (s, up_rx, down_tx)
     }
