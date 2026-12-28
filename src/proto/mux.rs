@@ -1526,6 +1526,48 @@ impl AsyncRead for MuxSession {
 mod tests {
     use super::*;
 
+    /// 半关写侧时客户端子流要发一帧 END（官方 `common/mux/client.go` 读到 EOF 后
+    /// `Close()`），并且 Drop 不能重复发第二帧。
+    #[test]
+    fn session_shutdown_emits_single_end_frame() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+            let w = Worker::new(ours, 0).await.expect("worker");
+            let mut s = w
+                .open_session(Target::new("127.0.0.1", 80))
+                .expect("session");
+            s.shutdown().await.expect("shutdown");
+            drop(s);
+            let mut p = FrameParser::default();
+            let mut buf = [0u8; 512];
+            let mut got = None;
+            while got.is_none() {
+                let n =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), theirs.read(&mut buf))
+                        .await
+                        .expect("timeout waiting END")
+                        .expect("read");
+                assert!(n > 0);
+                p.push(&buf[..n]);
+                got = p.next();
+            }
+            let f = got.expect("frame");
+            assert_eq!(f.session, 1);
+            assert_eq!(f.status, STATUS_END);
+            assert!(f.data.is_none(), "END 帧不带数据");
+            // Drop 后不应再有第二帧。
+            let extra =
+                tokio::time::timeout(std::time::Duration::from_millis(300), theirs.read(&mut buf))
+                    .await;
+            assert!(extra.is_err(), "Drop 不应重复发 END");
+        });
+    }
+
     #[test]
     fn new_frame_round_trip() {
         let t = Target::new("example.com", 443);
