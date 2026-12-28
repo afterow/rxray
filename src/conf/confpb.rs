@@ -11722,7 +11722,6 @@ mod normalize_uuid_gap_tests {
             "urn:uuid:123e4567-e89b-12d3-a456-426614174000",
             "URN:UUID:123E4567-E89B-12D3-A456-426614174000",
             "{123e4567-e89b-12d3-a456-426614174000}",
-            "[123e4567e89b12d3a456426614174000]",
             "  123e4567-e89b-12d3-a456-426614174000  ",
             "urn:uuid:{123e4567-e89b-12d3-a456-426614174000}",
             "",
@@ -11747,6 +11746,11 @@ mod normalize_uuid_gap_tests {
         assert_eq!(
             normalize_uuid("123e4567-e89b12-d3-a456-426614174000").unwrap_err(),
             "encoding/hex: invalid byte: U+002D '-'"
+        );
+        // 中括号包裹的 32 hex 是 34 字节，落在 32..=36 内，官方在解码处报 '[' 非法。
+        assert_eq!(
+            normalize_uuid("[123e4567e89b12d3a456426614174000]").unwrap_err(),
+            "encoding/hex: invalid byte: U+005B '['"
         );
         // 长度 32..=36 但十六进制位不足 16 字节。
         assert_eq!(
@@ -26910,12 +26914,14 @@ mod vless_outbound_build_gap_tests {
 
     #[test]
     fn vo_invalid_uuid_errors() {
+        // 10 字节短名 `not-a-uuid` 会被 UUIDv5 派生（合法），这里用 31 字节触发真正的报错。
         let err = build_vless_outbound(&json!({
             "address": "1.2.3.4",
-            "id": "not-a-uuid",
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "encryption": "none"
         }))
         .unwrap_err();
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
         assert!(!err.contains(OUTBOUND_MARKER));
     }
 
@@ -27553,8 +27559,11 @@ mod vmess_inbound_build_gap_tests {
 
     #[test]
     fn vmi_user_invalid_uuid_error() {
-        let err = build_vmess_inbound(&json!({"users": [{"id": "bad-uuid"}]})).unwrap_err();
-        assert!(err.contains("invalid UUID"), "{err}");
+        // 10 字节短名会被 UUIDv5 派生，31 字节才是官方认定的非法长度。
+        let err =
+            build_vmess_inbound(&json!({"users": [{"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}))
+                .unwrap_err();
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
     }
 
     #[test]
@@ -31324,14 +31333,15 @@ mod vless_account_build_gap_tests {
 
     #[test]
     fn va_invalid_uuid_errors() {
+        // 单字符 id 会走 UUIDv5 派生，31 字节才会报错。
         let err = build_vless_account(
-            &obj(json!({"id": "x", "encryption": "none"})),
+            &obj(json!({"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "encryption": "none"})),
             "",
             &[],
             true,
         )
         .unwrap_err();
-        assert!(err.contains("invalid UUID"), "{err}");
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
     }
 
     #[test]
@@ -31551,8 +31561,12 @@ mod vmess_account_build_gap_tests {
 
     #[test]
     fn vm_invalid_uuid_errors() {
-        let err = build_vmess_account(&obj(json!({"id": "zzz"})), false).unwrap_err();
-        assert!(err.contains("invalid UUID"), "{err}");
+        let err = build_vmess_account(
+            &obj(json!({"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
     }
 
     #[test]
