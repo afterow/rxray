@@ -10901,7 +10901,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
             serde_json::from_str(include_str!("../../testenv/convert_pb/misc.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("CoEBCgRkb2tvEksKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEicKCAoGCLkIELkIEgYKBH8AAAEaEyoDdGNwMgwQgAJAAbIBBBABIAQaLAoaeHJheS5wcm94eS5kb2tvZGVtby5Db25maWcSDgoGCgR/AAABEKhGOgECCmcKCHNvY2tzLWluEjYKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEhIKCAoGCLgIELgIEgYKBH8AAAEaIwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSAiABElAKAmxiEiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxooChp4cmF5LnByb3h5Lmxvb3BiYWNrLkNvbmZpZxIKCghzb2Nrcy1pbhJXCgZkaXJlY3QSMAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnEg4iDAgBEAgiBnJlamVjdBobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyJTChl4cmF5LmFwcC5jb21tYW5kZXIuQ29uZmlnEjYKA2FwaRIfCh14cmF5LmFwcC5zdGF0cy5jb21tYW5kLkNvbmZpZxoOMTI3LjAuMC4xOjgwODAiMgoTeHJheS5hcHAuZG5zLkNvbmZpZxIbKhkKFAgDEhASDjEyNy4wLjAuMTo1MzUziAEBIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .decode("CoEBCgRkb2tvEksKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEicKCAoGCLkIELkIEgYKBH8AAAEaEyoDcmF3MgwQgAJAAbIBBBABIAQaLAoaeHJheS5wcm94eS5kb2tvZGVtby5Db25maWcSDgoGCgR/AAABEKhGOgECCmcKCHNvY2tzLWluEjYKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEhIKCAoGCLgIELgIEgYKBH8AAAEaIwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSAiABElAKAmxiEiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxooChp4cmF5LnByb3h5Lmxvb3BiYWNrLkNvbmZpZxIKCghzb2Nrcy1pbhJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIlMKGXhyYXkuYXBwLmNvbW1hbmRlci5Db25maWcSNgoDYXBpEh8KHXhyYXkuYXBwLnN0YXRzLmNvbW1hbmQuQ29uZmlnGg4xMjcuMC4wLjE6ODA4MCIyChN4cmF5LmFwcC5kbnMuQ29uZmlnEhsqGQoUCAMSEBIOMTI3LjAuMC4xOjUzNTOIAQEiIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -11106,7 +11106,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
             serde_json::from_str(include_str!("../../testenv/convert_pb/xdrive.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("CrECCgJpbhKOAQogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSagoICgYIuAgQuAgaXhJUEkoKJXhyYXkudHJhbnNwb3J0LmludGVybmV0Lnhkcml2ZS5Db25maWcSIQoCcngSBWxvY2FsahQKABIECAEQARoAIgAqBgiIDhC4FxoGeGRyaXZlKgZ4ZHJpdmUamQEKH3hyYXkucHJveHkudmxlc3MuaW5ib3VuZC5Db25maWcSdgpEGkIKGHhyYXkucHJveHkudmxlc3MuQWNjb3VudBImCiRiODMxMzgxZC02MzI0LTRkNTMtYWQ0Zi04Y2RhNDhiMzA4MTEaK0NDWldYUE4wNXZwcjd4ajVIRS1JTzZuOGozclh4MWt4NVloemFBOWYyRkEo2AQS1wIKAnhkEpwBCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcSehJqEmASVgoleHJheS50cmFuc3BvcnQuaW50ZXJuZXQueGRyaXZlLkNvbmZpZxItEgxnb29nbGUtZHJpdmUaAWEaAWIaAWNqFAoAEgQIBBAEGgAiACoGCIgOELgXGgZ4ZHJpdmUqBnhkcml2ZSIMCAEQCCIGcmVqZWN0GrEBCiB4cmF5LnByb3h5LnZsZXNzLm91dGJvdW5kLkNvbmZpZxKMAQqJAQoPEg14LmV4YW1wbGUuY29tELsDGnMacQoYeHJheS5wcm94eS52bGVzcy5BY2NvdW50ElUKJGI4MzEzODFkLTYzMjQtNGQ1My1hZDRmLThjZGE0OGIzMDgxMRora05ieE5Sa3VucW9tWDhiYWlZZzJoSE8wUklub2dpcXJOdWlQX3luYlFUUSgBIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .decode("CrECCgJpbhKOAQogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSagoICgYIuAgQuAgaXhJUEkoKJXhyYXkudHJhbnNwb3J0LmludGVybmV0Lnhkcml2ZS5Db25maWcSIQoCcngSBWxvY2FsahQKABIECAEQARoAIgAqBgiIDhC4FxoGeGRyaXZlKgZ4ZHJpdmUamQEKH3hyYXkucHJveHkudmxlc3MuaW5ib3VuZC5Db25maWcSdgpEGkIKGHhyYXkucHJveHkudmxlc3MuQWNjb3VudBImCiRiODMxMzgxZC02MzI0LTRkNTMtYWQ0Zi04Y2RhNDhiMzA4MTEaK0NDWldYUE4wNXZwcjd4ajVIRS1JTzZuOGozclh4MWt4NVloemFBOWYyRkEo2AQSzgIKAnhkEo4BCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcSbBJqEmASVgoleHJheS50cmFuc3BvcnQuaW50ZXJuZXQueGRyaXZlLkNvbmZpZxItEgxnb29nbGUtZHJpdmUaAWEaAWIaAWNqFAoAEgQIBBAEGgAiACoGCIgOELgXGgZ4ZHJpdmUqBnhkcml2ZRq2AQogeHJheS5wcm94eS52bGVzcy5vdXRib3VuZC5Db25maWcSkQEKiQEKDxINeC5leGFtcGxlLmNvbRC7AxpzGnEKGHhyYXkucHJveHkudmxlc3MuQWNjb3VudBJVCiRiODMxMzgxZC02MzI0LTRkNTMtYWQ0Zi04Y2RhNDhiMzA4MTEaK2tOYnhOUmt1bnFvbVg4YmFpWWcyaEhPMFJJbm9naXFyTnVpUF95bmJRVFEoARIDCIABIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -18938,17 +18938,17 @@ mod freedom_final_rule_gap_tests {
     #[test]
     fn bffr_allow_rejects_delay_and_block_delay() {
         let err = build_freedom_final_rule(&json!({"action": "allow", "delay": 100})).unwrap_err();
-        assert!(err.contains("only supported for block"), "{err}");
+        assert!(err.contains("only supported for firewall action block"), "{err}");
         let err =
             build_freedom_final_rule(&json!({"action": "allow", "blockDelay": 100})).unwrap_err();
-        assert!(err.contains("only supported for block"), "{err}");
+        assert!(err.contains("only supported for firewall action block"), "{err}");
     }
 
     #[test]
     fn bffr_allow_rejects_nonempty_loglevel() {
         let err =
             build_freedom_final_rule(&json!({"action": "allow", "logLevel": "info"})).unwrap_err();
-        assert!(err.contains("only supported for block"), "{err}");
+        assert!(err.contains("only supported for firewall action block"), "{err}");
     }
 
     #[test]
@@ -19015,10 +19015,7 @@ mod freedom_final_rule_gap_tests {
     fn bffr_block_unknown_loglevel_errors() {
         let err = build_freedom_final_rule(&json!({"action": "block", "logLevel": "verbose"}))
             .unwrap_err();
-        assert!(
-            err.contains("unknown finalRules.logLevel: verbose"),
-            "{err}"
-        );
+        assert!(err.contains("unknown firewall.logLevel: verbose"), "{err}");
     }
 
     #[test]
@@ -26055,23 +26052,24 @@ mod trojan_outbound_build_gap_tests {
     const ACCOUNT_MARKER: &str = "xray.proxy.trojan.Account";
 
     #[test]
-    fn to_non_object_tolerated_then_missing_address() {
-        // 现状：非对象 settings 容错为空，最终报缺地址。
+    fn to_non_object_tolerated_then_missing_port() {
+        // 扁平写法下 settings 非对象容错为空：官方先校验端口，地址不做校验。
         let err = build_trojan_outbound(&json!([])).unwrap_err();
-        assert!(err.contains("Trojan server address is not set"), "{err}");
+        assert_eq!(err, "Invalid Trojan port.");
     }
 
     #[test]
     fn to_strict_unknown_key_errors() {
-        // 未知键被忽略，剩下缺 servers，仍报官方「address 未设置」。
+        // 未知键被忽略，空对象落到端口校验。
         let err = build_trojan_outbound(&json!({"bogus": 1})).unwrap_err();
-        assert_eq!(err, "Trojan server address is not set.");
+        assert_eq!(err, "Invalid Trojan port.");
     }
 
     #[test]
-    fn to_missing_address_errors() {
-        let err = build_trojan_outbound(&json!({"port": 443, "password": "p"})).unwrap_err();
-        assert!(err.contains("Trojan server address is not set"), "{err}");
+    fn to_missing_address_tolerated() {
+        // 26.12.22 的扁平写法不校验 address（官方 `Address.Build()` 空地址直接给零值）。
+        let out = build_trojan_outbound(&json!({"port": 443, "password": "p"})).unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some(""));
     }
 
     #[test]
@@ -26116,73 +26114,16 @@ mod trojan_outbound_build_gap_tests {
     }
 
     #[test]
-    fn to_multiple_servers_rejected() {
-        let err = build_trojan_outbound(&json!({
-            "servers": [
-                {"address": "a", "port": 1, "password": "p"},
-                {"address": "b", "port": 2, "password": "p"}
-            ]
-        }))
-        .unwrap_err();
-        assert!(err.contains("one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn to_server_member_preferred_over_top_level() {
-        let out = build_trojan_outbound(&json!({
-            "address": "top",
-            "port": 443,
-            "password": "top-pw",
-            "servers": [{"address": "srv", "port": 8443, "password": "srv-pw"}]
-        }))
-        .unwrap();
-        assert_eq!(out["server"]["address"].as_str(), Some("srv"));
-        assert_eq!(out["server"]["port"].as_u64(), Some(8443));
-        assert_eq!(
-            out["server"]["user"]["account"]["password"].as_str(),
-            Some("srv-pw")
-        );
-    }
-
-    #[test]
-    fn to_server_member_falls_back_to_top_level() {
-        let out = build_trojan_outbound(&json!({
-            "address": "top",
-            "port": 443,
-            "password": "top-pw",
-            "servers": [{}]
-        }))
-        .unwrap();
-        assert_eq!(out["server"]["address"].as_str(), Some("top"));
-        assert_eq!(out["server"]["port"].as_u64(), Some(443));
-        assert_eq!(
-            out["server"]["user"]["account"]["password"].as_str(),
-            Some("top-pw")
-        );
-    }
-
-    #[test]
-    fn to_empty_top_address_uses_server_member() {
-        let out = build_trojan_outbound(&json!({
-            "address": "",
-            "port": 443,
-            "password": "p",
-            "servers": [{"address": "srv"}]
-        }))
-        .unwrap();
-        assert_eq!(out["server"]["address"].as_str(), Some("srv"));
-    }
-
-    #[test]
-    fn to_server_flow_rejected() {
-        let err = build_trojan_outbound(&json!({
-            "address": "1.2.3.4",
-            "port": 443,
-            "password": "p",
-            "servers": [{"flow": "xtls-rprx-vision"}]
-        }))
-        .unwrap_err();
-        assert!(err.contains("Flow for Trojan 已移除"), "{err}");
+    fn to_servers_reports_removed_feature_error() {
+        let expect = "The feature Trojan outbound \"settings.servers\" has been removed and migrated to flat \"settings\"";
+        for cfg in [
+            json!({"servers": [{"address": "a", "port": 1, "password": "p"}]}),
+            json!({"servers": []}),
+            json!({"address": "a", "port": 1, "password": "p", "servers": [{}]}),
+        ] {
+            let err = build_trojan_outbound(&cfg).unwrap_err();
+            assert!(err.contains(expect), "{err}");
+        }
     }
 
     #[test]
@@ -26211,22 +26152,6 @@ mod trojan_outbound_build_gap_tests {
         let user = &out["server"]["user"];
         assert_eq!(user["level"].as_u64(), Some(5));
         assert_eq!(user["email"].as_str(), Some("a@b.com"));
-    }
-
-    #[test]
-    fn to_member_level_email_preferred() {
-        let out = build_trojan_outbound(&json!({
-            "address": "top",
-            "port": 443,
-            "password": "top-pw",
-            "level": 1,
-            "email": "top@x.com",
-            "servers": [{"level": 9, "email": "srv@x.com"}]
-        }))
-        .unwrap();
-        let user = &out["server"]["user"];
-        assert_eq!(user["level"].as_u64(), Some(9));
-        assert_eq!(user["email"].as_str(), Some("srv@x.com"));
     }
 
     #[test]
@@ -26428,9 +26353,23 @@ mod vless_outbound_build_gap_tests {
 
     #[test]
     fn vo_non_object_tolerated_missing_address() {
-        // 现状：settings 非对象容错为空，vnext 默认 [{}]，最终因缺 address 报错。
-        let err = build_vless_outbound(&json!([])).unwrap_err();
-        assert!(err.contains("\"address\" is not set"), "{err}");
+        // 扁平写法下 settings 非对象容错为空，address 用零值继续（不报地址错）。
+        let out = build_vless_outbound(&json!([])).unwrap();
+        assert_eq!(out["vnext"]["address"].as_str(), Some(""));
+    }
+
+    #[test]
+    fn vo_vnext_reports_removed_feature_error() {
+        // 26.12.22 起 `settings.vnext` 已删除：任何形态（空数组/多元素/带成员）都报同一条迁移错误。
+        let expect = "The feature VLESS outbound \"settings.vnext\" has been removed and migrated to flat \"settings\"";
+        for cfg in [
+            json!({"vnext": [], "address": "1.2.3.4", "id": UUID_A, "encryption": "none"}),
+            json!({"vnext": [{}, {}]}),
+            json!({"vnext": [{"address": "5.6.7.8", "users": [{"id": UUID_A}]}]}),
+        ] {
+            let err = build_vless_outbound(&cfg).unwrap_err();
+            assert!(err.contains(expect), "{err}");
+        }
     }
 
     #[test]
@@ -26449,81 +26388,6 @@ mod vless_outbound_build_gap_tests {
         }))
         .unwrap_err();
         assert!(err.contains("\"address\" is not set"), "{err}");
-    }
-
-    #[test]
-    fn vo_vnext_empty_rejected() {
-        let err = build_vless_outbound(&json!({
-            "vnext": [],
-            "address": "1.2.3.4",
-            "id": UUID_A,
-            "encryption": "none"
-        }))
-        .unwrap_err();
-        assert!(err.contains("one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn vo_vnext_multiple_rejected() {
-        let err = build_vless_outbound(&json!({"vnext": [{}, {}]})).unwrap_err();
-        assert!(err.contains("one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn vo_vnext_member_address_preferred() {
-        let out = build_vless_outbound(&json!({
-            "address": "1.1.1.1",
-            "port": 443,
-            "vnext": [{
-                "address": "5.6.7.8",
-                "port": 8443,
-                "users": [{"id": UUID_A, "encryption": "none"}]
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["vnext"]["address"].as_str(), Some("5.6.7.8"));
-        assert_eq!(out["vnext"]["port"].as_u64(), Some(8443));
-    }
-
-    #[test]
-    fn vo_vnext_member_missing_address_falls_back_top() {
-        let out = build_vless_outbound(&json!({
-            "address": "1.1.1.1",
-            "vnext": [{
-                "port": 8443,
-                "users": [{"id": UUID_A, "encryption": "none"}]
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["vnext"]["address"].as_str(), Some("1.1.1.1"));
-    }
-
-    #[test]
-    fn vo_vnext_member_empty_address_falls_back_top() {
-        let out = build_vless_outbound(&json!({
-            "address": "1.1.1.1",
-            "vnext": [{
-                "address": "",
-                "users": [{"id": UUID_A, "encryption": "none"}]
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["vnext"]["address"].as_str(), Some("1.1.1.1"));
-    }
-
-    #[test]
-    fn vo_vnext_member_port_preferred() {
-        let out = build_vless_outbound(&json!({
-            "address": "1.1.1.1",
-            "port": 443,
-            "vnext": [{
-                "address": "5.6.7.8",
-                "port": 8443,
-                "users": [{"id": UUID_A, "encryption": "none"}]
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["vnext"]["port"].as_u64(), Some(8443));
     }
 
     #[test]
@@ -26662,85 +26526,6 @@ mod vless_outbound_build_gap_tests {
     }
 
     #[test]
-    fn vo_users_multiple_rejected() {
-        let err = build_vless_outbound(&json!({
-            "vnext": [{
-                "address": "5.6.7.8",
-                "users": [
-                    {"id": UUID_A, "encryption": "none"},
-                    {"id": UUID_B, "encryption": "none"}
-                ]
-            }]
-        }))
-        .unwrap_err();
-        assert!(err.contains("should have one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn vo_users_single_preferred_over_top_level() {
-        let out = build_vless_outbound(&json!({
-            "address": "1.1.1.1",
-            "id": UUID_B,
-            "encryption": "none",
-            "vnext": [{
-                "address": "5.6.7.8",
-                "users": [{
-                    "id": UUID_A,
-                    "encryption": "none",
-                    "level": 3,
-                    "email": "u@x.y"
-                }]
-            }]
-        }))
-        .unwrap();
-        let user = &out["vnext"]["user"];
-        assert!(user["account"]["id"].as_str().unwrap().contains("aaaa"));
-        assert_eq!(user["level"].as_u64(), Some(3));
-        assert_eq!(user["email"].as_str(), Some("u@x.y"));
-    }
-
-    #[test]
-    fn vo_users_non_object_member_reports_type_error() {
-        // 官方先把成员解成 `protocol.User`：字符串成员报类型错，不会落到「缺 id」。
-        let err = build_vless_outbound(&json!({
-            "vnext": [{"address": "5.6.7.8", "users": ["x"]}]
-        }))
-        .unwrap_err();
-        assert!(
-            err.contains(
-                "VLESS users: invalid user > json: cannot unmarshal string into Go value of type protocol.User"
-            ),
-            "{err}"
-        );
-        // null 成员按 Go 语义解成零值用户（空 id）。CLI 路径上 jsonspan 会先按官方
-        // 文案报 `common/uuid: invalid UUID: `，这里只锁住 confpb 自身的兜底行为。
-        let err = build_vless_outbound(&json!({
-            "vnext": [{"address": "5.6.7.8", "users": [null]}]
-        }))
-        .unwrap_err();
-        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
-    }
-
-    #[test]
-    fn vo_user_reverse_rejected_in_outbound() {
-        let err = build_vless_outbound(&json!({
-            "vnext": [{
-                "address": "5.6.7.8",
-                "users": [{
-                    "id": UUID_A,
-                    "encryption": "none",
-                    "reverse": {"tag": "r1"}
-                }]
-            }]
-        }))
-        .unwrap_err();
-        assert!(
-            err.contains("please use simplified outbound's config style"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn vo_reverse_non_object_errors() {
         let err = build_vless_outbound(&json!({
             "address": "1.2.3.4",
@@ -26807,21 +26592,6 @@ mod vless_outbound_build_gap_tests {
     }
 
     #[test]
-    fn vo_reverse_ignored_in_vnext_form() {
-        // 现状：vnext 形式（无顶层 address）下顶层 reverse 被静默忽略。
-        let out = build_vless_outbound(&json!({
-            "vnext": [{
-                "address": "5.6.7.8",
-                "users": [{"id": UUID_A, "encryption": "none"}]
-            }],
-            "reverse": {"tag": "r1"}
-        }))
-        .unwrap();
-        let acc = out["vnext"]["user"]["account"].as_object().unwrap();
-        assert!(!acc.contains_key("reverse"));
-    }
-
-    #[test]
     fn vo_testseed_four_from_user() {
         let out = build_vless_outbound(&json!({
             "address": "1.2.3.4",
@@ -26872,10 +26642,22 @@ mod vmess_outbound_build_gap_tests {
 
     #[test]
     fn vmo_non_object_tolerated_missing_address() {
-        // 非对象在这里容错成空 settings，vnext 缺省为空 → 报成员数文案。
-        //（端到端那份 `Go value` 类型错由 jsonspan 在解码期先拦。）
-        let err = build_vmess_outbound(&json!([])).unwrap_err();
-        assert!(err.contains("should have one and only one member"), "{err}");
+        // 扁平写法下 settings 非对象容错为空，address 用零值继续（不报地址错）。
+        let out = build_vmess_outbound(&json!([])).unwrap();
+        assert_eq!(out["vnext"]["address"].as_str(), Some(""));
+    }
+
+    #[test]
+    fn vmo_vnext_reports_removed_feature_error() {
+        let expect = "The feature VMess outbound \"settings.vnext\" has been removed and migrated to flat \"settings\"";
+        for cfg in [
+            json!({"vnext": [], "address": "1.2.3.4", "id": UUID_A}),
+            json!({"vnext": [{}, {}]}),
+            json!({"vnext": [{"address": "5.6.7.8", "users": [{"id": UUID_A}]}]}),
+        ] {
+            let err = build_vmess_outbound(&cfg).unwrap_err();
+            assert!(err.contains(expect), "{err}");
+        }
     }
 
     #[test]
@@ -26890,74 +26672,6 @@ mod vmess_outbound_build_gap_tests {
         // 顶层没有 `address` 时不走简化形态，`vnext` 缺省为空 → 报成员数文案。
         let err = build_vmess_outbound(&json!({"port": 443, "id": UUID_A})).unwrap_err();
         assert!(err.contains("should have one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn vmo_vnext_empty_rejected() {
-        let err = build_vmess_outbound(&json!({
-            "vnext": [],
-            "address": "1.2.3.4",
-            "id": UUID_A
-        }))
-        .unwrap_err();
-        assert!(err.contains("should have one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn vmo_vnext_multiple_rejected() {
-        let err = build_vmess_outbound(&json!({"vnext": [{}, {}]})).unwrap_err();
-        assert!(err.contains("should have one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn vmo_vnext_member_address_preferred() {
-        let out = build_vmess_outbound(&json!({
-            "address": "1.1.1.1",
-            "port": 443,
-            "vnext": [{
-                "address": "5.6.7.8",
-                "port": 8443,
-                "users": [{"id": UUID_A}]
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["Receiver"]["address"].as_str(), Some("5.6.7.8"));
-        assert_eq!(out["Receiver"]["port"].as_u64(), Some(8443));
-    }
-
-    #[test]
-    fn vmo_vnext_member_missing_address_falls_back_top() {
-        let out = build_vmess_outbound(&json!({
-            "address": "1.1.1.1",
-            "vnext": [{"port": 8443, "users": [{"id": UUID_A}]}]
-        }))
-        .unwrap();
-        assert_eq!(out["Receiver"]["address"].as_str(), Some("1.1.1.1"));
-    }
-
-    #[test]
-    fn vmo_vnext_member_empty_address_falls_back_top() {
-        let out = build_vmess_outbound(&json!({
-            "address": "1.1.1.1",
-            "vnext": [{"address": "", "users": [{"id": UUID_A}]}]
-        }))
-        .unwrap();
-        assert_eq!(out["Receiver"]["address"].as_str(), Some("1.1.1.1"));
-    }
-
-    #[test]
-    fn vmo_vnext_member_port_preferred() {
-        let out = build_vmess_outbound(&json!({
-            "address": "1.1.1.1",
-            "port": 443,
-            "vnext": [{
-                "address": "5.6.7.8",
-                "port": 8443,
-                "users": [{"id": UUID_A}]
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["Receiver"]["port"].as_u64(), Some(8443));
     }
 
     #[test]
@@ -27086,56 +26800,6 @@ mod vmess_outbound_build_gap_tests {
         assert!(!err.contains(OUTBOUND_MARKER));
     }
 
-    #[test]
-    fn vmo_users_multiple_rejected() {
-        let err = build_vmess_outbound(&json!({
-            "vnext": [{
-                "address": "5.6.7.8",
-                "users": [{"id": UUID_A}, {"id": UUID_B}]
-            }]
-        }))
-        .unwrap_err();
-        assert!(err.contains("should have one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn vmo_users_single_preferred_over_top_level() {
-        let out = build_vmess_outbound(&json!({
-            "address": "1.1.1.1",
-            "id": UUID_B,
-            "security": "aes-128-gcm",
-            "vnext": [{
-                "address": "5.6.7.8",
-                "users": [{
-                    "id": UUID_A,
-                    "security": "chacha20-poly1305",
-                    "level": 3,
-                    "email": "u@x.y"
-                }]
-            }]
-        }))
-        .unwrap();
-        let user = &out["Receiver"]["user"];
-        assert!(user["account"]["id"].as_str().unwrap().contains("aaaa"));
-        assert_eq!(
-            user["account"]["securitySettings"]["type"].as_str(),
-            Some("CHACHA20_POLY1305")
-        );
-        assert_eq!(user["level"].as_u64(), Some(3));
-        assert_eq!(user["email"].as_str(), Some("u@x.y"));
-    }
-
-    #[test]
-    fn vmo_users_non_object_member_missing_id() {
-        let err = build_vmess_outbound(&json!({
-            "vnext": [{"address": "5.6.7.8", "users": ["x"]}]
-        }))
-        .unwrap_err();
-        assert!(
-            err.contains("cannot unmarshal string into Go value of type protocol.User"),
-            "{err}"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -27327,10 +26991,10 @@ mod ss_outbound_build_gap_tests {
     }
 
     #[test]
-    fn sso_non_object_tolerated_missing_address() {
-        // 现状：settings 非对象容错为空，servers 默认 [{}]，最终因缺 address 报错。
+    fn sso_non_object_tolerated_missing_port() {
+        // 扁平写法下 settings 非对象容错为空：官方先校验端口，地址不做校验。
         let err = build_ss_outbound(&json!([])).unwrap_err();
-        assert!(err.contains("address is not set"), "{err}");
+        assert_eq!(err, "Invalid Shadowsocks port.");
     }
 
     #[test]
@@ -27341,33 +27005,28 @@ mod ss_outbound_build_gap_tests {
     }
 
     #[test]
-    fn sso_missing_address_errors() {
-        let err = build_ss_outbound(&json!({
+    fn sso_missing_address_tolerated() {
+        // 26.12.22 的扁平写法不校验 address（官方 `Address.Build()` 空地址直接给零值）。
+        let out = build_ss_outbound(&json!({
             "port": 8388,
             "method": "aes-128-gcm",
             "password": "pw"
         }))
-        .unwrap_err();
-        assert!(err.contains("address is not set"), "{err}");
+        .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some(""));
     }
 
     #[test]
-    fn sso_servers_empty_rejected() {
-        let err = build_ss_outbound(&json!({
-            "servers": [],
-            "address": "1.2.3.4",
-            "port": 8388,
-            "method": "aes-128-gcm",
-            "password": "pw"
-        }))
-        .unwrap_err();
-        assert!(err.contains("should have one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn sso_servers_multiple_rejected() {
-        let err = build_ss_outbound(&json!({"servers": [{}, {}]})).unwrap_err();
-        assert!(err.contains("should have one and only one member"), "{err}");
+    fn sso_servers_reports_removed_feature_error() {
+        let expect = "The feature Shadowsocks outbound \"settings.servers\" has been removed and migrated to flat \"settings\"";
+        for cfg in [
+            json!({"servers": [], "address": "1.2.3.4", "port": 8388, "method": "aes-128-gcm", "password": "pw"}),
+            json!({"servers": [{}, {}]}),
+            json!({"address": "1.2.3.4", "port": 8388, "method": "aes-128-gcm", "password": "pw", "servers": [{"port": 9999}]}),
+        ] {
+            let err = build_ss_outbound(&cfg).unwrap_err();
+            assert!(err.contains(expect), "{err}");
+        }
     }
 
     #[test]
@@ -27414,86 +27073,6 @@ mod ss_outbound_build_gap_tests {
         }))
         .unwrap_err();
         assert!(err.contains("unknown cipher method"), "{err}");
-    }
-
-    #[test]
-    fn sso_member_address_preferred() {
-        let out = build_ss_outbound(&json!({
-            "address": "1.1.1.1",
-            "servers": [{
-                "address": "5.6.7.8",
-                "port": 8388,
-                "method": "aes-128-gcm",
-                "password": "pw"
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["server"]["address"].as_str(), Some("5.6.7.8"));
-    }
-
-    #[test]
-    fn sso_member_address_falls_back_top() {
-        let out = build_ss_outbound(&json!({
-            "address": "1.1.1.1",
-            "servers": [{
-                "port": 8388,
-                "method": "aes-128-gcm",
-                "password": "pw"
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["server"]["address"].as_str(), Some("1.1.1.1"));
-    }
-
-    #[test]
-    fn sso_member_empty_address_falls_back_top() {
-        let out = build_ss_outbound(&json!({
-            "address": "1.1.1.1",
-            "servers": [{
-                "address": "",
-                "port": 8388,
-                "method": "aes-128-gcm",
-                "password": "pw"
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["server"]["address"].as_str(), Some("1.1.1.1"));
-    }
-
-    #[test]
-    fn sso_member_port_preferred() {
-        let out = build_ss_outbound(&json!({
-            "address": "1.2.3.4",
-            "port": 8388,
-            "servers": [{
-                "address": "1.2.3.4",
-                "port": 9999,
-                "method": "aes-128-gcm",
-                "password": "pw"
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["server"]["port"].as_u64(), Some(9999));
-    }
-
-    #[test]
-    fn sso_member_method_password_preferred() {
-        let out = build_ss_outbound(&json!({
-            "address": "1.2.3.4",
-            "port": 8388,
-            "method": "aes-128-gcm",
-            "password": "top-pw",
-            "servers": [{
-                "address": "1.2.3.4",
-                "port": 8388,
-                "method": "chacha20-poly1305",
-                "password": "member-pw"
-            }]
-        }))
-        .unwrap();
-        let acc = &out["server"]["user"]["account"];
-        assert_eq!(acc["cipherType"].as_str(), Some("CHACHA20_POLY1305"));
-        assert_eq!(acc["password"].as_str(), Some("member-pw"));
     }
 
     #[test]
@@ -30358,9 +29937,10 @@ mod http_client_build_gap_tests {
     const HTTP_ACCOUNT: &str = "xray.proxy.http.Account";
 
     #[test]
-    fn hc_non_object_errors() {
-        let err = build_http_client(&json!("x")).unwrap_err();
-        assert!(err.contains("should have one and only one member"), "{err}");
+    fn hc_non_object_tolerated_empty_address() {
+        // 扁平写法下 settings 非对象容错为空，address 取零值。
+        let out = build_http_client(&json!("x")).unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some(""));
     }
 
     #[test]
@@ -30373,9 +29953,9 @@ mod http_client_build_gap_tests {
     }
 
     #[test]
-    fn hc_simplified_empty_address_errors() {
-        let err = build_http_client(&json!({"address": ""})).unwrap_err();
-        assert!(err.contains("address 为空"), "{err}");
+    fn hc_simplified_empty_address_tolerated() {
+        let out = build_http_client(&json!({"address": ""})).unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some(""));
     }
 
     #[test]
@@ -30415,39 +29995,16 @@ mod http_client_build_gap_tests {
     }
 
     #[test]
-    fn hc_servers_form() {
-        let out = build_http_client(&json!({
-            "servers": [{
-                "address": "1.1.1.1",
-                "port": 80,
-                "users": [{"user": "su", "pass": "sp"}]
-            }]
-        }))
-        .unwrap();
-        assert_eq!(out["server"]["address"].as_str(), Some("1.1.1.1"));
-        assert_eq!(out["server"]["port"].as_u64(), Some(80));
-        assert_eq!(
-            out["server"]["user"]["account"]["username"].as_str(),
-            Some("su")
-        );
-    }
-
-    #[test]
-    fn hc_servers_two_members_errors() {
-        let err = build_http_client(&json!({
-            "servers": [{"address": "a"}, {"address": "b"}]
-        }))
-        .unwrap_err();
-        assert!(err.contains("one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn hc_servers_two_users_errors() {
-        let err = build_http_client(&json!({
-            "servers": [{"address": "a", "users": [{"user": "u1"}, {"user": "u2"}]}]
-        }))
-        .unwrap_err();
-        assert!(err.contains("should have one member at most"), "{err}");
+    fn hc_servers_reports_removed_feature_error() {
+        let expect = "The feature HTTP outbound \"settings.servers\" has been removed";
+        for cfg in [
+            json!({"servers": [{"address": "1.1.1.1", "port": 80, "users": [{"user": "su", "pass": "sp"}]}]}),
+            json!({"servers": [{"address": "a"}, {"address": "b"}]}),
+            json!({"servers": []}),
+        ] {
+            let err = build_http_client(&cfg).unwrap_err();
+            assert!(err.contains(expect), "{err}");
+        }
     }
 
     #[test]
@@ -31338,74 +30895,39 @@ mod client_endpoint_build_gap_tests {
     }
 
     #[test]
-    fn ce_simplified_empty_address_errors() {
-        let err = build_client_endpoint(&obj(json!({"address": ""})), "acc", "http settings")
-            .unwrap_err();
-        assert!(err.contains("http settings.address 为空"), "{err}");
+    fn ce_simplified_empty_address_tolerated() {
+        // 26.12.22 的扁平写法不校验 address（官方空串直接进 `Address.Build()`）。
+        let out = build_client_endpoint(&obj(json!({"address": ""})), "acc", "http settings")
+            .unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some(""));
     }
 
     #[test]
-    fn ce_missing_servers_errors_with_http_label() {
-        let err = build_client_endpoint(&obj(json!({})), "acc", "http settings").unwrap_err();
-        assert!(err.contains("HTTP settings"), "{err}");
-        assert!(err.contains("one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn ce_socks_label_used_in_error() {
-        let err = build_client_endpoint(&obj(json!({})), "acc", "socks settings").unwrap_err();
-        assert!(err.contains("SOCKS settings"), "{err}");
-    }
-
-    #[test]
-    fn ce_servers_single_ok() {
-        let out = build_client_endpoint(
-            &obj(json!({"servers": [{"address": "1.1.1.1", "port": 5353}]})),
-            "acc",
-            "ctx",
-        )
-        .unwrap();
-        assert_eq!(out["server"]["address"].as_str(), Some("1.1.1.1"));
-        assert_eq!(out["server"]["port"].as_u64(), Some(5353));
-    }
-
-    #[test]
-    fn ce_servers_zero_errors() {
-        let err = build_client_endpoint(&obj(json!({"servers": []})), "acc", "ctx").unwrap_err();
-        assert!(err.contains("one and only one member"), "{err}");
-    }
-
-    #[test]
-    fn ce_servers_users_two_errors() {
+    fn ce_servers_reports_removed_feature_error() {
+        // 26.12.22 删掉 `settings.servers`，报错里带对应协议名（SOCKS / HTTP）。
         let err = build_client_endpoint(
-            &obj(json!({"servers": [{"address": "a", "users": [{}, {}]}]})),
+            &obj(json!({"servers": [{"address": "a"}]})),
             "acc",
-            "ctx",
+            "http settings",
         )
         .unwrap_err();
-        assert!(err.contains("should have one member at most"), "{err}");
+        assert!(
+            err.contains("The feature HTTP outbound \"settings.servers\" has been removed"),
+            "{err}"
+        );
+        let err = build_client_endpoint(&obj(json!({"servers": []})), "acc", "socks settings")
+            .unwrap_err();
+        assert!(
+            err.contains("The feature SOCKS outbound \"settings.servers\" has been removed"),
+            "{err}"
+        );
     }
 
     #[test]
-    fn ce_servers_user_fields_written() {
-        let out = build_client_endpoint(
-            &obj(json!({"servers": [{
-                "address": "a.com",
-                "users": [{"user": "u", "pass": "p", "level": 3, "email": "e@x"}]
-            }]})),
-            "xray.proxy.socks.Account",
-            "ctx",
-        )
-        .unwrap();
-        let user = &out["server"]["user"];
-        assert_eq!(user["level"].as_u64(), Some(3));
-        assert_eq!(user["email"].as_str(), Some("e@x"));
-        assert_eq!(
-            user["account"]["_TypedMessage_"].as_str(),
-            Some("xray.proxy.socks.Account")
-        );
-        assert_eq!(user["account"]["username"].as_str(), Some("u"));
-        assert_eq!(user["account"]["password"].as_str(), Some("p"));
+    fn ce_empty_settings_yields_empty_address() {
+        let out = build_client_endpoint(&obj(json!({})), "acc", "socks settings").unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some(""));
+        assert!(!out["server"].as_object().unwrap().contains_key("user"));
     }
 
     #[test]
@@ -31446,17 +30968,15 @@ mod socks_and_outbound_security_gap_tests {
     }
 
     #[test]
-    fn sc_servers_form_with_user() {
-        let out = socks_client_settings(&json!({
+    fn sc_servers_reports_removed_feature_error() {
+        let err = socks_client_settings(&json!({
             "servers": [{"address": "a.com", "port": 1080, "users": [{"user": "u", "pass": "p"}]}]
         }))
-        .unwrap();
-        let account = &out["server"]["user"]["account"];
-        assert_eq!(
-            account["_TypedMessage_"].as_str(),
-            Some("xray.proxy.socks.Account")
+        .unwrap_err();
+        assert!(
+            err.contains("The feature SOCKS outbound \"settings.servers\" has been removed"),
+            "{err}"
         );
-        assert_eq!(account["username"].as_str(), Some("u"));
     }
 
     #[test]
@@ -31466,9 +30986,10 @@ mod socks_and_outbound_security_gap_tests {
     }
 
     #[test]
-    fn sc_missing_servers_errors_with_socks_label() {
-        let err = socks_client_settings(&json!({})).unwrap_err();
-        assert!(err.contains("SOCKS settings"), "{err}");
+    fn sc_empty_settings_tolerated() {
+        // 26.12.22 扁平写法不要求 servers，空对象直接给出空地址端点。
+        let out = socks_client_settings(&json!({})).unwrap();
+        assert_eq!(out["server"]["address"].as_str(), Some(""));
     }
 
     #[test]

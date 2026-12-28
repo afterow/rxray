@@ -419,21 +419,20 @@ mod cli_tests {
 
     #[test]
     fn validation_accepts_a_normal_client_config() {
+        // 26.12.22 的扁平出站写法；127.0.0.1 属私网，避开 vless 的 TLS 前置校验。
         let cfg: Config = serde_json::from_str(
             r#"{
                 "inbounds": [{"protocol": "socks", "port": 10808, "tag": "socks-in"}],
                 "outbounds": [{
                     "protocol": "vless",
                     "tag": "proxy",
-                    "settings": {"vnext": [{
+                    "settings": {
                         "address": "127.0.0.1",
                         "port": 443,
-                        "users": [{
-                            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]}
+                        "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                        "encryption": "none",
+                        "flow": "xtls-rprx-vision"
+                    }
                 }]
             }"#,
         )
@@ -443,21 +442,19 @@ mod cli_tests {
 
     /// 官方 `VLessOutboundConfig.Build`：`vnext` 必须恰好一个成员。
     #[test]
-    fn validation_rejects_vless_outbound_without_vnext() {
+    fn validation_rejects_vless_outbound_without_id() {
+        // 扁平写法下 `id` 缺席即空串，报 uuid 解析错。
         let cfg: Config = serde_json::from_str(
             r#"{
                 "inbounds": [{"protocol": "socks", "port": 10808, "tag": "socks-in"}],
-                "outbounds": [{"protocol": "vless", "tag": "proxy"}]
+                "outbounds": [{"protocol": "vless", "tag": "proxy", "settings": {"address": "127.0.0.1", "port": 443, "encryption": "none"}}]
             }"#,
         )
         .unwrap();
         let err = validate_config(&cfg).unwrap_err();
-        assert_eq!(
-            err,
-            "infra/conf: failed to build outbound config with tag proxy > \
-infra/conf: failed to build outbound handler for protocol vless > \
-infra/conf: VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \
-\"vnext\" should use multiple VLESS outbounds and routing balancer instead",
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
+        assert!(
+            err.starts_with("infra/conf: failed to build outbound config with tag proxy > "),
             "{err}"
         );
     }
@@ -668,26 +665,22 @@ infra/conf: neither a PKCS #8 nor a SEC 1 private key",
     /// 官方 `ShadowsocksClientConfig.Build`：servers 数量 → address → port → password → cipher。
     #[test]
     fn validation_rejects_shadowsocks_outbound_fields_in_official_order() {
+        // 26.12.22 的扁平写法：先校验端口，再密码，最后 cipher。
         let cases = [
             (
-                r#"{"servers": []}"#,
-                "Shadowsocks settings: \"servers\" should have one and only one member. Multiple \
-endpoints in \"servers\" should use multiple Shadowsocks outbounds and routing balancer instead",
-            ),
-            (
-                r#"{"servers": [{"port": 8388, "password": "p", "method": "aes-128-gcm"}]}"#,
-                "Shadowsocks server address is not set.",
-            ),
-            (
-                r#"{"servers": [{"address": "127.0.0.1", "password": "p", "method": "aes-128-gcm"}]}"#,
+                r#"{"method": "aes-128-gcm", "password": "p"}"#,
                 "Invalid Shadowsocks port.",
             ),
             (
-                r#"{"servers": [{"address": "127.0.0.1", "port": 8388, "method": "aes-128-gcm"}]}"#,
+                r#"{"address": "127.0.0.1", "method": "aes-128-gcm", "password": "p"}"#,
+                "Invalid Shadowsocks port.",
+            ),
+            (
+                r#"{"address": "127.0.0.1", "port": 8388, "method": "aes-128-gcm"}"#,
                 "Shadowsocks password is not specified.",
             ),
             (
-                r#"{"servers": [{"address": "127.0.0.1", "port": 8388, "password": "p", "method": "bogus-method"}]}"#,
+                r#"{"address": "127.0.0.1", "port": 8388, "password": "p", "method": "bogus-method"}"#,
                 "unknown cipher method: bogus-method",
             ),
         ];
@@ -716,20 +709,11 @@ infra/conf: failed to build outbound handler for protocol shadowsocks > infra/co
     fn validation_rejects_trojan_outbound_fields_in_official_order() {
         let cases = [
             (
-                r#"{"servers": []}"#,
-                "Trojan settings: \"servers\" should have one and only one member. Multiple \
-endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead",
-            ),
-            (
-                r#"{"servers": [{"port": 443, "password": "p"}]}"#,
-                "Trojan server address is not set.",
-            ),
-            (
-                r#"{"servers": [{"address": "127.0.0.1", "password": "p"}]}"#,
+                r#"{"address": "127.0.0.1", "password": "p"}"#,
                 "Invalid Trojan port.",
             ),
             (
-                r#"{"servers": [{"address": "127.0.0.1", "port": 443}]}"#,
+                r#"{"address": "127.0.0.1", "port": 443}"#,
                 "Trojan password is not specified.",
             ),
         ];
@@ -760,11 +744,11 @@ infra/conf: failed to build outbound handler for protocol trojan > infra/conf: {
             format!(
                 r#"{{
                     "inbounds": [{{"protocol": "socks", "port": 10808, "tag": "socks-in"}}],
-                    "outbounds": [{{"protocol": "vless", "tag": "proxy", "settings": {{"vnext": [{{
+                    "outbounds": [{{"protocol": "vless", "tag": "proxy", "settings": {{
                         "address": "127.0.0.1",
                         "port": 443,
-                        "users": [{{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"{enc}}}]
-                    }}]}}}}]
+                        "id": "b831381d-6324-4d53-ad4f-8cda48b30811"{enc}
+                    }}}}]
                 }}"#
             )
         };
@@ -774,7 +758,8 @@ infra/conf: failed to build outbound handler for protocol trojan > infra/conf: {
             err.ends_with("VLESS users: please add/set \"encryption\":\"none\""),
             "{err}"
         );
-        let cfg: Config = serde_json::from_str(&user(r#", "encryption": "aes-128-gcm""#)).unwrap();
+        let cfg: Config =
+            serde_json::from_str(&user(r#", "encryption": "aes-128-gcm""#)).unwrap();
         let err = validate_config(&cfg).unwrap_err();
         assert!(
             err.ends_with("VLESS users: unsupported \"encryption\": aes-128-gcm"),
@@ -1651,23 +1636,29 @@ mod xdrive_checks {
     }
 
     #[test]
-    fn xdrive_out_accepts_vlessenc_but_needs_mux() {
+    fn xdrive_out_with_vlessenc_is_accepted_without_mux() {
+        // 26.12.22 的 `validateXDrive` 不再要求 mux：没有 `settings.multiplex` 也放行。
         let enc = "mlkem768x25519plus.native.0rtt.AAAA";
         let json = format!(
-            r#"{{"protocol":"vless","streamSettings":{{"network":"xdrive"}},"settings":{{"vnext":[{{"address":"a","port":1,"users":[{{"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"{enc}"}}]}}]}}}}"#
+            r#"{{"protocol":"vless","streamSettings":{{"network":"xdrive"}},"settings":{{"address":"a","port":1,"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"{enc}"}}}}"#
+        );
+        assert!(
+            validate_out_protocol(&ob(&json)).is_ok(),
+            "26.12.22 起 xdrive 不再要求 mux"
+        );
+        // `xudpProxyUDP443:"skip"` 仍被拒。
+        let json = format!(
+            r#"{{"protocol":"vless","streamSettings":{{"network":"xdrive"}},"settings":{{"address":"a","port":1,"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"{enc}","multiplex":{{"xudpProxyUDP443":"skip"}}}}}}"#
         );
         let e = validate_out_protocol(&ob(&json)).unwrap_err();
-        assert!(
-            e.contains("the xdrive transport needs \"mux\" enabled"),
-            "{e}"
-        );
+        assert!(e.contains("xudpProxyUDP443"), "{e}");
     }
 
     #[test]
-    fn xdrive_with_vlessenc_and_mux_is_accepted() {
+    fn xdrive_with_vlessenc_and_multiplex_is_accepted() {
         let enc = "mlkem768x25519plus.native.0rtt.AAAA";
         let json = format!(
-            r#"{{"protocol":"vless","streamSettings":{{"network":"xdrive"}},"mux":{{"enabled":true,"concurrency":8}},"settings":{{"vnext":[{{"address":"a","port":1,"users":[{{"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"{enc}"}}]}}]}}}}"#
+            r#"{{"protocol":"vless","streamSettings":{{"network":"xdrive"}},"settings":{{"address":"a","port":1,"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"{enc}","multiplex":{{"maxInnerConns":8}}}}}}"#
         );
         assert!(
             validate_out_protocol(&ob(&json)).is_ok(),

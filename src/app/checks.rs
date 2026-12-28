@@ -1771,29 +1771,41 @@ mod tests {
     }
 
     #[test]
-    fn xdrive_transport_mux_required_and_enabled() {
+    fn xdrive_transport_mux_not_required() {
+        // 26.12.22：`settings.multiplex` 不再是 xdrive 的前置要求（官方自动补 128 内层连接的池），
+        // 只拒绝 `xudpProxyUDP443:"skip"`。
         let st = xd_st(Some(vec![xd_vnext(Some("enc"))]), None);
-        let no_mux = xd_out("vless", None);
-        let err = check_xdrive_transport_out(&no_mux, &st).unwrap_err();
-        assert!(err.contains("needs \"mux\" enabled"), "{err}");
-        let disabled = xd_out("vless", Some(xd_mux(false, Some(8))));
-        let err2 = check_xdrive_transport_out(&disabled, &st).unwrap_err();
-        assert!(err2.contains("needs \"mux\" enabled"), "{err2}");
+        let o = xd_out("vless", None);
+        assert!(check_xdrive_transport_out(&o, &st).is_ok());
+
+        let mut skip = st.clone();
+        skip.multiplex = Some(config::MultiplexCfg {
+            xudp_proxy_udp_443: Some("skip".into()),
+            ..Default::default()
+        });
+        let err = check_xdrive_transport_out(&o, &skip).unwrap_err();
+        assert!(
+            err.contains("does not support \"xudpProxyUDP443\":\"skip\""),
+            "{err}"
+        );
     }
 
     #[test]
-    fn xdrive_transport_mux_concurrency_rules() {
-        let st = xd_st(Some(vec![xd_vnext(Some("enc"))]), None);
-        for bad in [Some(0), Some(-1)] {
-            let o = xd_out("vless", Some(xd_mux(true, bad)));
-            let err = check_xdrive_transport_out(&o, &st).unwrap_err();
-            assert!(err.contains("needs \"mux\" enabled"), "{bad:?} -> {err}");
-        }
-        // concurrency 缺省（None）视为通过；正数通过。
-        let absent = xd_out("vless", Some(xd_mux(true, None)));
-        assert!(check_xdrive_transport_out(&absent, &st).is_ok());
-        let positive = xd_out("vless", Some(xd_mux(true, Some(8))));
-        assert!(check_xdrive_transport_out(&positive, &st).is_ok());
+    fn xdrive_transport_testpre_rejected() {
+        // `testpre` 是 26.12.22 里 xdrive 的最后一个拒绝条件。
+        let mut st = xd_st(Some(vec![xd_vnext(Some("enc"))]), None);
+        st.testpre = Some(12345);
+        let o = xd_out("vless", None);
+        let err = check_xdrive_transport_out(&o, &st).unwrap_err();
+        assert!(err.contains("doesn't support VLESS \"testpre\""), "{err}");
+
+        // 正常 multiplex 池参数放行。
+        let mut ok = xd_st(Some(vec![xd_vnext(Some("enc"))]), None);
+        ok.multiplex = Some(config::MultiplexCfg {
+            max_inner_conns: Some(8),
+            ..Default::default()
+        });
+        assert!(check_xdrive_transport_out(&o, &ok).is_ok());
     }
 
     #[test]

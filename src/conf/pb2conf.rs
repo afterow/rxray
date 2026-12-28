@@ -1033,10 +1033,9 @@ fn from_endpoint(v: &Value, ctx: &str) -> Result<Value, String> {
                 }
             }
         }
-        if !u.is_empty() {
-            // 官方 JSON 的 servers 项用 `users` 数组承载账号（简化写法才把
-            // user/pass/level/email 提到顶层），这里统一按数组写回。
-            out.insert("users".into(), json!([Value::Object(u)]));
+        // 26.12.22 的扁平写法：level/email/user/pass 与 address/port 同级。
+        for (k, v) in u {
+            out.insert(k, v);
         }
     }
     Ok(Value::Object(out))
@@ -1067,8 +1066,7 @@ fn account_settings(v: &Value) -> Result<Option<(&'static str, Option<Value>)>, 
 
 fn from_socks_client(obj: &Map<String, Value>) -> Result<Value, String> {
     let server = obj.get("server").ok_or("socks 出站缺少 server")?.clone();
-    let endpoint = from_endpoint(&server, "socks.server")?;
-    Ok(json!({ "servers": [endpoint] }))
+    from_endpoint(&server, "socks.server")
 }
 
 fn from_http_client(obj: &Map<String, Value>) -> Result<Value, String> {
@@ -1089,7 +1087,7 @@ fn from_http_client(obj: &Map<String, Value>) -> Result<Value, String> {
             }
         }
     }
-    Ok(json!({ "servers": [endpoint] }))
+    Ok(endpoint)
 }
 
 fn from_freedom(obj: &Map<String, Value>) -> Result<Value, String> {
@@ -3590,15 +3588,16 @@ fn acc_value(m: &Map<String, Value>) -> Value {
 }
 
 fn from_vless_out(obj: &Map<String, Value>) -> Result<Value, String> {
-    let vnext = obj.get("vnext").ok_or("vless 出站缺少 vnext")?;
-    let mut server = Map::new();
-    if let Some(addr) = ip_or_domain(vnext.get("address"), "vless.vnext.address")? {
-        server.insert("address".into(), json!(addr));
+    // v26.12.22 的出站 conf 是扁平结构：address/port/level/email/id/... 全在 settings 顶层。
+    let empty = Map::new();
+    let vnext = obj.get("vnext").and_then(|v| v.as_object()).unwrap_or(&empty);
+    let mut out = Map::new();
+    if let Some(addr) = ip_or_domain(vnext.get("address"), "vless.address")? {
+        out.insert("address".into(), json!(addr));
     }
-    if let Some(port) = u64_of(vnext, "port") {
-        server.insert("port".into(), json!(port));
+    if let Some(port) = vnext.get("port").and_then(|v| v.as_u64()) {
+        out.insert("port".into(), json!(port));
     }
-    let mut user = Map::new();
     if let Some(u) = vnext.get("user") {
         let (mut fields, account) = user_fields(u);
         let acc = account_body(&account, "vless account")?;
@@ -3617,23 +3616,18 @@ fn from_vless_out(obj: &Map<String, Value>) -> Result<Value, String> {
                 fields.insert("flow".into(), json!(flow));
             }
         }
-        user = fields;
         if let Some(mlkem) = mlkem_outbound_encryption(&acc, encryption)? {
-            user.insert("encryption".into(), json!(mlkem));
+            fields.insert("encryption".into(), json!(mlkem));
         }
-        // `reverse` 只有简化写法能表达（官方在 vnext 的 users 里会直接拒绝），
-        // 一旦出现就整体切到简化形态；其余账号字段两边结构一致。
+        if let Some(pre) = u64_of(&acc_value(&acc), "testpre").filter(|n| *n > 0) {
+            fields.insert("testpre".into(), json!(pre));
+        }
+        if let Some(seed) = acc.get("testseed").and_then(|v| v.as_array()) {
+            if !seed.is_empty() {
+                fields.insert("testseed".into(), Value::Array(seed.clone()));
+            }
+        }
         if let Some(rv) = acc.get("reverse").and_then(|v| v.as_object()) {
-            let mut out = Map::new();
-            if let Some(a) = server.get("address") {
-                out.insert("address".into(), a.clone());
-            }
-            if let Some(p) = server.get("port") {
-                out.insert("port".into(), p.clone());
-            }
-            for (k, v) in &user {
-                out.insert(k.clone(), v.clone());
-            }
             let mut rev = Map::new();
             if let Some(tag) = rv.get("tag").and_then(|v| v.as_str()) {
                 if !tag.is_empty() {
@@ -3643,28 +3637,13 @@ fn from_vless_out(obj: &Map<String, Value>) -> Result<Value, String> {
             if let Some(sn) = rv.get("sniffing").filter(|v| !v.is_null()) {
                 rev.insert("sniffing".into(), from_sniffing(sn)?);
             }
-            out.insert("reverse".into(), Value::Object(rev));
-            if let Some(pre) = u64_of(&acc_value(&acc), "testpre").filter(|n| *n > 0) {
-                out.insert("testpre".into(), json!(pre));
-            }
-            if let Some(seed) = acc.get("testseed").and_then(|v| v.as_array()) {
-                if !seed.is_empty() {
-                    out.insert("testseed".into(), Value::Array(seed.clone()));
-                }
-            }
-            return Ok(Value::Object(out));
+            fields.insert("reverse".into(), Value::Object(rev));
         }
-        if let Some(pre) = u64_of(&acc_value(&acc), "testpre").filter(|n| *n > 0) {
-            user.insert("testpre".into(), json!(pre));
-        }
-        if let Some(seed) = acc.get("testseed").and_then(|v| v.as_array()) {
-            if !seed.is_empty() {
-                user.insert("testseed".into(), Value::Array(seed.clone()));
-            }
+        for (k, v) in fields {
+            out.insert(k, v);
         }
     }
-    server.insert("users".into(), json!([Value::Object(user)]));
-    Ok(json!({ "vnext": [Value::Object(server)] }))
+    Ok(Value::Object(out))
 }
 
 // ---------------------------------------------------------------- vmess
@@ -3731,8 +3710,13 @@ fn from_vmess_out(obj: &Map<String, Value>) -> Result<Value, String> {
         Some(u) => from_vmess_user(u)?,
         None => Value::Object(Map::new()),
     };
-    server.insert("users".into(), json!([user]));
-    Ok(json!({ "vnext": [Value::Object(server)] }))
+    // 26.12.22 的扁平写法：用户字段直接放 settings 顶层。
+    if let Some(m) = user.as_object() {
+        for (k, v) in m {
+            server.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(Value::Object(server))
 }
 
 // ---------------------------------------------------------------- trojan
@@ -3793,7 +3777,8 @@ fn from_trojan_out(obj: &Map<String, Value>) -> Result<Value, String> {
             rec.insert("password".into(), json!(pass));
         }
     }
-    Ok(json!({ "servers": [Value::Object(rec)] }))
+    // 26.12.22 的扁平写法：address/port/level/email/password 全在 settings 顶层。
+    Ok(Value::Object(rec))
 }
 
 // ---------------------------------------------------------------- shadowsocks
@@ -3909,7 +3894,7 @@ fn from_ss_out(obj: &Map<String, Value>) -> Result<Value, String> {
             rec.insert("method".into(), json!(ss_cipher_name(kind)));
         }
     }
-    Ok(json!({ "servers": [Value::Object(rec)] }))
+    Ok(Value::Object(rec))
 }
 
 // ---------------------------------------------------------------- routing
@@ -6438,10 +6423,7 @@ mod pb2conf_accounts_endpoints_gap_tests {
                 .clone(),
         )
         .unwrap();
-        assert_eq!(
-            v,
-            json!({"servers": [{"address": "1.2.3.4", "port": 1080}]})
-        );
+        assert_eq!(v, json!({"address": "1.2.3.4", "port": 1080}));
     }
 
     #[test]
@@ -6466,16 +6448,16 @@ mod pb2conf_accounts_endpoints_gap_tests {
         .unwrap();
         assert_eq!(
             v,
-            json!({"servers": [{
+            json!({
                 "address": "p.example.com",
                 "port": 8080,
                 "headers": {"X-A": "1"}
-            }]})
+            })
         );
 
         let no_header =
             from_http_client(&json!({"server": {"port": 1}}).as_object().unwrap().clone()).unwrap();
-        assert_eq!(no_header, json!({"servers": [{"port": 1}]}));
+        assert_eq!(no_header, json!({"port": 1}));
     }
 
     #[test]
@@ -6754,23 +6736,27 @@ mod pb2conf_outbound_protocols_gap_tests {
         .unwrap();
         assert_eq!(
             v,
-            json!({"vnext": [{
+            json!({
                 "address": "1.2.3.4",
                 "port": 443,
-                "users": [{"level": 1, "id": "uuid-1", "encryption": "none"}]
-            }]})
+                "level": 1,
+                "id": "uuid-1",
+                "encryption": "none"
+            })
         );
 
-        // 没有 user 时 users 里是空对象。
+        // 没有 user 时只剩地址。
         let no_user = from_vless_out(&map(json!({"vnext": {"address": "a.com"}}))).unwrap();
-        assert_eq!(no_user["vnext"][0]["users"], json!([{}]));
+        assert_eq!(no_user, json!({"address": "a.com"}));
     }
 
     #[test]
-    fn vless_out_requires_vnext_and_id() {
+    fn vless_out_requires_id() {
+        // 26.12.22 的扁平结构里 `vnext` 为空只是空配置，不再报错。
         assert_eq!(
-            from_vless_out(&Map::new()).unwrap_err(),
-            "vless 出站缺少 vnext"
+            from_vless_out(&Map::new()).unwrap(),
+            json!({}),
+            "空出站不报错"
         );
         assert_eq!(
             from_vless_out(&map(json!({"vnext": {"user": {"level": 1}}}))).unwrap_err(),
@@ -6795,17 +6781,16 @@ mod pb2conf_outbound_protocols_gap_tests {
             }
         })))
         .unwrap();
-        let user = &v["vnext"][0]["users"][0];
-        assert_eq!(user["flow"], json!("xtls-rprx-vision"));
-        assert_eq!(user["testpre"], json!(8));
-        assert_eq!(user["testseed"], json!([1, 2]));
+        assert_eq!(v["flow"], json!("xtls-rprx-vision"));
+        assert_eq!(v["testpre"], json!(8));
+        assert_eq!(v["testseed"], json!([1, 2]));
 
         // 空 flow 不写；testpre 0 与空 testseed 都不写。
         let none = from_vless_out(&map(json!({
             "vnext": {"user": {"account": {"id": "u", "flow": "", "testpre": 0, "testseed": []}}}
         })))
         .unwrap();
-        let u2 = &none["vnext"][0]["users"][0];
+        let u2 = &none;
         assert!(u2.get("flow").is_none());
         assert!(u2.get("testpre").is_none());
         assert!(u2.get("testseed").is_none());
@@ -6818,7 +6803,7 @@ mod pb2conf_outbound_protocols_gap_tests {
         })))
         .unwrap();
         assert_eq!(
-            v["vnext"][0]["users"][0]["encryption"],
+            v["encryption"],
             json!("mlkem768x25519plus.native.1rtt.TAIL")
         );
 
@@ -6833,7 +6818,7 @@ mod pb2conf_outbound_protocols_gap_tests {
         })))
         .unwrap();
         assert_eq!(
-            full["vnext"][0]["users"][0]["encryption"],
+            full["encryption"],
             json!("mlkem768x25519plus.random.0rtt.p.TAIL")
         );
 
@@ -6886,15 +6871,17 @@ mod pb2conf_outbound_protocols_gap_tests {
         .unwrap();
         assert_eq!(
             v,
-            json!({"vnext": [{
+            json!({
                 "address": "1.2.3.4",
                 "port": 8443,
-                "users": [{"level": 1, "id": "uuid", "security": "aes-128-gcm"}]
-            }]})
+                "level": 1,
+                "id": "uuid",
+                "security": "aes-128-gcm"
+            })
         );
 
         let no_user = from_vmess_out(&map(json!({"Receiver": {"address": "a.com"}}))).unwrap();
-        assert_eq!(no_user["vnext"][0]["users"], json!([{}]));
+        assert_eq!(no_user, json!({"address": "a.com"}));
     }
 
     #[test]
@@ -6914,17 +6901,17 @@ mod pb2conf_outbound_protocols_gap_tests {
         .unwrap();
         assert_eq!(
             v,
-            json!({"servers": [{
+            json!({
                 "address": "t.example.com",
                 "port": 443,
                 "level": 2,
                 "email": "a@b.c",
                 "password": "pw"
-            }]})
+            })
         );
 
         let minimal = from_trojan_out(&map(json!({"server": {"port": 1}}))).unwrap();
-        assert_eq!(minimal, json!({"servers": [{"port": 1}]}));
+        assert_eq!(minimal, json!({"port": 1}));
     }
 
     #[test]
@@ -7027,18 +7014,18 @@ mod pb2conf_shadowsocks_gap_tests {
         .unwrap();
         assert_eq!(
             v,
-            json!({"servers": [{
+            json!({
                 "address": "1.2.3.4",
                 "port": 8388,
                 "level": 1,
                 "email": "a@b.c",
                 "password": "pw",
                 "method": "aes-128-gcm"
-            }]})
+            })
         );
 
         let minimal = from_ss_out(&map(json!({"server": {"port": 1}}))).unwrap();
-        assert_eq!(minimal, json!({"servers": [{"port": 1}]}));
+        assert_eq!(minimal, json!({"port": 1}));
     }
 
     #[test]

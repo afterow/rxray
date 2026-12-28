@@ -9734,19 +9734,14 @@ Config.routing.balancers.0.strategy.type of type string"
     }
 
     #[test]
-    fn vless_vmess_user_without_id_reports_empty_uuid() {
-        // 官方把 users 元素解成零值 Account（`id` 缺席即空串），出站 handler 先做
-        // uuid 解析，报 `invalid UUID: `；这条早于用户级 encryption 等检查。
-        let h = "infra/conf: failed to build outbound config with tag  > infra/conf: failed to build outbound handler for protocol ";
-        for (proto, users) in [("vless", r#"[{"level":0}]"#), ("vmess", r#"[{"level":0}]"#)] {
-            let cfg = format!(
-                r#"{{"outbounds":[{{"protocol":"{proto}","settings":{{"vnext":[{{"address":"1.2.3.4","port":443,"users":{users}}}]}}}}]}}"#
-            );
-            assert_eq!(
-                outbound_settings_error(&cfg).unwrap(),
-                format!("{h}{proto} > common/uuid: invalid UUID: ")
-            );
-        }
+    fn flat_outbound_without_id_reports_empty_uuid() {
+        // 扁平写法下 `id` 缺席即空串，出站 handler 先做 uuid 解析。
+        let cfg = r#"{"outbounds":[{"protocol":"vmess","settings":{"address":"1.2.3.4","port":443}}]}"#;
+        let e = outbound_settings_error(cfg).unwrap();
+        assert!(e.contains("common/uuid: invalid UUID: "), "{e}");
+        let cfg = r#"{"outbounds":[{"protocol":"vless","settings":{"address":"10.0.0.1","port":443,"encryption":"none"}}]}"#;
+        let e = outbound_settings_error(cfg).unwrap();
+        assert!(e.contains("common/uuid: invalid UUID: "), "{e}");
     }
 
     #[test]
@@ -9869,92 +9864,34 @@ Config.routing.balancers.0.strategy.type of type string"
     }
 
     #[test]
-    fn batch359_socks_http_users_shape() {
-        let h = "infra/conf: failed to build outbound config with tag  > infra/conf: failed to build outbound handler for protocol ";
-        let a = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[1]}]}}]}"#;
-        assert_eq!(
-            outbound_settings_error(a).unwrap(),
-            format!("{h}socks > infra/conf: failed to parse Socks user > json: cannot unmarshal number into Go value of type protocol.User")
-        );
-        let b = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"level":"x"}]}]}}]}"#;
-        assert_eq!(
-            outbound_settings_error(b).unwrap(),
-            format!("{h}socks > infra/conf: failed to parse Socks user > json: cannot unmarshal string into Go struct field User.level of type uint32")
-        );
-        let c = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"level":4294967296}]}]}}]}"#;
-        assert_eq!(
-            outbound_settings_error(c).unwrap(),
-            format!("{h}socks > infra/conf: failed to parse Socks user > json: cannot unmarshal number 4294967296 into Go struct field User.level of type uint32")
-        );
-        let d = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"account":{"value":1}}]}]}}]}"#;
-        assert_eq!(
-            outbound_settings_error(d).unwrap(),
-            format!("{h}socks > infra/conf: failed to parse Socks user > json: cannot unmarshal number into Go struct field User.account.value of type []uint8")
-        );
-        let f = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"account":1}]}]}}]}"#;
-        assert_eq!(
-            outbound_settings_error(f).unwrap(),
-            format!("{h}socks > infra/conf: failed to parse Socks user > json: cannot unmarshal number into Go struct field User.account of type serial.TypedMessage")
-        );
-        // 第二遍用 `Socks/HTTPAccount`；socks 的 account 文案是小写 `socks`。
-        let g = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"user":1}]}]}}]}"#;
-        assert_eq!(
-            outbound_settings_error(g).unwrap(),
-            format!("{h}socks > infra/conf: failed to parse socks account > json: cannot unmarshal number into Go struct field SocksAccount.user of type string")
-        );
-        let i = r#"{"outbounds":[{"protocol":"http","settings":{"servers":[{"address":"a.com","port":80,"users":[true]}]}}]}"#;
-        assert_eq!(
-            outbound_settings_error(i).unwrap(),
-            format!("{h}http > infra/conf: failed to parse HTTP user > json: cannot unmarshal bool into Go value of type protocol.User")
-        );
-        // `servers[]` 元素本身不是对象：解构体名，不带 `Go struct field`。
-        let j = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":["x"]}}]}"#;
-        assert_eq!(
-            outbound_settings_error(j).unwrap(),
-            "infra/conf: failed to build outbound config with tag  > infra/conf: failed to load outbound detour config for protocol socks > json: cannot unmarshal string into SocksClientConfig.servers.0 of type conf.SocksRemoteConfig"
-        );
-        // 合法与 `null` 形态放行。
-        let ok = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[null]}]}}]}"#;
+    fn batch359_socks_http_legacy_users_removed() {
+        for cfg in [
+            r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[1]}]}}]}"#,
+            r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"level":"x"}]}]}}]}"#,
+            r#"{"outbounds":[{"protocol":"http","settings":{"servers":[{"address":"a.com","port":80,"users":[true]}]}}]}"#,
+            r#"{"outbounds":[{"protocol":"socks","settings":{"servers":["x"]}}]}"#,
+        ] {
+            let e = outbound_settings_error(cfg).unwrap();
+            assert!(e.contains("has been removed and migrated to flat"), "{cfg}: {e}");
+        }
+        // 扁平写法的顶层 users 被忽略。
+        let ok = r#"{"outbounds":[{"protocol":"socks","settings":{"address":"a.com","port":1080,"users":[{"level":"x"}]}}]}"#;
         assert!(outbound_settings_error(ok).is_none());
-        // 顶层 `address` 存在时 `users` 完全不解析。
-        let ok2 = r#"{"outbounds":[{"protocol":"socks","settings":{"address":"a.com","port":1080,"users":[{"level":"x"}]}}]}"#;
-        assert!(outbound_settings_error(ok2).is_none());
     }
 
     #[test]
-    fn batch358_socks_http_outbound_shapes() {
-        let a = r#"{"outbounds":[{"protocol":"socks","settings":{"SERVERS":1}}]}"#;
-        let e = outbound_settings_error(a).expect("socks servers type");
-        assert!(
-            e.ends_with("failed to load outbound detour config for protocol socks > json: cannot unmarshal number into Go struct field SocksClientConfig.SERVERS of type []*conf.SocksRemoteConfig"),
-            "{e}"
-        );
-        let b = r#"{"outbounds":[{"protocol":"socks","settings":{"address":1,"port":1080}}]}"#;
-        let e = outbound_settings_error(b).expect("socks top address type");
-        assert!(
-            e.ends_with("protocol socks > infra/conf: invalid address: 1 > json: cannot unmarshal number into Go value of type string"),
-            "{e}"
-        );
-        let c = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":"1"}]}}]}"#;
-        let e = outbound_settings_error(c).expect("socks server port type");
-        assert!(
-            e.ends_with("json: cannot unmarshal string into Go struct field SocksClientConfig.servers.0.port of type uint16"),
-            "{e}"
-        );
-        let d = r#"{"outbounds":[{"protocol":"http","settings":{"servers":1}}]}"#;
-        let e = outbound_settings_error(d).expect("http servers type");
-        assert!(
-            e.ends_with("json: cannot unmarshal number into Go struct field HTTPClientConfig.servers of type []*conf.HTTPRemoteConfig"),
-            "{e}"
-        );
-        let f = r#"{"outbounds":[{"protocol":"http","settings":{"servers":[{"address":"a.com","port":80,"users":1}]}}]}"#;
-        let e = outbound_settings_error(f).expect("http server users type");
-        assert!(
-            e.ends_with("json: cannot unmarshal number into Go struct field HTTPClientConfig.servers.0.users of type []jsontext.Value"),
-            "{e}"
-        );
-        // 合法形态放行（`servers` 只有一个成员）。
-        let ok = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[]}]}}]}"#;
+    fn batch358_socks_http_legacy_servers_removed() {
+        for (cfg, proto) in [
+            (r#"{"outbounds":[{"protocol":"socks","settings":{"SERVERS":1}}]}"#, "socks"),
+            (r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":"1"}]}}]}"#, "socks"),
+            (r#"{"outbounds":[{"protocol":"http","settings":{"servers":1}}]}"#, "http"),
+            (r#"{"outbounds":[{"protocol":"http","settings":{"servers":[{"address":"a.com","port":80,"users":1}]}}]}"#, "http"),
+        ] {
+            let e = outbound_settings_error(cfg).unwrap();
+            assert!(e.contains("has been removed and migrated to flat"), "{proto} {cfg}: {e}");
+        }
+        // 扁平写法放行。
+        let ok = r#"{"outbounds":[{"protocol":"socks","settings":{"address":"a.com","port":1080}}]}"#;
         assert!(outbound_settings_error(ok).is_none());
     }
 
@@ -12269,85 +12206,35 @@ mod batch322_tests {
     #[test]
     fn proto_outbound_settings_match_official() {
         let u = "27848739-7e62-4138-9fd3-098a63964b6b";
-        // 地址非字符串：先 error 链的 `invalid address`，再 Go 的解码错
-        assert_eq!(
-            outbound_settings_error(&format!(
-                r#"{{"outbounds":[{{"tag":"out","protocol":"vmess","settings":{{"vnext":[{{"address":1,"port":443,"users":[{{"id":"{u}"}}]}}]}}}}]}}"#
-            ))
-            .unwrap(),
-            "infra/conf: failed to build outbound config with tag out > infra/conf: failed to load outbound detour config for protocol vmess > infra/conf: invalid address: 1 > json: cannot unmarshal number into Go value of type string"
-        );
-        // 端口：`uint16` 位宽 + 字面量
-        assert_eq!(
-            outbound_settings_error(&format!(
-                r#"{{"outbounds":[{{"tag":"out","protocol":"vmess","settings":{{"vnext":[{{"address":"1.2.3.4","port":70000,"users":[{{"id":"{u}"}}]}}]}}}}]}}"#
-            ))
-            .unwrap(),
-            "infra/conf: failed to build outbound config with tag out > infra/conf: failed to load outbound detour config for protocol vmess > json: cannot unmarshal number 70000 into Go struct field VMessOutboundConfig.vnext.0.port of type uint16"
-        );
-        assert_eq!(
-            outbound_settings_error(
-                r#"{"outbounds":[{"tag":"out","protocol":"shadowsocks","settings":{"servers":[{"address":"1.2.3.4","port":8388,"method":"aes-128-gcm","password":"p","level":256}]}}]}"#
-            )
-            .unwrap(),
-            "infra/conf: failed to build outbound config with tag out > infra/conf: failed to load outbound detour config for protocol shadowsocks > json: cannot unmarshal number 256 into Go struct field ShadowsocksClientConfig.servers.0.level of type uint8"
-        );
-        // 用户字段：`VMessAccount` / `Account`
-        assert_eq!(
-            outbound_settings_error(&format!(
-                r#"{{"outbounds":[{{"tag":"out","protocol":"vmess","settings":{{"vnext":[{{"address":"1.2.3.4","port":443,"users":[{{"id":"{u}","security":5}}]}}]}}}}]}}"#
-            ))
-            .unwrap(),
-            "infra/conf: failed to build outbound config with tag out > infra/conf: failed to build outbound handler for protocol vmess > infra/conf: invalid VMess user > json: cannot unmarshal number into Go struct field VMessAccount.security of type string"
-        );
-        assert!(outbound_settings_error(&format!(
-            r#"{{"outbounds":[{{"tag":"out","protocol":"vless","settings":{{"vnext":[{{"address":"10.0.0.1","port":443,"users":[{{"id":"{u}","level":"x"}}]}}]}}}}]}}"#
-        ))
-        .unwrap()
-        .ends_with("User.level of type uint32"));
-        // `users` 非数组 / 元素 null / `id: null`
-        assert!(outbound_settings_error(r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":5}]}}]}"#)
-        .unwrap()
-        .ends_with("VMessOutboundConfig.vnext.0.users of type []jsontext.Value"));
-        // `users` 非数组属解码期错，必须压过 Build 期的 address 缺失
+        // 旧嵌套写法的所有形态统一报 removed 迁移错误（解码期不再检查字段类型）。
+        for cfg in [
+            format!(r#"{{"outbounds":[{{"tag":"out","protocol":"vmess","settings":{{"vnext":[{{"address":1,"port":443,"users":[{{"id":"{u}"}}]}}]}}}}]}}"#),
+            format!(r#"{{"outbounds":[{{"tag":"out","protocol":"vmess","settings":{{"vnext":[{{"address":"1.2.3.4","port":70000,"users":[{{"id":"{u}"}}]}}]}}}}]}}"#),
+            r#"{"outbounds":[{"tag":"out","protocol":"shadowsocks","settings":{"servers":[{"address":"1.2.3.4","port":8388,"method":"aes-128-gcm","password":"p","level":256}]}}]}"#.to_string(),
+            r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"users":1.5}]}}]}"#.to_string(),
+        ] {
+            let e = outbound_settings_error(&cfg).unwrap();
+            assert!(e.contains("has been removed and migrated to flat"), "{cfg}: {e}");
+        }
+        // 扁平写法的真实校验。
         assert!(outbound_settings_error(
-            r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"users":1.5}]}}]}"#
-        )
-        .unwrap()
-        .ends_with("VLessOutboundConfig.vnext.0.users of type []jsontext.Value"));
-        // vnext 成员数不为 1：官方 Build 先判数量、再逐成员解 users，
-        // 后面成员里的 users 类型错不会露头
-        assert!(
-            outbound_settings_error(
-                r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[]},{"address":"1.2.3.4","port":443,"users":[5]}]}}]}"#
-            )
-            .unwrap()
-            .contains("VMess settings: \"vnext\" should have one and only one member")
-        );
-        assert!(outbound_settings_error(
-            r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[null]}]}}]}"#
-        )
-        .unwrap()
-        .ends_with("failed to build outbound handler for protocol vmess > common/uuid: invalid UUID: "));
-        assert!(outbound_settings_error(
-            r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"10.0.0.1","port":443,"users":[{"id":null}]}]}}]}"#
-        )
-        .unwrap()
-        .ends_with("failed to build outbound handler for protocol vless > common/uuid: invalid UUID: "));
-        // 端口 0 / address 缺失
-        assert!(outbound_settings_error(
-            r#"{"outbounds":[{"protocol":"shadowsocks","settings":{"servers":[{"address":"1.2.3.4","port":0,"method":"aes-128-gcm","password":"p"}]}}]}"#
+            r#"{"outbounds":[{"protocol":"shadowsocks","settings":{"address":"1.2.3.4","port":0,"method":"aes-128-gcm","password":"p"}}]}"#
         )
         .unwrap()
         .ends_with("failed to build outbound handler for protocol shadowsocks > infra/conf: Invalid Shadowsocks port."));
         assert!(outbound_settings_error(
-            r#"{"outbounds":[{"protocol":"trojan","settings":{"servers":[{"port":443,"password":"p"}]}}]}"#
+            r#"{"outbounds":[{"protocol":"trojan","settings":{"port":443}}]}"#
         )
         .unwrap()
-        .ends_with("failed to build outbound handler for protocol trojan > infra/conf: Trojan server address is not set."));
-        // 合法配置不报错
+        .ends_with("failed to build outbound handler for protocol trojan > infra/conf: Trojan password is not specified."));
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"protocol":"vmess","settings":{"address":"1.2.3.4","port":443}}]}"#
+        )
+        .unwrap()
+        .ends_with("failed to build outbound handler for protocol vmess > common/uuid: invalid UUID: "));
+        // 合法扁平配置。
         assert!(outbound_settings_error(&format!(
-            r#"{{"outbounds":[{{"protocol":"vmess","settings":{{"vnext":[{{"address":"1.2.3.4","port":443,"users":[{{"id":"{u}","alterId":"zz"}}]}}]}}}}]}}"#
+            r#"{{"outbounds":[{{"protocol":"vmess","settings":{{"address":"1.2.3.4","port":443,"id":"{u}"}}}}]}}"#
         ))
         .is_none());
     }
@@ -12797,23 +12684,16 @@ mod settings_type_tests {
     /// 官方先把 `vnext[].users` 的每个成员 `json.Unmarshal` 成 `protocol.User`：非对象
     /// （null 除外）直接报类型错，早于 uuid 与 encryption 检查；vless 与 vmess 文案前缀不同。
     #[test]
-    fn vnext_users_element_type_error() {
-        let vl = r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"USERS":[[]]}]}}]}"#;
-        let msg = outbound_settings_error(vl).unwrap();
-        assert!(
-            msg.ends_with("failed to build outbound handler for protocol vless > infra/conf: VLESS users: invalid user > json: cannot unmarshal array into Go value of type protocol.User"),
-            "{msg}"
-        );
-        let vm = r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"a.com","port":443,"users":["x"]}]}}]}"#;
-        let msg = outbound_settings_error(vm).unwrap();
-        assert!(
-            msg.contains("invalid VMess user > json: cannot unmarshal string"),
-            "{msg}"
-        );
-        // null 成员按 Go 语义解成零值用户，落到空 UUID 报错。
-        let nul = r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"users":[null]}]}}]}"#;
-        let msg = outbound_settings_error(nul).unwrap();
-        assert!(msg.ends_with("common/uuid: invalid UUID: "), "{msg}");
+    fn legacy_nested_settings_all_report_removed_feature() {
+        // 26.12.22：嵌套 settings 整体失效，元素级别的类型错不再出现。
+        for cfg in [
+            r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"USERS":[[]]}]}}]}"#,
+            r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"a.com","port":443,"users":["x"]}]}}]}"#,
+            r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"users":[null]}]}}]}"#,
+        ] {
+            let msg = outbound_settings_error(cfg).unwrap();
+            assert!(msg.contains("has been removed and migrated to flat"), "{cfg}: {msg}");
+        }
     }
 
     /// 官方 `OutboundDetourConfig.Build` 先 `StreamSetting.Build()` 再进 handler：同一份
@@ -12847,31 +12727,17 @@ mod settings_type_tests {
     /// `FieldStack` 拼接），`match` 仍按小写查表。
     #[test]
     fn struct_field_path_keeps_input_key_case() {
+        // 嵌套 settings 已不做字段解码，大小写只影响 removed 判定的匹配（Go 忽略大小写）。
         let e = outbound_settings_error(
             r#"{"outbounds":[{"tag":"t","protocol":"vless","settings":{"VNEXT":[{"address":"a.com","PORT":"x"}]}}]}"#,
         )
         .unwrap();
-        assert!(
-            e.ends_with("VLessOutboundConfig.VNEXT.0.PORT of type uint16"),
-            "{e}"
-        );
+        assert!(e.contains("has been removed and migrated to flat"), "{e}");
         let e = outbound_settings_error(
             r#"{"outbounds":[{"tag":"t","protocol":"vmess","settings":{"VNext":true}}]}"#,
         )
         .unwrap();
-        assert!(
-            e.ends_with("VMessOutboundConfig.VNext of type []*conf.VMessOutboundTarget"),
-            "{e}"
-        );
-        // 小写输入照旧回显小写
-        let e = outbound_settings_error(
-            r#"{"outbounds":[{"tag":"t","protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"USERS":1}]}}]}"#,
-        )
-        .unwrap();
-        assert!(
-            e.ends_with("VLessOutboundConfig.vnext.0.USERS of type []jsontext.Value"),
-            "{e}"
-        );
+        assert!(e.contains("has been removed and migrated to flat"), "{e}");
     }
 
     /// port 段用 JSON 还原后的文本：`"\u0000"` 取到 NUL，报错按 Go `%q` 写 `\x00`。
@@ -13991,370 +13857,122 @@ mod proto_settings_tests {
     }
 
     #[test]
-    fn proto_array_shape_errors() {
-        let e = err(r#"{"vnext":"x"}"#, "vmess", "t");
-        assert!(
-            e.contains("VMessOutboundConfig.vnext of type []*conf.VMessOutboundTarget"),
-            "{}",
-            e
-        );
-        assert!(
-            e.contains("failed to load outbound detour config for protocol vmess"),
-            "{}",
-            e
-        );
-
-        let e = err(r#"{"vnext":123}"#, "vless", "t");
-        assert!(
-            e.contains("VLessOutboundConfig.vnext of type []*conf.VLessOutboundVnext"),
-            "{}",
-            e
-        );
-
-        let e = err(r#"{"servers":{}}"#, "shadowsocks", "t");
-        assert!(
-            e.contains("ShadowsocksClientConfig.servers of type []*conf.ShadowsocksServerTarget"),
-            "{}",
-            e
-        );
-
-        let e = err(r#"{"servers":true}"#, "trojan", "t");
-        assert!(
-            e.contains("TrojanClientConfig.servers of type []*conf.TrojanServerTarget"),
-            "{}",
-            e
-        );
-
-        // 数组元素非对象。
-        let e = err(r#"{"vnext":[123]}"#, "vmess", "t");
-        assert!(
-            e.contains("VMessOutboundConfig.vnext.0 of type conf.VMessOutboundTarget"),
-            "{}",
-            e
-        );
-
-        // 元素为 null 时解码期跳过、Build 期也跳过，最终放行。
-        assert!(proto_settings_error(
-            r#"{"vnext":[null]}"#,
-            &settings(r#"{"vnext":[null]}"#),
-            "vmess",
-            "t"
-        )
-        .is_none());
+    fn proto_legacy_shape_errors_report_removed_feature() {
+        // 旧写法无论形态（非数组 / 元素非对象 / null）都先撞 removed 判定。
+        for (cfg, proto) in [
+            (r#"{"vnext":"x"}"#, "vmess"),
+            (r#"{"vnext":123}"#, "vless"),
+            (r#"{"vnext":[123]}"#, "vmess"),
+            (r#"{"vnext":[null]}"#, "vmess"),
+            (r#"{"servers":{}}"#, "shadowsocks"),
+            (r#"{"servers":true}"#, "trojan"),
+        ] {
+            let e = err(cfg, proto, "t");
+            assert!(e.contains("has been removed and migrated to flat"), "{proto} {cfg}: {e}");
+        }
     }
 
     #[test]
-    fn proto_address_port_and_field_decode_errors() {
-        // address 非字符串。
-        let e = err(r#"{"vnext":[{"address":123,"port":443}]}"#, "vmess", "t");
-        assert!(e.contains("invalid address: 123"), "{}", e);
-        assert!(
-            e.contains("cannot unmarshal number into Go value of type string"),
-            "{}",
-            e
-        );
-
-        // port 超出 uint16 / 负数。
-        let e = err(r#"{"vnext":[{"address":"a","port":70000}]}"#, "vmess", "t");
-        assert!(
-            e.contains("VMessOutboundConfig.vnext.0.port of type uint16"),
-            "{}",
-            e
-        );
-        let e = err(
-            r#"{"servers":[{"address":"a","port":-1}]}"#,
-            "shadowsocks",
-            "t",
-        );
-        assert!(
-            e.contains("ShadowsocksClientConfig.servers.0.port of type uint16"),
-            "{}",
-            e
-        );
-
-        // shadowsocks method/password/email。
-        let e = err(
-            r#"{"servers":[{"address":"a","port":8388,"method":1}]}"#,
-            "shadowsocks",
-            "t",
-        );
-        assert!(e.contains("servers.0.method of type string"), "{}", e);
-        let e = err(
-            r#"{"servers":[{"address":"a","port":8388,"password":false}]}"#,
-            "shadowsocks",
-            "t",
-        );
-        assert!(e.contains("servers.0.password of type string"), "{}", e);
-        let e = err(
-            r#"{"servers":[{"address":"a","port":8388,"email":1}]}"#,
-            "shadowsocks",
-            "t",
-        );
-        assert!(e.contains("servers.0.email of type string"), "{}", e);
-
-        // trojan password/email。
-        let e = err(
-            r#"{"servers":[{"address":"a","port":443,"password":1}]}"#,
-            "trojan",
-            "t",
-        );
-        assert!(e.contains("servers.0.password of type string"), "{}", e);
-        let e = err(
-            r#"{"servers":[{"address":"a","port":443,"email":false}]}"#,
-            "trojan",
-            "t",
-        );
-        assert!(e.contains("servers.0.email of type string"), "{}", e);
-
-        // ss/trojan level 为 uint8。
-        let e = err(
-            r#"{"servers":[{"address":"a","port":8388,"level":256}]}"#,
-            "shadowsocks",
-            "t",
-        );
-        assert!(e.contains("servers.0.level of type uint8"), "{}", e);
-        let e = err(
-            r#"{"servers":[{"address":"a","port":443,"level":-1}]}"#,
-            "trojan",
-            "t",
-        );
-        assert!(e.contains("servers.0.level of type uint8"), "{}", e);
+    fn proto_legacy_nested_settings_report_removed_feature() {
+        // 26.12.22 把出站的嵌套 settings（vnext / servers）换成 `json.RawMessage` 占位，
+        // 任何字段都不会再被解码，统一在 Build 期报 removed 迁移错误。
+        for (cfg, proto) in [
+            (r#"{"vnext":[{"address":123,"port":443}]}"#, "vmess"),
+            (r#"{"vnext":[{"address":"a","port":70000}]}"#, "vmess"),
+            (r#"{"servers":[{"address":"a","port":-1}]}"#, "shadowsocks"),
+            (r#"{"servers":[{"address":"a","port":8388,"method":1}]}"#, "shadowsocks"),
+            (r#"{"servers":[{"address":"a","port":443,"password":1}]}"#, "trojan"),
+            (r#"{"servers":[{"address":"a","port":443,"level":-1}]}"#, "trojan"),
+        ] {
+            let e = err(cfg, proto, "t");
+            assert!(e.contains("has been removed and migrated to flat"), "{proto} {cfg}: {e}");
+        }
     }
 
     #[test]
-    fn proto_build_address_missing() {
-        // vmess 的 `Build` 先断言 users 数量，再判 address。
-        let e = err(r#"{"vnext":[{}]}"#, "vmess", "t");
-        assert!(
-            e.contains("VMess vnext: \"users\" should have one and only one member"),
-            "{}",
-            e
-        );
-        let e = err(
-            r#"{"vnext":[{"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}"#,
-            "vmess",
-            "t",
-        );
-        assert!(e.contains("VMess vnext: \"address\" is not set"), "{}", e);
-        assert!(
-            e.contains("failed to build outbound handler for protocol vmess"),
-            "{}",
-            e
-        );
-
-        let e = err(r#"{"vnext":[{"address":null}]}"#, "vless", "t");
-        assert!(e.contains("VLESS vnext: \"address\" is not set"), "{}", e);
-
-        let e = err(r#"{"servers":[{}]}"#, "shadowsocks", "t");
-        assert!(
-            e.contains("Shadowsocks server address is not set."),
-            "{}",
-            e
-        );
-
-        let e = err(r#"{"servers":[{}]}"#, "trojan", "t");
-        assert!(e.contains("Trojan server address is not set."), "{}", e);
+    fn proto_legacy_address_missing_report_removed() {
+        for (cfg, proto) in [
+            (r#"{"vnext":[{}]}"#, "vmess"),
+            (r#"{"vnext":[{"address":null}]}"#, "vless"),
+            (r#"{"servers":[{}]}"#, "shadowsocks"),
+            (r#"{"servers":[{}]}"#, "trojan"),
+        ] {
+            let e = err(cfg, proto, "t");
+            assert!(e.contains("has been removed and migrated to flat"), "{proto} {cfg}: {e}");
+        }
     }
 
     #[test]
     fn proto_build_ss_trojan_port() {
-        // ss/trojan 缺端口、端口为 0 或 null 均报 Build 期错误。
-        let e = err(r#"{"servers":[{"address":"a"}]}"#, "shadowsocks", "t");
+        // 扁平写法下 ss/trojan 缺端口或端口为 0 均报 Build 期错误。
+        let e = err(r#"{"method":"aes-128-gcm","password":"pw"}"#, "shadowsocks", "t");
         assert!(e.contains("Invalid Shadowsocks port."), "{}", e);
         let e = err(
-            r#"{"servers":[{"address":"a","port":0}]}"#,
+            r#"{"method":"aes-128-gcm","password":"pw","port":0}"#,
             "shadowsocks",
             "t",
         );
         assert!(e.contains("Invalid Shadowsocks port."), "{}", e);
-        let e = err(
-            r#"{"servers":[{"address":"a","port":null}]}"#,
-            "trojan",
-            "t",
-        );
+        let e = err(r#"{"password":"p","port":null}"#, "trojan", "t");
         assert!(e.contains("Invalid Trojan port."), "{}", e);
-
-        // vmess/vless 不校验端口，仅有地址即放行。
-        assert!(proto_settings_error(
-            r#"{"vnext":[{"address":"a","users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}"#,
-            &settings(
-                r#"{"vnext":[{"address":"a","users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}"#
-            ),
-            "vmess",
-            "t"
-        )
-        .is_none());
-        // vless `vnext` 成员没有 `users`：Build 期 members 数为 0，报「只有一个成员」。
-        let e = proto_settings_error(
-            r#"{"vnext":[{"address":"a"}]}"#,
-            &settings(r#"{"vnext":[{"address":"a"}]}"#),
-            "vless",
-            "t",
-        )
-        .expect("缺 users 要报错");
-        assert!(
-            e.ends_with(
-                "infra/conf: VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead"
-            ),
-            "{e}"
-        );
-
-        // ss 合法端口放行。
-        assert!(proto_settings_error(
-            r#"{"servers":[{"address":"a","port":8388}]}"#,
-            &settings(r#"{"servers":[{"address":"a","port":8388}]}"#),
-            "shadowsocks",
-            "t"
-        )
-        .is_none());
     }
 
     #[test]
-    fn proto_vmess_vless_users() {
-        // users 非数组。
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":"x"}]}"#,
-            "vmess",
-            "t",
-        );
+    fn proto_legacy_users_report_removed_feature() {
+        for (cfg, proto) in [
+            (r#"{"vnext":[{"address":"a","port":443,"users":"x"}]}"#, "vmess"),
+            (r#"{"vnext":[{"address":"a","port":443,"users":[null]}]}"#, "vmess"),
+            (r#"{"vnext":[{"address":"a","port":443,"users":[123]}]}"#, "vless"),
+            (r#"{"vnext":[{"address":"a","port":443,"users":[{"id":123}]}]}"#, "vless"),
+        ] {
+            let e = err(cfg, proto, "t");
+            assert!(e.contains("has been removed and migrated to flat"), "{proto} {cfg}: {e}");
+        }
+        // 扁平写法才有真实校验：id 非法报 UUID 错。
+        let e = err(r#"{"address":"a","port":443,"id":"zzz-not-a-uuid"}"#, "vless", "t");
+        assert!(e.contains("common/uuid: invalid UUID: "), "{e}");
+        // 合法扁平配置放行。
+        let vless = r#"{"address":"a","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}"#;
         assert!(
-            e.contains("VMessOutboundConfig.vnext.0.users of type []jsontext.Value"),
-            "{}",
-            e
+            proto_settings_error(vless, &settings(vless), "vless", "t").is_none()
         );
-
-        // user 为 null / 非对象。
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[null]}]}"#,
-            "vmess",
-            "t",
-        );
-        assert!(e.contains("common/uuid: invalid UUID: "), "{}", e);
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[123]}]}"#,
-            "vless",
-            "t",
-        );
-        assert!(
-            e.contains("cannot unmarshal number into Go value of type protocol.User"),
-            "{}",
-            e
-        );
-        assert!(e.contains("VLESS users: invalid user > "), "{}", e);
-
-        // vmess user 字段类型。
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[{"id":123}]}]}"#,
-            "vmess",
-            "t",
-        );
-        assert!(e.contains("VMessAccount.id of type string"), "{}", e);
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[{"level":"x"}]}]}"#,
-            "vmess",
-            "t",
-        );
-        assert!(e.contains("User.level of type uint32"), "{}", e);
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[{"security":1}]}]}"#,
-            "vmess",
-            "t",
-        );
-        assert!(e.contains("VMessAccount.security of type string"), "{}", e);
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[{"experiments":false}]}]}"#,
-            "vmess",
-            "t",
-        );
-        assert!(
-            e.contains("VMessAccount.experiments of type string"),
-            "{}",
-            e
-        );
-
-        // vless user 字段类型。
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[{"id":123}]}]}"#,
-            "vless",
-            "t",
-        );
-        assert!(e.contains("Account.id of type string"), "{}", e);
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[{"flow":1}]}]}"#,
-            "vless",
-            "t",
-        );
-        assert!(e.contains("Account.flow of type string"), "{}", e);
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[{"encryption":false}]}]}"#,
-            "vless",
-            "t",
-        );
-        assert!(e.contains("Account.encryption of type string"), "{}", e);
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[{"level":-1}]}]}"#,
-            "vless",
-            "t",
-        );
-        assert!(e.contains("User.level of type uint32"), "{}", e);
-
-        // user id 为 null 报 UUID 错。
-        let e = err(
-            r#"{"vnext":[{"address":"a","port":443,"users":[{"id":null}]}]}"#,
-            "vless",
-            "t",
-        );
-        assert!(e.contains("common/uuid: invalid UUID: "), "{}", e);
-
-        // 合法 user 放行。
-        let vmess = r#"{"vnext":[{"address":"a","port":443,"users":[{"id":"u","level":1,"security":"auto","experiments":""}]}]}"#;
-        assert!(proto_settings_error(vmess, &settings(vmess), "vmess", "t").is_none());
-        let vless = r#"{"vnext":[{"address":"a","port":443,"users":[{"id":"u","level":1,"flow":"xtls-rprx-vision","encryption":"none"}]}]}"#;
-        assert!(proto_settings_error(vless, &settings(vless), "vless", "t").is_none());
     }
 
     #[test]
     fn proto_vless_reverse_and_full_valid() {
-        // vless reverse 非对象 / tag 非字符串。
+        // vless reverse 非对象 / tag 非字符串仍按扁平字段解码报类型错。
         let e = err(r#"{"reverse":"x"}"#, "vless", "t");
         assert!(
             e.contains("VLessOutboundConfig.reverse of type conf.VLessReverseConfig"),
             "{}",
             e
         );
-        // Go 的 `UnmarshalTypeError.Field` 回显**输入键**原文（`tag` 就报 `tag`）。
         let e = err(r#"{"reverse":{"tag":123}}"#, "vless", "t");
         assert!(
             e.contains("VLessOutboundConfig.reverse.tag of type string"),
             "{}",
             e
         );
-        let e = err(r#"{"reverse":{"TAG":123}}"#, "vless", "t");
-        assert!(
-            e.contains("VLessOutboundConfig.reverse.TAG of type string"),
-            "{}",
-            e
-        );
-        // reverse 为 null 本身不报错（vnext 缺失仍按成员数断言，见官方 Build）。
-        let e = err(r#"{"reverse":null}"#, "vless", "t");
-        assert!(
-            e.contains("VLESS settings: \"vnext\" should have one and only one member"),
-            "{}",
-            e
-        );
+        // reverse 为 null 本身不报错：扁平写法不再要求 vnext。
+        assert!(proto_settings_error(
+            r#"{"reverse":null,"address":"10.0.0.1","port":443,"id":"u","encryption":"none"}"#,
+            &settings(r#"{"reverse":null,"address":"10.0.0.1","port":443,"id":"u","encryption":"none"}"#),
+            "vless",
+            "t"
+        )
+        .is_none());
 
-        // 四协议完整合法配置。
-        let vmess =
-            r#"{"vnext":[{"address":"1.2.3.4","port":443,"users":[{"id":"u","level":0}]}]}"#;
+        // 四协议扁平完整合法配置（vless 用私网地址避开 TLS 前置校验）。
+        let vmess = r#"{"address":"10.0.0.1","port":443,"id":"u","security":"auto"}"#;
         assert!(proto_settings_error(vmess, &settings(vmess), "vmess", "t").is_none());
-        let vless = r#"{"vnext":[{"address":"1.2.3.4","port":443,"users":[{"id":"u","encryption":"none"}]}],"reverse":{"tag":"r"}}"#;
+        let vless = r#"{"address":"10.0.0.1","port":443,"id":"u","encryption":"none","reverse":{"tag":"r"}}"#;
         assert!(proto_settings_error(vless, &settings(vless), "vless", "t").is_none());
-        let ss = r#"{"servers":[{"address":"1.2.3.4","port":8388,"method":"aes-256-gcm","password":"p","email":"e","level":1}]}"#;
+        let ss = r#"{"address":"1.2.3.4","port":8388,"method":"aes-256-gcm","password":"p","email":"e","level":1}"#;
         assert!(proto_settings_error(ss, &settings(ss), "shadowsocks", "t").is_none());
-        let trojan = r#"{"servers":[{"address":"1.2.3.4","port":443,"password":"p","email":"e","level":1}]}"#;
+        let trojan = r#"{"address":"1.2.3.4","port":443,"password":"p","email":"e","level":1}"#;
         assert!(proto_settings_error(trojan, &settings(trojan), "trojan", "t").is_none());
         // 未知字段忽略。
-        let extra = r#"{"servers":[{"address":"a","port":443,"unknown":1}]}"#;
+        let extra = r#"{"address":"a","port":443,"password":"p","unknown":1}"#;
         assert!(proto_settings_error(extra, &settings(extra), "trojan", "t").is_none());
     }
 }
@@ -15773,13 +15391,9 @@ mod outbound_build_tests {
 
     #[test]
     fn outbound_settings_dispatch() {
-        // vmess → proto_settings_error。
+        // vmess → 旧 vnext 写法报 removed。
         let e = err(r#"{"protocol":"vmess","tag":"t","settings":{"vnext":"x"}}"#);
-        assert!(
-            e.contains("VMessOutboundConfig.vnext of type []*conf.VMessOutboundTarget"),
-            "{}",
-            e
-        );
+        assert!(e.contains("has been removed and migrated to flat"), "{}", e);
 
         // freedom → freedom_settings_error。
         let e = err(r#"{"protocol":"freedom","settings":{"domainStrategy":123}}"#);
@@ -15831,8 +15445,12 @@ mod outbound_build_tests {
         assert!(ok(
             r#"{"protocol":"dns","settings":{"port":53,"network":"udp"}}"#
         ));
+        // 26.12.22 的扁平出站写法。
         assert!(ok(
-            r#"{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[{"id":"u"}]}]}}"#
+            r#"{"protocol":"vmess","settings":{"address":"1.2.3.4","port":443,"id":"u"}}"#
+        ));
+        assert!(ok(
+            r#"{"protocol":"vless","settings":{"address":"10.0.0.1","port":443,"id":"u","encryption":"none"}}"#
         ));
         assert!(ok(
             r#"{"protocol":"socks","settings":{"address":"1.2.3.4","port":1080,"user":"u","pass":"p"}}"#
