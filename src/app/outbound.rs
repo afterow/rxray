@@ -118,6 +118,11 @@ pub(crate) struct ProxyOut {
     /// **独立的** xudp 管理器（自己的载波池，上限就是这个值），与 mux 的载波池
     /// 互不相干；0 表示没开（UDP 跟 TCP 一样落在 mux 池）。
     pub(crate) xudp_concurrency: usize,
+    /// mux 的 `maxReuseTimes`（官方 `ClientStrategy.MaxReuseTimes`）：一条 TCP 载波累计承载
+    /// 这么多会话后不再复用，0 表示不限。xdrive 载波固定 65535。
+    pub(crate) max_reuse_times: u32,
+    /// `xudpMaxReuseTimes`：xudp 池的同名参数。
+    pub(crate) xudp_max_reuse_times: u32,
     pub(crate) next: std::sync::atomic::AtomicUsize,
     /// 在途隧道数，供 `balancerTag` 的 `leastLoad` 使用。
     pub(crate) inflight: std::sync::atomic::AtomicUsize,
@@ -166,6 +171,8 @@ impl ProxyOut {
             mux_concurrency: 128,
             udp443: "reject".to_string(),
             xudp_concurrency: 0,
+            max_reuse_times: 0,
+            xudp_max_reuse_times: 0,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),

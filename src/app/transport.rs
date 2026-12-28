@@ -1159,7 +1159,6 @@ pub(crate) async fn open_transport_inner(
 
 pub(crate) struct MuxPoolEntry {
     pub(crate) worker: std::sync::Arc<mux::Worker>,
-    pub(crate) created: std::time::Instant,
 }
 
 pub(crate) type MuxPool = std::sync::OnceLock<
@@ -1197,6 +1196,19 @@ fn mux_key_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     let map = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
     std::sync::Arc::clone(g.entry(key.to_string()).or_default())
+}
+
+/// 载波能否再承载一个新会话（官方 `ClientWorker.TryAdmit` 的拒绝条件取反）：
+/// 存活、`active < MaxInnerConns`、`count < MaxReuseTimes`（0 表示不限）。
+/// 官方不再有「载波寿命」这种上限，所以这里不按创建时间淘汰。
+pub(crate) fn mux_can_reuse(
+    alive: bool,
+    active: usize,
+    count: u32,
+    inner_conns: usize,
+    reuse_times: u32,
+) -> bool {
+    alive && (inner_conns == 0 || active < inner_conns) && (reuse_times == 0 || count < reuse_times)
 }
 
 /// mux 载波拨号时官方打的两行客户端日志。官方 mux 工厂用新建的 ctx（没有 conn id），
@@ -1283,6 +1295,8 @@ pub(crate) async fn mux_acquire(
     flow: Option<&str>,
     ss: &StreamSettings,
     concurrency: usize,
+    // `settings.multiplex.maxReuseTimes`（0 = 不限）：池选择时按 count 判上限。
+    max_reuse_times: u32,
     via: Option<std::net::IpAddr>,
     // vless 出站开了 VLESS Encryption 时，mux 的载波也要先过 enc 层
     // （官方 `proxy/vless/outbound` 先 `ClientInstance.Handshake`，再写 mux 请求）。
@@ -1292,7 +1306,6 @@ pub(crate) async fn mux_acquire(
     // 混用一个池会让 UDP 会话占掉 TCP 的载波余量，载波条数与归属都和官方不同。
     scope: &str,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
-    const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let key = format!("{scope}|{}", mux_pool_key(server, uuid, flow, ss, via));
     let key_lock = mux_key_lock(&key);
     let _key_guard = key_lock.lock().await;
@@ -1300,10 +1313,13 @@ pub(crate) async fn mux_acquire(
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
             for entry in list {
-                if entry.worker.is_alive()
-                    && entry.worker.active() < concurrency
-                    && entry.created.elapsed() < WORKER_LIFETIME
-                {
+                if mux_can_reuse(
+                    entry.worker.is_alive(),
+                    entry.worker.active(),
+                    entry.worker.count(),
+                    concurrency,
+                    max_reuse_times,
+                ) {
                     return Ok(std::sync::Arc::clone(&entry.worker));
                 }
             }
@@ -1335,7 +1351,6 @@ pub(crate) async fn mux_acquire(
     list.retain(|e| e.worker.is_alive());
     list.push(std::sync::Arc::new(MuxPoolEntry {
         worker: std::sync::Arc::clone(&worker),
-        created: std::time::Instant::now(),
     }));
     Ok(worker)
 }
@@ -1375,10 +1390,10 @@ pub(crate) async fn mux_acquire_vmess(
     security: u8,
     experiments: Option<String>,
     concurrency: usize,
+    max_reuse_times: u32,
     via: Option<std::net::IpAddr>,
     scope: &str,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
-    const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let key = format!(
         "{scope}|vmess|{}|{}",
         mux_pool_key(server, uuid, None, ss, via),
@@ -1390,10 +1405,13 @@ pub(crate) async fn mux_acquire_vmess(
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
             for entry in list {
-                if entry.worker.is_alive()
-                    && entry.worker.active() < concurrency
-                    && entry.created.elapsed() < WORKER_LIFETIME
-                {
+                if mux_can_reuse(
+                    entry.worker.is_alive(),
+                    entry.worker.active(),
+                    entry.worker.count(),
+                    concurrency,
+                    max_reuse_times,
+                ) {
                     return Ok(std::sync::Arc::clone(&entry.worker));
                 }
             }
@@ -1424,7 +1442,6 @@ pub(crate) async fn mux_acquire_vmess(
     list.retain(|e| e.worker.is_alive());
     list.push(std::sync::Arc::new(MuxPoolEntry {
         worker: std::sync::Arc::clone(&worker),
-        created: std::time::Instant::now(),
     }));
     Ok(worker)
 }
@@ -1495,10 +1512,10 @@ pub(crate) async fn mux_acquire_trojan(
     password: &str,
     ss: &StreamSettings,
     concurrency: usize,
+    max_reuse_times: u32,
     via: Option<std::net::IpAddr>,
     scope: &str,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
-    const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(password, &mut hasher);
     let key = format!(
@@ -1512,10 +1529,13 @@ pub(crate) async fn mux_acquire_trojan(
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
             for entry in list {
-                if entry.worker.is_alive()
-                    && entry.worker.active() < concurrency
-                    && entry.created.elapsed() < WORKER_LIFETIME
-                {
+                if mux_can_reuse(
+                    entry.worker.is_alive(),
+                    entry.worker.active(),
+                    entry.worker.count(),
+                    concurrency,
+                    max_reuse_times,
+                ) {
                     return Ok(std::sync::Arc::clone(&entry.worker));
                 }
             }
@@ -1540,7 +1560,6 @@ pub(crate) async fn mux_acquire_trojan(
     list.retain(|e| e.worker.is_alive());
     list.push(std::sync::Arc::new(MuxPoolEntry {
         worker: std::sync::Arc::clone(&worker),
-        created: std::time::Instant::now(),
     }));
     Ok(worker)
 }
@@ -1551,9 +1570,9 @@ pub(crate) async fn mux_acquire_trojan(
 pub(crate) async fn mux_acquire_hop(
     hop: &crate::sockopt::DialerHop,
     concurrency: usize,
+    max_reuse_times: u32,
     scope: &str,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
-    const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let key = format!(
         "{scope}|hop|{:?}|{}|{}|{}",
         hop.kind,
@@ -1567,10 +1586,13 @@ pub(crate) async fn mux_acquire_hop(
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
             for entry in list {
-                if entry.worker.is_alive()
-                    && entry.worker.active() < concurrency
-                    && entry.created.elapsed() < WORKER_LIFETIME
-                {
+                if mux_can_reuse(
+                    entry.worker.is_alive(),
+                    entry.worker.active(),
+                    entry.worker.count(),
+                    concurrency,
+                    max_reuse_times,
+                ) {
                     return Ok(std::sync::Arc::clone(&entry.worker));
                 }
             }
@@ -1609,7 +1631,6 @@ pub(crate) async fn mux_acquire_hop(
     list.retain(|e| e.worker.is_alive());
     list.push(std::sync::Arc::new(MuxPoolEntry {
         worker: std::sync::Arc::clone(&worker),
-        created: std::time::Instant::now(),
     }));
     Ok(worker)
 }
@@ -1622,10 +1643,10 @@ pub(crate) async fn mux_acquire_ss(
     method: &SsMethod,
     password: &str,
     concurrency: usize,
+    max_reuse_times: u32,
     via: Option<std::net::IpAddr>,
     scope: &str,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
-    const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let ss = StreamSettings::default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(password, &mut hasher);
@@ -1641,10 +1662,13 @@ pub(crate) async fn mux_acquire_ss(
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
             for entry in list {
-                if entry.worker.is_alive()
-                    && entry.worker.active() < concurrency
-                    && entry.created.elapsed() < WORKER_LIFETIME
-                {
+                if mux_can_reuse(
+                    entry.worker.is_alive(),
+                    entry.worker.active(),
+                    entry.worker.count(),
+                    concurrency,
+                    max_reuse_times,
+                ) {
                     return Ok(std::sync::Arc::clone(&entry.worker));
                 }
             }
@@ -1699,7 +1723,6 @@ pub(crate) async fn mux_acquire_ss(
     list.retain(|e| e.worker.is_alive());
     list.push(std::sync::Arc::new(MuxPoolEntry {
         worker: std::sync::Arc::clone(&worker),
-        created: std::time::Instant::now(),
     }));
     Ok(worker)
 }
@@ -2029,5 +2052,26 @@ mod pool_scope_tests {
         assert_ne!(mux_key, xudp_key);
         assert!(mux_key.starts_with("mux|"));
         assert!(xudp_key.starts_with("xudp|"));
+    }
+
+    /// 官方 `ClientWorker.TryAdmit`：`m.Closed()` / `count == 65535` /
+    /// `MaxInnerConns > 0 && active >= MaxInnerConns` /
+    /// `MaxReuseTimes > 0 && count >= MaxReuseTimes` 任一条成立就不复用这条载波。
+    #[test]
+    fn mux_can_reuse_matches_try_admit() {
+        // 0 表示不限：并发与复用次数都不设上限，只看载波是否还活着。
+        assert!(mux_can_reuse(true, 0, 0, 0, 0));
+        assert!(mux_can_reuse(true, 100, 65534, 0, 0));
+        assert!(!mux_can_reuse(false, 0, 0, 0, 0), "死掉的载波不复用");
+        // 并发上限：`active` 达到上限就换新载波（官方 `>=`，不是 `>`）。
+        assert!(mux_can_reuse(true, 7, 7, 8, 0));
+        assert!(!mux_can_reuse(true, 8, 8, 8, 0));
+        // 复用次数上限：`count` 达到上限就换新载波。
+        assert!(mux_can_reuse(true, 0, 4, 0, 5));
+        assert!(!mux_can_reuse(true, 0, 5, 0, 5));
+        // 两个上限同时设：任一触发即拒绝。
+        assert!(!mux_can_reuse(true, 8, 1, 8, 5));
+        assert!(!mux_can_reuse(true, 1, 5, 8, 5));
+        assert!(mux_can_reuse(true, 7, 4, 8, 5));
     }
 }

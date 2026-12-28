@@ -801,6 +801,12 @@ pub(crate) async fn handle_udp_mux(
     } else {
         ("mux", mux_concurrency)
     };
+    // 官方 `ClientStrategy` 随池走：xudp 池用 `xudpMaxReuseTimes`，TCP 池用 `maxReuseTimes`。
+    let reuse_times = if xudp_concurrency > 0 {
+        out.map(|o| o.xudp_max_reuse_times).unwrap_or(0)
+    } else {
+        out.map(|o| o.max_reuse_times).unwrap_or(0)
+    };
     let via = ctx.via_for_conn(
         outbound_tag,
         client.local_addr().ok().map(|a| a.ip()),
@@ -821,6 +827,11 @@ pub(crate) async fn handle_udp_mux(
     > = std::collections::HashMap::new();
     let mut pumps: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut client_peer: Option<std::net::SocketAddr> = None;
+    // 官方 `Client.Dispatch` 的 443 分支：`reject` 走 `proxy.DropUDP(ctx, link.Reader)`，
+    // 把**整条 socks UDP 关联**的输入读空丢弃（不是逐包丢弃），直到关联关闭才返回，
+    // 之后再落 `failed to process outbound traffic > …XUDP rejected UDP/443 traffic`。
+    // 所以首个 443 包之后同一条关联里的任何目标都不再上载波，也不打 dial / dispatch。
+    let mut rejected443 = false;
     let mut buf = vec![0u8; 65536];
     let mut tcpbuf = [0u8; 256];
     loop {
@@ -852,8 +863,12 @@ pub(crate) async fn handle_udp_mux(
                 );
                 // 官方 `handler.go:218-224`：mux 打开时 UDP/443 由 `xudpProxyUDP443` 决定，
                 // 默认 `reject`（打一条 info 后丢弃），`allow` 继续走 mux，`skip` 回落直连。
+                if rejected443 {
+                    // 关联已被 443 拒绝吞掉：后续包只打过 socks 的两行 Debug，不进路由。
+                    continue;
+                }
                 if port == 443 && udp443 == "reject" {
-                    crate::session::log_info(sid, "XUDP rejected UDP/443 traffic");
+                    rejected443 = true;
                     continue;
                 }
                 // 官方 `handler.go`：`skip` 走 `goto out`，即这一条请求回落成普通出站
@@ -900,7 +915,12 @@ pub(crate) async fn handle_udp_mux(
                     // `v1.mux.cool:9527`，再在其上开 xudp 子流）。
                     if let Some(h) = hop {
                         let acquired =
-                            crate::app::transport::mux_acquire_hop(h, concurrency, pool_scope)
+                            crate::app::transport::mux_acquire_hop(
+                                h,
+                                concurrency,
+                                0,
+                                pool_scope,
+                            )
                                 .await;
                         let worker = match acquired {
                             Ok(w) => w,
@@ -947,11 +967,28 @@ pub(crate) async fn handle_udp_mux(
                     let acquired = match (trojan_password.as_deref(), vmess_security) {
                         (None, None) if ss_server.is_some() => {
                             let (addr, method, password) = ss_server.as_ref().expect("ss_server");
-                            crate::mux_acquire_ss(addr, method, password, concurrency, via, pool_scope).await
+                            crate::mux_acquire_ss(
+                                addr,
+                                method,
+                                password,
+                                concurrency,
+                                reuse_times,
+                                via,
+                                pool_scope,
+                            )
+                            .await
                         }
                         (Some(password), _) => {
-                            crate::mux_acquire_trojan(server, password, &ss, concurrency, via, pool_scope)
-                                .await
+                            crate::mux_acquire_trojan(
+                                server,
+                                password,
+                                &ss,
+                                concurrency,
+                                reuse_times,
+                                via,
+                                pool_scope,
+                            )
+                            .await
                         }
                         (None, Some(security)) => {
                             crate::mux_acquire_vmess(
@@ -961,6 +998,7 @@ pub(crate) async fn handle_udp_mux(
                                 security,
                                 vmess_experiments.clone(),
                                 concurrency,
+                                reuse_times,
                                 via,
                                 pool_scope,
                             )
@@ -973,6 +1011,7 @@ pub(crate) async fn handle_udp_mux(
                                 if flow.is_empty() { None } else { Some(flow) },
                                 &ss,
                                 concurrency,
+                                reuse_times,
                                 via,
                                 enc,
                                 pool_scope,
@@ -1030,6 +1069,42 @@ pub(crate) async fn handle_udp_mux(
     }
     for p in pumps {
         p.abort();
+    }
+    // 关联收尾的两行：官方由 inbound 的 UDP 关联关闭路径落
+    // `connection ends > read udp <relay>: use of closed network connection`，
+    // 路由层再补一条 Debug `UDP input closed locally > io: read/write on closed pipe`。
+    // 443 被拒的关联多一行 outbound 失败链，且官方实测顺序是失败 → 路由 → inbound。
+    if rejected443 {
+        crate::session::log_info(
+            sid,
+            "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > \
+proxy/vless/multiplex: XUDP rejected UDP/443 traffic",
+        );
+        crate::log_line(
+            crate::LogLevel::Debug,
+            &format!(
+                "[{sid}] app/routing: UDP input closed locally > io: read/write on closed pipe"
+            ),
+        );
+        crate::session::log_info(
+            sid,
+            &format!(
+                "app/proxyman/inbound: connection ends > read udp {local}: use of closed network connection"
+            ),
+        );
+    } else {
+        crate::session::log_info(
+            sid,
+            &format!(
+                "app/proxyman/inbound: connection ends > read udp {local}: use of closed network connection"
+            ),
+        );
+        crate::log_line(
+            crate::LogLevel::Debug,
+            &format!(
+                "[{sid}] app/routing: UDP input closed locally > io: read/write on closed pipe"
+            ),
+        );
     }
     Ok(())
 }

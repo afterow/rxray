@@ -249,6 +249,7 @@ pub(crate) async fn observatory_proxy_probe(
             p2.ss.clone(),
             p2.mux_enabled,
             p2.mux_concurrency,
+            p2.max_reuse_times,
             "",
             &p2.tag,
             Reply::Silent,

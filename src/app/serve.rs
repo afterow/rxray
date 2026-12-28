@@ -64,6 +64,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     ss: Option<StreamSettings>,
     mux_enabled: bool,
     mux_concurrency: usize,
+    mux_reuse_times: u32,
     inbound_tag: &str,
     outbound_tag: &str,
     reply: Reply,
@@ -114,10 +115,28 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             (None, None) if ss_server.is_some() => {
                 // ss 的服务端地址在 `settings.servers[0]` 里，不在通用的 `server` 参数上。
                 let (addr, method, password) = ss_server.as_ref().expect("ss_server");
-                mux_acquire_ss(addr, method, password, mux_concurrency, via, "mux").await
+                mux_acquire_ss(
+                    addr,
+                    method,
+                    password,
+                    mux_concurrency,
+                    mux_reuse_times,
+                    via,
+                    "mux",
+                )
+                .await
             }
             (Some(password), _) => {
-                mux_acquire_trojan(server, password, &ss, mux_concurrency, via, "mux").await
+                mux_acquire_trojan(
+                    server,
+                    password,
+                    &ss,
+                    mux_concurrency,
+                    mux_reuse_times,
+                    via,
+                    "mux",
+                )
+                .await
             }
             (None, Some(security)) => {
                 mux_acquire_vmess(
@@ -127,6 +146,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                     security,
                     vmess_experiments.clone(),
                     mux_concurrency,
+                    mux_reuse_times,
                     via,
                     "mux",
                 )
@@ -139,6 +159,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                     vless_flow,
                     &ss,
                     mux_concurrency,
+                    mux_reuse_times,
                     via,
                     enc.as_ref(),
                     "mux",
@@ -618,6 +639,44 @@ where
     // `proxy/vless/multiplex: failed to fetch all input > <内层错误>`（Info、带 ctx 的 [sid]，与同次
     // dispatching request 同 id）；干净 EOF 由 common/buf/copy.go:104-113 吞掉返回 nil，不打。
     // session→client 下行失败对应官方 `failed to write to downstream`，不套本文案。
+    // 官方 `writeFirstPayload`：`fetchInput` 先 `buf.CopyOnceTimeout(s.input, s, 100ms)`
+    // 取一次首包——读到数据就把它塞进 NEW 帧；100ms 内没数据就 `WriteMultiBuffer(nil)`
+    // 发一个空 NEW 帧；读到 EOF 或读错误则落 `failed to write first payload > <err>`
+    // 并把子流关掉（不发 NEW，只发 END）。三态缺一都会让线上帧序与官方不同。
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut first = vec![0u8; 32 * 1024];
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            client.read(&mut first),
+        )
+        .await
+        {
+            Err(_) => {
+                // 超时：空 NEW 帧（会话尚未 started 时由 `poll_write` 发出去）。
+                session.write_all(&[]).await?;
+            }
+            Ok(Ok(0)) => {
+                crate::session::log_info(
+                    mux_id,
+                    "proxy/vless/multiplex: failed to write first payload > EOF",
+                );
+                let _ = AsyncWriteExt::shutdown(&mut session).await;
+                return Ok(());
+            }
+            Ok(Ok(n)) => {
+                session.write_all(&first[..n]).await?;
+            }
+            Ok(Err(e)) => {
+                crate::session::log_info(
+                    mux_id,
+                    &format!("proxy/vless/multiplex: failed to write first payload > {e}"),
+                );
+                let _ = AsyncWriteExt::shutdown(&mut session).await;
+                return Ok(());
+            }
+        }
+    }
     let (mut client_r, mut client_w) = tokio::io::split(client);
     let (mut session_r, mut session_w) = tokio::io::split(&mut session);
     let mut up = Box::pin(tokio::io::copy(&mut client_r, &mut session_w));

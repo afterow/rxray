@@ -31,6 +31,8 @@ mod client_tests {
             mux_concurrency: 128,
             udp443: "reject".to_string(),
             xudp_concurrency: 0,
+            max_reuse_times: 0,
+            xudp_max_reuse_times: 0,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -1570,6 +1572,58 @@ mod webhook_rule_tests {
         let r = &cfg.routing.as_ref().unwrap().rules[0];
         assert!(r.webhook.is_some());
         assert!(crate::webhook::WebhookNotifier::from_rule(r.webhook.as_ref().unwrap()).is_none());
+    }
+}
+
+mod multiplex_cfg_tests {
+    use crate::*;
+
+    fn mp(json: &str) -> config::MultiplexCfg {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// 官方 `NormalizeConfig`：四个计数都必须是**非负**数，未知的
+    /// `xudpProxyUDP443` 直接报枚举名，空串按默认值放过。
+    #[test]
+    fn multiplex_check_messages() {
+        assert!(mp("{}").check().is_ok());
+        assert!(mp(r#"{"maxInnerConns":0,"xudpProxyUDP443":""}"#)
+            .check()
+            .is_ok());
+        for v in [
+            r#"{"maxInnerConns":-1}"#,
+            r#"{"xudpMaxInnerConns":-1}"#,
+            r#"{"maxReuseTimes":-1}"#,
+            r#"{"xudpMaxReuseTimes":-1}"#,
+        ] {
+            assert_eq!(
+                mp(v).check().unwrap_err(),
+                "multiplex \"maxInnerConns\", \"xudpMaxInnerConns\", \"maxReuseTimes\" and \"xudpMaxReuseTimes\" must be non-negative"
+            );
+        }
+        assert_eq!(
+            mp(r#"{"xudpProxyUDP443":"bogus"}"#).check().unwrap_err(),
+            "unknown \"xudpProxyUDP443\": bogus"
+        );
+        for v in ["reject", "allow", "skip"] {
+            assert!(mp(&format!(r#"{{"xudpProxyUDP443":"{v}"}}"#))
+                .check()
+                .is_ok());
+        }
+    }
+
+    /// 池只在对应上限 `> 0` 时才建：`0` / 缺省都表示「不开这条 mux」。
+    #[test]
+    fn multiplex_pool_thresholds() {
+        assert_eq!(mp("{}").tcp_inner_conns(), None);
+        assert_eq!(mp(r#"{"maxInnerConns":0}"#).tcp_inner_conns(), None);
+        assert_eq!(mp(r#"{"maxInnerConns":8}"#).tcp_inner_conns(), Some(8));
+        assert_eq!(mp("{}").udp_inner_conns(), None);
+        assert_eq!(mp(r#"{"xudpMaxInnerConns":0}"#).udp_inner_conns(), None);
+        assert_eq!(
+            mp(r#"{"xudpMaxInnerConns":16}"#).udp_inner_conns(),
+            Some(16)
+        );
     }
 }
 

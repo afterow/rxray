@@ -217,6 +217,16 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
             .and_then(|m| m.udp_inner_conns())
             .map(|v| v as usize)
             .unwrap_or(0);
+        // 官方 `ClientStrategy.MaxReuseTimes`：一条载波累计承载这么多个会话后不再复用
+        // （`ClientWorker.TryAdmit` 用 `count >= MaxReuseTimes` 拒绝，池子于是新建载波）；
+        // 0 表示不限。xdrive 载波固定 65535。
+        let reuse_times: u32 = if xdrive_carrier {
+            65535
+        } else {
+            mp.and_then(|m| m.max_reuse_times).unwrap_or(0).max(0) as u32
+        };
+        let xudp_reuse_times: u32 =
+            mp.and_then(|m| m.xudp_max_reuse_times).unwrap_or(0).max(0) as u32;
         proxies.push(std::sync::Arc::new(ProxyOut {
             tag,
             vnexts,
@@ -225,6 +235,8 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
             mux_concurrency,
             udp443,
             xudp_concurrency,
+            max_reuse_times: reuse_times,
+            xudp_max_reuse_times: xudp_reuse_times,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),

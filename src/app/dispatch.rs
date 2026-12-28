@@ -646,6 +646,7 @@ pub(crate) async fn dispatch_stream_resolved<C>(
                 p.ss.clone(),
                 p.mux_enabled,
                 p.mux_concurrency,
+                p.max_reuse_times,
                 &inbound_tag,
                 &p.tag,
                 Reply::Silent,
@@ -964,6 +965,7 @@ pub(crate) async fn dial_through_dispatcher(
             let vmess_experiments = p.vmess_experiments.clone();
             let mux_enabled = p.mux_enabled;
             let mux_concurrency = p.mux_concurrency;
+            let mux_reuse_times = p.max_reuse_times;
             let tag = p.tag.clone();
             let via = ctx.via_for_conn(&tag, None, None);
             let sid = crate::session::new_id();
@@ -983,6 +985,7 @@ pub(crate) async fn dial_through_dispatcher(
                     ss,
                     mux_enabled,
                     mux_concurrency,
+                    mux_reuse_times,
                     "",
                     &tag,
                     Reply::Silent,
@@ -1184,6 +1187,8 @@ mod tests {
             mux_concurrency: 1,
             udp443: "reject".to_string(),
             xudp_concurrency: 0,
+            max_reuse_times: 0,
+            xudp_max_reuse_times: 0,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             trojan_password: None,

@@ -1149,7 +1149,7 @@ where
 // ---------------------------------------------------------------------------
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub type MuxTransport = crate::Transport;
@@ -1167,11 +1167,18 @@ pub struct CarrierFail {
     pub nested: bool,
 }
 
+/// 客户端载波的空闲关闭周期：官方 `NewClientWorker` 里 `newCarrier(ctx, stream,
+/// 16*time.Second, true)`。每次到期检查一次，`active == 0` 且 `count` 与上次检查
+/// 相同就关掉载波（服务端侧官方用 60 秒）。
+const CARRIER_IDLE: std::time::Duration = std::time::Duration::from_secs(16);
+
 pub struct Worker {
     out: UnboundedSender<Vec<u8>>,
     sessions: Arc<std::sync::Mutex<HashMap<u16, UnboundedSender<Vec<u8>>>>>,
     next_session: AtomicU16,
-    active: AtomicUsize,
+    active: Arc<AtomicUsize>,
+    /// 这条载波累计承载过的会话数（官方 `carrier.count`）：`maxReuseTimes` 用它判上限。
+    count: Arc<AtomicU32>,
     /// 读循环一结束就翻成 false，这样连接已死的 worker
     /// 不会再被池子选中（否则一个还在池里但已死掉的 worker
     /// 会永远吞掉新会话）。
@@ -1208,9 +1215,45 @@ impl Worker {
     {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        // 空闲关闭：官方 `newCarrier(ctx, stream, 16*time.Second, true)`——每 16 秒查一次，
+        // `active == 0` 且 `count` 与上次检查相同就 `cancel(nil)`（无日志）关掉载波。
+        // 这里用两条一格的信号通道把关闭意图传给读 / 写任务，读端被唤醒后退出并 drop
+        // 半连接，写端同样退出，物理连接随之彻底关闭。
+        let (close_rd_tx, mut close_rd_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (close_wr_tx, mut close_wr_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let active = Arc::new(AtomicUsize::new(0));
+        let count = Arc::new(AtomicU32::new(0));
+        let idle_active = Arc::clone(&active);
+        let idle_count = Arc::clone(&count);
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let idle_alive = Arc::clone(&alive);
+        tokio::spawn(async move {
+            let mut check_size = 0usize;
+            let mut check_count = 0u32;
+            loop {
+                tokio::time::sleep(CARRIER_IDLE).await;
+                if !idle_alive.load(Ordering::SeqCst) {
+                    break;
+                }
+                let size = idle_active.load(Ordering::SeqCst);
+                let n = idle_count.load(Ordering::SeqCst);
+                if size == 0 && check_size == 0 && n == check_count {
+                    let _ = close_rd_tx.try_send(());
+                    let _ = close_wr_tx.try_send(());
+                    break;
+                }
+                check_size = size;
+                check_count = n;
+            }
+        });
         let carrier_task = carrier.clone();
         tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    f = out_rx.recv() => f,
+                    _ = close_wr_rx.recv() => None,
+                };
+                let Some(frame) = frame else { break };
                 if wr.write_all(&frame).await.is_err() {
                     if let Some(c) = carrier_task.as_ref() {
                         // 文案分两种，按协议实测：vless 多一段
@@ -1240,16 +1283,53 @@ write tcp {}->{}: write: broken pipe",
         let sessions: Arc<std::sync::Mutex<HashMap<u16, UnboundedSender<Vec<u8>>>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let sessions_task = Arc::clone(&sessions);
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let alive_task = Arc::clone(&alive);
+        let idle_fail = carrier.clone();
         tokio::spawn(async move {
             let mut parser = FrameParser::default();
             let mut buf = [0u8; 8192];
             let mut hdr_left = skip;
+            let mut closed = false;
             loop {
-                let n = match rd.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
+                let n = tokio::select! {
+                    r = rd.read(&mut buf) => match r {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    },
+                    // 发送端消失（空闲任务已退出）时永久禁用该分支，避免空转。
+                    sig = close_rd_rx.recv(), if !closed => match sig {
+                        Some(()) => {
+                            // 官方 idle 关闭走 `cancel(nil)`，同时 `common.Interrupt(link.Reader)`
+                            // 让阻塞中的读返回 `use of closed network connection`，于是读循环
+                            // 落到 `failed to process multiplex frame`，内层是各出站自己的
+                            // 响应头解码链。裸 TCP 载波才有 socket 地址，其余传输拿不到
+                            // 地址（跟官方一样，`net.OpError` 里没有地址时也不打这一段）。
+                            if let Some(c) = idle_fail.as_ref() {
+                                let inner = if c.pkg == "proxy/vless/outbound" {
+                                    format!(
+                                        "{}: failed to decode response header > \
+                proxy/vless/encoding: failed to read response version",
+                                        c.pkg
+                                    )
+                                } else {
+                                    format!("{}: failed to decode response header", c.pkg)
+                                };
+                                crate::log_line(
+                                    crate::LogLevel::Info,
+                                    &format!(
+                                        "proxy/vless/multiplex: failed to process multiplex frame > \
+                {inner} > read tcp {}->{}: use of closed network connection",
+                                        c.local, c.peer
+                                    ),
+                                );
+                            }
+                            break;
+                        }
+                        None => {
+                            closed = true;
+                            continue;
+                        }
+                    },
                 };
                 let mut body = &buf[..n];
                 if hdr_left > 0 {
@@ -1286,13 +1366,19 @@ write tcp {}->{}: write: broken pipe",
             out: out_tx,
             sessions,
             next_session: AtomicU16::new(1),
-            active: AtomicUsize::new(0),
+            active,
+            count,
             alive,
         }))
     }
 
     pub fn active(&self) -> usize {
         self.active.load(Ordering::SeqCst)
+    }
+
+    /// 累计承载过的会话数（官方 `carrier.count`，只增不减）。
+    pub fn count(&self) -> u32 {
+        self.count.load(Ordering::SeqCst)
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1313,6 +1399,7 @@ write tcp {}->{}: write: broken pipe",
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         self.sessions.lock_ok().insert(id, tx);
         self.active.fetch_add(1, Ordering::SeqCst);
+        self.count.fetch_add(1, Ordering::SeqCst);
         Ok(MuxUdpSession {
             core: Arc::new(UdpSessionCore {
                 id,
@@ -1332,6 +1419,7 @@ write tcp {}->{}: write: broken pipe",
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         self.sessions.lock_ok().insert(id, tx.clone());
         self.active.fetch_add(1, Ordering::SeqCst);
+        self.count.fetch_add(1, Ordering::SeqCst);
         Ok(MuxSession {
             id,
             target,
@@ -1444,11 +1532,15 @@ impl MuxUdpSession {
 impl Drop for MuxSession {
     fn drop(&mut self) {
         self.worker.sessions.lock_ok().remove(&self.id);
-        self.worker.active.fetch_sub(1, Ordering::SeqCst);
         if self.ended {
             return;
         }
         self.ended = true;
+        // 官方 `Session.closeLocked`：客户端把 `outputOpen` 翻成 `outputDone` 的同时
+        // `c.active--`——**上行一半结束就归还池名额**，与下行是否还开着无关。
+        // 本仓原来只在 `Drop` 归名额，半关后上行结束、下行仍在等的子流会继续占着
+        // `maxInnerConns` 的一位（实测载波 `active` 恒为 1，16 秒空闲关闭永远不触发）。
+        self.worker.active.fetch_sub(1, Ordering::SeqCst);
         let frame = encode_frame(self.id, STATUS_END, 0, None, None);
         let _ = self.worker.out.send(frame);
     }
@@ -1463,6 +1555,24 @@ impl AsyncWrite for MuxSession {
         let me = self.get_mut();
         let chunk_len = buf.len().min(8 * 1024);
         if buf.is_empty() {
+            // 官方 `writeFirstPayload` 的超时分支是 `s.WriteMultiBuffer(nil)`：
+            // 一帧**不带数据**的 NEW（`buf.MultiBuffer` 为空时 `writePayload` 仍写帧头）。
+            // 本仓用「空写」表达这一步，只有还没 `started` 时才发，避免重复开流。
+            if !me.started {
+                let frame = encode_frame(me.id, STATUS_NEW, 0, Some(&me.target), None);
+                match me.worker.out.send(frame) {
+                    Ok(()) => {
+                        me.started = true;
+                        return Poll::Ready(Ok(0));
+                    }
+                    Err(_) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "mux: worker closed",
+                        )));
+                    }
+                }
+            }
             return Poll::Ready(Ok(0));
         }
         let status = if me.started { STATUS_KEEP } else { STATUS_NEW };
@@ -1497,6 +1607,8 @@ impl AsyncWrite for MuxSession {
         let me = self.get_mut();
         if !me.ended {
             me.ended = true;
+            // 同 `Drop`：客户端上行结束即归还池名额（官方 `outputDone` 时 `active--`）。
+            me.worker.active.fetch_sub(1, Ordering::SeqCst);
             let frame = encode_frame(me.id, STATUS_END, 0, None, None);
             let _ = me.worker.out.send(frame);
         }
