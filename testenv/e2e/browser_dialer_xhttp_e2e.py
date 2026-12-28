@@ -317,7 +317,18 @@ def main():
                 "streamSettings": {"network": "xhttp", "security": "none", "xhttpSettings": xs},
             }
         ],
-        "outbounds": [{"protocol": "freedom"}],
+        # vless 入站按官方 `getDefaultFinalRule` 兜底阻断私网；回声在回环上，
+        # 这里显式放行，让用例只测浏览器拨号器与 xhttp 本身。
+        "outbounds": [
+            {
+                "protocol": "freedom",
+                "settings": {
+                    "finalRules": [
+                        {"action": "allow", "networks": "tcp,udp", "ip": ["127.0.0.0/8"]}
+                    ]
+                },
+            }
+        ],
     }
     client = client_cfg("packet-up", socks_port, srv_port)
 
