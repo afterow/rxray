@@ -1267,11 +1267,12 @@ pub(crate) async fn mux_acquire(
     // 载波本端/对端地址：只有裸 TCP 载波拿得到，TLS / ws 等封装后取不到（传 None 不打）。
     let carrier = match &stream {
         Transport::Tcp(t) => match (t.local_addr(), t.peer_addr()) {
-            (Ok(l), Ok(p)) => Some((
-                "proxy/vless/outbound".to_string(),
-                l.to_string(),
-                p.to_string(),
-            )),
+            (Ok(l), Ok(p)) => Some(mux::CarrierFail {
+                pkg: "proxy/vless/outbound".to_string(),
+                local: l.to_string(),
+                peer: p.to_string(),
+                nested: true,
+            }),
             _ => None,
         },
         _ => None,
@@ -1565,6 +1566,17 @@ pub(crate) async fn mux_acquire_ss(
     let (host, port) = split_host_port(server)?;
     let tcp = crate::sockopt::dial_tcp(host, port, &ss, via).await?;
     tcp.set_nodelay(true).ok();
+    // 经典 ss 的载波是裸 TCP：这里取本端/对端地址供写失败时补官方那行。
+    // ss2022 的客户端文案未实测，先不打（传 None）避免出错。
+    let carrier_ss = match (tcp.local_addr(), tcp.peer_addr()) {
+        (Ok(l), Ok(p)) if !v2022 => Some(mux::CarrierFail {
+            pkg: "proxy/shadowsocks".to_string(),
+            local: l.to_string(),
+            peer: p.to_string(),
+            nested: false,
+        }),
+        _ => None,
+    };
     // ss 的 salt / AEAD tag 只有 socket 层看得到，和前台的 ss 出站一致地套计数。
     let tcp =
         crate::stats::outbound_meter(tcp, &crate::logsink::default_out_tag().unwrap_or_default());
@@ -1582,7 +1594,7 @@ pub(crate) async fn mux_acquire_ss(
     if !v2022 {
         log_mux_carrier_tunnel("proxy/shadowsocks", &format!("TCP:{server}"));
     }
-    let worker = mux::Worker::new(stream, 0).await?;
+    let worker = mux::Worker::new_with_carrier(stream, 0, carrier_ss).await?;
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
     list.retain(|e| e.worker.is_alive());

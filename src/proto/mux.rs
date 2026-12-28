@@ -1189,6 +1189,19 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub type MuxTransport = crate::Transport;
 
+/// 载波写失败时要补的收尾日志所需的地址信息。
+///
+/// 官方这行在 `common/mux` 的 worker 里打，pkg 名与嵌套层级跟协议有关：
+/// vless 是 `<pkg>: connection ends > <pkg>: failed to transfer request payload > write tcp ...`，
+/// shadowsocks 只有 `<pkg>: connection ends > write tcp ...`（2026-12-28 各抓一条实测）。
+#[derive(Clone)]
+pub struct CarrierFail {
+    pub pkg: String,
+    pub local: String,
+    pub peer: String,
+    pub nested: bool,
+}
+
 pub struct Worker {
     out: UnboundedSender<Vec<u8>>,
     sessions: Arc<std::sync::Mutex<HashMap<u16, UnboundedSender<Vec<u8>>>>>,
@@ -1223,7 +1236,7 @@ impl Worker {
     pub async fn new_with_carrier<S>(
         stream: S,
         skip: usize,
-        carrier: Option<(String, String, String)>,
+        carrier: Option<CarrierFail>,
     ) -> io::Result<Arc<Worker>>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
@@ -1234,13 +1247,23 @@ impl Worker {
         tokio::spawn(async move {
             while let Some(frame) = out_rx.recv().await {
                 if wr.write_all(&frame).await.is_err() {
-                    if let Some((pkg, local, peer)) = carrier_task.as_ref() {
+                    if let Some(c) = carrier_task.as_ref() {
+                        // 文案分两种，按协议实测：vless 多一段
+                        // `<pkg>: failed to transfer request payload >`，ss 没有这一段。
+                        let tail = if c.nested {
+                            format!(
+                                "{}: connection ends > {}: failed to transfer request payload",
+                                c.pkg, c.pkg
+                            )
+                        } else {
+                            format!("{}: connection ends", c.pkg)
+                        };
                         crate::log_line(
                             crate::LogLevel::Info,
                             &format!(
-                                "common/mux: failed to handler mux client connection > {pkg}: \
-connection ends > {pkg}: failed to transfer request payload > write tcp {local}->{peer}: \
-write: broken pipe"
+                                "common/mux: failed to handler mux client connection > {tail} > \
+write tcp {}->{}: write: broken pipe",
+                                c.local, c.peer
                             ),
                         );
                     }
