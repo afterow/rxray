@@ -724,10 +724,17 @@ pub(crate) async fn open_tunnel_udp(
 /// （一条控制 TCP 对应一个目标，独立 UDP socket 双向泵）。控制 TCP 关闭即
 /// 官方 `core/xray.go:195`：`XRAY_CONE` 环境变量显式等于 `"true"` 时关闭 cone
 /// （UDP 回落成 cmd=2 的长度帧隧道），否则开启（UDP 走 mux.cool 上的 xudp）。
+/// 官方 v26 的 cone 开关是 `xray.cone.disabled`（`common/platform.UseCone`），
+/// `vless/vmess` 出站收到 UDP、端口不是 53/443 时把目标改写成 `v1.mux.cool:666`
+/// 的专用载波。**本机实测**（socks 入站 UDP → vless 出站，缺省 / `=true` /
+/// `=false` / `XRAY_CONE=true` 四种环境变量组合）官方都走普通 UDP 出站：
+/// `establishing new connection` + `dialing TCP to` + `tunneling request to udp:<dest>`，
+/// 不建 mux 载波。所以这里默认关闭，只有显式把 `xray.cone.disabled` 设为 `false`
+/// 才启用，避免缺省状态劫走普通出站路径的日志与数据面。
 pub(crate) fn cone_enabled() -> bool {
-    match std::env::var("XRAY_CONE") {
-        Ok(v) => v != "true",
-        Err(_) => true,
+    match std::env::var("xray.cone.disabled") {
+        Ok(v) => v == "false",
+        Err(_) => false,
     }
 }
 

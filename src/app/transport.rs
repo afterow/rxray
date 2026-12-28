@@ -1193,6 +1193,28 @@ fn mux_key_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     std::sync::Arc::clone(g.entry(key.to_string()).or_default())
 }
 
+/// mux 载波拨号时官方打的两行客户端日志。官方 mux 工厂用新建的 ctx（没有 conn id），
+/// 所以这两行**不带** `[id]` 前缀；协议之间的先后顺序与文案按实测：
+/// vless/vmess/ss/trojan 先 `dialing TCP to tcp:<server>` 再 `tunneling request`，
+/// ss2022 反过来；ss 的 via 文本是 `TCP:<server>`，其余是 `<server>`。
+/// `dialing` 只对 tcp/raw 传输出现（官方只有 tcp dialer 打这行）。
+fn log_mux_carrier_dial(server: &str, ss: &StreamSettings) {
+    if !crate::app::serve::net_is_plain_tcp(ss.network.as_deref().unwrap_or(""), ss) {
+        return;
+    }
+    crate::log_line(
+        crate::LogLevel::Info,
+        &format!("transport/internet/tcp: dialing TCP to tcp:{server}"),
+    );
+}
+
+fn log_mux_carrier_tunnel(pkg: &str, via_text: &str) {
+    crate::log_line(
+        crate::LogLevel::Info,
+        &format!("{pkg}: tunneling request to tcp:v1.mux.cool:9527 via {via_text}"),
+    );
+}
+
 pub(crate) async fn mux_acquire(
     server: &str,
     uuid: &[u8; 16],
@@ -1226,6 +1248,7 @@ pub(crate) async fn mux_acquire(
         }
     }
 
+    log_mux_carrier_dial(server, ss);
     let mut stream = open_transport(server, ss, via).await?;
     if let Some(spec) = enc {
         let inst = enc_client_for(spec)?;
@@ -1242,6 +1265,7 @@ pub(crate) async fn mux_acquire(
         stream = Transport::Enc(plain);
     }
     vless::write_mux_request(&mut stream, uuid, flow).await?;
+    log_mux_carrier_tunnel("proxy/vless/outbound", server);
     let worker = mux::Worker::new(stream, 2).await?;
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
@@ -1288,6 +1312,7 @@ pub(crate) async fn mux_acquire_vmess(
         }
     }
 
+    log_mux_carrier_dial(server, ss);
     let mut stream = open_transport(server, ss, via).await?;
     let cmd_key = crate::vmess::cmd_key(uuid);
     let option = crate::vmess::body_option(security, experiments.as_deref());
@@ -1301,6 +1326,7 @@ pub(crate) async fn mux_acquire_vmess(
         crate::vmess::CMD_MUX,
     )
     .await?;
+    log_mux_carrier_tunnel("proxy/vmess/outbound", server);
     let framed = vmess_stream::VmessStream::spawn(stream, &keys, security, option)?;
     let worker = mux::Worker::new(Transport::Vmess(Box::new(framed)), 0).await?;
     let mut pool = mux_pool().lock().await;
@@ -1406,6 +1432,7 @@ pub(crate) async fn mux_acquire_trojan(
         }
     }
 
+    log_mux_carrier_dial(server, ss);
     let mut stream = open_transport(server, ss, via).await?;
     crate::trojan::write_request(
         &mut stream,
@@ -1414,6 +1441,7 @@ pub(crate) async fn mux_acquire_trojan(
         mux::MUX_COOL_PORT,
     )
     .await?;
+    log_mux_carrier_tunnel("proxy/trojan", server);
     // trojan 载波没有 vless 那种 2 字节响应头，skip = 0。
     let worker = mux::Worker::new(stream, 0).await?;
     let mut pool = mux_pool().lock().await;
@@ -1517,6 +1545,11 @@ pub(crate) async fn mux_acquire_ss(
         }
     }
 
+    let v2022 = matches!(method, SsMethod::V2022(_));
+    if v2022 {
+        log_mux_carrier_tunnel("proxy/shadowsocks_2022", server);
+    }
+    log_mux_carrier_dial(server, &ss);
     let (host, port) = split_host_port(server)?;
     let tcp = crate::sockopt::dial_tcp(host, port, &ss, via).await?;
     tcp.set_nodelay(true).ok();
@@ -1534,6 +1567,9 @@ pub(crate) async fn mux_acquire_ss(
     stream
         .write_request_header(mux::MUX_COOL_HOST, mux::MUX_COOL_PORT, &[])
         .await?;
+    if !v2022 {
+        log_mux_carrier_tunnel("proxy/shadowsocks", &format!("TCP:{server}"));
+    }
     let worker = mux::Worker::new(stream, 0).await?;
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
