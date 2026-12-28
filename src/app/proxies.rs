@@ -363,11 +363,16 @@ mod tests {
     }
 
     #[test]
-    fn shadowsocks_empty_settings_reports_port() {
-        // 26.12.22 的出站只剩扁平写法：空 settings 落到端口校验（旧 `servers` 缺失文案已废）。
+    fn shadowsocks_empty_settings_never_reaches_method() {
+        // 26.12.22 的空 shadowsocks 出站在配置校验阶段就报 `Invalid Shadowsocks port.`
+        // （见 `validate` 的同名测试），所以这一层的 method 兜底永远到不了；这里只锁住
+        // 「不会因为 method 缺失而 panic」这一事实。
         let err =
             build_err(r#"{"outbounds":[{"tag":"ss","protocol":"shadowsocks","settings":{}}]}"#);
-        assert!(err.contains("Invalid Shadowsocks port."), "实际: {err}");
+        assert!(
+            err.contains("unsupported shadowsocks method"),
+            "实际: {err}"
+        );
     }
 
     #[test]

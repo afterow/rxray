@@ -1039,19 +1039,22 @@ pub(crate) fn out_servers(st: &config::OutSettings) -> Vec<config::TrojanServer>
 
 /// 官方 vless/vmess 出站的扁平写法兼容：`address` 非 nil 时覆盖 `vnext`。
 pub(crate) fn out_vnexts(st: &config::OutSettings) -> Vec<config::VNext> {
-    if st.address.is_some() {
-        return vec![config::VNext {
-            address: st.address.as_ref().map(|a| a.text_or_empty()),
-            port: st.port.unwrap_or(0),
-            users: vec![config::User {
-                id: st.id.clone().unwrap_or_default(),
-                flow: st.flow.clone().unwrap_or_default(),
-                encryption: st.encryption.clone(),
-                ..Default::default()
-            }],
-        }];
+    // 26.12.22 的出站只剩扁平写法（`settings.vnext` 已移除）：官方 `ServerEndpoint`
+    // 恒为一个，`address` 缺省就是零值，所以这里永远返回单条，只有旧 `vnext` 才可能
+    // 是多条。`[0]` 取值因此不再可能越界（此前缺 address 时返回空表会 panic）。
+    if let Some(v) = st.vnext.as_ref() {
+        return v.clone();
     }
-    st.vnext.clone().unwrap_or_default()
+    vec![config::VNext {
+        address: st.address.as_ref().map(|a| a.text_or_empty()),
+        port: st.port.unwrap_or(0),
+        users: vec![config::User {
+            id: st.id.clone().unwrap_or_default(),
+            flow: st.flow.clone().unwrap_or_default(),
+            encryption: st.encryption.clone(),
+            ..Default::default()
+        }],
+    }]
 }
 
 /// 官方 `infra/conf.ParseRangeString`：`"114"`、`"114-514"`、`"-1919--810"`、`""`（视为 0）。
@@ -4746,8 +4749,13 @@ mod outbound_detour_extract_gap_tests {
     }
 
     #[test]
-    fn oed_out_vnexts_empty_when_no_address_no_vnext() {
-        assert!(out_vnexts(&config::OutSettings::default()).is_empty());
+    fn oed_out_vnexts_flat_default_is_single_endpoint() {
+        // 扁平写法恒一个端点：缺省 address 给零值，不再返回空表（旧实现会 panic）。
+        let v = out_vnexts(&config::OutSettings::default());
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].address, None);
+        assert_eq!(v[0].port, 0);
+        assert_eq!(v[0].users[0].id, "");
     }
 
     // ---------- freedom_range_string ----------

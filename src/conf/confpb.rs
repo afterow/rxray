@@ -26845,7 +26845,8 @@ mod vmess_outbound_build_gap_tests {
         // 扁平 vmess 出站不校验 address：官方 ServerEndpoint 的地址为 nil，序列化时整个
         // 字段缺省（vless 侧同位置写成空串，沿用既有差异）。
         let out = build_vmess_outbound(&json!({"port": 443, "id": UUID_A})).unwrap();
-        assert!(!out["vnext"].as_object().unwrap().contains_key("address"));
+        assert_eq!(out["port"].as_u64(), Some(443));
+        assert!(!out.as_object().unwrap().contains_key("address"));
     }
 
     #[test]
