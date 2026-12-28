@@ -446,23 +446,25 @@ mod tests {
 
     #[test]
     fn mux_enabled_and_concurrency_normalization() {
-        let mk = |mux: &str| -> (bool, usize) {
+        // v26.12.22：出站顶层 `mux` 已失效，mux 池参数只在
+        // `settings.multiplex`（vless/vmess 才有），并且只有正数 maxInnerConns 才开池；
+        // 传输是 xdrive 时无条件建 TCP 池且并发至少 128。
+        let mk = |multiplex: &str, network: &str| -> (bool, usize) {
             let out = build(&format!(
-                r#"{{"outbounds":[{{"tag":"m","protocol":"vless","mux":{mux},"settings":{{
-                    "vnext":[{{"address":"a","port":1,"users":[{{"id":"{UUID}"}}]}}]
-                }}}}]}}"#
+                r#"{{"outbounds":[{{"tag":"m","protocol":"vless","settings":{{
+                    "address":"a","port":1,"id":"{UUID}","multiplex":{multiplex}
+                }},"streamSettings":{{"network":"{network}"}}}}]}}"#
             ));
             (out[0].mux_enabled, out[0].mux_concurrency)
         };
-        // 官方 handler.go 的归一化：0..=128（含显式 0 与缺省）一律 128；
-        // 只有 >128 保留原值；负数关闭 mux。
-        assert_eq!(mk(r#"{"enabled":false,"concurrency":16}"#), (false, 128));
-        assert_eq!(mk(r#"{"enabled":true,"concurrency":0}"#), (true, 128));
-        assert_eq!(mk(r#"{"enabled":true,"concurrency":-1}"#), (false, 128));
-        assert_eq!(mk(r#"{"enabled":true,"concurrency":16}"#), (true, 128));
-        assert_eq!(mk(r#"{"enabled":true,"concurrency":128}"#), (true, 128));
-        assert_eq!(mk(r#"{"enabled":true,"concurrency":129}"#), (true, 129));
-        assert_eq!(mk(r#"{"enabled":true}"#), (true, 128));
+        // 缺省 / 0 / 负数都不开池。
+        assert_eq!(mk("{}", "tcp"), (false, 0));
+        assert_eq!(mk(r#"{"maxInnerConns":0}"#, "tcp"), (false, 0));
+        assert_eq!(mk(r#"{"maxInnerConns":8}"#, "tcp"), (true, 8));
+        // xdrive 载波无条件开池，且抬到至少 128。
+        assert_eq!(mk("{}", "xdrive"), (true, 128));
+        assert_eq!(mk(r#"{"maxInnerConns":8}"#, "xdrive"), (true, 128));
+        assert_eq!(mk(r#"{"maxInnerConns":256}"#, "xdrive"), (true, 256));
     }
 
     #[test]

@@ -207,7 +207,11 @@ pub struct TlsClientPolicy {
 pub fn resolve_curve_names(names: &[String]) -> Result<Vec<u16>, String> {
     let mut out = Vec::with_capacity(names.len());
     for raw in names {
-        let n = raw.trim().to_ascii_lowercase();
+        // 官方 26.12.22 的 `ParseCurveName`（`transport/internet/tls/config.go`）：
+        // 先用 `CurveMap()` 动态枚举 Go 支持的曲线名（`CurveID.String()` 全小写），
+        // 再 `strings.ToLower(name)` 精确查表 —— **不 trim**，未命中的名字原样落到
+        // `unsupported curve name: <原文>` 的 Warning 日志。
+        let n = raw.to_ascii_lowercase();
         let id = match n.as_str() {
             // 官方 canonical：curvep256 = tls.CurveP256 = 0x0017。
             "curvep256" => 0x0017,
@@ -221,8 +225,14 @@ pub fn resolve_curve_names(names: &[String]) -> Result<Vec<u16>, String> {
             "secp256r1mlkem768" => 0x11eb,
             // SecP384r1MLKEM1024 = 0x11ed（IANA 4589）：ML-KEM1024 + P-384 ECDH 混合。
             "secp384r1mlkem1024" => 0x11ed,
-            // 官方只打 warning 后跳过（`strings.Builder` 那条日志不进 `-test` 输出）。
-            _ => continue,
+            // 官方：`unsupported curve name: <原文>`（保留大小写/空格，Warning 级）。
+            _ => {
+                crate::log_line(
+                    crate::LogLevel::Warning,
+                    &format!("transport/internet/tls: unsupported curve name: {raw}"),
+                );
+                continue;
+            }
         };
         if !out.contains(&id) {
             out.push(id);
@@ -573,11 +583,13 @@ mod tests {
                 .unwrap(),
             vec![0x0017, 0x001d, 0x11ec]
         );
-        // 去重 + 忽略空串与首尾空白；官方没有的别名（p-256/secp256r1 等）一律不认。
+        // 去重；大小写不敏感，但**不去空白**（官方 `ParseCurveName` 直接
+        // `strings.ToLower(name)` 查表，带空格的名字算未命中，落 warning）。
         assert_eq!(
-            resolve_curve_names(&[" curvep256 ".into(), "CURVEP256".into()]).unwrap(),
+            resolve_curve_names(&["CURVEP256".into(), "curvep256".into()]).unwrap(),
             vec![0x0017]
         );
+        assert!(resolve_curve_names(&[" curvep256 ".into()]).unwrap().is_empty());
         assert!(
             resolve_curve_names(&["p-256".into(), "secp256r1".into(), "p-384".into()])
                 .unwrap()
@@ -601,7 +613,8 @@ mod tests {
             resolve_curve_names(&["secp384r1mlkem1024".into()]).unwrap(),
             vec![0x11ed]
         );
-        // 未知名字按官方语义静默跳过（只打 warning），不落进配置、也不让 `-test` 失败。
+        // 未知名字按官方语义跳过（落 `unsupported curve name: <原文>` Warning），
+        // 不进配置、也不让 `-test` 失败。
         assert!(resolve_curve_names(&["curvep999".into(), "bogus".into()])
             .unwrap()
             .is_empty());

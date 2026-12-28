@@ -756,15 +756,26 @@ mod tests {
 
     #[test]
     fn reply_kinds_compile() {
-        let set = RuleSet::from_config(&rule(
-            r#"[{"action":"block","reply":{"type":"http"}},{"action":"block","reply":{"type":"custom","customResponseData":"aGk="}},{"action":"block","reply":{"type":"none"}}]"#,
-        ));
-        let http = set.decide("tcp", 80, &[ip("1.1.1.1")]).unwrap();
+        // 三条规则都没有 port 条件，必须分别建集合，否则永远只命中第一条。
+        let http = RuleSet::from_config(&rule(r#"[{"action":"block","reply":{"type":"http"}}]"#))
+            .decide("tcp", 80, &[ip("1.1.1.1")])
+            .unwrap();
         assert_eq!(http.reply, HTTP_403_REPLY);
-        let custom = set.decide("tcp", 81, &[ip("1.1.1.1")]).unwrap();
+        let custom = RuleSet::from_config(&rule(
+            r#"[{"action":"block","reply":{"type":"custom","customResponseData":"aGk="}}]"#,
+        ))
+        .decide("tcp", 80, &[ip("1.1.1.1")])
+        .unwrap();
         assert_eq!(custom.reply, b"hi");
-        let none = set.decide("tcp", 82, &[ip("1.1.1.1")]).unwrap();
+        let none = RuleSet::from_config(&rule(r#"[{"action":"block","reply":{"type":"none"}}]"#))
+            .decide("tcp", 80, &[ip("1.1.1.1")])
+            .unwrap();
         assert!(none.reply.is_empty());
+        // 缺省 / 未知 type 都按 `none`（官方 default 分支）。
+        let missing = RuleSet::from_config(&rule(r#"[{"action":"block","reply":{}}]"#))
+            .decide("tcp", 80, &[ip("1.1.1.1")])
+            .unwrap();
+        assert!(missing.reply.is_empty());
     }
 
     #[test]
