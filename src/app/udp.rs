@@ -18,6 +18,9 @@ pub(crate) async fn handle_udp(
     inbound_tag: &str,
     outbound_tag: &str,
     enc: Option<&VlessEncSpec>,
+    mux_enabled: bool,
+    mux_concurrency: usize,
+    udp443: &str,
 ) -> io::Result<()> {
     if !flow.is_empty() {
         return Err(io::Error::new(
@@ -45,6 +48,32 @@ pub(crate) async fn handle_udp(
         masque_settings: None,
         xdrive_settings: None,
     });
+    // 官方 `app/proxyman/outbound/handler.go:207-236`：mux 打开时 UDP 目标先过
+    // `h.xudp` / `h.mux`（都是同一条 mux.cool 载波上的 xudp 子流），数据报各自成帧；
+    // 只有 `udp443` 策略为 `skip` 时才回落成直连 UDP。
+    // `xudpProxyUDP443: skip` 表示 443 目标回落成直连 UDP；官方是逐请求判定，
+    // 本仓按整条关联统一走非 mux 路径（同一关联里同时打 443 与非 443 时与官方有差，
+    // 属已知差异）。
+    if mux_enabled && udp443 != "skip" {
+        return handle_udp_mux(
+            ctx,
+            client,
+            server,
+            uuid,
+            flow,
+            ss,
+            vmess_security,
+            vmess_experiments,
+            ss_server,
+            trojan_password,
+            inbound_tag,
+            outbound_tag,
+            enc,
+            mux_concurrency,
+            udp443,
+        )
+        .await;
+    }
     // UDP 关联同样按出站 `sendThrough` 选源地址：`origin`/`srcip` 取这条入站 TCP
     // 连接的本地/对端地址（UDP 数据面本身没有连接语义，只能借用控制连接）。
     let via = ctx.via_for_conn(
@@ -57,6 +86,9 @@ pub(crate) async fn handle_udp(
     socks::reply_udp_bind(client, local).await?;
 
     let mut sessions: std::collections::HashMap<(String, u16), udp::Client> =
+        std::collections::HashMap::new();
+    // 默认 cone 路径的 xudp 专用会话（每个 UDP 目标一条专用 mux.cool 载波）。
+    let mut xudp: std::collections::HashMap<(String, u16), std::sync::Arc<mux::UdpSessionCore>> =
         std::collections::HashMap::new();
     let mut buf = vec![0u8; 65536];
     let mut tcpbuf = [0u8; 256];
@@ -99,6 +131,58 @@ pub(crate) async fn handle_udp(
                     crate::LogLevel::Debug,
                     &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{}", crate::logsink::fmt_host(&host, port)),
                 );
+                // 官方 `proxy/vless/outbound:303` / `proxy/vmess/outbound:146` 的默认 cone
+                // 分支（`XRAY_CONE` 未显式设为 `true` 时开启）：UDP 目标（53/443 端口除外）
+                // 改写成到 `v1.mux.cool:666` 的 mux 请求，一条专用连接承载一个 xudp 会话。
+                // mux 打开时走上面的 mux 管理器，不会到这里。
+                if !mux_enabled
+                    && cone_enabled()
+                    && (vmess_security.is_some() || (trojan_password.is_none() && ss_server.is_none()))
+                    && port != 53
+                    && port != 443
+                {
+                    if !xudp.contains_key(&key) {
+                        let worker = if let Some(security) = vmess_security {
+                            crate::mux_dedicated_vmess(
+                                server,
+                                uuid,
+                                &ss,
+                                security,
+                                vmess_experiments.clone(),
+                                via,
+                            )
+                            .await?
+                        } else {
+                            crate::mux_dedicated_vless(
+                                server,
+                                uuid,
+                                if flow.is_empty() { None } else { Some(flow) },
+                                &ss,
+                                via,
+                                enc,
+                            )
+                            .await?
+                        };
+                        let gid = xudp_global_id(&format!("udp:{peer}"));
+                        let mut sess = worker.open_udp_session(mux::Target::new(&host, port), gid)?;
+                        let handle = sess.handle();
+                        xudp.insert(key.clone(), handle);
+                        let up = socket.clone();
+                        let hdr = socks::udp_header(&host, port);
+                        tokio::spawn(async move {
+                            while let Some(data) = sess.recv_packet().await {
+                                let mut out = Vec::with_capacity(hdr.len() + data.len());
+                                out.extend_from_slice(&hdr);
+                                out.extend_from_slice(&data);
+                                let _ = up.send_to(&out, peer).await;
+                            }
+                        });
+                    }
+                    if let Some(h) = xudp.get(&key) {
+                        let _ = h.send_packet(&payload);
+                    }
+                    continue;
+                }
                 if !sessions.contains_key(&key) {
                     // UDP 路由：建中继会话前按目标应用
                     // `network: udp` 规则（xray 按数据报路径判定）。
@@ -633,6 +717,194 @@ pub(crate) async fn open_tunnel_udp(
 ///
 /// 官方 `proxy/socks/client.go:93-95`（UDP 目标自动切 `cmd=3`）、`:146-163`
 /// （一条控制 TCP 对应一个目标，独立 UDP socket 双向泵）。控制 TCP 关闭即
+/// 官方 `core/xray.go:195`：`XRAY_CONE` 环境变量显式等于 `"true"` 时关闭 cone
+/// （UDP 回落成 cmd=2 的长度帧隧道），否则开启（UDP 走 mux.cool 上的 xudp）。
+pub(crate) fn cone_enabled() -> bool {
+    match std::env::var("XRAY_CONE") {
+        Ok(v) => v != "true",
+        Err(_) => true,
+    }
+}
+
+/// 官方 `common/xudp.GetGlobalID`：cone UDP 入站的 8 字节 global id 是
+/// keyed BLAKE3-XOF(8) over `inbound.Source.String()`（如 `udp:127.0.0.1:1234`）。
+/// base key 每进程随机，可用 `XRAY_XUDP_BASE_KEY`（Base64 RawURL 的 32 字节）覆盖；
+/// 值本身不可跨进程比对，但必须非零，服务端才会按 full-cone 会话复用。
+pub(crate) fn xudp_global_id(source: &str) -> [u8; 8] {
+    use std::sync::OnceLock;
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        if let Ok(raw) = std::env::var("XRAY_XUDP_BASE_KEY") {
+            use base64::Engine as _;
+            if let Ok(k) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw.trim()) {
+                if k.len() == 32 {
+                    let mut a = [0u8; 32];
+                    a.copy_from_slice(&k);
+                    return a;
+                }
+            }
+        }
+        use rand::RngCore;
+        let mut k = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut k);
+        k
+    });
+    let mut out = [0u8; 8];
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(source.as_bytes());
+    h.finalize_xof().fill(&mut out);
+    out
+}
+
+/// 官方 `common/mux/client.go:272` 的 UDP 分支：mux 打开时 UDP 目标不走直连 UDP，
+/// 而是在 mux.cool 载波上开 xudp 子流，每个数据报一帧。
+#[allow(clippy::too_many_arguments)]
+async fn handle_udp_mux(
+    ctx: &Ctx,
+    client: &mut TcpStream,
+    server: &str,
+    uuid: &[u8; 16],
+    flow: &str,
+    ss: StreamSettings,
+    vmess_security: Option<u8>,
+    vmess_experiments: Option<String>,
+    ss_server: Option<(String, SsMethod, String)>,
+    trojan_password: Option<String>,
+    _inbound_tag: &str,
+    outbound_tag: &str,
+    enc: Option<&VlessEncSpec>,
+    concurrency: usize,
+    udp443: &str,
+) -> io::Result<()> {
+    let via = ctx.via_for_conn(
+        outbound_tag,
+        client.local_addr().ok().map(|a| a.ip()),
+        client.peer_addr().ok().map(|a| a.ip()),
+    );
+    let socket = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let local = socket.local_addr()?;
+    socks::reply_udp_bind(client, local).await?;
+    let sid = crate::session::new_id();
+    // 每个目标一条 xudp 子流：目标集合由客户端决定，会话句柄按 (host, port) 复用。
+    let mut targets: std::collections::HashMap<(String, u16), std::sync::Arc<mux::UdpSessionCore>> =
+        std::collections::HashMap::new();
+    let mut client_peer: Option<std::net::SocketAddr> = None;
+    let mut buf = vec![0u8; 65536];
+    let mut tcpbuf = [0u8; 256];
+    loop {
+        tokio::select! {
+            r = client.read(&mut tcpbuf) => {
+                let _ = r;
+                return Ok(());
+            }
+            r = socket.recv_from(&mut buf) => {
+                let (n, peer) = r?;
+                let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
+                if payload.is_empty() {
+                    continue;
+                }
+                if client_peer.is_none() {
+                    client_peer = Some(peer);
+                    crate::session::log_info(
+                        sid,
+                        &format!("proxy/socks: client UDP connection from udp:{peer}"),
+                    );
+                }
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!(
+                        "[{sid}] proxy/socks: send packet to udp:{} with {} bytes",
+                        crate::logsink::fmt_host(&host, port),
+                        payload.len()
+                    ),
+                );
+                // 官方 `handler.go:218-224`：mux 打开时 UDP/443 由 `xudpProxyUDP443` 决定，
+                // 默认 `reject`（打一条 info 后丢弃），`allow` 继续走 mux，`skip` 回落直连。
+                if port == 443 && udp443 == "reject" {
+                    crate::session::log_info(sid, "XUDP rejected UDP/443 traffic");
+                    continue;
+                }
+                let key = (host.clone(), port);
+                if !targets.contains_key(&key) {
+                    let acquired = match (trojan_password.as_deref(), vmess_security) {
+                        (None, None) if ss_server.is_some() => {
+                            let (addr, method, password) = ss_server.as_ref().expect("ss_server");
+                            crate::mux_acquire_ss(addr, method, password, concurrency, via).await
+                        }
+                        (Some(password), _) => {
+                            crate::mux_acquire_trojan(server, password, &ss, concurrency, via)
+                                .await
+                        }
+                        (None, Some(security)) => {
+                            crate::mux_acquire_vmess(
+                                server,
+                                uuid,
+                                &ss,
+                                security,
+                                vmess_experiments.clone(),
+                                concurrency,
+                                via,
+                            )
+                            .await
+                        }
+                        (None, None) => {
+                            crate::mux_acquire(
+                                server,
+                                uuid,
+                                if flow.is_empty() { None } else { Some(flow) },
+                                &ss,
+                                concurrency,
+                                via,
+                                enc,
+                            )
+                            .await
+                        }
+                    };
+                    let worker = match acquired {
+                        Ok(w) => w,
+                        Err(_) => {
+                            crate::session::log_info(
+                                sid,
+                                &format!(
+                                    "common/mux: failed to fetch all input > read tcp {}: use of closed network connection",
+                                    local
+                                ),
+                            );
+                            continue;
+                        }
+                    };
+                    // 官方 `fetchInput` 先落 `dispatching request to <target>`。
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "common/mux: dispatching request to udp:{}",
+                            crate::logsink::fmt_host(&host, port)
+                        ),
+                    );
+                    let gid = xudp_global_id(&format!("udp:{peer}"));
+                    let mut sess =
+                        worker.open_udp_session(mux::Target::new(&host, port), gid)?;
+                    let handle = sess.handle();
+                    targets.insert(key.clone(), handle);
+                    let up = socket.clone();
+                    let hdr = socks::udp_header(&host, port);
+                    tokio::spawn(async move {
+                        while let Some(data) = sess.recv_packet().await {
+                            let mut out = Vec::with_capacity(hdr.len() + data.len());
+                            out.extend_from_slice(&hdr);
+                            out.extend_from_slice(&data);
+                            let _ = up.send_to(&out, peer).await;
+                        }
+                    });
+                }
+                if let Some(h) = targets.get(&key) {
+                    let _ = h.send_packet(&payload);
+                }
+            }
+        }
+    }
+}
+
 /// 整个会话结束。三处调用方共用：`open_udp_outbound`（代理出站承载 UDP）、
 /// 三层栈 UDP 旁路（`l3stack::run_udp_flow`，wireguard / tun 入站）、
 /// DNS 代发。

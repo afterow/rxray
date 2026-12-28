@@ -43,12 +43,33 @@ where
 }
 
 /// 同 `serve`，但目标按字符串给出：域名交给 `connect` 解析（官方 dispatcher 先解析再拨号）。
-pub async fn serve_host<S>(stream: S, host: String, port: u16) -> io::Result<()>
+pub async fn serve_host<S>(
+    stream: S,
+    host: String,
+    port: u16,
+    sid: u32,
+    dest_label: &str,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     sock.connect((host.as_str(), port)).await?;
+    // 官方 freedom UDP 拨号成功：`connection opened to udp:<dest>, local endpoint
+    // [::]:<port>, remote endpoint <addr>`（wildcard 绑定口径同 udpdirect）。
+    let remote = sock.peer_addr().ok();
+    if let Some(remote) = remote {
+        let local_ep = sock
+            .local_addr()
+            .map(|a| format!("[::]:{}", a.port()))
+            .unwrap_or_else(|_| "[::]:0".to_string());
+        crate::session::log_info(
+            sid,
+            &format!(
+                "proxy/freedom: connection opened to {dest_label}, local endpoint {local_ep}, remote endpoint {remote}"
+            ),
+        );
+    }
     serve_socket(stream, sock).await
 }
 

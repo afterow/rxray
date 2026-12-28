@@ -1308,6 +1308,64 @@ pub(crate) async fn mux_acquire_vmess(
     Ok(worker)
 }
 
+/// 官方 `proxy/vless/outbound` 的默认 cone 行为（`XRAY_CONE != "true"` 时开启）：
+/// UDP 请求（53/443 端口除外）会被改写成到 `v1.mux.cool:666` 的 mux 请求，
+/// 连接**不复用**——每个 UDP 目标一条专用连接，承载一帧一个数据报的 xudp 会话。
+/// VLESS 的 mux 请求头与端口无关，所以线上与普通 mux 请求同形。
+pub(crate) async fn mux_dedicated_vless(
+    server: &str,
+    uuid: &[u8; 16],
+    flow: Option<&str>,
+    ss: &StreamSettings,
+    via: Option<std::net::IpAddr>,
+    enc: Option<&VlessEncSpec>,
+) -> io::Result<std::sync::Arc<mux::Worker>> {
+    let mut stream = open_transport(server, ss, via).await?;
+    if let Some(spec) = enc {
+        let inst = enc_client_for(spec)?;
+        let conn = {
+            let mut g = inst.lock().await;
+            g.handshake(stream, true)
+                .await
+                .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?
+        };
+        let (plain, enc_side) = tokio::io::duplex(crate::app::policy::pipe_capacity(0));
+        tokio::spawn(async move {
+            let _ = vless_enc::pump(conn, enc_side).await;
+        });
+        stream = Transport::Enc(plain);
+    }
+    vless::write_mux_request(&mut stream, uuid, flow).await?;
+    mux::Worker::new(stream, 2).await
+}
+
+/// 同 [`mux_dedicated_vless`]，但载波是 VMess 的（`CMD_MUX` + `v1.mux.cool`），
+/// 每个 UDP 目标一条专用连接。
+pub(crate) async fn mux_dedicated_vmess(
+    server: &str,
+    uuid: &[u8; 16],
+    ss: &StreamSettings,
+    security: u8,
+    experiments: Option<String>,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<std::sync::Arc<mux::Worker>> {
+    let mut stream = open_transport(server, ss, via).await?;
+    let cmd_key = crate::vmess::cmd_key(uuid);
+    let option = crate::vmess::body_option(security, experiments.as_deref());
+    let keys = crate::vmess::client_handshake(
+        &mut stream,
+        &cmd_key,
+        mux::MUX_COOL_HOST,
+        mux::MUX_COOL_PORT,
+        security,
+        option,
+        crate::vmess::CMD_MUX,
+    )
+    .await?;
+    let framed = vmess_stream::VmessStream::spawn(stream, &keys, security, option)?;
+    mux::Worker::new(Transport::Vmess(Box::new(framed)), 0).await
+}
+
 /// 与 `mux_acquire` 相同，但 worker 连接是 trojan 的：官方 mux 客户端一律把
 /// 首个请求写成「到 `v1.mux.cool:9527` 的普通 CONNECT」，之后才是 smux 帧，
 /// 所以载波连接要先写一份 trojan 请求头（目标即 mux 分发器）。

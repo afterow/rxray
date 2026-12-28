@@ -199,12 +199,19 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
         } else {
             128
         };
+        let udp443 = ob
+            .mux
+            .as_ref()
+            .and_then(|m| m.xudp_proxy_udp_443.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "reject".to_string());
         proxies.push(std::sync::Arc::new(ProxyOut {
             tag,
             vnexts,
             ss: stream_settings,
             mux_enabled,
             mux_concurrency,
+            udp443,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),

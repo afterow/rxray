@@ -1291,6 +1291,9 @@ impl Ctx {
                             &inbound_tag,
                             &p.tag,
                             chosen.enc.as_ref(),
+                            p.mux_enabled,
+                            p.mux_concurrency,
+                            &p.udp443,
                         )
                         .await
                     } else {

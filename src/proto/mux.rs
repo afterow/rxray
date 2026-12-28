@@ -156,6 +156,45 @@ pub fn encode_frame(
     out
 }
 
+/// 构造 UDP 会话帧。官方 `FrameMetadata.WriteTo` 的口径：
+/// `New` 帧是 `[network][port][addr_type+addr]` 之后追加 8 字节 GlobalID
+/// （`b.UDP != nil` 才写，即用户侧的 UDP 代理请求）；`Keep` 帧则是客户端每个
+/// UDP 包都带 `network=UDP` + 目标地址（buffer 上的 endpoint override）。
+/// TCP 会话用 [`encode_frame`]，UDP 会话一律走这里。
+pub fn encode_udp_frame(
+    session: u16,
+    status: u8,
+    option: u8,
+    target: Option<&Target>,
+    global_id: &[u8; 8],
+    data: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&session.to_be_bytes());
+    meta.push(status);
+    let opt = if data.is_some() {
+        option | OPTION_DATA
+    } else {
+        option
+    };
+    meta.push(opt);
+    meta.push(NETWORK_UDP);
+    if let Some(t) = target {
+        put_port_addr(&mut meta, t);
+    }
+    if status == STATUS_NEW {
+        meta.extend_from_slice(global_id);
+    }
+    let mut out = Vec::with_capacity(2 + meta.len() + 2 + data.map(|d| d.len()).unwrap_or(0));
+    out.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+    out.extend_from_slice(&meta);
+    if let Some(d) = data {
+        out.extend_from_slice(&(d.len() as u16).to_be_bytes());
+        out.extend_from_slice(d);
+    }
+    out
+}
+
 /// 增量帧解析器：喂入字节，弹出完整帧。
 #[derive(Default)]
 pub struct FrameParser {
@@ -384,6 +423,9 @@ struct Session {
     up: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     /// full-cone（xudp）会话：共用的 UDP 套接字 + 本会话的目标。
     cone: Option<(Arc<Cone>, std::net::SocketAddr)>,
+    /// 报文（UDP）子流。官方这类会话的输入是 `PacketReader`，正常收尾时
+    /// `buf.Copy` 返回 nil，不打 `session N ends.`；只有流式（TCP）子流才打。
+    packet: bool,
 }
 
 /// 一个 GlobalID 对应一个「不 connect」的 UDP 套接字（官方 `common/mux` 的
@@ -471,10 +513,27 @@ where
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "common/mux: received request for udp:{},",
+                            "common/mux: received request for udp:{}",
                             crate::logsink::fmt_host(&target.host, target.port)
                         ),
                     );
+                    // 官方 `common/mux/server.go:200-260`：GlobalID 非零才进 XUDP 分支，
+                    // 复用已存在的 full-cone 会话打 `XUDP hit`，新会话打 `XUDP new`，
+                    // 两者都带 8 字节 ID（`[a b c …]`，空格分隔）。
+                    if let Some(gid) = frame.global_id.filter(|g| *g != [0u8; 8]) {
+                        let hit = cones.contains_key(&gid);
+                        crate::session::log_info(
+                            sid,
+                            &format!(
+                                "common/mux: XUDP {} [{}]",
+                                if hit { "hit" } else { "new" },
+                                gid.iter()
+                                    .map(|b| b.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ),
+                        );
+                    }
                     // 官方 xudp 子流也走 `routing`（`app/dispatcher` 的 UDP 分支）：
                     // block 直接 END，判给 proxy 出站则按出站转发，其余仍直连。
                     let verdict = match udp.as_ref() {
@@ -590,6 +649,7 @@ where
                                 Session {
                                     up: Some(up_tx.clone()),
                                     cone: None,
+                                    packet: true,
                                 },
                             );
                             if let Some(data) = frame.data {
@@ -597,7 +657,17 @@ where
                             }
                             continue;
                         }
-                        crate::trojan_server::UdpVerdict::Direct => {}
+                        crate::trojan_server::UdpVerdict::Direct => {
+                            // 官方 xudp 子流走 dispatcher，落到默认路由（freedom）时先打
+                            // `app/dispatcher: default route for udp:<dest>`。
+                            crate::session::log_info(
+                                sid,
+                                &format!(
+                                    "app/dispatcher: default route for udp:{}",
+                                    crate::logsink::fmt_host(&target.host, target.port)
+                                ),
+                            );
+                        }
                     }
                     // full-cone（官方 `common/mux` 的 XUDP 复用）：同一 GlobalID 的
                     // 所有目标共用一个不 connect 的 UDP 套接字，本地源端口因此稳定。
@@ -616,6 +686,20 @@ where
                                     Ok(s) => s,
                                     Err(_) => continue,
                                 };
+                                // 官方 freedom UDP 拨号成功：`connection opened to udp:<dest>,
+                                // local endpoint <l>, remote endpoint <dest>`；cone 套接字绑的
+                                // 是 wildcard，本地端点按官方口径打 `[::]:<port>`。
+                                let local_ep = sock
+                                    .local_addr()
+                                    .map(|a| format!("[::]:{}", a.port()))
+                                    .unwrap_or_else(|_| "[::]:0".to_string());
+                                crate::session::log_info(
+                                    sid,
+                                    &format!(
+                                        "proxy/freedom: connection opened to udp:{}, local endpoint {local_ep}, remote endpoint {addr}",
+                                        crate::logsink::fmt_host(&target.host, target.port)
+                                    ),
+                                );
                                 let cone = Arc::new(Cone {
                                     sock: Arc::new(sock),
                                     peers: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -662,6 +746,7 @@ where
                             Session {
                                 up: None,
                                 cone: Some((cone, addr)),
+                                packet: true,
                             },
                         );
                         continue;
@@ -682,6 +767,23 @@ where
                     if sock.connect(addr).await.is_err() {
                         continue;
                     }
+                    let local_ep = sock
+                        .local_addr()
+                        .map(|a| {
+                            if a.ip().is_unspecified() {
+                                format!("[::]:{}", a.port())
+                            } else {
+                                a.to_string()
+                            }
+                        })
+                        .unwrap_or_else(|_| "[::]:0".to_string());
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "proxy/freedom: connection opened to udp:{}, local endpoint {local_ep}, remote endpoint {addr}",
+                            crate::logsink::fmt_host(&target.host, target.port)
+                        ),
+                    );
                     let sock = Arc::new(sock);
                     let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                     let up_sock = Arc::clone(&sock);
@@ -713,6 +815,7 @@ where
                         Session {
                             up: Some(up_tx.clone()),
                             cone: None,
+                            packet: true,
                         },
                     );
                     if let Some(data) = frame.data {
@@ -756,6 +859,7 @@ where
                             Session {
                                 up: Some(up_tx.clone()),
                                 cone: None,
+                                packet: false,
                             },
                         );
                         if let Some(data) = frame.data {
@@ -858,6 +962,7 @@ where
                             Session {
                                 up: Some(up_tx.clone()),
                                 cone: None,
+                                packet: false,
                             },
                         );
                         if let Some(data) = frame.data {
@@ -1001,6 +1106,7 @@ where
                         Session {
                             up: Some(up_tx.clone()),
                             cone: None,
+                            packet: false,
                         },
                     );
                     if let Some(data) = frame.data {
@@ -1035,14 +1141,19 @@ where
                     // `handle` 里的 `buf.Copy` 报 closed pipe 并打 `session N ends.`。
                     // 2026-12-28 逐行对拍（socks/ss/vless/vmess 四种入站）确认：
                     // 每条子流恰好一行，文案就是 closed pipe。
-                    sessions.remove(&frame.session);
-                    crate::session::log_info(
-                        sid,
-                        &format!(
-                            "common/mux: session {} ends. > io: read/write on closed pipe",
-                            frame.session
-                        ),
-                    );
+                    let packet = sessions
+                        .remove(&frame.session)
+                        .map(|s| s.packet)
+                        .unwrap_or(false);
+                    if !packet {
+                        crate::session::log_info(
+                            sid,
+                            &format!(
+                                "common/mux: session {} ends. > io: read/write on closed pipe",
+                                frame.session
+                            ),
+                        );
+                    }
                 }
                 STATUS_KEEPALIVE => {}
                 _ => {}
@@ -1052,7 +1163,11 @@ where
     // 载波先断、仍有会话存活时：官方每个会话 `handle` 的读管道随之关闭，
     // `buf.Copy` 报 closed pipe，逐条打 `session N ends.`；本仓在这里补同一批行
     // （2026-12-28 socks/ss/trojan/vless/vmess 五种入站逐行对拍确认）。
-    let mut live: Vec<u16> = sessions.keys().copied().collect();
+    let mut live: Vec<u16> = sessions
+        .iter()
+        .filter(|(_, s)| !s.packet)
+        .map(|(id, _)| *id)
+        .collect();
     live.sort_unstable();
     for id in live {
         crate::session::log_info(
@@ -1167,6 +1282,29 @@ impl Worker {
         self.alive.load(Ordering::SeqCst) && !self.out.is_closed()
     }
 
+    /// 开一条 UDP 子流（xudp）。`global_id` 非零时官方服务端按 full-cone 会话复用
+    /// （`common/mux/server.go` 的 `XUDPManager`），零值则是一条普通 UDP 子流。
+    pub fn open_udp_session(
+        self: &Arc<Self>,
+        target: Target,
+        global_id: [u8; 8],
+    ) -> io::Result<MuxUdpSession> {
+        let id = self.next_session.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        self.sessions.lock_ok().insert(id, tx);
+        self.active.fetch_add(1, Ordering::SeqCst);
+        Ok(MuxUdpSession {
+            core: Arc::new(UdpSessionCore {
+                id,
+                target,
+                global_id,
+                started: std::sync::atomic::AtomicBool::new(false),
+                worker: Arc::clone(self),
+            }),
+            rx,
+        })
+    }
+
     pub fn open_session(self: &Arc<Self>, target: Target) -> io::Result<MuxSession> {
         let id = self.next_session.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -1190,6 +1328,65 @@ pub struct MuxSession {
     rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     pending: Option<Vec<u8>>,
     worker: Arc<Worker>,
+}
+
+/// 客户端 UDP 会话（mux 载波上的 xudp 子流）：一条会话承载一个目标的多个数据报。
+///
+/// 官方 `common/mux/client.go` 的 `fetchInput` 对 UDP 目标用
+/// `TransferTypePacket`：每个 UDP 包单独一帧，帧里带目标地址；回程同样按包投递，
+/// 所以这里不能用 [`MuxSession`] 的字节流语义。
+pub struct UdpSessionCore {
+    id: u16,
+    target: Target,
+    global_id: [u8; 8],
+    started: std::sync::atomic::AtomicBool,
+    worker: Arc<Worker>,
+}
+
+impl UdpSessionCore {
+    /// 发一个数据报：首包是 `New`（带目标与 GlobalID），之后都是 `Keep`。
+    pub fn send_packet(&self, data: &[u8]) -> io::Result<()> {
+        let started = self.started.swap(true, Ordering::SeqCst);
+        let status = if started { STATUS_KEEP } else { STATUS_NEW };
+        let frame = encode_udp_frame(
+            self.id,
+            status,
+            0,
+            Some(&self.target),
+            &self.global_id,
+            Some(data),
+        );
+        self.worker
+            .out
+            .send(frame)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mux: worker closed"))
+    }
+}
+
+impl Drop for UdpSessionCore {
+    fn drop(&mut self) {
+        self.worker.sessions.lock_ok().remove(&self.id);
+        self.worker.active.fetch_sub(1, Ordering::SeqCst);
+        let frame = encode_frame(self.id, STATUS_END, 0, None, None);
+        let _ = self.worker.out.send(frame);
+    }
+}
+
+pub struct MuxUdpSession {
+    core: Arc<UdpSessionCore>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl MuxUdpSession {
+    /// 发送侧的句柄（可以单独克隆给写任务，Drop 由最后一个句柄负责）。
+    pub fn handle(&self) -> Arc<UdpSessionCore> {
+        Arc::clone(&self.core)
+    }
+
+    /// 收一个下行数据报；载波断开时返回 `None`。
+    pub async fn recv_packet(&mut self) -> Option<Vec<u8>> {
+        self.rx.recv().await
+    }
 }
 
 impl Drop for MuxSession {

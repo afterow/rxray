@@ -111,6 +111,9 @@ pub(crate) struct ProxyOut {
     pub(crate) ss: Option<StreamSettings>,
     pub(crate) mux_enabled: bool,
     pub(crate) mux_concurrency: usize,
+    /// mux 的 `xudpProxyUDP443`（官方字段 `udp443`）：`reject`（默认）/`allow`/`skip`。
+    /// 只影响 mux 打开时 UDP/443 目标的去向。
+    pub(crate) udp443: String,
     pub(crate) next: std::sync::atomic::AtomicUsize,
     /// 在途隧道数，供 `balancerTag` 的 `leastLoad` 使用。
     pub(crate) inflight: std::sync::atomic::AtomicUsize,
@@ -156,7 +159,8 @@ impl ProxyOut {
             vnexts: Vec::new(),
             ss: None,
             mux_enabled: false,
-            mux_concurrency: 8,
+            mux_concurrency: 128,
+            udp443: "reject".to_string(),
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),

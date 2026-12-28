@@ -1089,8 +1089,32 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 return Ok(());
             }
         }
+        // 官方 cmd=2（真正的 UDP-over-TCP 长度帧隧道）走 dispatcher 默认路由：
+        // `app/dispatcher: default route for udp:<dest>`，随后 freedom 拨号成功再打
+        // `connection opened to udp:`；access 行的来源只打 `ip:port`（不带 `tcp:` 前缀、
+        // 也不带 `[in >> out]` 尾巴）——2026-12-28 与官方 skip 策略用例逐行对拍确认。
+        let dest_label = format!("udp:{}", crate::logsink::fmt_host(&host, port));
+        crate::session::log_info(
+            sid,
+            &format!("app/dispatcher: default route for {dest_label}"),
+        );
+        if let Some(p) = peer {
+            crate::logsink::write_access_status(
+                &crate::log_timestamp(),
+                &crate::logsink::fmt_addr(p.ip(), p.port()),
+                "accepted",
+                &dest_label,
+                None,
+                None,
+                if req.email.is_empty() {
+                    None
+                } else {
+                    Some(&req.email)
+                },
+            );
+        }
         stream.flush().await?;
-        return crate::udp::serve_host(stream, host, port).await;
+        return crate::udp::serve_host(stream, host, port, sid, &dest_label).await;
     }
 
     if req.target == crate::mux::MUX_COOL_HOST {

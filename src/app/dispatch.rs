@@ -1180,6 +1180,7 @@ mod tests {
             ss: None,
             mux_enabled: false,
             mux_concurrency: 1,
+            udp443: "reject".to_string(),
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             trojan_password: None,
