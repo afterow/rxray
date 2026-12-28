@@ -1078,6 +1078,16 @@ health check connection"
                                         0
                                     };
                                     crate::stats::add_inbound(&tag, hs_read, reply_len);
+                                    // socks 入站内嵌 http 回退（官方 `proxy/socks` 内嵌 http
+                                    // handler），CONNECT `v1.mux.cool:9527` 同样要当 mux 载波。
+                                    if matches!(mode, httpin::Mode::Tunnel)
+                                        && is_mux_carrier(&r.host, r.port)
+                                    {
+                                        let peer_addr = peer;
+                                        hand_off_mux(c, peer_addr, pre, Reply::Http200, &tag)
+                                            .await;
+                                        continue;
+                                    }
                                     ctx.spawn_dispatch(
                                         c,
                                         r,
@@ -1285,6 +1295,18 @@ health check connection"
                                                     hs_written + reply_len,
                                                 );
                                                 let reply = if r.socks4 { Reply::Silent } else { Reply::Socks { bnd } };
+                                                // mixed 的 socks 部分同样是 mux 载波的入口。
+                                                if is_mux_carrier(&r.host, r.port) && !r.socks4 {
+                                                    hand_off_mux(
+                                                        c,
+                                                        peer,
+                                                        Vec::new(),
+                                                        Reply::Socks { bnd },
+                                                        &tag,
+                                                    )
+                                                    .await;
+                                                    return;
+                                                }
                                                 ctx.spawn_dispatch(c, r, tag, reply, Vec::new(), Vec::new(), true, true, None, false, None, true)
                                             }
                                             Err(e) => {
@@ -1327,6 +1349,15 @@ health check connection"
                                         let reply_len =
                                             if matches!(reply, Reply::Http200) { 39 } else { 0 };
                                         crate::stats::add_inbound(&tag, hs_read, reply_len);
+                                        // mixed 的 http 部分同上：CONNECT `v1.mux.cool:9527`
+                                        // 是 mux 载波，握手缓冲里的首段 smux 帧要补回。
+                                        if matches!(mode, httpin::Mode::Tunnel)
+                                            && is_mux_carrier(&r.host, r.port)
+                                        {
+                                            hand_off_mux(c, None, pre, Reply::Http200, &tag)
+                                                .await;
+                                            return;
+                                        }
                                         ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, false, Some(url), false, Some(hs_sid), false);
                                     }
                                 });
@@ -2478,6 +2509,55 @@ fn orig_dst_target(c: &tokio::net::TcpStream) -> Option<(String, u16)> {
     crate::net::origdst::original_dst(c.as_raw_fd())
         .ok()
         .map(|dst| (dst.ip().to_string(), dst.port()))
+}
+
+/// 官方把入站 dispatcher 整个包在 `common/mux.Server` 里：任何入站只要请求目标就是
+/// `v1.mux.cool:9527`，这条连接就该交给 mux 会话，而不是当一个普通隧道去拨号。
+/// `reply` 是进入 mux 前要先写出的应答（socks 成功应答 / HTTP 200），`pre` 是握手阶段
+/// 已经读进缓冲的字节（可能含首段 smux 帧），必须补回再交。
+/// 返回 `true` 表示这条连接已被接管，调用方不要再分发。
+pub(crate) async fn hand_off_mux<W>(
+    client: W,
+    peer: Option<std::net::SocketAddr>,
+    pre: Vec<u8>,
+    reply: Reply,
+    in_tag: &str,
+) -> bool
+where
+    W: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncWriteExt as _;
+    let mut client = client;
+    let wrote = match reply {
+        Reply::Socks { .. } => socks::reply_ok(&mut client).await.is_ok(),
+        Reply::Http200 => client
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await
+            .is_ok(),
+        Reply::Silent => true,
+    };
+    if !wrote {
+        return true;
+    }
+    let mux_access = crate::mux::MuxAccess {
+        from: peer.map(|p| format!("tcp:{p}")).unwrap_or_default(),
+        in_tag: in_tag.to_string(),
+        email: None,
+        out_tag: crate::logsink::default_out_tag().unwrap_or_else(|| "direct".to_string()),
+        sid: crate::session::new_id(),
+    };
+    let stream = crate::trojan_server::Prefixed {
+        prefix: pre,
+        pos: 0,
+        inner: client,
+    };
+    let _ = crate::mux::serve(stream, None, Some(mux_access), None).await;
+    true
+}
+
+/// 判断请求目标是否就是 mux 载波地址。
+pub(crate) fn is_mux_carrier(host: &str, port: u16) -> bool {
+    host == crate::mux::MUX_COOL_HOST && port == crate::mux::MUX_COOL_PORT
 }
 
 #[cfg(not(target_os = "linux"))]

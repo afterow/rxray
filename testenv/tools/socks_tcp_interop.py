@@ -40,7 +40,7 @@ def server_config(case, port):
 
 
 def client_config(case, socks_port, server_port):
-    proto = case.get("proto", "socks")
+    proto = case.get("client_proto", case.get("proto", "socks"))
     outbound = {
         "protocol": proto,
         "settings": {
@@ -171,6 +171,31 @@ def build_cases():
             "probe": probe_mux,
             "mux": True,
             "proto": "http",
+        },
+        {
+            "name": "mixed 入站 mux 回环",
+            "final_rules": allow,
+            "probe": probe_mux,
+            "mux": True,
+            "proto": "mixed",
+            # mixed 只是入站协议，客户端仍用 socks 出站。
+            "client_proto": "socks",
+        },
+        {
+            "name": "mixed 入站 + http 出站 mux 回环",
+            "final_rules": allow,
+            "probe": probe_mux,
+            "mux": True,
+            "proto": "mixed",
+            "client_proto": "http",
+        },
+        {
+            "name": "socks 入站 + http 出站 mux 回环",
+            "final_rules": allow,
+            "probe": probe_mux,
+            "mux": True,
+            "proto": "socks",
+            "client_proto": "http",
         },
     ]
 
