@@ -18,13 +18,9 @@
       "tag": "trojan",
       "protocol": "trojan",
       "settings": {
-        "servers": [
-          {
-            "address": "127.0.0.1",
-            "port": 24662,
-            "password": "trojan-pass"
-          }
-        ]
+          "address": "127.0.0.1",
+          "port": 24662,
+          "password": "trojan-pass"
       },
       "streamSettings": {
         "network": "tcp",

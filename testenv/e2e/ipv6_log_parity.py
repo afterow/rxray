@@ -10,7 +10,7 @@
 这 5 类行剥掉时间戳与 session id 后逐行比对：
   1. `proxy/socks: TCP Connect request to tcp:<dest>`
   2. `app/dispatcher: default route for tcp:<dest>`
-  3. `transport/internet/tcp: dialing TCP to tcp:<dest>`
+  3. `transport/internet/raw: dialing TCP to tcp:<dest>`
   4. `from tcp:<src> accepted tcp:<dest>`（access 行）
   5. `proxy/freedom: connection opened to tcp:<dest>, local endpoint …, remote endpoint …`
 """
@@ -33,7 +33,7 @@ ECHO6_PORT = 26623
 MARKERS = (
     "proxy/socks: TCP Connect request to",
     "app/dispatcher: default route for",
-    "transport/internet/tcp: dialing TCP to",
+    "transport/internet/raw: dialing TCP to",
     "accepted tcp:",
     "proxy/freedom: connection opened to",
 )

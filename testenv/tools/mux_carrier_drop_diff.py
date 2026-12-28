@@ -5,9 +5,9 @@
 再直接把服务端进程停掉，让载波 socket 断掉。随后观察客户端日志。
 
 官方行为：每条存活的子流各打一行
-  common/mux: failed to fetch all input > read tcp <local>-><sub_local>: use of closed network connection
+  proxy/vless/multiplex: failed to fetch all input > read tcp <local>-><sub_local>: use of closed network connection
 另外载波写失败时官方还打一行
-  common/mux: failed to handler mux client connection > <pkg>: connection ends >
+  proxy/vless/multiplex: failed to handler mux client connection > <pkg>: connection ends >
   [<pkg>: failed to transfer request payload >] write tcp <local>-><carrier_peer>: write: broken pipe
 
 注意分两型文案：vless 与 trojan 带 `<pkg>: failed to transfer request payload` 这一段，

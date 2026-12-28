@@ -246,13 +246,10 @@ def start_vmess_client(bin_path, socks_port, cfg_dir):
             {
                 "protocol": "vmess",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": VMESS_PORT,
-                            "users": [{"id": UUID, "security": "auto"}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": VMESS_PORT,
+                    "id": UUID,
+                    "security": "auto"
                 },
             }
         ],
@@ -329,13 +326,10 @@ def run_case(bin_path, tag, downstream_ok):
                 "tag": "vl",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": DOWNSTREAM,
-                            "users": [{"id": UUID, "encryption": "none"}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": DOWNSTREAM,
+                    "id": UUID,
+                    "encryption": "none"
                 },
             },
         ],

@@ -409,7 +409,11 @@ def main():
             {
                 "protocol": "trojan",
                 "tag": "tj-out",
-                "settings": {"servers": [{"address": "127.0.0.1", "port": srv_port, "password": PW}]},
+                "settings": {
+    "address": "127.0.0.1",
+    "port": srv_port,
+    "password": PW
+},
                 "streamSettings": {"network": "ws", "security": "none", "wsSettings": {"path": path}},
             }
         ],

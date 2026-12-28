@@ -109,7 +109,12 @@ def client_config(transport_key):
             {
                 "tag": "proxy",
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": SERVER_PORT, "users": [{"id": UUID, "encryption": "none"}]}]},
+                "settings": {
+    "address": "127.0.0.1",
+    "port": SERVER_PORT,
+    "id": UUID,
+    "encryption": "none"
+},
                 "streamSettings": {"network": "xhttp", transport_key: {"path": "/x", "mode": "stream-one"}},
             }
         ],

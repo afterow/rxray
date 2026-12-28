@@ -89,7 +89,12 @@ def client_cfg(port, echo_port, filter_settings, vless_port):
             {
                 "tag": "vless-out",
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": vless_port, "users": [{"id": UUID, "encryption": "none"}]}]},
+                "settings": {
+    "address": "127.0.0.1",
+    "port": vless_port,
+    "id": UUID,
+    "encryption": "none"
+},
                 "streamSettings": {"network": "tcp"},
             }
         ],

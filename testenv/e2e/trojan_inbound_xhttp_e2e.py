@@ -172,7 +172,9 @@ def scenario(srv_bin, cli_bin, tag):
                 "protocol": "trojan",
                 "tag": "tj-out",
                 "settings": {
-                    "servers": [{"address": "127.0.0.1", "port": srv_port, "password": PW}]
+                    "address": "127.0.0.1",
+                    "port": srv_port,
+                    "password": PW
                 },
                 "streamSettings": stream_settings(),
             }

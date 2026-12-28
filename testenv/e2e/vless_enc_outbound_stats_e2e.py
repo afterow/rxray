@@ -103,8 +103,12 @@ def client_cfg(sport, tport, aport, enc):
     ]
     c["outbounds"] = [
         {"tag": "proxy", "protocol": "vless",
-         "settings": {"vnext": [{"address": "127.0.0.1", "port": tport,
-                                 "users": [{"id": UUID, "encryption": enc}]}]}},
+         "settings": {
+    "address": "127.0.0.1",
+    "port": tport,
+    "id": UUID,
+    "encryption": enc
+}},
         {"tag": "api", "protocol": "blackhole"},
     ]
     c["routing"] = {"rules": [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]}

@@ -264,13 +264,10 @@ def client_cfg():
             {
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": SERVER_PORT,
-                            "users": [{"id": UUID, "encryption": "none"}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": SERVER_PORT,
+                    "id": UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "xhttp",

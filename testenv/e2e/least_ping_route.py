@@ -76,8 +76,12 @@ def tcp_echo(port):
 
 
 def vless_out(port, addr="127.0.0.1"):
-    return {"protocol": "vless", "settings": {"vnext": [
-        {"address": addr, "port": port, "users": [{"id": UUID, "encryption": "none"}]}]},
+    return {"protocol": "vless", "settings": {
+    "address": addr,
+    "port": port,
+    "id": UUID,
+    "encryption": "none"
+},
         "streamSettings": {"network": "tcp"}}
 
 

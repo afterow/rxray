@@ -138,14 +138,10 @@ def client_cfg(sport, tport, method, password):
             {
                 "protocol": "shadowsocks",
                 "settings": {
-                    "servers": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": tport,
-                            "method": method,
-                            "password": password,
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": tport,
+                    "method": method,
+                    "password": password
                 },
             }
         ],

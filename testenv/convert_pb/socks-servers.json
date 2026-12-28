@@ -15,20 +15,10 @@
       "tag": "s",
       "protocol": "socks",
       "settings": {
-        "servers": [
-          {
-            "address": "1.2.3.4",
-            "port": 1080,
-            "users": [
-              {
-                "user": "u",
-                "pass": "p",
-                "level": 2,
-                "email": "a@b"
-              }
-            ]
-          }
-        ]
+          "address": "1.2.3.4",
+          "port": 1080,
+          "user": "u",
+          "pass": "p"
       }
     }
   ]

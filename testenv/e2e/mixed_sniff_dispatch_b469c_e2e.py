@@ -598,8 +598,8 @@ def assert_b3(which, sl, mixed_port, target_port, steps, body):
                 f"app/dispatcher: default route for tcp:127.0.0.1:{target_port}",
                 expect=r"app/dispatcher: default route for tcp:IP:PORT$")
     chain.event("dialing TCP",
-                f"transport/internet/tcp: dialing TCP to tcp:127.0.0.1:{target_port}",
-                expect=r"transport/internet/tcp: dialing TCP to tcp:IP:PORT$")
+                f"transport/internet/raw: dialing TCP to tcp:127.0.0.1:{target_port}",
+                expect=r"transport/internet/raw: dialing TCP to tcp:IP:PORT$")
     chain.event("transport/internet dialing",
                 f"transport/internet: dialing to tcp:127.0.0.1:{target_port}",
                 expect=r"transport/internet: dialing to tcp:IP:PORT$")
@@ -639,8 +639,8 @@ def assert_b5(which, sl, mixed_port, target_port, head, tunnel_body):
                 f"app/dispatcher: default route for tcp:127.0.0.1:{target_port}",
                 expect=r"app/dispatcher: default route for tcp:IP:PORT$")
     chain.event("dialing TCP",
-                f"transport/internet/tcp: dialing TCP to tcp:127.0.0.1:{target_port}",
-                expect=r"transport/internet/tcp: dialing TCP to tcp:IP:PORT$")
+                f"transport/internet/raw: dialing TCP to tcp:127.0.0.1:{target_port}",
+                expect=r"transport/internet/raw: dialing TCP to tcp:IP:PORT$")
     chain.event("transport/internet dialing",
                 f"transport/internet: dialing to tcp:127.0.0.1:{target_port}",
                 expect=r"transport/internet: dialing to tcp:IP:PORT$")
@@ -681,8 +681,8 @@ def assert_b6(which, sl, mixed_port, target_port, resp):
                 f"app/dispatcher: default route for tcp:sniff-example.test:{target_port}",
                 expect=r"app/dispatcher: default route for tcp:sniff-example\.test:PORT$")
     chain.event("dialing TCP（改写前域名拨号）",
-                f"transport/internet/tcp: dialing TCP to tcp:sniff-example.test:{target_port}",
-                expect=r"transport/internet/tcp: dialing TCP to tcp:sniff-example\.test:PORT$")
+                f"transport/internet/raw: dialing TCP to tcp:sniff-example.test:{target_port}",
+                expect=r"transport/internet/raw: dialing TCP to tcp:sniff-example\.test:PORT$")
     # dns 行官方无 [sid] 括号（O-full:37），sid 不校验
     chain.event("app/dns hosts 解析返回 1 个 IP",
                 "app/dns: returning 1 IP(s) for domain sniff-example.test -> [127.0.0.1]",

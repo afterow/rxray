@@ -34,7 +34,7 @@ UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 CARRIER = "v1.mux.cool"
 # 官方 `session N ends.` 条数在正常收尾时本身就是 0~2 摆动（子流先被读空就不打），
 # 按多重集 + 条数容差 ±1 比较。
-ENDS_RE = re.compile(r"common/mux: session \d+ ends\.")
+ENDS_RE = re.compile(r"proxy/vless/multiplex: session \d+ ends\.")
 
 
 def norm(line):

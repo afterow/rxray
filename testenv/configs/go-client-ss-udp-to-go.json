@@ -18,14 +18,10 @@
       "tag": "ss",
       "protocol": "shadowsocks",
       "settings": {
-        "servers": [
-          {
-            "address": "127.0.0.1",
-            "port": 24741,
-            "method": "aes-128-gcm",
-            "password": "ss-pass"
-          }
-        ]
+          "address": "127.0.0.1",
+          "port": 24741,
+          "method": "aes-128-gcm",
+          "password": "ss-pass"
       }
     }
   ]

@@ -67,8 +67,12 @@ def cfg(kind, port, inport):
         "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": inport, "protocol": "http",
                       "settings": {}}],
         "outbounds": [{"tag": "vl", "protocol": "vless",
-                       "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
-                                               "users": [{"id": UU, "encryption": "none"}]}]},
+                       "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "id": UU,
+    "encryption": "none"
+},
                        "streamSettings": st}],
         "routing": {"rules": [{"type": "field", "inboundTag": ["in"], "outboundTag": "vl"}]},
     }

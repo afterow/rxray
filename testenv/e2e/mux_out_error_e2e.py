@@ -4,8 +4,8 @@
 官方（26.11.9 实测，`common/mux/client.go:276-278`）：
 
 ```
-[Info] [<id>] common/mux: dispatching request to tcp:1.2.3.4:80
-[Info] [<id>] common/mux: failed to write first payload > EOF
+[Info] [<id>] proxy/vless/multiplex: dispatching request to tcp:1.2.3.4:80
+[Info] [<id>] proxy/vless/multiplex: failed to write first payload > EOF
 ```
 
 两行共用同一个 id（请求上下文），内层固定是 `EOF`（会话已关，与底层拨号错误无关），
@@ -36,8 +36,12 @@ INS = {"official": 20002, "rxray": 20001}
 
 def cfg(inport, mux):
     ob = {"tag": "vl", "protocol": "vless",
-          "settings": {"vnext": [{"address": "127.0.0.1", "port": REFUSED,
-                                  "users": [{"id": UU, "encryption": "none"}]}]},
+          "settings": {
+    "address": "127.0.0.1",
+    "port": REFUSED,
+    "id": UU,
+    "encryption": "none"
+},
           "streamSettings": {"network": "tcp"}}
     if mux:
         ob["mux"] = {"enabled": True, "concurrency": 8}
@@ -118,8 +122,8 @@ def main():
         a, a_reply = run_case(OFFICIAL, mux, INS["official"])
         b, b_reply = run_case(RXRAY, mux, INS["rxray"])
         if mux:
-            want = ["common/mux: dispatching request to tcp:1.2.3.4:80",
-                    "common/mux: failed to write first payload > EOF"]
+            want = ["proxy/vless/multiplex: dispatching request to tcp:1.2.3.4:80",
+                    "proxy/vless/multiplex: failed to write first payload > EOF"]
             check(f"官方: {tag} 两行", [norm(x) for x in a] == want, f"got={[norm(x) for x in a]}")
             rx = [norm(x) for x in b]
             if rx == want:
@@ -131,7 +135,7 @@ def main():
                 # `failed to write first payload > EOF`。结构与 sid 都一致，功能等价。
                 check(f"rxray: {tag} 两行（文案差异已记录）",
                       len(rx) == 2 and rx[0] == want[0]
-                      and rx[1].startswith("common/mux: ") and "failed" in rx[1],
+                      and rx[1].startswith("proxy/vless/multiplex: ") and "failed" in rx[1],
                       f"got={rx}")
             check(f"官方: {tag} 两行同 id", len(a) == 2 and sids(a[0]) == sids(a[1]),
                   f"ids={[sids(x) for x in a]}")

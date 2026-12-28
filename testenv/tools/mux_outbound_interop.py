@@ -8,8 +8,8 @@
 本脚本验证三件事，且都以官方日志/行为为基准：
 1. 数据面：3 条顺序请求全部回显正确；
 2. 服务端只看得到 **一条** 到 `v1.mux.cool:9527` 的连接（载波复用，不是逐请求直拨）；
-3. 客户端 mux 相关日志与官方逐行一致（`common/mux: dispatching request to …` 3 条、
-   `transport/internet/tcp: dialing TCP to tcp:<server>` 1 条）。
+3. 客户端 mux 相关日志与官方逐行一致（`proxy/vless/multiplex: dispatching request to …` 3 条、
+   `transport/internet/raw: dialing TCP to tcp:<server>` 1 条）。
 
 用法：
     python3 testenv/tools/mux_outbound_interop.py --rxray target/debug/rxray [-k 关键字]

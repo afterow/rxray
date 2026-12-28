@@ -123,15 +123,24 @@ def configs(proto, sport, cport):
         inbound = {"tag": "trojan-in", "listen": "127.0.0.1", "port": sport, "protocol": "trojan",
                    "settings": {"clients": [{"password": PW}]}}
         out = {"tag": "ob", "protocol": "trojan",
-               "settings": {"servers": [{"address": "127.0.0.1", "port": sport, "password": PW}]},
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "password": PW
+},
                "streamSettings": {"network": "tcp"}}
         pkg = "proxy/trojan"
     else:
         inbound = {"tag": "vmess-in", "listen": "127.0.0.1", "port": sport, "protocol": "vmess",
                    "settings": {"clients": [{"id": UU, "alterId": 0}]}}
         out = {"tag": "ob", "protocol": "vmess",
-               "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                       "users": [{"id": UU, "alterId": 0, "security": "auto"}]}]},
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "alterId": 0,
+    "security": "auto"
+},
                "streamSettings": {"network": "tcp"}}
         pkg = "proxy/vmess/inbound"
     s = {"log": {"loglevel": "debug", "access": "", "error": ""},

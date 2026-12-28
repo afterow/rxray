@@ -5,10 +5,10 @@
 
 | 时机 | 官方 server 行 |
 | --- | --- |
-| 收到子流 New | `[Info] [<id>] common/mux: received request for tcp:<host>:<port>` |
+| 收到子流 New | `[Info] [<id>] proxy/vless/multiplex: received request for tcp:<host>:<port>` |
 | 拨通 | `[Info] [<id>] proxy/freedom: connection opened to tcp:<host>:<port>, local endpoint …, remote endpoint …` |
-| 目标拒绝 | `[Info] [<id>] app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/freedom: failed to open connection to tcp:<host>:<port> > common/retry: [transport/internet/tcp: failed to dial to dest > dial tcp <host>:<port>: connect: connection refused] > common/retry: all retry attempts failed` |
-| 同上之后 | `[Info] [<id>] common/mux: session 2 ends. > io: read/write on closed pipe` |
+| 目标拒绝 | `[Info] [<id>] app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/freedom: failed to open connection to tcp:<host>:<port> > common/retry: [transport/internet/raw: failed to dial to dest > dial tcp <host>:<port>: connect: connection refused] > common/retry: all retry attempts failed` |
+| 同上之后 | `[Info] [<id>] proxy/vless/multiplex: session 2 ends. > io: read/write on closed pipe` |
 
 以上行全部复用同一 session id。客户端在子流失败时必须立刻收到 EOF（官方 `data: b''`），
 rxray 原来既没有这些行，也会把客户端连接挂住（mux session 的 tx 被自己持有，END 帧关不掉）。
@@ -81,8 +81,12 @@ def cfg(which):
          "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": cport, "protocol": "socks",
                        "settings": {"udp": False}}],
          "outbounds": [{"tag": "vl", "protocol": "vless",
-                        "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                                "users": [{"id": UU, "encryption": "none"}]}]},
+                        "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "encryption": "none"
+},
                         "streamSettings": {"network": "tcp"},
                         "mux": {"enabled": True, "concurrency": 8}}]}
     return s, c
@@ -165,7 +169,7 @@ def main():
         check(f"{which}: refused 子流立即 EOF", refused["closed"] and refused["data"] == b"",
               f"got={refused}")
 
-        want_req = "common/mux: received request for tcp:127.0.0.1:20304"
+        want_req = "proxy/vless/multiplex: received request for tcp:127.0.0.1:20304"
         req = [l for l in lines if want_req in l]
         check(f"{which}: received request(warm)", len(req) == 1, f"got={req}")
 
@@ -174,15 +178,15 @@ def main():
         check(f"{which}: freedom connection opened(warm)",
               len(opened) == 1 and ", remote endpoint 127.0.0.1:20304" in opened[0], f"got={opened}")
 
-        req2 = [l for l in lines if "common/mux: received request for tcp:127.0.0.1:20303" in l]
+        req2 = [l for l in lines if "proxy/vless/multiplex: received request for tcp:127.0.0.1:20303" in l]
         check(f"{which}: received request(refused)", len(req2) == 1, f"got={req2}")
 
         bad = [l for l in lines if "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/freedom: "
-               "failed to open connection to tcp:127.0.0.1:20303 > common/retry: [transport/internet/tcp: failed to dial to dest > "
+               "failed to open connection to tcp:127.0.0.1:20303 > common/retry: [transport/internet/raw: failed to dial to dest > "
                "dial tcp 127.0.0.1:20303: connect: connection refused] > common/retry: all retry attempts failed" in l]
         check(f"{which}: 出站失败行", len(bad) == 1, f"got={[body(x) for x in lines]}")
 
-        ends = [l for l in lines if "common/mux: session 2 ends. > io: read/write on closed pipe" in l]
+        ends = [l for l in lines if "proxy/vless/multiplex: session 2 ends. > io: read/write on closed pipe" in l]
         check(f"{which}: session 2 ends 行", len(ends) == 1, f"got={ends}")
 
         if req and ends:

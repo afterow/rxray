@@ -90,8 +90,12 @@ def srv_cfg(rules):
 CLI = {
     "log": {"loglevel": "warning"},
     "inbounds": [{"protocol": "socks", "port": SOCKS_PORT, "listen": "127.0.0.1"}],
-    "outbounds": [{"protocol": "shadowsocks", "settings": {"servers": [
-        {"address": "127.0.0.1", "port": SS_PORT, "method": "aes-256-gcm", "password": "pw"}]}}],
+    "outbounds": [{"protocol": "shadowsocks", "settings": {
+    "address": "127.0.0.1",
+    "port": SS_PORT,
+    "method": "aes-256-gcm",
+    "password": "pw"
+}}],
 }
 
 

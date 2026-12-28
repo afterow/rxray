@@ -274,8 +274,12 @@ def cli_cfg(enc, folder, socks_port):
         "inbounds": [{"protocol": "socks", "port": socks_port, "listen": "127.0.0.1"}],
         "outbounds": [{
             "protocol": "vless",
-            "settings": {"vnext": [{"address": "127.0.0.1", "port": 1,
-                                    "users": [{"id": UUID, "encryption": enc}]}]},
+            "settings": {
+    "address": "127.0.0.1",
+    "port": 1,
+    "id": UUID,
+    "encryption": enc
+},
             "mux": {"enabled": True, "concurrency": 8},
             "streamSettings": {"network": "xdrive",
                                "xdriveSettings": xdrive(None, None, folder)},

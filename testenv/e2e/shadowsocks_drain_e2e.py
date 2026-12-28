@@ -203,8 +203,12 @@ def main():
             "inbounds": [{"tag": "s5", "listen": "127.0.0.1", "port": socks_port,
                           "protocol": "socks", "settings": {"auth": "noauth", "udp": False}}],
             "outbounds": [{"tag": "ss-out", "protocol": "shadowsocks",
-                           "settings": {"servers": [{"address": "127.0.0.1", "port": ss_port,
-                                                     "method": METHOD, "password": PW}]}}]}
+                           "settings": {
+    "address": "127.0.0.1",
+    "port": ss_port,
+    "method": METHOD,
+    "password": PW
+}}]}
     d = tempfile.mkdtemp()
     cp = os.path.join(d, "c.json")
     with open(cp, "w") as f:

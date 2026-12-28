@@ -89,8 +89,11 @@ def srv_cfg(rules):
 CLI = {
     "log": {"loglevel": "warning"},
     "inbounds": [{"protocol": "socks", "port": SOCKS_PORT, "listen": "127.0.0.1"}],
-    "outbounds": [{"protocol": "trojan", "settings": {"servers": [
-        {"address": "127.0.0.1", "port": VLESS_PORT, "password": PW}]}}],
+    "outbounds": [{"protocol": "trojan", "settings": {
+    "address": "127.0.0.1",
+    "port": VLESS_PORT,
+    "password": PW
+}}],
 }
 
 

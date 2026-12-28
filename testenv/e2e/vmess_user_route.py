@@ -89,9 +89,12 @@ def srv_cfg(rules):
 CLI = {
     "log": {"loglevel": "warning"},
     "inbounds": [{"protocol": "socks", "port": SOCKS_PORT, "listen": "127.0.0.1"}],
-    "outbounds": [{"protocol": "vmess", "settings": {"vnext": [
-        {"address": "127.0.0.1", "port": VLESS_PORT,
-         "users": [{"id": UUID, "security": "auto"}]}]},
+    "outbounds": [{"protocol": "vmess", "settings": {
+    "address": "127.0.0.1",
+    "port": VLESS_PORT,
+    "id": UUID,
+    "security": "auto"
+},
         "streamSettings": {"network": "tcp"}}],
 }
 

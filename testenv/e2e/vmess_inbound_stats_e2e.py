@@ -138,13 +138,11 @@ def client_cfg(sport, vport):
             {
                 "protocol": "vmess",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": vport,
-                            "users": [{"id": UUID, "security": "auto", "alterId": 0}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": vport,
+                    "id": UUID,
+                    "security": "auto",
+                    "alterId": 0
                 },
             }
         ],

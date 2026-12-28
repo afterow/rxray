@@ -83,8 +83,11 @@ MID = {
     "log": {"loglevel": "warning"},
     "inbounds": [server_inbound(MID_PORT, "vin")],
     "outbounds": [
-        {"protocol": "trojan", "tag": "proxy", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": DOWN_PORT, "password": PW}]}},
+        {"protocol": "trojan", "tag": "proxy", "settings": {
+    "address": "127.0.0.1",
+    "port": DOWN_PORT,
+    "password": PW
+}},
         {"protocol": "freedom", "tag": "direct"},
     ],
     "routing": {"rules": [{"type": "field", "inboundTag": ["vin"], "outboundTag": "proxy"}]},
@@ -100,8 +103,11 @@ DOWN = {
 CLI = {
     "log": {"loglevel": "warning"},
     "inbounds": [{"protocol": "socks", "port": SOCKS_PORT, "listen": "127.0.0.1"}],
-    "outbounds": [{"protocol": "trojan", "settings": {"servers": [
-        {"address": "127.0.0.1", "port": MID_PORT, "password": PW}]}}],
+    "outbounds": [{"protocol": "trojan", "settings": {
+    "address": "127.0.0.1",
+    "port": MID_PORT,
+    "password": PW
+}}],
 }
 
 

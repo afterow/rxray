@@ -8,7 +8,7 @@
         → bridge(内网侧) → mux 子流 → echo 服务
 
 断言：经反向通道的往返数据完整、连续多包不乱序；portal 侧日志出现通道建立与
-派发行，bridge 侧出现 `common/mux: received request`。
+派发行，bridge 侧出现 `proxy/vless/multiplex: received request`。
 
 # E2E_PORTS: 12710-12730
 """
@@ -244,7 +244,7 @@ def main():
             )
             check(
                 "bridge 落 mux 子流行",
-                "common/mux: received request for tcp:127.0.0.1:%d" % echo.port in blog_text,
+                "proxy/vless/multiplex: received request for tcp:127.0.0.1:%d" % echo.port in blog_text,
             )
             check(
                 "bridge 落 access 行",

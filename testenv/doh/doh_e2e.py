@@ -29,8 +29,12 @@ def cli_cfg(mask):
     return {"log": {"loglevel": "warning"},
             "inbounds": [{"protocol": "socks", "listen": "127.0.0.1", "port": PORT_SOCKS}],
             "outbounds": [{"protocol": "vless",
-                           "settings": {"vnext": [{"address": "127.0.0.1", "port": PORT_SRV,
-                                                   "users": [{"id": UUID, "encryption": "none"}]}]},
+                           "settings": {
+    "address": "127.0.0.1",
+    "port": PORT_SRV,
+    "id": UUID,
+    "encryption": "none"
+},
                            "streamSettings": ss}]}
 
 def srv_mask():

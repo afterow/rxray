@@ -112,8 +112,12 @@ def cli_cfg(sport, ss_port, key):
             "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": sport, "protocol": "socks",
                           "settings": {"udp": False}}],
             "outbounds": [{"tag": "ss", "protocol": "shadowsocks",
-                           "settings": {"servers": [{"address": "127.0.0.1", "port": ss_port,
-                                                     "method": METHOD, "password": key}]}}]}
+                           "settings": {
+    "address": "127.0.0.1",
+    "port": ss_port,
+    "method": METHOD,
+    "password": key
+}}]}
 
 
 def one_client(sport, dst):

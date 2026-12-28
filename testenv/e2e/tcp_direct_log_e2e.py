@@ -3,7 +3,7 @@
 
 官方 26.11.9 一次普通的 socks TCP → freedom 直连会打（同一个 ctx id）：
 - `[Info] [<id>] app/dispatcher: default route for tcp:<dest>`（命中路由规则时不打）
-- `[Info] [<id>] transport/internet/tcp: dialing TCP to tcp:<dest>`
+- `[Info] [<id>] transport/internet/raw: dialing TCP to tcp:<dest>`
 - `[Debug] [<id>] transport/internet: dialing to tcp:<dest>`
 - access `from tcp:<peer> accepted tcp:<dest> [<inTag> >> <outTag>]`（无 id）
 - `[Info] [<id>] proxy/freedom: connection opened to tcp:<dest>, local endpoint <l>, remote endpoint <d>`
@@ -142,7 +142,7 @@ def main():
     for which in ("official", "rxray"):
         got, peer_port, lines = run(which, echo)
         route = one(lines, "app/dispatcher: default route for")
-        dial_tcp = one(lines, "transport/internet/tcp: dialing TCP to")
+        dial_tcp = one(lines, "transport/internet/raw: dialing TCP to")
         dial = one(lines, "transport/internet: dialing to")
         acc = one(lines, f"from tcp:127.0.0.1:{peer_port} accepted {dest}")
         opened = one(lines, "proxy/freedom: connection opened to")

@@ -229,22 +229,33 @@ SAMPLES = {
     "s1": """{
   "log": {"loglevel": "warning"},
   "outbounds": [{"protocol": "socks", "tag": "socks-out",
-    "settings": {"servers": [{"port": 1080}]}}]
+    "settings": {
+    "port": 1080
+}}]
 }""",
     "s2": """{
   "log": {"loglevel": "warning"},
   "outbounds": [{"protocol": "socks", "tag": "socks-out",
-    "settings": {"servers": [{"address": null, "port": 1080}]}}]
+    "settings": {
+    "address": null,
+    "port": 1080
+}}]
 }""",
     "s3": """{
   "log": {"loglevel": "warning"},
   "outbounds": [{"protocol": "socks", "tag": "socks-out",
-    "settings": {"servers": [{"address": 123, "port": 1080}]}}]
+    "settings": {
+    "address": 123,
+    "port": 1080
+}}]
 }""",
     "s4": """{
   "log": {"loglevel": "warning"},
   "outbounds": [{"protocol": "socks", "tag": "socks-out",
-    "settings": {"servers": [{"address": "", "port": 1080}]}}]
+    "settings": {
+    "address": "",
+    "port": 1080
+}}]
 }""",
 }
 

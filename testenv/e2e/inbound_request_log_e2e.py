@@ -83,17 +83,30 @@ def configs(proto, mux, sport, cport):
                                                      "ip": ["127.0.0.0/8"]}]}}]}
     if proto == "vless":
         out = {"tag": "ob", "protocol": "vless",
-               "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                       "users": [{"id": UU, "encryption": "none"}]}]},
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "encryption": "none"
+},
                "streamSettings": {"network": "tcp"}}
     elif proto == "vmess":
         out = {"tag": "ob", "protocol": "vmess",
-               "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                       "users": [{"id": UU, "alterId": 0, "security": "auto"}]}]},
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "alterId": 0,
+    "security": "auto"
+},
                "streamSettings": {"network": "tcp"}}
     else:
         out = {"tag": "ob", "protocol": "trojan",
-               "settings": {"servers": [{"address": "127.0.0.1", "port": sport, "password": PW}]},
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "password": PW
+},
                "streamSettings": {"network": "tcp"}}
     if mux:
         out["mux"] = {"enabled": True, "concurrency": 8}

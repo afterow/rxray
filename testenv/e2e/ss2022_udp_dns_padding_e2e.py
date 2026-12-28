@@ -145,14 +145,10 @@ def client_cfg(sport, relay_port):
             "tag": "proxy",
             "protocol": "shadowsocks",
             "settings": {
-                "servers": [
-                    {
-                        "address": "127.0.0.1",
-                        "port": relay_port,
-                        "method": SS_METHOD,
-                        "password": SS_KEY,
-                    }
-                ]
+                "address": "127.0.0.1",
+                "port": relay_port,
+                "method": SS_METHOD,
+                "password": SS_KEY
             },
         }
     ]

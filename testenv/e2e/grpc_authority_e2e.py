@@ -123,13 +123,10 @@ def run_case(bin_path, tag):
             {
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": H2PORT,
-                            "users": [{"id": UUID, "encryption": "none"}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": H2PORT,
+                    "id": UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "grpc",

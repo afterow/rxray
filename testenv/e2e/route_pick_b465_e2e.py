@@ -119,8 +119,12 @@ def ss_server_cfg(tag, port, acc_name="srv-acc.log"):
 
 def ss_out(tag, port):
     return {"tag": tag, "protocol": "shadowsocks",
-            "settings": {"servers": [{"address": "127.0.0.1", "port": port,
-                                      "method": "aes-128-gcm", "password": PW}]}}
+            "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "method": "aes-128-gcm",
+    "password": PW
+}}
 
 
 def start_proc(binpath, cfg, d, name):

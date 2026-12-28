@@ -322,7 +322,8 @@ def config(dns_port, server, socks_port):
                 "tag": "via-socks",
                 "protocol": "socks",
                 "settings": {
-                    "servers": [{"address": "127.0.0.1", "port": socks_port}]
+                    "address": "127.0.0.1",
+                    "port": socks_port
                 },
             },
             {"tag": "direct", "protocol": "freedom", "settings": {}},

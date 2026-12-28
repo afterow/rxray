@@ -218,8 +218,8 @@ def norm_lines(path):
 
 
 def is_ends(line):
-    """`common/mux: session N ends. > io: read/write on closed pipe`（竞态行）。"""
-    return "common/mux: session " in line and " ends. " in line
+    """`proxy/vless/multiplex: session N ends. > io: read/write on closed pipe`（竞态行）。"""
+    return "proxy/vless/multiplex: session " in line and " ends. " in line
 
 
 def wait_port(port, timeout=8.0):

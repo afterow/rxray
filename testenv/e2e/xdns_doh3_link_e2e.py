@@ -273,13 +273,10 @@ def run_leg(label, srv_bin, cli_bin, eport):
             {
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": p_srv,
-                            "users": [{"id": UUID, "encryption": "none"}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": p_srv,
+                    "id": UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "kcp",

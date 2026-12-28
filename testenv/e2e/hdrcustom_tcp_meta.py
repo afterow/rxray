@@ -124,7 +124,12 @@ def vless_out(addr, port, masks, tag="vless-out"):
     return {
         "tag": tag,
         "protocol": "vless",
-        "settings": {"vnext": [{"address": addr, "port": port, "users": [{"id": UUID, "encryption": "none"}]}]},
+        "settings": {
+    "address": addr,
+    "port": port,
+    "id": UUID,
+    "encryption": "none"
+},
         "streamSettings": {
             "network": "tcp",
             # 服务端只监听 127.0.0.1；保留 localhost 域名拨号，同时避开 Runner 优先返回 ::1。

@@ -7,8 +7,8 @@
 判据（数据面）：N 个目标全部收到正确回显。
 
 已知差异（登记，不判失败）：
-  官方服务端只对**首个目标**打 `common/mux: received request for udp:<目标>` 与
-  `common/mux: XUDP new [...]`，后续目标复用同一 XUDP 会话（数据报自带头，目标在包里），
+  官方服务端只对**首个目标**打 `proxy/vless/multiplex: received request for udp:<目标>` 与
+  `proxy/vless/multiplex: XUDP new [...]`，后续目标复用同一 XUDP 会话（数据报自带头，目标在包里），
   不再打 `received request` / `XUDP hit`。本仓按 (host, port) 拆子流，于是每个目标各一条
   `received request for udp:`，以及 `XUDP new` 之后的若干 `XUDP hit`。
   端到端行为等价（N 个目标全通），但子流/target 计数不同。脚本把两侧条数单列出来。

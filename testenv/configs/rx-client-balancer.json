@@ -18,19 +18,11 @@
       "tag": "proxy-a",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "127.0.0.1",
-            "port": 24453,
-            "users": [
-              {
-                "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
-                "encryption": "none",
-                "flow": ""
-              }
-            ]
-          }
-        ]
+          "address": "127.0.0.1",
+          "port": 24453,
+          "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+          "encryption": "none",
+          "flow": ""
       },
       "streamSettings": {
         "network": "xhttp",
@@ -44,19 +36,11 @@
       "tag": "proxy-b",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "127.0.0.1",
-            "port": 24653,
-            "users": [
-              {
-                "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
-                "encryption": "none",
-                "flow": ""
-              }
-            ]
-          }
-        ]
+          "address": "127.0.0.1",
+          "port": 24653,
+          "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+          "encryption": "none",
+          "flow": ""
       },
       "streamSettings": {
         "network": "xhttp",

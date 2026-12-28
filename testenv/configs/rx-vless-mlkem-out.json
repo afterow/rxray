@@ -15,18 +15,10 @@
     {
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "127.0.0.1",
-            "port": 443,
-            "users": [
-              {
-                "id": "11111111-1111-1111-1111-111111111111",
-                "encryption": "mlkem768x25519plus.xorpub.1rtt.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
-              }
-            ]
-          }
-        ]
+          "address": "127.0.0.1",
+          "port": 443,
+          "id": "11111111-1111-1111-1111-111111111111",
+          "encryption": "mlkem768x25519plus.xorpub.1rtt.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
       },
       "streamSettings": {
         "network": "tcp",

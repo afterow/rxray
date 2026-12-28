@@ -16,14 +16,10 @@
     {
       "protocol": "shadowsocks",
       "settings": {
-        "servers": [
-          {
-            "address": "127.0.0.1",
-            "port": 24780,
-            "method": "2022-blake3-aes-256-gcm",
-            "password": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
-          }
-        ]
+          "address": "127.0.0.1",
+          "port": 24780,
+          "method": "2022-blake3-aes-256-gcm",
+          "password": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
       }
     }
   ]

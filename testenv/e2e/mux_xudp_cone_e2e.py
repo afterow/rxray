@@ -166,13 +166,10 @@ def run_case(bin_path, tag):
             {
                 "protocol": "vmess",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": SRV,
-                            "users": [{"id": UUID, "security": "auto"}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": SRV,
+                    "id": UUID,
+                    "security": "auto"
                 },
                 "mux": {"enabled": True, "concurrency": 8, "xudpConcurrency": 8},
             }

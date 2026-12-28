@@ -51,14 +51,20 @@ def free_port():
 
 def outbound(kind, port):
     if kind == "vless":
-        return {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": port,
-             "users": [{"id": UUID, "encryption": "none"}]}]},
+        return {"protocol": "vless", "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "id": UUID,
+    "encryption": "none"
+},
             "streamSettings": {"network": "tcp"}}
     if kind == "vmess":
-        return {"protocol": "vmess", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": port,
-             "users": [{"id": UUID, "security": "auto"}]}]},
+        return {"protocol": "vmess", "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "id": UUID,
+    "security": "auto"
+},
             "streamSettings": {"network": "tcp"}}
     if kind == "masque":
         return {"protocol": "masque",
@@ -110,11 +116,18 @@ def outbound(kind, port):
                                    "tlsSettings": {"serverName": "localhost", "alpn": ["h3"]},
                                    "hysteriaSettings": {"version": 2, "auth": "x"}}}
     if kind == "trojan":
-        return {"protocol": "trojan", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": port, "password": "pw"}]},
+        return {"protocol": "trojan", "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "password": "pw"
+},
             "streamSettings": {"network": "tcp"}}
-    return {"protocol": "shadowsocks", "settings": {"servers": [
-        {"address": "127.0.0.1", "port": port, "method": "aes-128-gcm", "password": "pw"}]}}
+    return {"protocol": "shadowsocks", "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "method": "aes-128-gcm",
+    "password": "pw"
+}}
 
 
 def run(binary, kind, port):

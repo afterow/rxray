@@ -214,13 +214,10 @@ def client_cfg(srv_port, socks_port):
                 "protocol": "vless",
                 "tag": "out",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": srv_port,
-                            "users": [{"id": UUID, "encryption": "none"}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": srv_port,
+                    "id": UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "xhttp",

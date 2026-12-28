@@ -3,7 +3,7 @@
 
 官方 26.11.9 一次 socks → vless/trojan 出站 → 本地服务端 的直连会打（同一个 ctx id）：
 - `[Info] [<id>] app/dispatcher: default route for tcp:<dest>`（dest 是最终目标，命中规则时不打）
-- `[Info] [<id>] transport/internet/tcp: dialing TCP to tcp:<server>`（server 是代理服务端）
+- `[Info] [<id>] transport/internet/raw: dialing TCP to tcp:<server>`（server 是代理服务端）
 - `[Debug] [<id>] transport/internet: dialing to tcp:<server>`
 - access `from tcp:<peer> accepted tcp:<dest> [<inTag> >> <outTag>]`（无 id）
 - `[Info] [<id>] proxy/vless/outbound: tunneling request to tcp:<dest> via <server>`
@@ -114,18 +114,34 @@ def server_cfg(proto, port):
 def client_out(proto, port):
     if proto == "vless":
         return {"tag": "vl", "protocol": "vless",
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
-                                        "users": [{"id": UU, "encryption": "none"}]}]}}
+                "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "id": UU,
+    "encryption": "none"
+}}
     if proto == "trojan":
         return {"tag": "tr", "protocol": "trojan",
-                "settings": {"servers": [{"address": "127.0.0.1", "port": port, "password": PW}]}}
+                "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "password": PW
+}}
     if proto == "vmess":
         return {"tag": "vm", "protocol": "vmess",
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
-                                        "users": [{"id": UU, "security": "auto"}]}]}}
+                "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "id": UU,
+    "security": "auto"
+}}
     return {"tag": "ss", "protocol": "shadowsocks",
-            "settings": {"servers": [{"address": "127.0.0.1", "port": port,
-                                      "method": "aes-128-gcm", "password": PW}]}}
+            "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "method": "aes-128-gcm",
+    "password": PW
+}}
 
 
 def run(which, proto, echo, base):
@@ -199,7 +215,7 @@ def main():
             base += 8
             server = f"127.0.0.1:{sport}"
             route = one(lines, "app/dispatcher: default route for")
-            dial_tcp = one(lines, "transport/internet/tcp: dialing TCP to")
+            dial_tcp = one(lines, "transport/internet/raw: dialing TCP to")
             dial = one(lines, "transport/internet: dialing to")
             acc = one(lines, f"from tcp:127.0.0.1:{peer_port} accepted {dest}")
             tun = one(lines, f"{pkg}: tunneling request to")

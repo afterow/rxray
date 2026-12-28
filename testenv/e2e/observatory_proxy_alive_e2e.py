@@ -141,28 +141,50 @@ def server(kind, port):
 def client_outbound(kind, tag, port):
     if kind == "vless":
         return {"protocol": "vless", "tag": tag,
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
-                                        "users": [{"id": UUID, "encryption": "none"}]}]},
+                "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "id": UUID,
+    "encryption": "none"
+},
                 "streamSettings": {"network": "tcp"}}
     if kind == "trojan":
         return {"protocol": "trojan", "tag": tag,
-                "settings": {"servers": [{"address": "127.0.0.1", "port": port, "password": "pw"}]},
+                "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "password": "pw"
+},
                 "streamSettings": {"network": "tcp"}}
     if kind == "ss":
         return {"protocol": "shadowsocks", "tag": tag,
-                "settings": {"servers": [{"address": "127.0.0.1", "port": port,
-                                          "method": "aes-128-gcm", "password": "pw"}]}}
+                "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "method": "aes-128-gcm",
+    "password": "pw"
+}}
     if kind == "vmess":
         return {"protocol": "vmess", "tag": tag,
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
-                                        "users": [{"id": UUID, "security": "auto"}]}]},
+                "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "id": UUID,
+    "security": "auto"
+},
                 "streamSettings": {"network": "tcp"}}
     if kind == "socks":
         return {"protocol": "socks", "tag": tag,
-                "settings": {"servers": [{"address": "127.0.0.1", "port": port}]}}
+                "settings": {
+    "address": "127.0.0.1",
+    "port": port
+}}
     if kind == "http":
         return {"protocol": "http", "tag": tag,
-                "settings": {"servers": [{"address": "127.0.0.1", "port": port}]}}
+                "settings": {
+    "address": "127.0.0.1",
+    "port": port
+}}
     raise ValueError(kind)
 
 

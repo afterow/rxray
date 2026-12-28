@@ -78,8 +78,12 @@ def tcp_echo(port):
 
 
 def vless_out(port, addr="127.0.0.1", tag=None):
-    o = {"protocol": "vless", "settings": {"vnext": [
-        {"address": addr, "port": port, "users": [{"id": UUID, "encryption": "none"}]}]},
+    o = {"protocol": "vless", "settings": {
+    "address": addr,
+    "port": port,
+    "id": UUID,
+    "encryption": "none"
+},
         "streamSettings": {"network": "tcp"}}
     if tag:
         o["tag"] = tag

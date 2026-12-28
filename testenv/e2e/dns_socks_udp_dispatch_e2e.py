@@ -160,7 +160,8 @@ def client_cfg(dns_entry, socks_port, dns_port):
                 "tag": "via-socks",
                 "protocol": "socks",
                 "settings": {
-                    "servers": [{"address": "127.0.0.1", "port": socks_port}]
+                    "address": "127.0.0.1",
+                    "port": socks_port
                 },
             },
             {"tag": "direct", "protocol": "freedom", "settings": {}},

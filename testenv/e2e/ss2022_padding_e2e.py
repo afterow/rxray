@@ -163,14 +163,10 @@ def client_cfg(sport, tport, aport):
             "tag": "proxy",
             "protocol": "shadowsocks",
             "settings": {
-                "servers": [
-                    {
-                        "address": "127.0.0.1",
-                        "port": tport,
-                        "method": SS_METHOD,
-                        "password": SS_KEY,
-                    }
-                ]
+                "address": "127.0.0.1",
+                "port": tport,
+                "method": SS_METHOD,
+                "password": SS_KEY
             },
         },
         {"tag": "api", "protocol": "blackhole"},

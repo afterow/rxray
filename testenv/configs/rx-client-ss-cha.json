@@ -18,14 +18,10 @@
       "tag": "ss",
       "protocol": "shadowsocks",
       "settings": {
-        "servers": [
-          {
-            "address": "127.0.0.1",
-            "port": 24666,
-            "method": "chacha20-ietf-poly1305",
-            "password": "ss-pass"
-          }
-        ]
+          "address": "127.0.0.1",
+          "port": 24666,
+          "method": "chacha20-ietf-poly1305",
+          "password": "ss-pass"
       }
     }
   ]

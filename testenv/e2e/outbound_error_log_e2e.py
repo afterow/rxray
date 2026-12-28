@@ -43,21 +43,43 @@ CFG = {
     "outbounds": [
         {"tag": "free", "protocol": "freedom", "settings": {}},
         {"tag": "ok", "protocol": "freedom", "settings": {}},
-        {"tag": "ss", "protocol": "shadowsocks", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": SERVERS["ss"], "method": "aes-128-gcm", "password": "p"}]}},
-        {"tag": "ss22", "protocol": "shadowsocks", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": SERVERS["ss22"], "method": "2022-blake3-aes-128-gcm",
-             "password": "AAAAAAAAAAAAAAAAAAAAAA=="}]}},
-        {"tag": "tj", "protocol": "trojan", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": SERVERS["tj"], "password": "p"}]}},
-        {"tag": "vl", "protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": SERVERS["vl"], "users": [{"id": UU, "encryption": "none"}]}]}},
-        {"tag": "vm", "protocol": "vmess", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": SERVERS["vm"], "users": [{"id": UU, "security": "aes-128-gcm"}]}]}},
-        {"tag": "sk", "protocol": "socks", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": SERVERS["sk"]}]}},
-        {"tag": "ht", "protocol": "http", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": SERVERS["ht"]}]}},
+        {"tag": "ss", "protocol": "shadowsocks", "settings": {
+    "address": "127.0.0.1",
+    "port": SERVERS["ss"],
+    "method": "aes-128-gcm",
+    "password": "p"
+}},
+        {"tag": "ss22", "protocol": "shadowsocks", "settings": {
+    "address": "127.0.0.1",
+    "port": SERVERS["ss22"],
+    "method": "2022-blake3-aes-128-gcm",
+    "password": "AAAAAAAAAAAAAAAAAAAAAA=="
+}},
+        {"tag": "tj", "protocol": "trojan", "settings": {
+    "address": "127.0.0.1",
+    "port": SERVERS["tj"],
+    "password": "p"
+}},
+        {"tag": "vl", "protocol": "vless", "settings": {
+    "address": "127.0.0.1",
+    "port": SERVERS["vl"],
+    "id": UU,
+    "encryption": "none"
+}},
+        {"tag": "vm", "protocol": "vmess", "settings": {
+    "address": "127.0.0.1",
+    "port": SERVERS["vm"],
+    "id": UU,
+    "security": "aes-128-gcm"
+}},
+        {"tag": "sk", "protocol": "socks", "settings": {
+    "address": "127.0.0.1",
+    "port": SERVERS["sk"]
+}},
+        {"tag": "ht", "protocol": "http", "settings": {
+    "address": "127.0.0.1",
+    "port": SERVERS["ht"]
+}},
     ],
     "routing": {"rules": [
         {"type": "field", "inboundTag": ["http-free"], "outboundTag": "free"},

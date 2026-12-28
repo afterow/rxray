@@ -3,7 +3,7 @@
 
 官方把重试包在出站 handler 里：`proxy/vless|vmess/outbound` 是
 `retry.ExponentialBackoff(5, 200)`，`proxy/shadowsocks/client.go:64` 同样是 5 次；
-而 `transport/internet/tcp/dialer.go:21` 的 `dialing TCP to` 在 `Dial` 内部，所以
+而 `transport/internet/raw/dialer.go:21` 的 `dialing TCP to` 在 `Dial` 内部，所以
 **每一次尝试都会再打一遍**这两行（Info + Debug）。本仓原来把日志放在退避循环外面，
 只打一次，重试次数就对不上。
 

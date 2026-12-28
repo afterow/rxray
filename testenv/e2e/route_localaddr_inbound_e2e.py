@@ -91,15 +91,25 @@ def inbound(proto, port, tag):
 
 def client_outbound(proto):
     if proto == "trojan":
-        return {"protocol": "trojan", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": MID_PORT, "password": PW}]}}
+        return {"protocol": "trojan", "settings": {
+    "address": "127.0.0.1",
+    "port": MID_PORT,
+    "password": PW
+}}
     if proto == "vless":
-        return {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": MID_PORT,
-             "users": [{"id": UUID, "encryption": "none"}]}]}}
-    return {"protocol": "vmess", "settings": {"vnext": [
-        {"address": "127.0.0.1", "port": MID_PORT,
-         "users": [{"id": UUID, "alterId": 0, "security": "auto"}]}]}}
+        return {"protocol": "vless", "settings": {
+    "address": "127.0.0.1",
+    "port": MID_PORT,
+    "id": UUID,
+    "encryption": "none"
+}}
+    return {"protocol": "vmess", "settings": {
+    "address": "127.0.0.1",
+    "port": MID_PORT,
+    "id": UUID,
+    "alterId": 0,
+    "security": "auto"
+}}
 
 
 def mid_config(proto, rule):

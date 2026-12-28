@@ -438,7 +438,10 @@ def run_side(
                 {
                     "tag": "via-socks",
                     "protocol": "socks",
-                    "settings": {"servers": [{"address": "127.0.0.1", "port": SOCKS_PORT}]},
+                    "settings": {
+    "address": "127.0.0.1",
+    "port": SOCKS_PORT
+},
                 }
             ],
         }

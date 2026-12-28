@@ -103,14 +103,10 @@ def client_cfg(port, socks_port):
                 "tag": "ss-out",
                 "protocol": "shadowsocks",
                 "settings": {
-                    "servers": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": port,
-                            "method": "aes-256-gcm",
-                            "password": PW,
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": port,
+                    "method": "aes-256-gcm",
+                    "password": PW
                 },
             }
         ],

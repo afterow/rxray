@@ -100,8 +100,12 @@ def client_cfg(socks_port, srv_port, uuid, xff=None):
                       "settings": {"auth": "noauth"}}],
         "outbounds": [{
             "protocol": "vless",
-            "settings": {"vnext": [{"address": "127.0.0.1", "port": srv_port,
-                                    "users": [{"id": uuid, "encryption": "none"}]}]},
+            "settings": {
+    "address": "127.0.0.1",
+    "port": srv_port,
+    "id": uuid,
+    "encryption": "none"
+},
             "streamSettings": {"network": "ws", "wsSettings": {"path": "/ws", "headers": headers}},
         }],
     }

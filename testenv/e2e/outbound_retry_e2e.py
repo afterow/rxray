@@ -101,16 +101,34 @@ def main():
         ],
         "outbounds": [
             {"tag": "out-socks", "protocol": "socks",
-             "settings": {"servers": [{"address": "127.0.0.1", "port": DEAD}]}},
+             "settings": {
+    "address": "127.0.0.1",
+    "port": DEAD
+}},
             {"tag": "direct", "protocol": "freedom", "settings": {}},
-            {"tag": "ss", "protocol": "shadowsocks", "settings": {"servers": [
-                {"address": "127.0.0.1", "port": DEAD_SS, "method": "aes-128-gcm", "password": "p"}]}},
-            {"tag": "tj", "protocol": "trojan", "settings": {"servers": [
-                {"address": "127.0.0.1", "port": DEAD_TJ, "password": "p"}]}},
-            {"tag": "vl", "protocol": "vless", "settings": {"vnext": [
-                {"address": "127.0.0.1", "port": DEAD_VL, "users": [{"id": UU, "encryption": "none"}]}]}},
-            {"tag": "vm", "protocol": "vmess", "settings": {"vnext": [
-                {"address": "127.0.0.1", "port": DEAD_VM, "users": [{"id": UU, "security": "aes-128-gcm"}]}]}},
+            {"tag": "ss", "protocol": "shadowsocks", "settings": {
+    "address": "127.0.0.1",
+    "port": DEAD_SS,
+    "method": "aes-128-gcm",
+    "password": "p"
+}},
+            {"tag": "tj", "protocol": "trojan", "settings": {
+    "address": "127.0.0.1",
+    "port": DEAD_TJ,
+    "password": "p"
+}},
+            {"tag": "vl", "protocol": "vless", "settings": {
+    "address": "127.0.0.1",
+    "port": DEAD_VL,
+    "id": UU,
+    "encryption": "none"
+}},
+            {"tag": "vm", "protocol": "vmess", "settings": {
+    "address": "127.0.0.1",
+    "port": DEAD_VM,
+    "id": UU,
+    "security": "aes-128-gcm"
+}},
         ],
         "routing": {"rules": [
             {"type": "field", "inboundTag": ["http-in"], "outboundTag": "direct"},

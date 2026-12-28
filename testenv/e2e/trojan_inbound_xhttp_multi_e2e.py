@@ -210,7 +210,9 @@ def client_cfg(srv_port, socks_port, mode, alpn):
                 "protocol": "trojan",
                 "tag": "tj-out",
                 "settings": {
-                    "servers": [{"address": "127.0.0.1", "port": srv_port, "password": PW}]
+                    "address": "127.0.0.1",
+                    "port": srv_port,
+                    "password": PW
                 },
                 "streamSettings": {
                     "network": "xhttp",

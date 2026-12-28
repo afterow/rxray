@@ -142,7 +142,11 @@ def client_cfg(srv_port, socks_port):
         "outbounds": [{
             "tag": "out",
             "protocol": "trojan",
-            "settings": {"servers": [{"address": "127.0.0.1", "port": srv_port, "password": PASSWORD}]},
+            "settings": {
+    "address": "127.0.0.1",
+    "port": srv_port,
+    "password": PASSWORD
+},
             "streamSettings": {
                 "network": "xhttp",
                 "security": "tls",

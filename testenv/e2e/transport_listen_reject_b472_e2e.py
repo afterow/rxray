@@ -259,7 +259,7 @@ def scenario_masque_listen(label, binpath, ports, logdir):
     check(f"[{label}] masque h2 逐字 listen TCP for HTTP/2",
           f"transport/internet/masque: listening TCP for MASQUE over HTTP/2 on 127.0.0.1:{p2}" in h2, h2[-400:])
     check(f"[{label}] masque h2 不再用泛化 tcp 行",
-          f"transport/internet/tcp: listening tcp on 127.0.0.1:{p2}" not in h2)
+          f"transport/internet/raw: listening tcp on 127.0.0.1:{p2}" not in h2)
     check(f"[{label}] masque h3 逐字 listen UDP for HTTP/3",
           f"transport/internet/masque: listening UDP for MASQUE over HTTP/3 on 127.0.0.1:{p3}" in h3, h3[-400:])
     check(f"[{label}] masque h3 不再用泛化 udp 行",

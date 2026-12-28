@@ -274,7 +274,9 @@ def run_case(label, b_bin, m_port, echo_port, target_ip):
                 "protocol": "trojan",
                 "tag": "tj-out",
                 "settings": {
-                    "servers": [{"address": "127.0.0.1", "port": b_port, "password": PW}]
+                    "address": "127.0.0.1",
+                    "port": b_port,
+                    "password": PW
                 },
             }
         ],

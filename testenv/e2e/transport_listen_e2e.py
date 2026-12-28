@@ -2,7 +2,7 @@
 """批次 435：非 tcp 传输入站的 listen 行（ws / httpupgrade / xhttp / grpc / kcp / xhttp-h3）。
 
 官方 26.11.9 各传输层绑定后打自己那行（Info）：
-- `transport/internet/tcp: listening tcp on <addr>`（tcp/raw 缺省）
+- `transport/internet/raw: listening tcp on <addr>`（tcp/raw 缺省）
 - `transport/internet/websocket: listening tcp(for WS) on <addr>`
 - `transport/internet/httpupgrade: listening tcp(for HttpUpgrade) on <addr>`
 - `transport/internet/splithttp: listening tcp for XHTTP on <addr>`
@@ -10,7 +10,7 @@
 - kcp：`transport/internet/udp: listening UDP on <addr>` + `transport/internet/kcp: listening on <addr>`
 - grpc：**不打任何 listen 行**（复用共享 listener）
 
-rxray 原来一律打 `transport/internet/tcp: listening tcp on`（grpc 也打，kcp 缺 kcp 行，
+rxray 原来一律打 `transport/internet/raw: listening tcp on`（grpc 也打，kcp 缺 kcp 行，
 h3 打成 `listening UDP`）。
 
 # E2E_PORTS: 23561-23599
@@ -128,7 +128,7 @@ def main():
         check(f"{which} h3 不打 listening UDP", len(one(lines, f"transport/internet/udp: listening UDP on {a[5]}")) == 0,
               str(one(lines, f"listening UDP on {a[5]}")))
         check(f"{which} 不再有裸 tcp 行冒充非 tcp 传输",
-              sum(len(one(lines, f"transport/internet/tcp: listening tcp on {x}")) for x in (a[0], a[1], a[2], a[5])) == 0,
+              sum(len(one(lines, f"transport/internet/raw: listening tcp on {x}")) for x in (a[0], a[1], a[2], a[5])) == 0,
               str(one(lines, "listening tcp on")))
         workers = one(lines, "creating stream worker on")
         check(f"{which} stream worker 条数", len(workers) == 6, str(workers))

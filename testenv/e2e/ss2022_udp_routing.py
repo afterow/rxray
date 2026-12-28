@@ -190,14 +190,10 @@ def start_client(cfg_dir, downstream_ok):
             {
                 "protocol": "shadowsocks",
                 "settings": {
-                    "servers": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": SS_PORT,
-                            "method": METHOD,
-                            "password": PASSWORD,
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": SS_PORT,
+                    "method": METHOD,
+                    "password": PASSWORD
                 },
             }
         ],
@@ -224,13 +220,10 @@ def server_cfg(downstream_ok):
                 "tag": "vl",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": DOWNSTREAM,
-                            "users": [{"id": UUID, "encryption": "none"}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": DOWNSTREAM,
+                    "id": UUID,
+                    "encryption": "none"
                 },
             }
         )

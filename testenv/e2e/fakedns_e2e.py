@@ -175,7 +175,10 @@ def config(socks_port, dns_port, up_port, fake=None):
             {
                 "tag": "to-echo",
                 "protocol": "socks",
-                "settings": {"servers": [{"address": "127.0.0.1", "port": up_port}]},
+                "settings": {
+    "address": "127.0.0.1",
+    "port": up_port
+},
             },
             {"tag": "dns-out", "protocol": "dns"},
         ],

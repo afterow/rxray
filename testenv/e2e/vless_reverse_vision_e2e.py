@@ -286,7 +286,7 @@ def main():
             )
             check(
                 "bridge 落 mux 子流行",
-                "common/mux: received request for tcp:127.0.0.1:%d" % echo.port in blog_text,
+                "proxy/vless/multiplex: received request for tcp:127.0.0.1:%d" % echo.port in blog_text,
                 blog_text[-300:],
             )
         finally:

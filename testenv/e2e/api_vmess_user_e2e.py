@@ -238,13 +238,11 @@ def run_case(binary, name, echo_port):
                 {
                     "protocol": "vmess",
                     "settings": {
-                        "vnext": [
-                            {
-                                "address": "127.0.0.1",
-                                "port": vmess_port,
-                                "users": [{"id": uuid_str, "security": "auto", "level": 0}],
-                            }
-                        ]
+                        "address": "127.0.0.1",
+                        "port": vmess_port,
+                        "id": uuid_str,
+                        "security": "auto",
+                        "level": 0
                     },
                 }
             ],

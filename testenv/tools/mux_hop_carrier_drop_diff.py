@@ -7,10 +7,10 @@
 先顺序开 3 条子流（3 个 socks 长连到同一个 TCP echo 后端、都保持不关），再停掉上游，
 观察客户端日志：
 
-  3 条 `common/mux: dispatching request to tcp:<backend>`
-  3 条 `common/mux: failed to fetch all input > read tcp <inbound_local>-><client>: use of closed
+  3 条 `proxy/vless/multiplex: dispatching request to tcp:<backend>`
+  3 条 `proxy/vless/multiplex: failed to fetch all input > read tcp <inbound_local>-><client>: use of closed
         network connection`（读本地入站连接被打断）
-  1 条 `common/mux: failed to handler mux client connection > proxy/socks|proxy/http:
+  1 条 `proxy/vless/multiplex: failed to handler mux client connection > proxy/socks|proxy/http:
         connection ends > write tcp <carrier_local>-><upstream>: write: broken pipe`
 
 用法：python3 testenv/tools/mux_hop_carrier_drop_diff.py --rxray /abs/path/rxray

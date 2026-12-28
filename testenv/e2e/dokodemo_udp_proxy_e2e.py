@@ -5,7 +5,7 @@
 - `[Debug] [<id>] proxy/dokodemo: processing connection from: <peer>`（peer 不带 `udp:` 前缀）
 - `[Info] [<id>] proxy/dokodemo: received request for <peer>`
 - `[Info] [<id>] app/dispatcher: taking detour [<tag>] for [udp:<dest>]`
-- 拨号：vless/vmess/trojan 是 `transport/internet/tcp: dialing TCP to tcp:<server>` + `transport/internet: dialing to tcp:<server>`；
+- 拨号：vless/vmess/trojan 是 `transport/internet/raw: dialing TCP to tcp:<server>` + `transport/internet: dialing to tcp:<server>`；
   ss 只有 `transport/internet: dialing to udp:<server>`（无 `dialing TCP`）
 - access `from <peer> accepted udp:<dest> [<inTag> -> <outTag>]`（命中规则是 `->`，不是 `>>`）
 - `[Info] [<id>] proxy/<pkg>: tunneling request to udp:<dest> via <server>`（ss 是 `UDP:<server>`）
@@ -106,19 +106,34 @@ def server_cfg(proto, port):
 def client_out(proto, port):
     if proto == "vless":
         return ("vl", {"tag": "vl", "protocol": "vless",
-                       "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
-                                               "users": [{"id": UU, "encryption": "none"}]}]}})
+                       "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "id": UU,
+    "encryption": "none"
+}})
     if proto == "trojan":
         return ("tj", {"tag": "tj", "protocol": "trojan",
-                       "settings": {"servers": [{"address": "127.0.0.1", "port": port,
-                                                 "password": PW}]}})
+                       "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "password": PW
+}})
     if proto == "vmess":
         return ("vm", {"tag": "vm", "protocol": "vmess",
-                       "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
-                                               "users": [{"id": UU, "security": "auto"}]}]}})
+                       "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "id": UU,
+    "security": "auto"
+}})
     return ("ss", {"tag": "ss", "protocol": "shadowsocks",
-                   "settings": {"servers": [{"address": "127.0.0.1", "port": port,
-                                             "method": "aes-128-gcm", "password": PW}]}})
+                   "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "method": "aes-128-gcm",
+    "password": PW
+}})
 
 
 def run(which, proto, echo, base):
@@ -199,7 +214,7 @@ def main():
             det = one(lines, f"app/dispatcher: taking detour [{out_tag}] for [{dest}]")
             acc = one(lines, f"from {peer} accepted {dest} [doko -> {out_tag}]")
             tun = one(lines, f"{pkg}: tunneling request to {dest} via {via_fmt.format(sport)}")
-            dial_tcp = one(lines, "transport/internet/tcp: dialing TCP to")
+            dial_tcp = one(lines, "transport/internet/raw: dialing TCP to")
             dial_dbg = one(lines, f"transport/internet: dialing to {dial_kind}:{server}")
             check(f"{which} {proto} 回包", got == b"ECHO!", repr(got))
             check(f"{which} {proto} processing connection from", len(proc) == 1 and "[Debug]" in proc[0]

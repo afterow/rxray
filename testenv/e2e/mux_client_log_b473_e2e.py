@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""批次 473：mux 客户端 `common/mux: failed to fetch all input` 日志 + TCP 子流行序。
+"""批次 473：mux 客户端 `proxy/vless/multiplex: failed to fetch all input` 日志 + TCP 子流行序。
 
 覆盖三类情形（official / rxray 双侧对照，共 32 条断言）：
 
@@ -9,7 +9,7 @@
    EOF 时不打。服务端 received request 在前、access 在后（C1，官方 common/mux/server.go:175
    → app/dispatcher/default.go:492-505）。
 2. 上游读失败：本地 socks 连接 RST（SO_LINGER=0）触发 client→session（官方 fetchInput）
-   方向非干净 EOF，客户端打 `[Info] [<sid>] common/mux: failed to fetch all input > <err>`，
+   方向非干净 EOF，客户端打 `[Info] [<sid>] proxy/vless/multiplex: failed to fetch all input > <err>`，
    sid 与同次 dispatching 一致、时间在其后；RST 后同 worker 新子流仍可 echo（不挂起），
    恢复子流正常关闭再补 1 条 closed-conn fetch，全场景恰好 2 条。
 3. session/worker 未建立：mux 载波拨号被拒（127.0.0.1:26499 无监听），官方**不**打
@@ -107,8 +107,12 @@ def cli_cfg(which, srv_port, cli_port):
         }],
         "outbounds": [{
             "tag": "vl", "protocol": "vless",
-            "settings": {"vnext": [{"address": "127.0.0.1", "port": srv_port,
-                                    "users": [{"id": UU, "encryption": "none"}]}]},
+            "settings": {
+    "address": "127.0.0.1",
+    "port": srv_port,
+    "id": UU,
+    "encryption": "none"
+},
             "streamSettings": {"network": "tcp"},
             "mux": {"enabled": True, "concurrency": 8},
         }],
@@ -117,8 +121,8 @@ def cli_cfg(which, srv_port, cli_port):
 
 TS_RE = re.compile(r"^(\d{4})/(\d\d)/(\d\d) (\d\d):(\d\d):(\d\d)\.(\d+)")
 SID_RE = re.compile(r"\[Info\] \[(\d+)\] ")
-FETCH_RE = re.compile(r"\[Info\] \[(\d+)\] common/mux: failed to fetch all input > (.+)$")
-DISP_RE = re.compile(r"\[Info\] \[(\d+)\] common/mux: dispatching request to tcp:127\.0\.0\.1:(\d+)")
+FETCH_RE = re.compile(r"\[Info\] \[(\d+)\] proxy/vless/multiplex: failed to fetch all input > (.+)$")
+DISP_RE = re.compile(r"\[Info\] \[(\d+)\] proxy/vless/multiplex: dispatching request to tcp:127\.0\.0\.1:(\d+)")
 INNER_OK = re.compile(r"(reset|broken pipe|closed|canceled|pipe|aborted|eof)", re.IGNORECASE)
 
 
@@ -214,13 +218,13 @@ def run_normal(which):
     check(f"{which}-N2 干净关闭恰好 1 条 fetch 且内层命中 closed-conn/合法集合(#1/#5)",
           n2_ok, f"got={fetch}")
 
-    recv = [l for l in sv if "common/mux: received request for tcp:127.0.0.1:26404" in l]
+    recv = [l for l in sv if "proxy/vless/multiplex: received request for tcp:127.0.0.1:26404" in l]
     check(f"{which}-N3 received 恰好 1 条且 Info+sid(#2)",
           len(recv) == 1 and "[Info]" in recv[0] and SID_RE.search(recv[0]) is not None,
           f"got={recv}")
     check(f"{which}-N4 received 行体逐字前缀(#2)",
           len(recv) == 1 and recv[0].split("] ", 3)[-1].startswith(
-              "common/mux: received request for tcp:127.0.0.1:26404"), f"got={recv}")
+              "proxy/vless/multiplex: received request for tcp:127.0.0.1:26404"), f"got={recv}")
 
     acc = [l for l in sv if "accepted tcp:127.0.0.1:26404" in l]
     check(f"{which}-N5 access 恰好 1 条、无 Info/sid、带 email(#3)",
@@ -273,7 +277,7 @@ def run_rst(which):
     fetch = [l for l in cl if "failed to fetch all input" in l]
     check(f"{which}-R1 RST 后出现 fetch 行且 Info/模块/固定文案(#6)",
           len(fetch) >= 1 and all(
-              "[Info]" in l and "common/mux: failed to fetch all input > " in l for l in fetch),
+              "[Info]" in l and "proxy/vless/multiplex: failed to fetch all input > " in l for l in fetch),
           f"got={fetch}")
     inner_ok = False
     for l in fetch:
@@ -341,10 +345,10 @@ def run_refused_carrier(which):
     # 原断言误写 1.2.3.4:80。官方 F 场景 2/2 固定 4 行（2026-12-05 11:15–11:16）：
     # dispatching(sid) → handler mux client connection(无 sid) → read metadata(无 sid)
     # → fetch(sid, closed-conn)；**不**出现 failed to write first payload。
-    disp = [l for l in cl if "common/mux: dispatching request to tcp:127.0.0.1:80" in l]
+    disp = [l for l in cl if "proxy/vless/multiplex: dispatching request to tcp:127.0.0.1:80" in l]
     check(f"{which}-F1 载波失败仍有 dispatching 行且目标为 127.0.0.1:80(#13 非静默)",
           len(disp) >= 1, f"got={disp}")
-    first = [l for l in cl if "common/mux: failed to write first payload" in l]
+    first = [l for l in cl if "proxy/vless/multiplex: failed to write first payload" in l]
     check(f"{which}-F2 载波失败不打伪造的 first-payload 行(#13 官方该路径无此行)",
           len(first) == 0, f"got={first}")
     fetch = [l for l in cl if "failed to fetch all input" in l]

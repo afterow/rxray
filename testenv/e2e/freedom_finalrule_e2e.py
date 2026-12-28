@@ -85,8 +85,12 @@ def cli_cfg(sport, cport):
             "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": cport, "protocol": "socks",
                           "settings": {"udp": False}}],
             "outbounds": [{"tag": "vl", "protocol": "vless",
-                           "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                                   "users": [{"id": UU, "encryption": "none"}]}]},
+                           "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "encryption": "none"
+},
                            "streamSettings": {"network": "tcp"}}]}
 
 

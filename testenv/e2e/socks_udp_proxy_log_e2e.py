@@ -8,7 +8,7 @@
 - `[Info] [<id>] transport/internet/udp: establishing new connection for udp:<dest>`
 - access `from udp:<peer> accepted udp:<dest> [socks-in -> <tag>]`（命中规则是 `->`）
 - `[Info] [<id>] app/dispatcher: taking detour [<tag>] for [udp:<dest>]`
-- vless/vmess/trojan：`transport/internet/tcp: dialing TCP to tcp:<server>` +
+- vless/vmess/trojan：`transport/internet/raw: dialing TCP to tcp:<server>` +
   `transport/internet: dialing to tcp:<server>`；ss 只有 `transport/internet: dialing to udp:<server>`
 - `[Info] [<id>] proxy/<pkg>: tunneling request to udp:<dest> via <server>`（ss 的 via 是 `UDP:<server>`）
 - `[Debug] [<id>] proxy/socks: writing back UDP response with <n> bytes`
@@ -90,25 +90,41 @@ def cfgs(proto, sport, cport, out_tag):
         inb = {"tag": "vl-in", "listen": "127.0.0.1", "port": sport, "protocol": "vless",
                "settings": {"clients": [{"id": UU}], "decryption": "none"}}
         out = {"tag": "vl", "protocol": "vless",
-               "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                       "users": [{"id": UU, "encryption": "none"}]}]}}
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "encryption": "none"
+}}
     elif proto == "vmess":
         inb = {"tag": "vm-in", "listen": "127.0.0.1", "port": sport, "protocol": "vmess",
                "settings": {"clients": [{"id": UU}]}}
         out = {"tag": "vm", "protocol": "vmess",
-               "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                       "users": [{"id": UU, "security": "auto"}]}]}}
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "security": "auto"
+}}
     elif proto == "trojan":
         inb = {"tag": "tr-in", "listen": "127.0.0.1", "port": sport, "protocol": "trojan",
                "settings": {"clients": [{"password": PW}], "decryption": "none"}}
         out = {"tag": "tr", "protocol": "trojan",
-               "settings": {"servers": [{"address": "127.0.0.1", "port": sport, "password": PW}]}}
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "password": PW
+}}
     else:
         inb = {"tag": "ss-in", "listen": "127.0.0.1", "port": sport, "protocol": "shadowsocks",
                "settings": {"method": "aes-128-gcm", "password": PW, "network": "tcp,udp"}}
         out = {"tag": "ss", "protocol": "shadowsocks",
-               "settings": {"servers": [{"address": "127.0.0.1", "port": sport,
-                                         "method": "aes-128-gcm", "password": PW}]}}
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "method": "aes-128-gcm",
+    "password": PW
+}}
     scfg = {"log": {"loglevel": "warning", "access": "none", "error": "none"},
             "inbounds": [inb], "outbounds": [{"tag": "f", "protocol": "freedom",
                                               "settings": {"finalRules": [{"action": "allow", "network": "udp",
@@ -205,7 +221,7 @@ def main():
             check(f"{which} {proto} taking detour", len(detour) == 1
                   and detour[0].endswith(f"[{tag}] for [{dest}]"), str(detour))
             if net == "tcp":
-                d1 = one(lines, "transport/internet/tcp: dialing TCP to")
+                d1 = one(lines, "transport/internet/raw: dialing TCP to")
                 check(f"{which} {proto} dialing TCP 打服务端", len(d1) == 1
                       and d1[0].endswith(f"tcp:{server}"), str(d1))
                 d2 = one(lines, f"[Debug]") # placeholder

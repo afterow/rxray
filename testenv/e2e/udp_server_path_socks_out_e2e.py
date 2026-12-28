@@ -158,7 +158,10 @@ def main():
             {
                 "protocol": "socks",
                 "tag": "socks-out",
-                "settings": {"servers": [{"address": "127.0.0.1", "port": c_port}]},
+                "settings": {
+    "address": "127.0.0.1",
+    "port": c_port
+},
             },
             {"protocol": "freedom", "tag": "direct"},
         ],
@@ -182,7 +185,11 @@ def main():
             {
                 "protocol": "trojan",
                 "tag": "tj-out",
-                "settings": {"servers": [{"address": "127.0.0.1", "port": b_port, "password": PW}]},
+                "settings": {
+    "address": "127.0.0.1",
+    "port": b_port,
+    "password": PW
+},
             }
         ],
     }

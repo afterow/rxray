@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """`dokodemo-door` 的 `followRedirect`：目标取 iptables REDIRECT 之前的原始目的地址（TCP + UDP）。
 
-官方走传输层：`transport/internet/tcp` 的 `tcpRedirect` 在 accept 后
+官方走传输层：`transport/internet/raw` 的 `tcpRedirect` 在 accept 后
 `getsockopt(SO_ORIGINAL_DST)`，把结果塞进 `session.ContextWithOutbound`，
 `proxy/dokodemo/dokodemo.go:113-121` 再从 context 取出当目标；取不到（既没有
 outbound target 也没有 TLS SNI）就报 `unable to get destination`。

@@ -90,9 +90,12 @@ def cli_cfg(enc):
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [{"protocol": "socks", "port": SOCKS_PORT, "listen": "127.0.0.1"}],
-        "outbounds": [{"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": VLESS_PORT,
-             "users": [{"id": UUID, "encryption": enc}]}]},
+        "outbounds": [{"protocol": "vless", "settings": {
+    "address": "127.0.0.1",
+    "port": VLESS_PORT,
+    "id": UUID,
+    "encryption": enc
+},
             "streamSettings": {"network": "tcp"}}],
     }
 

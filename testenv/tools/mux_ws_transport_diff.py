@@ -6,12 +6,12 @@ mux 是出站级开关，载波本身还得走 streamSettings 指定的传输。
 
 1. 数据面：3 条顺序请求全部回显正确；
 2. 服务端只看到一条到 `v1.mux.cool` 的连接（载波复用）；
-3. 客户端日志与官方一致 —— 注意 `transport/internet/tcp: dialing TCP to tcp:<server>`
+3. 客户端日志与官方一致 —— 注意 `transport/internet/raw: dialing TCP to tcp:<server>`
    在非裸 TCP 传输上**不出现**（官方只有 tcp dialer 打），`tunneling request ... via`
    照常出现。
 
 另有一个未纳入判据的观察：`xhttp` 传输上的 mux 载波**双方都不通**（三条请求都没回显），
-官方客户端会多打 3 行 `common/mux: failed to read metadata > io: read/write on closed pipe`，
+官方客户端会多打 3 行 `proxy/vless/multiplex: failed to read metadata > io: read/write on closed pipe`，
 本仓没有这几行。属罕见组合，先记在这里，未做成用例。
 
 用法：python3 testenv/tools/mux_ws_transport_diff.py --rxray /abs/path/rxray

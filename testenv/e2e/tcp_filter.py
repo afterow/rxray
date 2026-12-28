@@ -77,7 +77,12 @@ def client_cfg(port, socks_port, proto="shadowsocks"):
         out = {
             "tag": "ss-out",
             "protocol": "shadowsocks",
-            "settings": {"servers": [{"address": "127.0.0.1", "port": port, "method": "aes-256-gcm", "password": PW}]},
+            "settings": {
+    "address": "127.0.0.1",
+    "port": port,
+    "method": "aes-256-gcm",
+    "password": PW
+},
         }
     else:
         out = {"tag": f"{proto}-out", "protocol": proto, "settings": {"address": "127.0.0.1", "port": port}}

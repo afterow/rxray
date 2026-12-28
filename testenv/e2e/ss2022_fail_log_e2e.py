@@ -98,8 +98,12 @@ def cfgs(sport, relay, cport):
          "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": cport, "protocol": "socks",
                        "settings": {"udp": False}}],
          "outbounds": [{"tag": "ss", "protocol": "shadowsocks",
-                        "settings": {"servers": [{"address": "127.0.0.1", "port": relay,
-                                                  "method": "2022-blake3-aes-256-gcm", "password": PW}]}}]}
+                        "settings": {
+    "address": "127.0.0.1",
+    "port": relay,
+    "method": "2022-blake3-aes-256-gcm",
+    "password": PW
+}}]}
     return s, c
 
 

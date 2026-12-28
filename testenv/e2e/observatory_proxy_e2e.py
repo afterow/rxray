@@ -98,7 +98,10 @@ def run(which, socks_in, socks_addr, probe_url, sid_port_base):
            "inbounds": [{"tag": "in", "protocol": "socks", "listen": "127.0.0.1",
                          "port": socks_in, "settings": {}}],
            "outbounds": [{"tag": "s", "protocol": "socks",
-                          "settings": {"servers": [{"address": "127.0.0.1", "port": socks_addr}]}}],
+                          "settings": {
+    "address": "127.0.0.1",
+    "port": socks_addr
+}}],
            "observatory": {"subjectSelector": ["s"], "probeURL": probe_url, "probeInterval": "2s"}}
     f = os.path.join(d, "c.json")
     json.dump(cfg, open(f, "w"))

@@ -84,9 +84,12 @@ MID = {
     "log": {"loglevel": "warning"},
     "inbounds": [server_inbound(MID_PORT, "vin")],
     "outbounds": [
-        {"protocol": "vless", "tag": "proxy", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": DOWN_PORT,
-             "users": [{"id": UUID, "encryption": "none"}]}]},
+        {"protocol": "vless", "tag": "proxy", "settings": {
+    "address": "127.0.0.1",
+    "port": DOWN_PORT,
+    "id": UUID,
+    "encryption": "none"
+},
          "streamSettings": {"network": "tcp"}},
         {"protocol": "freedom", "tag": "direct"},
     ],
@@ -103,8 +106,12 @@ DOWN = {
 CLI = {
     "log": {"loglevel": "warning"},
     "inbounds": [{"protocol": "socks", "port": SOCKS_PORT, "listen": "127.0.0.1"}],
-    "outbounds": [{"protocol": "vless", "settings": {"vnext": [
-        {"address": "127.0.0.1", "port": MID_PORT, "users": [{"id": UUID, "encryption": "none"}]}]},
+    "outbounds": [{"protocol": "vless", "settings": {
+    "address": "127.0.0.1",
+    "port": MID_PORT,
+    "id": UUID,
+    "encryption": "none"
+},
         "streamSettings": {"network": "tcp"}}],
 }
 

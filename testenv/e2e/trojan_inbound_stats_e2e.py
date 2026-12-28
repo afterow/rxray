@@ -133,9 +133,9 @@ def client_cfg(sport, tport):
             {
                 "protocol": "trojan",
                 "settings": {
-                    "servers": [
-                        {"address": "127.0.0.1", "port": tport, "password": PASSWORD}
-                    ]
+                    "address": "127.0.0.1",
+                    "port": tport,
+                    "password": PASSWORD
                 },
             }
         ],

@@ -148,9 +148,12 @@ def run_case(curves, want_groups, want_shares):
         }],
         "outbounds": [{
             "tag": "vl", "protocol": "vless",
-            "settings": {"vnext": [{"address": "127.0.0.1", "port": rec_port,
-                                    "users": [{"id": "11111111-1111-1111-1111-111111111111",
-                                               "encryption": "none"}]}]},
+            "settings": {
+    "address": "127.0.0.1",
+    "port": rec_port,
+    "id": "11111111-1111-1111-1111-111111111111",
+    "encryption": "none"
+},
             "streamSettings": {
                 "network": "tcp", "security": "tls",
                 "tlsSettings": {"serverName": "example.com", "curvePreferences": curves},

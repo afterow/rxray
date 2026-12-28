@@ -156,9 +156,9 @@ def client_cfg(proto, sport, tport, aport):
             "tag": "proxy",
             "protocol": "trojan",
             "settings": {
-                "servers": [
-                    {"address": "127.0.0.1", "port": tport, "password": TROJAN_PASSWORD}
-                ]
+                "address": "127.0.0.1",
+                "port": tport,
+                "password": TROJAN_PASSWORD
             },
         }
     elif proto == "vmess":
@@ -166,13 +166,10 @@ def client_cfg(proto, sport, tport, aport):
             "tag": "proxy",
             "protocol": "vmess",
             "settings": {
-                "vnext": [
-                    {
-                        "address": "127.0.0.1",
-                        "port": tport,
-                        "users": [{"id": VMESS_UUID, "security": "auto"}],
-                    }
-                ]
+                "address": "127.0.0.1",
+                "port": tport,
+                "id": VMESS_UUID,
+                "security": "auto"
             },
         }
     elif proto == "ss":
@@ -180,14 +177,10 @@ def client_cfg(proto, sport, tport, aport):
             "tag": "proxy",
             "protocol": "shadowsocks",
             "settings": {
-                "servers": [
-                    {
-                        "address": "127.0.0.1",
-                        "port": tport,
-                        "method": SS_METHOD,
-                        "password": SS_KEY,
-                    }
-                ]
+                "address": "127.0.0.1",
+                "port": tport,
+                "method": SS_METHOD,
+                "password": SS_KEY
             },
         }
     else:

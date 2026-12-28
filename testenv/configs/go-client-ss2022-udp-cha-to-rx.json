@@ -18,14 +18,10 @@
       "tag": "ss",
       "protocol": "shadowsocks",
       "settings": {
-        "servers": [
-          {
-            "address": "127.0.0.1",
-            "port": 24714,
-            "method": "2022-blake3-chacha20-poly1305",
-            "password": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
-          }
-        ]
+          "address": "127.0.0.1",
+          "port": 24714,
+          "method": "2022-blake3-chacha20-poly1305",
+          "password": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
       }
     }
   ]

@@ -165,8 +165,12 @@ def client_cfg(vless_port, socks_port):
         "outbounds": [
             {
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": "127.0.0.1", "port": vless_port,
-                                        "users": [{"id": UUID, "encryption": "none"}]}]},
+                "settings": {
+    "address": "127.0.0.1",
+    "port": vless_port,
+    "id": UUID,
+    "encryption": "none"
+},
                 "streamSettings": {"network": "tcp"},
             }
         ],

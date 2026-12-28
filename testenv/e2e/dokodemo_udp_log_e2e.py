@@ -100,8 +100,12 @@ def run(which, mode, echo):
         extra.append(subprocess.Popen([bp, "run", "-c", os.path.join(d, "v.json")],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env))
         outbound = {"tag": "vl", "protocol": "vless",
-                    "settings": {"vnext": [{"address": "127.0.0.1", "port": vport,
-                                            "users": [{"id": UU, "encryption": "none"}]}]}}
+                    "settings": {
+    "address": "127.0.0.1",
+    "port": vport,
+    "id": UU,
+    "encryption": "none"
+}}
         time.sleep(1.2)
     srv = {"log": {"loglevel": "debug", "access": "", "error": ""},
            "inbounds": [{"tag": "doko", "listen": "127.0.0.1", "port": sport,

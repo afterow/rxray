@@ -70,8 +70,11 @@ def client_cfg(auth=AUTH):
                       "port": SOCKS_PORT, "settings": {"udp": True}}],
         "outbounds": [{
             "protocol": "trojan",
-            "settings": {"servers": [
-                {"address": "127.0.0.1", "port": HY_PORT, "password": auth}]},
+            "settings": {
+    "address": "127.0.0.1",
+    "port": HY_PORT,
+    "password": auth
+},
             "streamSettings": {
                 "network": "hysteria", "security": "tls",
                 "tlsSettings": {"serverName": "localhost",

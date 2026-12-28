@@ -182,7 +182,11 @@ def client_cfg(srv_port, socks_port):
         }],
         "outbounds": [{
             "protocol": "trojan", "tag": "tj-out",
-            "settings": {"servers": [{"address": "127.0.0.1", "port": srv_port, "password": PW}]},
+            "settings": {
+    "address": "127.0.0.1",
+    "port": srv_port,
+    "password": PW
+},
             "streamSettings": {"network": "ws", "security": "none", "wsSettings": {"path": PATH}},
         }],
     }
@@ -209,8 +213,12 @@ def xhttp_client_cfg(srv_port, socks_port):
                       "settings": {"udp": False}}],
         "outbounds": [{
             "protocol": "vless",
-            "settings": {"vnext": [{"address": "127.0.0.1", "port": srv_port,
-                                    "users": [{"id": UUID, "encryption": "none"}]}]},
+            "settings": {
+    "address": "127.0.0.1",
+    "port": srv_port,
+    "id": UUID,
+    "encryption": "none"
+},
             "streamSettings": {"network": "xhttp", "security": "none",
                                "xhttpSettings": {"path": "/up", "mode": "packet-up"}},
         }],

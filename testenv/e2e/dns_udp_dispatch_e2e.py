@@ -162,13 +162,10 @@ def client_cfg(dns_port, vless_port, dns_server):
                 "tag": "via-vless",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": vless_port,
-                            "users": [{"id": UUID, "encryption": "none"}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": vless_port,
+                    "id": UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp"},
             },

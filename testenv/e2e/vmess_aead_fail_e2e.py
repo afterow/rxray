@@ -100,8 +100,12 @@ def cli_cfg(sport, relay_port):
             "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": sport, "protocol": "socks",
                           "settings": {"udp": False}}],
             "outbounds": [{"tag": "vm", "protocol": "vmess",
-                           "settings": {"vnext": [{"address": "127.0.0.1", "port": relay_port,
-                                                   "users": [{"id": UUID, "security": "auto"}]}]}}]}
+                           "settings": {
+    "address": "127.0.0.1",
+    "port": relay_port,
+    "id": UUID,
+    "security": "auto"
+}}]}
 
 
 class Relay(threading.Thread):

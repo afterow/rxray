@@ -111,13 +111,10 @@ def main():
                 "tag": "proxy",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": SRV,
-                            "users": [{"id": "11111111-1111-1111-1111-111111111111", "encryption": "none"}],
-                        }
-                    ]
+                    "address": "127.0.0.1",
+                    "port": SRV,
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "encryption": "none"
                 },
                 "mux": {"enabled": True, "concurrency": 8},
             }

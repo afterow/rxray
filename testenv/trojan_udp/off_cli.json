@@ -1,5 +1,9 @@
 {
   "log": {"loglevel": "warning"},
   "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": 24825, "protocol": "socks", "settings": {"udp": true}}],
-  "outbounds": [{"protocol": "trojan", "settings": {"servers": [{"address": "127.0.0.1", "port": 24444, "password": "sekret"}]}}]
+  "outbounds": [{"protocol": "trojan", "settings": {
+    "address": "127.0.0.1",
+    "port": 24444,
+    "password": "sekret"
+}}]
 }

@@ -4,7 +4,7 @@
 官方 26.11.9 实测（`proxy/trojan/server.go::requestDone`、`common/mux/server.go::handleStatusNew`
 + `app/dispatcher`）：
 - vless / vmess 的 UDP 由客户端 mux（xudp）承载，服务端先打
-  `[Info] [<id>] common/mux: received request for udp:<host>:<port>`，
+  `[Info] [<id>] proxy/vless/multiplex: received request for udp:<host>:<port>`，
   再由 dispatcher 打 `from tcp:<peer> accepted udp:<host>:<port> [<inTag> >> <outTag>]`。
 - trojan 原生 UDP 不打 `received request`，而是**每个包**先 access accepted（同上格式），
   再 `[Info] [<id>] proxy/trojan: tunnelling request to udp:<host>:<port>`。
@@ -121,21 +121,34 @@ def configs(proto, sport, cport):
         inbound = {"tag": "vless-in", "listen": "127.0.0.1", "port": sport, "protocol": "vless",
                    "settings": {"clients": [{"id": UU}], "decryption": "none"}}
         out = {"tag": "ob", "protocol": "vless",
-               "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                       "users": [{"id": UU, "encryption": "none"}]}]},
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "encryption": "none"
+},
                "streamSettings": {"network": "tcp"}}
     elif proto == "vmess":
         inbound = {"tag": "vmess-in", "listen": "127.0.0.1", "port": sport, "protocol": "vmess",
                    "settings": {"clients": [{"id": UU, "alterId": 0}]}}
         out = {"tag": "ob", "protocol": "vmess",
-               "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                       "users": [{"id": UU, "alterId": 0, "security": "auto"}]}]},
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "alterId": 0,
+    "security": "auto"
+},
                "streamSettings": {"network": "tcp"}}
     else:
         inbound = {"tag": "trojan-in", "listen": "127.0.0.1", "port": sport, "protocol": "trojan",
                    "settings": {"clients": [{"password": PW}]}}
         out = {"tag": "ob", "protocol": "trojan",
-               "settings": {"servers": [{"address": "127.0.0.1", "port": sport, "password": PW}]},
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "password": PW
+},
                "streamSettings": {"network": "tcp"}}
     s = {"log": {"loglevel": "debug", "access": "", "error": ""},
          "inbounds": [inbound],
@@ -214,7 +227,7 @@ def main():
             check("trojan: rxray 无 tunnelling 之外的包级重复",
                   sum(1 for l in rl if "tunnelling request to" in l) >= 1, rl[-6:])
         else:
-            recv = f"common/mux: received request for {dst}"
+            recv = f"proxy/vless/multiplex: received request for {dst}"
             check(f"{proto}: 官方 received request for udp", any(recv in l for l in ol), ol[-8:])
             check(f"{proto}: rxray received request for udp", any(recv in l for l in rl), rl[-8:])
             check(f"{proto}: 官方不走 trojan tunnelling", not any("tunnelling request" in l for l in ol), ol[-6:])

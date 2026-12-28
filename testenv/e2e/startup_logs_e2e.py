@@ -7,7 +7,7 @@
 - 每个入站前后：`[Debug] app/stats: create new counter inbound>>><tag>>>traffic>>>uplink|downlink`
 - `[Debug] app/proxyman/inbound: creating stream worker on <addr>`
 - 每个出站：`[Debug] app/stats: create new counter outbound>>><tag>>>traffic>>>uplink|downlink`
-- `[Info] transport/internet/tcp: listening tcp on <addr>` / `[Info] transport/internet/udp: listening UDP on <addr>`
+- `[Info] transport/internet/raw: listening tcp on <addr>` / `[Info] transport/internet/udp: listening UDP on <addr>`
   （socks 即使 `udp: true` 也不打 UDP listen 行，ss 的 tcp+udp 两个都打）
 - `[Warning] core: Xray 26.11.9 started`
 - 收到 SIGTERM 后 `[Debug] app/log: Logger closing`
@@ -111,7 +111,7 @@ def main():
         s_port, du_port, su_port = f"127.0.0.1:{b}", f"127.0.0.1:{b+1}", f"127.0.0.1:{b+2}"
         dns = one(lines, "app/dns: DNS:")
         counters = one(lines, "app/stats: create new counter")
-        listen_tcp = one(lines, "transport/internet/tcp: listening tcp on")
+        listen_tcp = one(lines, "transport/internet/raw: listening tcp on")
         listen_udp = one(lines, "transport/internet/udp: listening UDP on")
         started = one(lines, "core: Xray 26.11.9 started")
         closing = one(lines, "app/log: Logger closing")

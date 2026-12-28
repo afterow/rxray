@@ -111,25 +111,42 @@ def configs(proto, sport, cport):
         inb = {"tag": "in", "listen": "127.0.0.1", "port": sport, "protocol": "vless",
                "settings": {"clients": [{"id": UU}], "decryption": "none"}}
         out = {"tag": "o", "protocol": "vless",
-               "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                       "users": [{"id": UU, "encryption": "none"}]}]}}
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "encryption": "none"
+}}
     elif proto == "vmess":
         inb = {"tag": "in", "listen": "127.0.0.1", "port": sport, "protocol": "vmess",
                "settings": {"clients": [{"id": UU, "alterId": 0}]}}
         out = {"tag": "o", "protocol": "vmess",
-               "settings": {"vnext": [{"address": "127.0.0.1", "port": sport,
-                                       "users": [{"id": UU, "alterId": 0, "security": "auto"}]}]}}
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "id": UU,
+    "alterId": 0,
+    "security": "auto"
+}}
     elif proto == "trojan":
         inb = {"tag": "in", "listen": "127.0.0.1", "port": sport, "protocol": "trojan",
                "settings": {"clients": [{"password": PW}]}}
         out = {"tag": "o", "protocol": "trojan",
-               "settings": {"servers": [{"address": "127.0.0.1", "port": sport, "password": PW}]}}
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "password": PW
+}}
     else:
         inb = {"tag": "in", "listen": "127.0.0.1", "port": sport, "protocol": "shadowsocks",
                "settings": {"method": "2022-blake3-aes-256-gcm", "password": SSKEY}}
         out = {"tag": "o", "protocol": "shadowsocks",
-               "settings": {"servers": [{"address": "127.0.0.1", "port": sport,
-                                         "method": "2022-blake3-aes-256-gcm", "password": SSKEY}]}}
+               "settings": {
+    "address": "127.0.0.1",
+    "port": sport,
+    "method": "2022-blake3-aes-256-gcm",
+    "password": SSKEY
+}}
     srv = {"log": {"loglevel": "debug", "access": "", "error": ""},
            "inbounds": [inb],
            "outbounds": [{"tag": "f", "protocol": "freedom",

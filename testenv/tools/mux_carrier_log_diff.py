@@ -4,7 +4,7 @@
 官方把出站包在 `mux.DialingWorkerFactory` 里，建载波时用新建的 ctx（没有 conn id），
 所以客户端会打两行**不带** `[id]` 的 Info：
 
-    transport/internet/tcp: dialing TCP to tcp:<server>
+    transport/internet/raw: dialing TCP to tcp:<server>
     <pkg>: tunneling request to tcp:v1.mux.cool:9527 via <server>
 
 协议间差异（实测）：
@@ -48,7 +48,7 @@ SERVER_CARRIER = {
     "trojan": "received request for tcp:v1.mux.cool:9527",
 }
 
-CLI_KEYS = ("tunneling request to tcp:v1.mux.cool", "dialing TCP to tcp:", "common/mux:")
+CLI_KEYS = ("tunneling request to tcp:v1.mux.cool", "dialing TCP to tcp:", "proxy/vless/multiplex:")
 
 
 def build(proto, srv_port, cli_port, tmp):

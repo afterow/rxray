@@ -34,7 +34,7 @@ import vmess_tcp_interop as V  # noqa: E402
 SRV_KEYS = (
     "proxy/socks: TCP Connect request",
     "proxy/http: request to",
-    "common/mux:",
+    "proxy/vless/multiplex:",
     "app/dispatcher:",
     "proxy/freedom: connection opened",
     "accepted udp:",
@@ -63,7 +63,7 @@ def norm(lines, keys):
         # xudp 的 global id 与 freedom 的本地端口都是随机的，抹掉才好逐行比。
         msg = re.sub(r"XUDP new \[[0-9 ]+\]", "XUDP new [GUID]", msg)
         msg = re.sub(r"local endpoint \[[^\]]*\]:\d+", "local endpoint [LOCAL]", msg)
-        if "transport/internet/tcp: dialing TCP" in msg:
+        if "transport/internet/raw: dialing TCP" in msg:
             msg = re.sub(r"tcp:[^ ]+", "tcp:SRV", msg)
         if any(k in msg for k in keys):
             out.append(msg)
@@ -143,8 +143,8 @@ def main():
         # access 行与 mux 行由不同 goroutine 并发落盘，顺序不稳定，按多重集比。
         if sorted(base_s) != sorted(our_s):
             problems.append(f"服务端日志不一致\n    base={base_s}\n    ours={our_s}")
-        base_c = norm(read_lines(base_cli), ("common/mux:", "dialing TCP to tcp:"))
-        our_c = norm(read_lines(our_cli), ("common/mux:", "dialing TCP to tcp:"))
+        base_c = norm(read_lines(base_cli), ("proxy/vless/multiplex:", "dialing TCP to tcp:"))
+        our_c = norm(read_lines(our_cli), ("proxy/vless/multiplex:", "dialing TCP to tcp:"))
         if sorted(base_c) != sorted(our_c):
             problems.append(f"客户端 mux 日志不一致\n    base={base_c}\n    ours={our_c}")
         if mux and base["stage"] == "ok" and our_car != 1:

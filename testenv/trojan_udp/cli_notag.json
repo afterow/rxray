@@ -16,13 +16,9 @@
     {
       "protocol": "trojan",
       "settings": {
-        "servers": [
-          {
-            "address": "127.0.0.1",
-            "port": 24443,
-            "password": "sekret"
-          }
-        ]
+          "address": "127.0.0.1",
+          "port": 24443,
+          "password": "sekret"
       }
     }
   ]

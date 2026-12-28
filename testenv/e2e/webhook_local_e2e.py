@@ -162,9 +162,12 @@ def cli_cfg(vless_port, socks_port):
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [{"protocol": "socks", "port": socks_port, "listen": "127.0.0.1"}],
-        "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
-            "address": "127.0.0.1", "port": vless_port,
-            "users": [{"id": UUID, "encryption": "none"}]}]},
+        "outbounds": [{"protocol": "vless", "settings": {
+    "address": "127.0.0.1",
+    "port": vless_port,
+    "id": UUID,
+    "encryption": "none"
+},
             "streamSettings": {"network": "tcp", "security": "none"}}],
     }
 
