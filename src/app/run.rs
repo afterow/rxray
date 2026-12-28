@@ -1115,7 +1115,7 @@ health check connection"
                                         && is_mux_carrier(&r.host, r.port)
                                     {
                                         let peer_addr = peer;
-                                        hand_off_mux(c, peer_addr, pre, Reply::Http200, &tag)
+                                        hand_off_mux(c, peer_addr, pre, Reply::Http200, &tag, None)
                                             .await;
                                         continue;
                                     }
@@ -1197,10 +1197,18 @@ health check connection"
                             {
                                 let peer_addr = c.peer_addr().ok();
                                 crate::stats::add_inbound(&tag, hs_read, hs_written + 10);
+                                let sid = crate::session::new_id();
+                                crate::log_line(
+                                    crate::LogLevel::Info,
+                                    &format!(
+                                        "[{sid}] proxy/socks: TCP Connect request to tcp:{}:{}",
+                                        crate::mux::MUX_COOL_HOST,
+                                        crate::mux::MUX_COOL_PORT
+                                    ),
+                                );
                                 if socks::reply_ok(&mut c).await.is_err() {
                                     continue;
                                 }
-                                let sid = crate::session::new_id();
                                 let mux_access = crate::mux::MuxAccess {
                                     from: peer_addr.map(|p| format!("tcp:{p}")).unwrap_or_default(),
                                     in_tag: tag.clone(),
@@ -1334,6 +1342,7 @@ health check connection"
                                                         Vec::new(),
                                                         Reply::Socks { bnd },
                                                         &tag,
+                                                        Some(conn_sid),
                                                     )
                                                     .await;
                                                     return;
@@ -1385,7 +1394,7 @@ health check connection"
                                         if matches!(mode, httpin::Mode::Tunnel)
                                             && is_mux_carrier(&r.host, r.port)
                                         {
-                                            hand_off_mux(c, None, pre, Reply::Http200, &tag)
+                                            hand_off_mux(c, None, pre, Reply::Http200, &tag, None)
                                                 .await;
                                             return;
                                         }
@@ -1912,14 +1921,14 @@ health check connection"
                                             if host == crate::mux::MUX_COOL_HOST
                                                 && port == crate::mux::MUX_COOL_PORT
                                             {
+                                                // 官方 ss 入站对 mux 载波只打自己的隧道路由行
+                                                // （`proxy/shadowsocks: tunnelling request to …`），
+                                                // 不打 `from … accepted …`（实测 2026-12-28）。
                                                 crate::log_line(
                                                     crate::LogLevel::Info,
                                                     &format!(
-                                                        "from {} accepted tcp:{}:{}",
-                                                        crate::logsink::fmt_addr(
-                                                            ss_peer.ip(),
-                                                            ss_peer.port()
-                                                        ),
+                                                        "[{}] proxy/shadowsocks: tunnelling request to tcp:{}:{}",
+                                                        sid,
                                                         crate::mux::MUX_COOL_HOST,
                                                         crate::mux::MUX_COOL_PORT
                                                     ),
@@ -2553,12 +2562,26 @@ pub(crate) async fn hand_off_mux<W>(
     pre: Vec<u8>,
     reply: Reply,
     in_tag: &str,
+    sid: Option<u32>,
 ) -> bool
 where
     W: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use tokio::io::AsyncWriteExt as _;
     let mut client = client;
+    let sid = sid.unwrap_or_else(crate::session::new_id);
+    // socks 载波：官方 `proxy/socks` 在握手成功后先打请求行，再回成功应答。
+    // http 载波没有这一行（它的 `request to Method [CONNECT] …` 已在解析阶段打过）。
+    if matches!(reply, Reply::Socks { .. }) {
+        crate::log_line(
+            crate::LogLevel::Info,
+            &format!(
+                "[{sid}] proxy/socks: TCP Connect request to tcp:{}:{}",
+                crate::mux::MUX_COOL_HOST,
+                crate::mux::MUX_COOL_PORT
+            ),
+        );
+    }
     let wrote = match reply {
         Reply::Socks { .. } => socks::reply_ok(&mut client).await.is_ok(),
         Reply::Http200 => client
@@ -2575,7 +2598,7 @@ where
         in_tag: in_tag.to_string(),
         email: None,
         out_tag: crate::logsink::default_out_tag().unwrap_or_else(|| "direct".to_string()),
-        sid: crate::session::new_id(),
+        sid,
     };
     let stream = crate::trojan_server::Prefixed {
         prefix: pre,

@@ -770,7 +770,7 @@ where
                         crate::session::log_info(
                             sid,
                             &format!(
-                                "common/mux: received request for tcp:{},",
+                                "common/mux: received request for tcp:{}",
                                 crate::logsink::fmt_host(&target.host, target.port)
                             ),
                         );
@@ -874,7 +874,7 @@ where
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "common/mux: received request for tcp:{},",
+                            "common/mux: received request for tcp:{}",
                             crate::logsink::fmt_host(&target.host, target.port)
                         ),
                     );
@@ -1031,14 +1031,34 @@ where
                     }
                 }
                 STATUS_END => {
-                    // 正常结束（客户端关子流）官方是静默的：`session N ends.` 只在子流
-                    // 读写管道出错时出现（批次 405 实测，见下方拨号失败分支）。
+                    // 客户端关子流（END 帧）时，官方服务端的会话读管道随之关闭，
+                    // `handle` 里的 `buf.Copy` 报 closed pipe 并打 `session N ends.`。
+                    // 2026-12-28 逐行对拍（socks/ss/vless/vmess 四种入站）确认：
+                    // 每条子流恰好一行，文案就是 closed pipe。
                     sessions.remove(&frame.session);
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "common/mux: session {} ends. > io: read/write on closed pipe",
+                            frame.session
+                        ),
+                    );
                 }
                 STATUS_KEEPALIVE => {}
                 _ => {}
             }
         }
+    }
+    // 载波先断、仍有会话存活时：官方每个会话 `handle` 的读管道随之关闭，
+    // `buf.Copy` 报 closed pipe，逐条打 `session N ends.`；本仓在这里补同一批行
+    // （2026-12-28 socks/ss/trojan/vless/vmess 五种入站逐行对拍确认）。
+    let mut live: Vec<u16> = sessions.keys().copied().collect();
+    live.sort_unstable();
+    for id in live {
+        crate::session::log_info(
+            sid,
+            &format!("common/mux: session {id} ends. > io: read/write on closed pipe"),
+        );
     }
     Ok(())
 }

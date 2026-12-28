@@ -82,6 +82,12 @@ opt-level = 3
 lto = "thin"
 strip = "symbols"
 
+# 本机内存只有 3~4GB，debug 版链接（585MB 带完整调试信息）会 OOM；
+# 验证用这个瘦身 profile：语义与 dev 相同，只是不带调试信息。
+[profile.devthin]
+inherits = "dev"
+debug = 0
+
 [patch.crates-io]
 # 本地补丁：h3 0.0.8 的 ext::Protocol 是封闭枚举，没有 connect-ip，MASQUE CONNECT-IP 无法构造请求。
 # 只改 ext.rs 增加 CONNECT_IP 变体，其余保持上游实现。

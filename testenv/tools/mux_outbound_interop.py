@@ -160,7 +160,10 @@ def main():
             problems.append(f"mux 关闭却出现载波：{our_carriers}")
         base_lines = norm_mux_lines(base_cli)
         our_lines = norm_mux_lines(our_cli)
-        if base_lines != our_lines:
+        # 官方 socks 出站的 `dispatching request` 行与载波拨号行由不同 goroutine 并发
+        # 产生，同一用例反复跑两种先后都会出现（http 出站则稳定「先 dispatching」），
+        # 因此这里按多重集比较，只校验行内容与条数。
+        if sorted(base_lines) != sorted(our_lines):
             problems.append(f"客户端 mux 日志不一致\n    base={base_lines}\n    ours={our_lines}")
         if problems:
             bad += 1

@@ -234,7 +234,6 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     match header.command {
         vmess::CMD_MUX => {
             // xray 走 mux 协议发 UDP（`v1.mux.cool:666`，xudp）。
-            eprintln!("rxray: vmess mux transport accepted");
             let email_for_access = email.clone();
             let (ours, theirs) = tokio::io::duplex(256 * 1024);
             tokio::spawn(async move {

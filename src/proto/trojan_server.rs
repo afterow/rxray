@@ -375,17 +375,8 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         if let Some((_, tag)) = tcp.as_ref() {
             crate::stats::add_inbound(tag, hdr_len, 0);
         }
-        if let Some(p) = peer {
-            crate::log_line(
-                crate::LogLevel::Info,
-                &format!(
-                    "from {} accepted tcp:{}:{}",
-                    crate::logsink::fmt_addr(p.ip(), p.port()),
-                    crate::mux::MUX_COOL_HOST,
-                    crate::mux::MUX_COOL_PORT
-                ),
-            );
-        }
+        // 官方 mux 载波不打 access 行（`proxy/trojan: received request` 之后直接就是
+        // `common/mux: received request`），2026-12-28 对拍确认。
         let mux_access = peer.map(|p| crate::mux::MuxAccess {
             from: format!("tcp:{p}"),
             in_tag: tcp
