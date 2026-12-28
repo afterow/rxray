@@ -129,6 +129,63 @@ def probe_200k(port, backend, silent, case):
             pass
 
 
+def probe_half_close(port, backend, silent, case):
+    """发完立刻半关：2022 的每块带长度、EOF 靠 TCP 半关传达，两边都应回显后收尾。"""
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    except OSError as e:
+        return {"up": False, "err": f"{e}"}
+    try:
+        s.sendall(b"\x05\x01\x00")
+        if V.recv_exact(s, 2, 3.0) != b"\x05\x00":
+            return {"up": False, "err": "greeting"}
+        s.sendall(
+            b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + backend.port.to_bytes(2, "big")
+        )
+        rep = V.recv_exact(s, 10, 5.0)
+        if len(rep) < 2 or rep[1] != 0:
+            return {"up": False, "err": f"rep {rep!r}"}
+        s.sendall(b"half")
+        s.shutdown(socket.SHUT_WR)
+        got = V.recv_some(s, 9, 5.0)
+        return {"up": got == b"echo:half", "data": got}
+    except OSError as e:
+        return {"up": False, "err": f"{e}"}
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def probe_1m(port, backend, silent, case):
+    payload = b"m" * 1_000_000
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    except OSError as e:
+        return {"up": False, "err": f"{e}"}
+    try:
+        s.sendall(b"\x05\x01\x00")
+        if V.recv_exact(s, 2, 3.0) != b"\x05\x00":
+            return {"up": False, "err": "greeting"}
+        s.sendall(
+            b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + backend.port.to_bytes(2, "big")
+        )
+        rep = V.recv_exact(s, 10, 5.0)
+        if len(rep) < 2 or rep[1] != 0:
+            return {"up": False, "err": f"rep {rep!r}"}
+        s.sendall(payload)
+        got = V.recv_some(s, len(payload) + 5, 40.0)
+        return {"up": True, "len": len(got), "head": got[:5], "tail_ok": got[-4:] == b"mmmm"}
+    except OSError as e:
+        return {"up": False, "err": f"{e}"}
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
 def probe_bad_psw(port, backend, silent, case):
     up, data, err = V.probe_socks(port, "127.0.0.1", backend.port, delay_ok=1.0)
     if up and data != b"echo:ping":
@@ -166,6 +223,30 @@ def build_cases():
             "method": "2022-blake3-aes-256-gcm",
             "final_rules": V.ALLOW_LOCAL,
             "probe": probe_200k,
+        }
+    )
+    cases.append(
+        {
+            "name": "客户端半关",
+            "method": "2022-blake3-aes-256-gcm",
+            "final_rules": V.ALLOW_LOCAL,
+            "probe": probe_half_close,
+        }
+    )
+    cases.append(
+        {
+            "name": "1MB 双向",
+            "method": "2022-blake3-aes-256-gcm",
+            "final_rules": V.ALLOW_LOCAL,
+            "probe": probe_1m,
+        }
+    )
+    cases.append(
+        {
+            "name": "chacha20 1MB 双向",
+            "method": "2022-blake3-chacha20-poly1305",
+            "final_rules": V.ALLOW_LOCAL,
+            "probe": probe_1m,
         }
     )
     cases.append(

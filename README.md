@@ -149,7 +149,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | VLESS 入站 TCP（command=0x01）数据面对拍（回环/域名目标/200KB 双向/100KB 单向下行/客户端半关/目标端口无人监听/未授权 uuid/默认私网阻断，8 条；含拨号失败后补发 2 字节响应头） | `python3 testenv/tools/vless_tcp_diff.py --rxray target/debug/rxray` |
 | shadowsocks 传统 AEAD TCP 数据面对拍（三种方法回环/域名目标 ATYP=3/200KB 多分块/客户端半关/目标端口无人监听/密码错误/默认私网阻断/多用户表两种/长度帧与载荷帧分两次写，12 条） | `python3 testenv/tools/ss_tcp_diff.py --rxray target/debug/rxray` |
 | VLESS 入站 TCP 互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：回环/域名目标/200KB/mux 回环/uuid 未授权/默认私网阻断，6 条） | `python3 testenv/tools/vless_tcp_interop.py --rxray target/debug/rxray` |
-| shadowsocks-2022 入站 TCP 互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：aes-128/256-gcm 与 chacha20 回环/域名目标/200KB/口令不匹配/默认私网阻断，7 条） | `python3 testenv/tools/ss2022_tcp_interop.py --rxray target/debug/rxray` |
+| shadowsocks-2022 入站 TCP 互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：aes-128/256-gcm 与 chacha20 回环/域名目标/200KB/客户端半关/1MB 双向/chacha20 1MB/口令不匹配/默认私网阻断，10 条） | `python3 testenv/tools/ss2022_tcp_interop.py --rxray target/debug/rxray` |
 | VMess 入站 TCP 互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：回环/域名目标/200KB/uuid 未授权/默认私网阻断/aes-128-gcm 加密/客户端半关/1MB 双向/mux 回环，9 条） | `python3 testenv/tools/vmess_tcp_interop.py --rxray target/debug/rxray` |
 | 运行期非正常路径对拍（socks 方法协商/口令错/BIND/未知命令/非法 ATYP/版本号异常/UDP 未启用、`freedom` 拨号失败、域名解析失败、http 垃圾字节与 407、trojan 垃圾字节、`blackhole`，18 条） | `python3 testenv/tools/runtime_diff.py --rxray target/debug/rxray` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
