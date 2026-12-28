@@ -160,6 +160,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | shadowsocks（传统 AEAD）入站 TCP 互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：aes-128/256-gcm 与 chacha20 回环/域名目标/200KB/1MB/chacha20 1MB/客户端半关/口令不匹配/mux 回环/默认私网阻断，11 条） | `python3 testenv/tools/ss_tcp_interop.py --rxray target/debug/rxray` |
 | socks/http 出站 mux 复用对拍（官方服务端+官方客户端为基准、本仓客户端 + 官方服务端为被测：3 条顺序请求载波只建 1 条、子流逐请求开、客户端 mux 日志与官方一致，3 条） | `python3 testenv/tools/mux_outbound_interop.py --rxray target/devthin/rxray` |
 | mux 出站载波复用与并发度对拍（握持型后端造长存活子流；socks/http/vless/vmess/ss/trojan 六种出站 concurrency=8 + 20 并发会话只用 1 条载波，socks/http concurrency=129 + 140 会话用 2 条，8 条） | `python3 testenv/tools/mux_concurrency_diff.py --rxray target/devthin/rxray` |
+| xudp（UDP over mux）对拍（官方基线 / 本仓客户端 / 本仓服务端三方矩阵：`mux.enabled` 下 UDP 目标走载波上的 xudp 子流，含 xudpConcurrency:8、同会话多包、`xudpProxyUDP443` 的 reject/allow/skip 三态，6 条） | `python3 testenv/tools/xudp_diff.py --rxray target/devthin/rxray` |
 | mux 入站日志对拍（官方客户端开 `mux.concurrency=8` 打两条请求，官方服务端与本仓服务端各跑一遍：socks/ss/trojan/vless/vmess 五种入站的服务端 mux 日志内容与条数一致，含 `session N ends.` 行，5 条） | `python3 testenv/tools/mux_inbound_log_diff.py --rxray target/devthin/rxray` |
 | 运行期非正常路径对拍（socks 方法协商/口令错/BIND/未知命令/非法 ATYP/版本号异常/UDP 未启用、`freedom` 拨号失败、域名解析失败、http 垃圾字节与 407、trojan 垃圾字节、`blackhole`，18 条） | `python3 testenv/tools/runtime_diff.py --rxray target/debug/rxray` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |

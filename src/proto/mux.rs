@@ -1141,11 +1141,11 @@ where
                     // `handle` 里的 `buf.Copy` 报 closed pipe 并打 `session N ends.`。
                     // 2026-12-28 逐行对拍（socks/ss/vless/vmess 四种入站）确认：
                     // 每条子流恰好一行，文案就是 closed pipe。
-                    let packet = sessions
-                        .remove(&frame.session)
-                        .map(|s| s.packet)
-                        .unwrap_or(false);
-                    if !packet {
+                    // 只有仍在表里的流式子流才补这一行：拨号失败分支已经打过
+                    // `session N ends.` 并把会话摘掉了，客户端随后回的 END 帧不能重复打。
+                    let live = sessions.remove(&frame.session);
+                    if let Some(s) = live.filter(|s| !s.packet) {
+                        let _ = s.up;
                         crate::session::log_info(
                             sid,
                             &format!(
