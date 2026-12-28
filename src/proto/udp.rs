@@ -69,6 +69,11 @@ where
                 }
                 pend.extend_from_slice(&buf[..n]);
                 while let Some(d) = take_frame(&mut pend) {
+                    // 官方 `LengthPacketReader` 读到长度 0 时给的是空 MultiBuffer，
+                    // 上层 `SplitFirst` 拿到 nil 直接跳过：不发数据报、也不回帧。
+                    if d.is_empty() {
+                        continue;
+                    }
                     conn.send(d);
                 }
             }
@@ -98,6 +103,9 @@ where
             }
             pend.extend_from_slice(&buf[..n]);
             while let Some(d) = take_frame(&mut pend) {
+                if d.is_empty() {
+                    continue;
+                }
                 sock.send(&d).await?;
             }
         }

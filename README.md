@@ -144,6 +144,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | shadowsocks 传统 AEAD UDP 数据面对拍（aes-256/128-gcm、chacha20-poly1305 回环/域名目标回封 ATYP/salt 长度/salt 过短丢弃/认证失败丢弃/口令不匹配丢弃/同目标多包/4000 字节载荷/`network` 变体/默认私网阻断，12 条） | `python3 testenv/tools/ss_udp_diff.py --rxray target/debug/rxray` |
 | shadowsocks 2022 UDP 数据面对拍（aes-256/128-gcm、chacha20-poly1305 回环/域名目标回封 ATYP/PSK 不匹配丢弃/时间戳过旧丢弃/重复包 id 丢弃/带填充的包/同目标多包/换 sid 两会话/4000 字节载荷/`network` 变体/默认私网阻断，14 条） | `python3 testenv/tools/ss2022_udp_diff.py --rxray target/debug/rxray` |
 | trojan 入站 UDP（cmd=0x03 UDP associate）数据面对拍（回环/域名目标回封 ATYP/同连接多帧/4000 字节/空载荷帧丢弃/口令错误/未定义 cmd/分片写/默认私网阻断，9 条） | `python3 testenv/tools/trojan_udp_diff.py --rxray target/debug/rxray` |
+| VLESS 入站 UDP（command=0x02）数据面对拍（回环/同连接多帧/4000 字节/长度 0 的帧丢弃/分片写/未授权 uuid/未定义 cmd/默认私网阻断，8 条） | `python3 testenv/tools/vless_udp_diff.py --rxray target/debug/rxray` |
 | 运行期非正常路径对拍（socks 方法协商/口令错/BIND/未知命令/非法 ATYP/版本号异常/UDP 未启用、`freedom` 拨号失败、域名解析失败、http 垃圾字节与 407、trojan 垃圾字节、`blackhole`，18 条） | `python3 testenv/tools/runtime_diff.py --rxray target/debug/rxray` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
 
