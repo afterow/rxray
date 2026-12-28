@@ -380,11 +380,15 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         if !m.enabled {
             return None;
         }
-        let raw = m.concurrency.unwrap_or(8);
-        if raw > 0 {
+        // 官方 `app/proxyman/outbound/handler.go`：Concurrency < 0 关闭；
+        // 0..=128（含显式 0 与缺省）归一为 128；>128 用原值。
+        let raw = m.concurrency.unwrap_or(0);
+        if raw < 0 {
+            None
+        } else if raw > 128 {
             Some(raw as usize)
         } else {
-            None
+            Some(128)
         }
     }
 

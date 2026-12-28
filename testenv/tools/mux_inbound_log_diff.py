@@ -40,6 +40,14 @@ def server_config(proto, port, crt=None, key=None):
             "settings": {"udp": False},
             "tag": "in",
         }
+    elif proto == "http":
+        inbound = {
+            "listen": "127.0.0.1",
+            "port": port,
+            "protocol": "http",
+            "settings": {},
+            "tag": "in",
+        }
     elif proto == "ss":
         inbound = {
             "listen": "127.0.0.1",
@@ -97,6 +105,11 @@ def client_outbound(proto, port, cert_sha=None):
     if proto == "socks":
         outbound = {
             "protocol": "socks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": port}]},
+        }
+    elif proto == "http":
+        outbound = {
+            "protocol": "http",
             "settings": {"servers": [{"address": "127.0.0.1", "port": port}]},
         }
     elif proto == "ss":
@@ -204,6 +217,11 @@ def norm_lines(path):
     return out
 
 
+def is_ends(line):
+    """`common/mux: session N ends. > io: read/write on closed pipe`（竞态行）。"""
+    return "common/mux: session " in line and " ends. " in line
+
+
 def wait_port(port, timeout=8.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -290,12 +308,22 @@ def main():
             problems.append(f"回显缺失：{our_echo}")
         if not our_lines:
             problems.append("本仓服务端没有 mux 日志")
-        # `accepted` 与 `received request` 由不同 goroutine 打，先后随机；
-        # 这里按多重集比较内容与条数，不比较顺序。
-        if sorted(base_lines) != sorted(our_lines):
+        # 分两段比较：
+        # 1. `accepted` 与 `received request` 由不同 goroutine 打，先后随机，按多重集比；
+        # 2. `session N ends.` 是关闭竞态的产物——官方自己反复跑就在 0~2 条之间摆动
+        #    （子流先于载波被干净读空时它不打这行），所以单独按条数比，允许差 1。
+        base_body = [l for l in base_lines if not is_ends(l)]
+        our_body = [l for l in our_lines if not is_ends(l)]
+        if sorted(base_body) != sorted(our_body):
             problems.append(
                 "服务端 mux 日志不一致\n"
-                f"    base={base_lines}\n    ours={our_lines}"
+                f"    base={base_body}\n    ours={our_body}"
+            )
+        base_ends = len(base_lines) - len(base_body)
+        our_ends = len(our_lines) - len(our_body)
+        if abs(base_ends - our_ends) > 1 or our_ends > 2:
+            problems.append(
+                f"session ends 行数超出竞态容差 base={base_ends} ours={our_ends}"
             )
         if problems:
             bad += 1

@@ -188,14 +188,16 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
                 );
             }
         }
-        // 官方 `MuxConfig.Build`：Concurrency < 0 完全关闭 mux；0 视作默认 8。
-        let mux_concurrency_raw = ob.mux.as_ref().and_then(|m| m.concurrency).unwrap_or(8);
+        // 官方 `MuxConfig.Build` 只把 int16 原样透传，归一化发生在
+        // `app/proxyman/outbound/handler.go`：Concurrency < 0 完全关闭 mux；
+        // 0..=128（含显式 0 与缺省）一律置为 128；>128 用原值。
+        let mux_concurrency_raw = ob.mux.as_ref().and_then(|m| m.concurrency).unwrap_or(0);
         let mux_enabled =
-            ob.mux.as_ref().map(|m| m.enabled).unwrap_or(false) && mux_concurrency_raw > 0;
-        let mux_concurrency = if mux_concurrency_raw > 0 {
+            ob.mux.as_ref().map(|m| m.enabled).unwrap_or(false) && mux_concurrency_raw >= 0;
+        let mux_concurrency = if mux_concurrency_raw > 128 {
             mux_concurrency_raw as usize
         } else {
-            8
+            128
         };
         proxies.push(std::sync::Arc::new(ProxyOut {
             tag,
@@ -420,14 +422,15 @@ mod tests {
             ));
             (out[0].mux_enabled, out[0].mux_concurrency)
         };
-        // 现状刻画：enabled 还要求 concurrency_raw > 0；显式 0 时 raw=0，
-        // 故 mux_enabled=false，但并发数回落默认 8（与「缺省 concurrency」不同）。
-        assert_eq!(mk(r#"{"enabled":false,"concurrency":16}"#), (false, 16));
-        assert_eq!(mk(r#"{"enabled":true,"concurrency":0}"#), (false, 8));
-        assert_eq!(mk(r#"{"enabled":true,"concurrency":-1}"#), (false, 8));
-        assert_eq!(mk(r#"{"enabled":true,"concurrency":16}"#), (true, 16));
-        // 缺省 concurrency 时 unwrap_or(8)，enabled=true 且并发数为 8。
-        assert_eq!(mk(r#"{"enabled":true}"#), (true, 8));
+        // 官方 handler.go 的归一化：0..=128（含显式 0 与缺省）一律 128；
+        // 只有 >128 保留原值；负数关闭 mux。
+        assert_eq!(mk(r#"{"enabled":false,"concurrency":16}"#), (false, 128));
+        assert_eq!(mk(r#"{"enabled":true,"concurrency":0}"#), (true, 128));
+        assert_eq!(mk(r#"{"enabled":true,"concurrency":-1}"#), (false, 128));
+        assert_eq!(mk(r#"{"enabled":true,"concurrency":16}"#), (true, 128));
+        assert_eq!(mk(r#"{"enabled":true,"concurrency":128}"#), (true, 128));
+        assert_eq!(mk(r#"{"enabled":true,"concurrency":129}"#), (true, 129));
+        assert_eq!(mk(r#"{"enabled":true}"#), (true, 128));
     }
 
     #[test]

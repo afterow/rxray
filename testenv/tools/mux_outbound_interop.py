@@ -82,13 +82,24 @@ def norm_mux_lines(path):
     return out
 
 
+# 各协议入站对 mux 载波的那一行日志：一条载波一行，用来数载波连接数。
+CARRIER_MARKERS = {
+    "socks": "TCP Connect request to tcp:v1.mux.cool:9527",
+    "http": "Host [v1.mux.cool:9527]",
+    # vless / vmess 的 mux 请求端口打 0（官方行为，见 mux_inbound_log_diff 说明）。
+    "vless": "received request for tcp:v1.mux.cool:0",
+    "vmess": "received request for tcp:v1.mux.cool:0",
+    "ss": "tunnelling request to tcp:v1.mux.cool:9527",
+    "trojan": "received request for tcp:v1.mux.cool:9527",
+}
+
+
 def carrier_connects(path, proto):
-    """服务端侧数到 `v1.mux.cool:9527` 的连接次数。"""
+    """服务端侧数到 `v1.mux.cool` 载波的连接次数。"""
     with open(path, errors="replace") as f:
         text = f.read()
-    if proto == "socks":
-        return text.count("TCP Connect request to tcp:v1.mux.cool:9527")
-    return text.count("Host [v1.mux.cool:9527]")
+    marker = CARRIER_MARKERS[proto]
+    return text.count(marker)
 
 
 def run(server_bin, client_bin, proto, mux, n=3):

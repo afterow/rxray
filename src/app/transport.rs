@@ -1180,6 +1180,19 @@ pub(crate) fn mux_pool_key(
 }
 
 /// 复用已有的多路复用 worker，或新拨一条并放进池里。
+/// mux 池的按 key 串行锁：官方 `IncrementalWorkerPicker.pickInternal` 在持锁期间完成
+/// 「找空闲 worker / 建新 worker」，新建的 worker 先入池再拨号，因此并发请求不会各自
+/// 拨一条载波。本仓拨号发生在 acquire 内部，用同粒度的 key 锁把这一段串起来，
+/// 保证并发会话共用同一条载波、载波数与官方一致。
+fn mux_key_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    std::sync::Arc::clone(g.entry(key.to_string()).or_default())
+}
+
 pub(crate) async fn mux_acquire(
     server: &str,
     uuid: &[u8; 16],
@@ -1193,6 +1206,8 @@ pub(crate) async fn mux_acquire(
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
     const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let key = mux_pool_key(server, uuid, flow, ss, via);
+    let key_lock = mux_key_lock(&key);
+    let _key_guard = key_lock.lock().await;
     {
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
@@ -1252,6 +1267,8 @@ pub(crate) async fn mux_acquire_vmess(
         mux_pool_key(server, uuid, None, ss, via),
         security
     );
+    let key_lock = mux_key_lock(&key);
+    let _key_guard = key_lock.lock().await;
     {
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
@@ -1309,6 +1326,8 @@ pub(crate) async fn mux_acquire_trojan(
         mux_pool_key(server, &[0u8; 16], None, ss, via),
         std::hash::Hasher::finish(&hasher)
     );
+    let key_lock = mux_key_lock(&key);
+    let _key_guard = key_lock.lock().await;
     {
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
@@ -1358,6 +1377,8 @@ pub(crate) async fn mux_acquire_hop(
         hop.user.as_deref().unwrap_or(""),
         hop.pass.as_deref().unwrap_or("")
     );
+    let key_lock = mux_key_lock(&key);
+    let _key_guard = key_lock.lock().await;
     {
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
@@ -1414,6 +1435,8 @@ pub(crate) async fn mux_acquire_ss(
         std::hash::Hasher::finish(&hasher),
         method
     );
+    let key_lock = mux_key_lock(&key);
+    let _key_guard = key_lock.lock().await;
     {
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
