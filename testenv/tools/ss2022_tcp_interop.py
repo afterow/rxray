@@ -34,6 +34,10 @@ def psk(nbytes, seed):
 PSK_OK = psk(32, 7)
 PSK_A128 = psk(16, 11)
 PSK_BAD = psk(32, 99)
+MU_SERVER_PSK = psk(32, 41)
+MU_USER_A = psk(32, 43)
+MU_USER_B = psk(32, 45)
+MU_USER_C = psk(32, 47)
 
 
 def server_config(case, port, crt, key):
@@ -47,6 +51,11 @@ def server_config(case, port, crt, key):
                 "settings": {
                     "method": case["method"],
                     "password": case.get("server_psw", psk_for(case["method"])),
+                    **(
+                        {"clients": [{"password": c} for c in case["server_clients"]]}
+                        if case.get("server_clients")
+                        else {}
+                    ),
                     "network": "tcp",
                 },
                 "streamSettings": {"network": "tcp"},
@@ -247,6 +256,29 @@ def build_cases():
             "method": "2022-blake3-chacha20-poly1305",
             "final_rules": V.ALLOW_LOCAL,
             "probe": probe_1m,
+        }
+    )
+    # SS2022 多用户（EIH）：服务端给 clients 表，客户端口令是「serverPSK:userPSK」。
+    cases.append(
+        {
+            "name": "多用户表（第二个用户）",
+            "method": "2022-blake3-aes-256-gcm",
+            "server_psw": MU_SERVER_PSK,
+            "server_clients": [MU_USER_A, MU_USER_B],
+            "client_psw": MU_SERVER_PSK + ":" + MU_USER_B,
+            "final_rules": V.ALLOW_LOCAL,
+            "probe": probe_roundtrip,
+        }
+    )
+    cases.append(
+        {
+            "name": "多用户表 + 表外用户",
+            "method": "2022-blake3-aes-256-gcm",
+            "server_psw": MU_SERVER_PSK,
+            "server_clients": [MU_USER_A, MU_USER_B],
+            "client_psw": MU_SERVER_PSK + ":" + MU_USER_C,
+            "final_rules": V.ALLOW_LOCAL,
+            "probe": probe_bad_psw,
         }
     )
     cases.append(
