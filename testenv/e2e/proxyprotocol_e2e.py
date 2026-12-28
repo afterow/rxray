@@ -163,6 +163,117 @@ def parse_v2(b):
     return src, dst, sport, dport, b[len(V2_SIG) + 16:]
 
 
+
+
+# ---- 入站方向：`proxy-protocol` 在 listener 层剥头并改写来源地址 -------------
+SRV_SOCKS = {"official": 26711, "rxray": 26712}
+V2_SIG = b"\r\n\r\n\x00\r\nQUIT\n"
+
+
+def v2_header(src_ip, src_port, dst_ip, dst_port):
+    return (V2_SIG + bytes([0x21, 0x11]) + (12).to_bytes(2, "big")
+            + socket.inet_aton(src_ip) + socket.inet_aton(dst_ip)
+            + src_port.to_bytes(2, "big") + dst_port.to_bytes(2, "big"))
+
+
+def srv_cfg(port):
+    return {"log": {"loglevel": "debug", "access": "", "error": ""},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": port,
+                          "protocol": "socks", "settings": {"udp": False},
+                          "streamSettings": {"finalmask": {"tcp": [
+                              {"type": "proxy-protocol"}]}}}],
+            "outbounds": [{"tag": "f", "protocol": "freedom",
+                           "settings": {"firewall": [
+                               {"action": "allow", "ip": ["0.0.0.0/0"]}]}}]}
+
+
+TS2 = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+ ")
+SID2 = re.compile(r"\[\d{6,}\]")
+PORT2 = re.compile(r":\d{4,5} ")
+
+
+def norm_line(line):
+    s = SID2.sub("[<id>]", TS2.sub("", line))
+    s = PORT2.sub(":<port> ", s)
+    return s.replace("[Info] ", "", 1).strip()
+
+
+def run_server(which, header):
+    """入站 socks + proxy-protocol：先送 header，再送 socks5 greeting。"""
+    port = SRV_SOCKS[which]
+    d = tempfile.mkdtemp()
+    json.dump(srv_cfg(port), open(f"{d}/s.json", "w"))
+    env = {**os.environ, "XRAY_LOCATION_ASSET": os.path.join(ROOT, "bin")}
+    proc = subprocess.Popen([OFFICIAL if which == "official" else RXRAY, "run", "-c", f"{d}/s.json"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    time.sleep(1.6)
+    greet = b""
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        if header:
+            s.sendall(header)
+        s.sendall(b"\x05\x01\x00")
+        s.settimeout(3)
+        try:
+            greet = s.recv(10)
+        except OSError:
+            greet = b"<timeout>"
+        s.close()
+    except OSError:
+        greet = b"<refused>"
+    time.sleep(0.8)
+    proc.terminate()
+    try:
+        out = proc.communicate(timeout=8)[0]
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out = proc.communicate()[0]
+    lines = [norm_line(l) for l in out.splitlines()
+             if "connection ends" in l or " from tcp:" in l]
+    return greet, lines
+
+
+def server_checks():
+    print("== 入站 proxy-protocol（v1 头改写来源）")
+    h1 = b"PROXY TCP4 1.2.3.4 5.6.7.8 1111 26711\r\n"
+    go1, lo1 = run_server("official", h1)
+    gr1, lr1 = run_server("rxray", h1)
+    check("v1 grep 握手成功", go1 == gr1 == b"\x05\x00", f"{go1!r} vs {gr1!r}")
+    # `connection ends` 与 access 行的先后由官方异步通道决定，比较前排序。
+    check("v1 日志逐字一致", sorted(lo1) == sorted(lr1) and lo1, f"{lo1} vs {lr1}")
+    check("v1 来源改写为头内地址",
+          any("from tcp:1.2.3.4:<port>" in l for l in lo1)
+          and any("from tcp:1.2.3.4:<port>" in l for l in lr1), f"{lo1} {lr1}")
+
+    print("== 入站 proxy-protocol（v2 头改写来源）")
+    h2 = v2_header("1.2.3.4", 1111, "5.6.7.8", 26711)
+    go2, lo2 = run_server("official", h2)
+    gr2, lr2 = run_server("rxray", h2)
+    check("v2 握手成功", go2 == gr2 == b"\x05\x00", f"{go2!r} vs {gr2!r}")
+    check("v2 日志逐字一致", sorted(lo2) == sorted(lr2) and lo2, f"{lo2} vs {lr2}")
+    check("v2 来源改写为头内地址",
+          any("from tcp:1.2.3.4:<port>" in l for l in lo2)
+          and any("from tcp:1.2.3.4:<port>" in l for l in lr2), f"{lo2} {lr2}")
+
+    print("== 入站 proxy-protocol（UNKNOWN 不改写来源）")
+    go3, lo3 = run_server("official", b"PROXY UNKNOWN\r\n")
+    gr3, lr3 = run_server("rxray", b"PROXY UNKNOWN\r\n")
+    check("UNKNOWN 握手成功", go3 == gr3 == b"\x05\x00", f"{go3!r} vs {gr3!r}")
+    check("UNKNOWN 日志逐字一致", sorted(lo3) == sorted(lr3) and lo3, f"{lo3} vs {lr3}")
+    check("UNKNOWN 保留真实来源",
+          any("from tcp:127.0.0.1:<port>" in l for l in lo3)
+          and any("from tcp:127.0.0.1:<port>" in l for l in lr3), f"{lo3} {lr3}")
+
+    print("== 入站 proxy-protocol（缺头报错）")
+    go4, lo4 = run_server("official", None)
+    gr4, lr4 = run_server("rxray", None)
+    check("缺头两侧都关闭连接", go4 == gr4 == b"", f"{go4!r} vs {gr4!r}")
+    check("缺头错误行逐字一致", lo4 == lr4 and lo4, f"{lo4} vs {lr4}")
+    check("缺头文案",
+          any(l.endswith("failed to read from connection > proxyproto: "
+                         "proxy protocol signature not present") for l in lr4), f"{lr4}")
+
+
 def main():
     print("== 出站 proxy-protocol（v1）")
     o1, or1 = run_case("official", 1)
@@ -203,6 +314,8 @@ def main():
     check("rxray 缺省即 v2", prd is not None, repr(rd[:40]))
     check("缺省 v2 目标端口一致", pod and prd and pod[3] == prd[3] == ECHO,
           f"{pod and pod[3]} vs {prd and prd[3]}")
+
+    server_checks()
 
     print(f"\n{ok} passed, {fail} failed")
     return 1 if fail else 0

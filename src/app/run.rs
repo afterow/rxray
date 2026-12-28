@@ -1068,6 +1068,13 @@ pub(crate) async fn spawn_inbound_listeners(
             let bnd = listen.parse::<std::net::SocketAddr>().ok();
             // 官方 `filter` 包的是 tcp `Listener`：socks 入站同样适用。
             let mask = maskfilter::from_inbound(inb, true)?;
+            // 官方 listener 层还套一条 `finalmask.tcp` 链；其中 `proxy-protocol` 在
+            // accept 后立刻剥头（其它 mask 类型在 socks 入站上暂未复刻）。
+            let socks_pp = inb
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.finalmask.as_ref())
+                .is_some_and(|f| f.tcp.iter().any(|e| e.kind == "proxy-protocol"));
             let ctx = ctx.clone();
             // 官方 `ServerConfig.UdpEnabled`：没写 `settings.udp: true` 时 UDP ASSOCIATE
             // 在握手阶段就回 0x07 并写 rejected 行（`UDP is not enabled.`）。
@@ -1082,8 +1089,36 @@ pub(crate) async fn spawn_inbound_listeners(
             out.push(tokio::spawn(async move {
                 loop {
                     let accepted = match maskfilter::accept_checked(&l, mask.as_ref()).await {
-                        Ok((c, _)) => {
-                            let peer = c.peer_addr().ok();
+                        Ok((mut c, _)) => {
+                            let mut peer = c.peer_addr().ok();
+                            // 官方 `finalmask.tcp` 的 `proxy-protocol`（服务端）在 listener
+                            // 层包住连接：首次读时先剥掉 PROXY 头并把来源地址换成头里的。
+                            if socks_pp {
+                                match crate::app::proxyprotocol::server_accept(&mut c).await {
+                                    Ok(src) => {
+                                        if src.is_some() {
+                                            peer = src;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        // 官方 go-proxyproto 走 bufio（默认 4 KiB），报错前
+                                        // 已把内核缓冲里的字节吸走，关闭时发 FIN；这里同样
+                                        // 把已到达的数据读掉，避免残留导致 RST。
+                                        let mut sink = [0u8; 4096];
+                                        for _ in 0..8 {
+                                            match c.try_read(&mut sink) {
+                                                Ok(0) | Err(_) => break,
+                                                Ok(_) => {}
+                                            }
+                                        }
+                                        crate::log_inbound_connection_end(
+                                            Some("proxy/socks"),
+                                            &format!("failed to read from connection > {e}"),
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
                             let mut first = [0u8; 1];
                             let peeked = c.peek(&mut first).await;
                             // 官方 `proxy/socks:Process` 是先读 1 字节再分流：读到 0 字节 EOF
