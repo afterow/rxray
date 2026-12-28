@@ -66,13 +66,10 @@ def client_config(case, socks_port, server_port, crt):
             {
                 "protocol": "trojan",
                 "settings": {
-                    "servers": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": server_port,
-                            "password": case.get("client_psw", PASSWORD),
-                        }
-                    ]
+                    # 26.12.22：出站扁平化，`servers[0]` 迁移为 settings 直接字段。
+                    "address": "127.0.0.1",
+                    "port": server_port,
+                    "password": case.get("client_psw", PASSWORD),
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -86,8 +83,9 @@ def client_config(case, socks_port, server_port, crt):
         ],
     }
     if case.get("mux"):
+        # 26.12.22：mux 挂在出站 `settings.multiplex`。
         out = dict(cfg["outbounds"][0])
-        out["mux"] = {"enabled": True, "concurrency": 8, "xudpConcurrency": 8}
+        out["settings"] = {**out["settings"], "multiplex": {"maxInnerConns": 8, "xudpConcurrency": 8}}
         cfg["outbounds"] = [out]
     return cfg
 

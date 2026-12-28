@@ -222,19 +222,11 @@ def client_config(case, socks_port, server_port, crt):
             {
                 "protocol": "vmess",
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": server_port,
-                            "users": [
-                                {
-                                    "id": case.get("client_uuid", UUID),
-                                    "security": case.get("security", "auto"),
-                                    "alterId": 0,
-                                }
-                            ],
-                        }
-                    ]
+                    # 26.12.22：出站扁平化，`vnext[0].users[0]` 迁移为 settings 直接字段。
+                    "address": "127.0.0.1",
+                    "port": server_port,
+                    "id": case.get("client_uuid", UUID),
+                    "security": case.get("security", "auto"),
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -248,9 +240,10 @@ def client_config(case, socks_port, server_port, crt):
         ],
     }
     if case.get("mux"):
+        # 26.12.22：mux 挂在出站 `settings.multiplex`，顶层 `mux` 会报迁移错误。
         cfg = dict(cfg)
         out = dict(cfg["outbounds"][0])
-        out["mux"] = {"enabled": True, "concurrency": 8, "xudpConcurrency": 8}
+        out["settings"] = {**out["settings"], "multiplex": {"maxInnerConns": 8, "xudpConcurrency": 8}}
         cfg["outbounds"] = [out]
         return cfg
     return cfg

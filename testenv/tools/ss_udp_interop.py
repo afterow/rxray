@@ -68,14 +68,11 @@ def client_config(case, socks_port, server_port):
             {
                 "protocol": "shadowsocks",
                 "settings": {
-                    "servers": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": server_port,
-                            "method": case["method"],
-                            "password": case["password"],
-                        }
-                    ]
+                    # 26.12.22：出站扁平化，`servers[0]` 迁移为 settings 直接字段。
+                    "address": "127.0.0.1",
+                    "port": server_port,
+                    "method": case["method"],
+                    "password": case["password"],
                 },
             }
         ],

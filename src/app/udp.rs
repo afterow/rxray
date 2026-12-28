@@ -105,6 +105,22 @@ pub(crate) async fn handle_udp(
             // 控制用的 TCP 连接决定该关联的生命周期。
             r = client.read(&mut tcpbuf) => {
                 let _ = r;
+                // 官方：（客户端 `app/routing/udp.go:144` 的 Debug）与 inbound 层收尾。
+                // 关联结束时 inbound 先落 `connection ends > read udp <relay>`，路由层的
+                // 上行读随之报本地关闭，再落一条 Debug `UDP input closed locally`。
+                crate::session::log_info(
+                    sid,
+                    &format!(
+                        "app/proxyman/inbound: connection ends > read udp {}: use of closed network connection",
+                        crate::logsink::fmt_addr(local.ip(), local.port())
+                    ),
+                );
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!(
+                        "[{sid}] app/routing: UDP input closed locally > io: read/write on closed pipe"
+                    ),
+                );
                 return Ok(());
             }
             r = socket.recv_from(&mut buf) => {
@@ -134,7 +150,7 @@ pub(crate) async fn handle_udp(
                 );
                 crate::log_line(
                     crate::LogLevel::Debug,
-                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{}", crate::logsink::fmt_host(&host, port)),
+                    &format!("[{sid}] app/routing: dispatch request to: udp:{}", crate::logsink::fmt_host(&host, port)),
                 );
                 // 官方 `proxy/vless/outbound:303` / `proxy/vmess/outbound:146` 的默认 cone
                 // 分支（`XRAY_CONE` 未显式设为 `true` 时开启）：UDP 目标（53/443 端口除外）
@@ -213,11 +229,12 @@ pub(crate) async fn handle_udp(
                             .unwrap_or_else(|| host.clone())
                     };
                     let reply_hdr = socks::udp_header(&reply_host, port);
-                    // 官方 `transport/internet/udp: establishing new connection for udp:<dest>`（Info），
-                    // 之后 dispatcher 派发成功写 access（`->`）与 `taking detour`。
+                    // 官方 `app/routing/udp.go:87` 的 `establishing new connection for <dest>`
+                    // （Info，模块名 app/routing），之后 dispatcher 派发成功写 access（`->`）
+                    // 与 `taking detour`。
                     crate::session::log_info(
                         sid,
-                        &format!("transport/internet/udp: establishing new connection for udp:{}", crate::logsink::fmt_host(&host, port)),
+                        &format!("app/routing: establishing new connection for udp:{}", crate::logsink::fmt_host(&host, port)),
                     );
                     let rule_tag = ctx.route_hit_rule(
                         &host,
@@ -249,9 +266,13 @@ pub(crate) async fn handle_udp(
                         );
                         let (mut relay, mut replies, _down) =
                             ss2022_udp::spawn_client(saddr.clone(), *m, pw.clone(), via).await?;
+                        // 官方 `proxy/shadowsocks_2022/outbound.go:78`：包名带 `_2022`，
+                        // via 是裸服务端地址（不带 `UDP:` 前缀）。
+                        let (ss_pkg, ss_via) =
+                            crate::app::serve::ss_tunneling_via(true, "UDP", saddr);
                         crate::session::log_info(
                             sid,
-                            &format!("proxy/shadowsocks: tunneling request to udp:{host}:{port} via UDP:{saddr}"),
+                            &format!("{ss_pkg}: tunneling request to udp:{host}:{port} via {ss_via}"),
                         );
                         let s2 = socket.clone();
                         let peer2 = peer;
@@ -861,6 +882,15 @@ pub(crate) async fn handle_udp_mux(
                         payload.len()
                     ),
                 );
+                // 官方 `app/routing/udp.go:110`：每个数据报一条 Debug，位置在出站派发之前
+                // ——443 被拒之后的包也照打（它们死在 `proxy.DropUDP` 里）。
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!(
+                        "[{sid}] app/routing: dispatch request to: udp:{}",
+                        crate::logsink::fmt_host(&host, port)
+                    ),
+                );
                 // 官方 `handler.go:218-224`：mux 打开时 UDP/443 由 `xudpProxyUDP443` 决定，
                 // 默认 `reject`（打一条 info 后丢弃），`allow` 继续走 mux，`skip` 回落直连。
                 if rejected443 {
@@ -963,6 +993,26 @@ pub(crate) async fn handle_udp_mux(
                             let _ = h.send_packet(&payload);
                         }
                         continue;
+                    }
+                    // 官方 `app/routing/getLink`：首次为这个目标建 link 时落
+                    // `app/routing: establishing new connection for <dest>`（Info），
+                    // 派发成功后 dispatcher 再落 `taking detour [<tag>] for [<dest>]`。
+                    // 同一目标后续数据报只有上面那条 dispatch request。
+                    if !targets.contains_key(&key) {
+                        crate::session::log_info(
+                            sid,
+                            &format!(
+                                "app/routing: establishing new connection for udp:{}",
+                                crate::logsink::fmt_host(&host, port)
+                            ),
+                        );
+                        crate::session::log_info(
+                            sid,
+                            &format!(
+                                "app/dispatcher: taking detour [{outbound_tag}] for [udp:{}]",
+                                crate::logsink::fmt_host(&host, port)
+                            ),
+                        );
                     }
                     let acquired = match (trojan_password.as_deref(), vmess_security) {
                         (None, None) if ss_server.is_some() => {

@@ -1254,10 +1254,13 @@ where
         })
 }
 
-fn log_mux_carrier_tunnel(pkg: &str, via_text: &str) {
+/// 载波建立时的 `tunneling request` 行。26.12.22 实测：官方打的是**出站 server**
+/// （`tunneling request to tcp:127.0.0.1:19994 via 127.0.0.1:19994`），不是请求头里
+/// 真正的目标 `v1.mux.cool:9527`——`v1.mux.cool` 只出现在服务端入站的 `received request for`。
+fn log_mux_carrier_tunnel(pkg: &str, dest: &str, via_text: &str) {
     crate::log_line(
         crate::LogLevel::Info,
-        &format!("{pkg}: tunneling request to tcp:v1.mux.cool:9527 via {via_text}"),
+        &format!("{pkg}: tunneling request to tcp:{dest} via {via_text}"),
     );
 }
 
@@ -1344,7 +1347,7 @@ pub(crate) async fn mux_acquire(
     // 载波本端/对端地址：裸 TCP 与 TLS 底层拿得到，ws 等再封装一层后取不到（传 None 不打）。
     let carrier = carrier_fail(&stream, "proxy/vless/outbound", true);
     vless::write_mux_request(&mut stream, uuid, flow).await?;
-    log_mux_carrier_tunnel("proxy/vless/outbound", server);
+    log_mux_carrier_tunnel("proxy/vless/outbound", server, server);
     let worker = mux::Worker::new_with_carrier(stream, 2, carrier).await?;
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
@@ -1433,7 +1436,7 @@ pub(crate) async fn mux_acquire_vmess(
     .await?;
     // vmess 载波的收尾文案没有 `failed to transfer request payload` 这一段（实测）。
     let carrier = carrier_fail(&stream, "proxy/vmess/outbound", false);
-    log_mux_carrier_tunnel("proxy/vmess/outbound", server);
+    log_mux_carrier_tunnel("proxy/vmess/outbound", server, server);
     let framed = vmess_stream::VmessStream::spawn(stream, &keys, security, option)?;
     let worker =
         mux::Worker::new_with_carrier(Transport::Vmess(Box::new(framed)), 0, carrier).await?;
@@ -1552,7 +1555,7 @@ pub(crate) async fn mux_acquire_trojan(
     .await?;
     // trojan 载波是 TLS 封装，官方那一行打的是底层 socket 地址；文案带 nested 段（实测）。
     let carrier = carrier_fail(&stream, "proxy/trojan", true);
-    log_mux_carrier_tunnel("proxy/trojan", server);
+    log_mux_carrier_tunnel("proxy/trojan", server, server);
     // trojan 载波没有 vless 那种 2 字节响应头，skip = 0。
     let worker = mux::Worker::new_with_carrier(stream, 0, carrier).await?;
     let mut pool = mux_pool().lock().await;
@@ -1676,8 +1679,11 @@ pub(crate) async fn mux_acquire_ss(
     }
 
     let v2022 = matches!(method, SsMethod::V2022(_));
+    // 载波上的 `tunneling request` 行与普通 ss 出站同一套文案（2022 裸地址、经典带 `TCP:`）。
+    let (ss_carrier_pkg, ss_carrier_via) =
+        crate::app::serve::ss_tunneling_via(v2022, "TCP", server);
     if v2022 {
-        log_mux_carrier_tunnel("proxy/shadowsocks_2022", server);
+        log_mux_carrier_tunnel(ss_carrier_pkg, server, &ss_carrier_via);
     }
     log_mux_carrier_dial(server, &ss);
     let (host, port) = split_host_port(server)?;
@@ -1715,7 +1721,7 @@ pub(crate) async fn mux_acquire_ss(
         .write_request_header(mux::MUX_COOL_HOST, mux::MUX_COOL_PORT, &[])
         .await?;
     if !v2022 {
-        log_mux_carrier_tunnel("proxy/shadowsocks", &format!("TCP:{server}"));
+        log_mux_carrier_tunnel(ss_carrier_pkg, server, &ss_carrier_via);
     }
     let worker = mux::Worker::new_with_carrier(stream, 0, carrier_ss).await?;
     let mut pool = mux_pool().lock().await;

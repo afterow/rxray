@@ -2135,6 +2135,30 @@ mod batch392_outbound_log_tests {
         );
     }
 
+    /// 26.12.22 实测：ss 出站的 `tunneling request` 行两套实现文案不同——
+    /// 2022 用 `proxy/shadowsocks_2022` + 裸服务端地址（且拨号前打），
+    /// 经典用 `proxy/shadowsocks` + `<NET>:<server>`（拨号后打）。
+    #[test]
+    fn ss_tunneling_pkg_and_via_split_by_2022() {
+        let server = "127.0.0.1:8388";
+        assert_eq!(
+            ss_tunneling_via(false, "TCP", server),
+            ("proxy/shadowsocks", format!("TCP:{server}"))
+        );
+        assert_eq!(
+            ss_tunneling_via(false, "UDP", server),
+            ("proxy/shadowsocks", format!("UDP:{server}"))
+        );
+        assert_eq!(
+            ss_tunneling_via(true, "TCP", server),
+            ("proxy/shadowsocks_2022", server.to_string())
+        );
+        assert_eq!(
+            ss_tunneling_via(true, "UDP", server),
+            ("proxy/shadowsocks_2022", server.to_string())
+        );
+    }
+
     #[test]
     fn batch392_benign_ends_are_silent() {
         // 官方对 io.EOF / ErrClosedPipe / context.Canceled 不写日志；rxray 映射到这几类 kind。

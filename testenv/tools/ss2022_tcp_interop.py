@@ -75,20 +75,17 @@ def client_config(case, socks_port, server_port):
     outbound = {
         "protocol": "shadowsocks",
         "settings": {
-            "servers": [
-                {
-                    "address": "127.0.0.1",
-                    "port": server_port,
-                    "method": case["method"],
-                    "password": case.get("client_psw", psk_for(case["method"])),
-                }
-            ]
+            # 26.12.22：出站扁平化，`servers[0]` 迁移为 settings 直接字段。
+            "address": "127.0.0.1",
+            "port": server_port,
+            "method": case["method"],
+            "password": case.get("client_psw", psk_for(case["method"])),
         },
     }
     if case.get("mux"):
         # 官方 mux 是出站级开关，ss-2022 同样生效：首条 worker 是指向
-        # `v1.mux.cool:9527` 的普通 2022 隧道。
-        outbound["mux"] = {"enabled": True, "concurrency": 8}
+        # `v1.mux.cool:9527` 的普通 2022 隧道。26.12.22 起挂在 `settings.multiplex`。
+        outbound["settings"] = {**outbound["settings"], "multiplex": {"maxInnerConns": 8}}
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [

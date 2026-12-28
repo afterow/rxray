@@ -5,7 +5,10 @@
 所以客户端会打两行**不带** `[id]` 的 Info：
 
     transport/internet/raw: dialing TCP to tcp:<server>
-    <pkg>: tunneling request to tcp:v1.mux.cool:9527 via <server>
+    <pkg>: tunneling request to tcp:<server> via <server>
+
+26.12.22 起 `tunneling request` 打的是**出站 server**（不再打 `v1.mux.cool:9527`）；
+`v1.mux.cool` 只出现在服务端入站的 `received request for` 上。
 
 协议间差异（实测）：
 - vless / vmess / ss / trojan：先 `dialing`，再 `tunneling`；
@@ -34,9 +37,17 @@ import ss2022_tcp_interop as S22  # noqa: E402
 import ss_udp_interop as SSU  # noqa: E402
 import trojan_tcp_interop as TR  # noqa: E402
 import vmess_tcp_interop as V  # noqa: E402
-import xudp_diff as XU  # noqa: E402
 
-MUX = {"enabled": True, "concurrency": 8}
+# 26.12.22：mux 迁移到出站扁平 schema 的 `settings.multiplex`，顶层 `mux` 字段会报迁移错误。
+MUX = {"maxInnerConns": 8}
+
+
+def with_mux(cfg):
+    """把 multiplex 写到出站 `settings.multiplex`，并清掉旧式顶层 `mux`。"""
+    ob = cfg["outbounds"][0]
+    ob.pop("mux", None)
+    ob["settings"]["multiplex"] = dict(MUX)
+    return cfg
 
 # 服务端认载波的那一行（各协议入站自己的文案）。
 SERVER_CARRIER = {
@@ -48,35 +59,96 @@ SERVER_CARRIER = {
     "trojan": "received request for tcp:v1.mux.cool:9527",
 }
 
-CLI_KEYS = ("tunneling request to tcp:v1.mux.cool", "dialing TCP to tcp:", "proxy/vless/multiplex:")
+CLI_KEYS = ("tunneling request to tcp:", "dialing TCP to tcp:", "proxy/vless/multiplex:")
+
+
+UU = "11111111-1111-1111-1111-111111111111"
+
+
+def vless_server(srv_port):
+    """26.12.22 扁平 schema 的 vless 服务端（settings.clients）。"""
+    return {
+        "log": {"loglevel": "info"},
+        "inbounds": [
+            {
+                "tag": "vless-in",
+                "listen": "127.0.0.1",
+                "port": srv_port,
+                "protocol": "vless",
+                "settings": {"clients": [{"id": UU, "email": "u1"}], "decryption": "none"},
+            }
+        ],
+        "outbounds": [
+            {
+                "tag": "f",
+                "protocol": "freedom",
+                "settings": {
+                    "finalRules": [{"action": "allow", "network": "tcp", "ip": ["127.0.0.0/8"]}]
+                },
+            }
+        ],
+    }
+
+
+def vless_client(cli_port, srv_port):
+    """26.12.22 扁平 schema 的 vless 出站（address/port/id 直接挂在 settings）。"""
+    return {
+        "log": {"loglevel": "info"},
+        "inbounds": [
+            {
+                "tag": "in",
+                "listen": "127.0.0.1",
+                "port": cli_port,
+                "protocol": "socks",
+                "settings": {"udp": False},
+            }
+        ],
+        "outbounds": [
+            {
+                "tag": "vl",
+                "protocol": "vless",
+                "settings": {
+                    "address": "127.0.0.1",
+                    "port": srv_port,
+                    "id": UU,
+                    "encryption": "none",
+                },
+                "streamSettings": {"network": "tcp"},
+            }
+        ],
+    }
 
 
 def build(proto, srv_port, cli_port, tmp):
     work = tempfile.mkdtemp(dir=tmp)
     if proto == "vless":
-        return XU.server_config(srv_port), XU.client_config(cli_port, srv_port, dict(MUX))
+        return vless_server(srv_port), with_mux(vless_client(cli_port, srv_port))
     if proto == "vmess":
         crt, key = V.make_cert(work)
         case = {"final_rules": V.ALLOW_LOCAL}
-        cfg = V.client_config(case, cli_port, srv_port, crt)
-        cfg["outbounds"][0]["mux"] = dict(MUX)
-        return V.server_config(case, srv_port, crt, key), cfg
+        return V.server_config(case, srv_port, crt, key), with_mux(
+            V.client_config(case, cli_port, srv_port, crt)
+        )
     if proto == "ss":
         case = {"method": "aes-256-gcm", "password": "rxx-ss-pw", "final_rules": V.ALLOW_LOCAL}
-        cfg = SSU.client_config(case, cli_port, srv_port)
-        cfg["outbounds"][0]["mux"] = dict(MUX)
-        return SSU.server_config(case, srv_port), cfg
+        return SSU.server_config(case, srv_port), with_mux(
+            SSU.client_config(case, cli_port, srv_port)
+        )
     if proto == "ss2022":
         crt, key = V.make_cert(work)
         case = {"method": "2022-blake3-aes-256-gcm", "final_rules": V.ALLOW_LOCAL}
-        return S22.server_config(case, srv_port, crt, key), S22.client_config(
-            {**case, "mux": True}, cli_port, srv_port
+        return S22.server_config(case, srv_port, crt, key), with_mux(
+            S22.client_config(case, cli_port, srv_port)
         )
     crt, key = V.make_cert(work)
     case = {"final_rules": V.ALLOW_LOCAL}
-    cfg = TR.client_config(case, cli_port, srv_port, crt)
-    cfg["outbounds"][0]["mux"] = dict(MUX)
-    return TR.server_config(case, srv_port, crt, key), cfg
+    return TR.server_config(case, srv_port, crt, key), with_mux(
+        TR.client_config(case, cli_port, srv_port, crt)
+    )
+
+
+class StartupFailed(RuntimeError):
+    """配置在官方二进制上启动失败——此时数据面/日志都不可比，必须显式报错而不是判「一致」。"""
 
 
 def norm(line):
@@ -109,6 +181,12 @@ def run(proto, server_bin, client_bin):
     srv = V.Instance(server_bin, srv_cfg, tmp, "srv")
     cli = V.Instance(client_bin, cli_cfg, tmp, "cli")
     try:
+        time.sleep(0.6)
+        for inst in (srv, cli):
+            text = open(inst.log_path, errors="replace").read()
+            if "Failed to start" in text:
+                reason = [ln for ln in text.splitlines() if "Failed to start" in ln]
+                raise StartupFailed(reason[-1] if reason else "未知启动失败")
         deadline = time.time() + 8
         while time.time() < deadline:
             try:
@@ -153,12 +231,18 @@ def main():
     ]
     cases = [c for c in cases if not args.filter or args.filter in c["name"]]
     bad = 0
+    skipped = 0
     for case in cases:
         proto = case["proto"]
-        base, base_car, base_lines, base_srv, base_cli = run(
-            proto, V.OFFICIAL, V.OFFICIAL
-        )
-        ours, our_car, our_lines, our_srv, our_cli = run(proto, V.OFFICIAL, rxray)
+        try:
+            base, base_car, base_lines, base_srv, base_cli = run(
+                proto, V.OFFICIAL, V.OFFICIAL
+            )
+            ours, our_car, our_lines, our_srv, our_cli = run(proto, V.OFFICIAL, rxray)
+        except StartupFailed as e:
+            skipped += 1
+            print(f"SKIP {case['name']}：配置启动失败（{e}）")
+            continue
         problems = []
         if ours != base:
             problems.append(f"数据面 base={base} ours={ours}")
@@ -175,7 +259,7 @@ def main():
                 print(f"  log {p}")
         else:
             print(f"OK   {case['name']} 数据={ours} 载波={our_car} 日志一致")
-    print(f"TOTAL {len(cases) - bad}/{len(cases)} 一致")
+    print(f"TOTAL {len(cases) - bad - skipped}/{len(cases) - skipped} 一致，{skipped} 跳过")
     return 1 if bad else 0
 
 

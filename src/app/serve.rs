@@ -48,6 +48,19 @@ pub(crate) fn plain_header_len(trojan: bool, host: &str) -> u64 {
 
 /// 官方各 proxy 出站请求头写完后的 `tunneling request to <network>:<dest> via <server>`
 /// （vless/vmess/trojan/ss 的动词都是单 l 的 `tunneling`）。
+/// ss 出站 `tunneling request` 行的（包名，via 文本）。官方两套实现不一致：
+/// - 2022（`proxy/shadowsocks_2022/outbound.go:78`）：包名 `proxy/shadowsocks_2022`，
+///   via 是**裸服务端地址**，且这行在拨号**之前**打；
+/// - 经典（`proxy/shadowsocks/client.go:82`）：包名 `proxy/shadowsocks`，
+///   via 是 `<network 枚举名>:<server>`（`TCP:`/`UDP:`），在拨号成功之后打。
+pub(crate) fn ss_tunneling_via(v2022: bool, network: &str, server: &str) -> (&'static str, String) {
+    if v2022 {
+        ("proxy/shadowsocks_2022", server.to_string())
+    } else {
+        ("proxy/shadowsocks", format!("{network}:{server}"))
+    }
+}
+
 pub(crate) fn log_tunneling_request(sid: u32, pkg: &str, dest: &str, server: &str) {
     crate::session::log_info(
         sid,
@@ -317,6 +330,20 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         let (ss_host, ss_port) = split_host_port(addr)?;
         // 官方 `proxy/shadowsocks/client.go:64`：出站拨号 5 次指数退避（批次 390）。
         let dest = addr.clone();
+        // 官方 `proxy/shadowsocks_2022/outbound.go:78` 与经典 ss 的日志位置/**顺序**不同：
+        // 2022 在拨号**之前**打 `proxy/shadowsocks_2022: tunneling request to <dest> via <server>`
+        // （via 不带 network 前缀）；经典 ss 在拨号成功、写完请求头之后打
+        // `proxy/shadowsocks: ... via TCP:<server>`（`proxy/shadowsocks/client.go:82`）。
+        let ss_v2022 = matches!(method, SsMethod::V2022(_));
+        let (ss_pkg, ss_via) = ss_tunneling_via(ss_v2022, "TCP", &dest);
+        if ss_v2022 {
+            log_tunneling_request(
+                sid,
+                ss_pkg,
+                &format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port)),
+                &ss_via,
+            );
+        }
         // ss 出站总是裸 TCP，官方 `transport/internet/raw` 的两行照样打；重试的每次尝试都打。
         let tcp = send_through::retry(|| {
             let dest = dest.clone();
@@ -352,14 +379,16 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         stream
             .write_request_header(&req.host, req.port, &[])
             .await?;
-        // 官方 `proxy/shadowsocks/client.go:76`：`via <network>:<server>`（ss 固定 tcp）。
-        // 官方 `proxy/shadowsocks/client.go:76` 的 via 是 `network` 的枚举名（大写 `TCP`）再加服务端地址。
-        log_tunneling_request(
-            sid,
-            "proxy/shadowsocks",
-            &format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port)),
-            &format!("TCP:{dest}"),
-        );
+        // 官方 `proxy/shadowsocks/client.go:82`：`via <network>:<server>`（ss 固定 tcp，
+        // 枚举名大写 `TCP`）。2022 已在拨号前打过自己的那行，这里只补经典 ss。
+        if !ss_v2022 {
+            log_tunneling_request(
+                sid,
+                ss_pkg,
+                &format!("tcp:{}", crate::logsink::fmt_host(&req.host, req.port)),
+                &ss_via,
+            );
+        }
         match reply {
             Reply::Socks { .. } => socks::reply_ok(client).await?,
             Reply::Http200 => {
