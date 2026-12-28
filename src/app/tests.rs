@@ -3237,6 +3237,21 @@ infra/conf: VLESS settings: please add/set \"decryption\":\"none\""
         crate::confpb::inbound_build_error("socks", "infra/conf: bad settings"),
         "infra/conf: failed to build inbound handler for protocol socks > infra/conf: bad settings"
     );
+    // 已经成形的 `Build()` 文案不再被第二次包装：`adi`/`adu` 直接沿用同一错误。
+    assert_eq!(
+        crate::confpb::inbound_build_error(
+            "socks",
+            "infra/conf: failed to load inbound detour config for protocol socks > json: cannot unmarshal object into Go struct field SocksServerConfig.accounts of type []*conf.SocksAccount"
+        ),
+        "infra/conf: failed to load inbound detour config for protocol socks > json: cannot unmarshal object into Go struct field SocksServerConfig.accounts of type []*conf.SocksAccount"
+    );
+    assert_eq!(
+        crate::confpb::inbound_build_error(
+            "vless",
+            "infra/conf: failed to build inbound handler for protocol vless > infra/conf: VLESS settings: please add/set \"decryption\":\"none\""
+        ),
+        "infra/conf: failed to build inbound handler for protocol vless > infra/conf: VLESS settings: please add/set \"decryption\":\"none\""
+    );
 }
 
 #[test]

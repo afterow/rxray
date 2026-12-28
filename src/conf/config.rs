@@ -1523,7 +1523,7 @@ pub struct OutSettings {
     pub response: Option<BlackholeResponse>,
     /// freedom 出站：末段放行 / 阻断规则，按顺序匹配。
     ///
-    /// 官方 `FreedomConfig.FinalRules` 是 `[]*FreedomFinalRuleConfig`，但它只在
+    /// 官方 `FreedomConfig.FinalRules` 是 `[]*FreedomFirewallConfig`，但它只在
     /// protocol 命中 freedom 的 Build 期才被解码——`protocol` 为未知值时官方根本
     /// 不碰 `settings`，直接报 `unknown config id`。所以这里对非数组值宽容落 None，
     /// 由 `jsonspan` 的 freedom 段按官方文案补报。

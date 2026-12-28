@@ -1160,15 +1160,14 @@ async fn inbound_user_action(server: &str, timeout: u64, inb: &Value, add: bool)
     let built = match crate::confpb::build_inbound_for_api(inb) {
         Ok(v) => v,
         Err(e) => {
-            // 官方 adu 走 infra/conf 的 InboundDetour 构建：早期错误只带 infra/conf，
-            // 进到协议构建后是 `infra/conf: failed to build inbound handler for protocol X > ...`。
-            let e = if e.starts_with("Listen on AnyIP") {
-                format!("infra/conf: {e}")
+            // 官方 adu 走 infra/conf 的 InboundDetour 构建，报错就是 `Build()` 的原文
+            // （`infra/conf: failed to load inbound detour config for protocol X > ...` 或
+            // `infra/conf: failed to build inbound handler for protocol X > ...`）；
+            // 只有裸文案（`Listen on AnyIP` 这类）才补一层 `infra/conf:`。
+            let e = if e.starts_with("infra/conf:") {
+                e
             } else {
-                let proto = inb.get("protocol").and_then(|p| p.as_str()).unwrap_or("");
-                format!(
-                    "infra/conf: failed to build inbound handler for protocol {proto} > infra/conf: {e}"
-                )
+                format!("infra/conf: {e}")
             };
             println!("failed to build config: {e}");
             return 0;

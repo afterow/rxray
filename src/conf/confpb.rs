@@ -209,101 +209,31 @@ fn build_client_endpoint(
     account_type: &str,
     ctx: &str,
 ) -> Result<Value, String> {
-    // 官方：顶层 `address` 非 nil 时直接用它覆盖 servers；否则必须给且只给一个 servers 项。
-    let simplified = obj.get_ci("address").filter(|v| !v.is_null()).is_some();
-    let label = if ctx.starts_with("socks") {
-        "SOCKS"
+    // v26.12.22：`settings.servers` 被移除，socks/http 出站只剩扁平写法
+    // （address/port/user/pass/level/email 直接写在 settings 上）。
+    let (label, feature) = if ctx.starts_with("socks") {
+        ("SOCKS", "SOCKS")
     } else {
-        "HTTP"
+        ("HTTP", "HTTP")
     };
-    let (address, port, users): (String, u64, Vec<Value>) = if simplified {
-        let address = obj.get_ci("address").and_then(|v| v.as_str()).unwrap_or("");
-        if address.is_empty() {
-            return Err(format!("{ctx}.address 为空"));
-        }
-        let port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
-        let has_user = obj
-            .get_ci("user")
-            .and_then(|v| v.as_str())
-            .map(|u| !u.is_empty())
-            .unwrap_or(false);
-        let users = if has_user {
-            vec![Value::Object(Map::new())]
-        } else {
-            Vec::new()
-        };
-        (address.to_string(), port, users)
-    } else {
-        let servers = obj
-            .get_ci("servers")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if servers.len() != 1 {
-            return Err(format!(
-                "{label} settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple {label} outbounds and routing balancer instead"
-            ));
-        }
-        let rec = servers[0].as_object().cloned().unwrap_or_default();
-        let address = rec
-            .get("address")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let port = rec.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
-        let users = rec
-            .get("users")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if users.len() > 1 {
-            return Err(format!(
-                "{label} servers: \"users\" should have one member at most. Multiple members in \"users\" should use multiple {label} outbounds and routing balancer instead"
-            ));
-        }
-        (address, port, users)
-    };
+    if let Some(e) = removed_nested_settings(obj, feature, "servers") {
+        return Err(e);
+    }
+    let address = obj.get_ci("address").and_then(|v| v.as_str()).unwrap_or("");
+    let port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
+    let username = obj.get_ci("user").and_then(|v| v.as_str()).unwrap_or("");
+    let pass = obj.get_ci("pass").and_then(|v| v.as_str()).unwrap_or("");
+    let level = obj.get_ci("level").and_then(|v| v.as_u64()).unwrap_or(0);
+    let email = obj.get_ci("email").and_then(|v| v.as_str()).unwrap_or("");
+    let _ = label;
 
     let mut server = Map::new();
-    server.insert("address".into(), ip_or_domain(&address));
+    server.insert("address".into(), ip_or_domain(address));
     if port > 0 {
         server.insert("port".into(), json!(port));
     }
-    if let Some(first) = users.first() {
-        let uobj = first.as_object().cloned().unwrap_or_default();
-        let (username, pass, level, email) = if simplified {
-            (
-                obj.get_ci("user")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                obj.get_ci("pass")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                obj.get_ci("level").and_then(|v| v.as_u64()).unwrap_or(0),
-                obj.get_ci("email")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            )
-        } else {
-            (
-                uobj.get_ci("user")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                uobj.get_ci("pass")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                uobj.get_ci("level").and_then(|v| v.as_u64()).unwrap_or(0),
-                uobj.get_ci("email")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            )
-        };
+    // 官方只在 `user` 非空时才写 User（socks/http 都按这个判据）。
+    if !username.is_empty() {
         let mut user = Map::new();
         if level > 0 {
             user.insert("level".into(), json!(level));
@@ -341,6 +271,22 @@ fn socks_client_settings(settings: &Value) -> Result<Value, String> {
             _ => Map::new(),
         },
     ))
+}
+
+/// v26.12.22 起出站的嵌套 settings（`vnext` / `servers`）被移除：官方结构体里留了一个
+/// `json.RawMessage` 只为识别旧写法，只要键存在（哪怕 `null`）就报
+/// `common/errors: The feature <X> outbound "<key>" has been removed and migrated to
+/// flat "settings" ("address", "port", ... directly in "settings"). ...`
+pub(crate) fn removed_nested_settings(
+    obj: &Map<String, Value>,
+    feature: &str,
+    key: &str,
+) -> Option<String> {
+    obj.get_ci(key).map(|_| {
+        format!(
+            "common/errors: The feature {feature} outbound \"settings.{key}\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
+        )
+    })
 }
 
 /// 官方已经从配置结构里删掉、但老配置里仍会出现的键。
@@ -447,7 +393,9 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
                 .and_then(|x| x.as_str())
                 .is_some_and(|s| !s.is_empty())
         {
-            return Err("delay and logLevel are only supported for block finalRules".into());
+            return Err(
+                "delay, logLevel and reply are only supported for firewall action block".into(),
+            );
         }
         return Ok(Value::Object(out));
     }
@@ -476,7 +424,7 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
         "debug" => "Debug",
         "warning" => "Warning",
         "error" => "Error",
-        other => return Err(format!("unknown finalRules.logLevel: {other}")),
+        other => return Err(format!("unknown firewall.logLevel: {other}")),
     };
     out.insert("logLevel".into(), json!(level_name));
     Ok(Value::Object(out))
@@ -1283,9 +1231,7 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
     } else if decryption == "none" {
         out.insert("decryption".into(), json!("none"));
     } else if decryption.is_empty() {
-        return Err(
-            "VLESS settings: please add/set \"decryption\":\"none\" to every settings".to_string(),
-        );
+        return Err("VLESS settings: please add/set \"decryption\":\"none\"".to_string());
     } else {
         return Err(format!(
             "VLESS settings: unsupported \"decryption\": {decryption}"
@@ -1333,63 +1279,31 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
         ],
         "vless settings",
     )?;
-    // 简化写法：顶层 address/port 等价于单个 vnext。
-    let vnext: Vec<Value> = match obj.get_ci("vnext").and_then(|v| v.as_array()) {
-        Some(list) => list.clone(),
-        None => vec![Value::Object(Map::new())],
-    };
-    if vnext.len() != 1 {
-        return Err("VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VLESS outbounds and routing balancer instead".into());
+    // v26.12.22：`settings.vnext` 被移除，出站只剩扁平写法（address/port/id 直接写在
+    // settings 上）；官方 `VLessOutboundConfig` 只留 `vnext` 占位来识别旧写法并报错。
+    if let Some(e) = removed_nested_settings(&obj, "VLESS", "vnext") {
+        return Err(e);
     }
-    let rec = vnext[0].as_object().cloned().unwrap_or_default();
-    let address = get_ci(&rec, "address")
+    // 扁平写法下 address 缺失/空串都不报地址错：官方用零值 Address 继续走，由
+    // 「vless without TLS …」这条前置校验兜底。
+    let address = obj
+        .get_ci("address")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| obj.get_ci("address").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
-    if address.is_empty() {
-        return Err("VLESS vnext: \"address\" is not set".into());
-    }
-    let port = get_ci(&rec, "port")
-        .and_then(|v| v.as_u64())
-        .or_else(|| obj.get_ci("port").and_then(|v| v.as_u64()))
-        .unwrap_or(0);
-    let users = get_ci(&rec, "users").and_then(|v| v.as_array());
+    let port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
     let mut user_obj: Map<String, Value> = Map::new();
-    match users {
-        Some(list) => {
-            if list.len() != 1 {
-                return Err("VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead".into());
-            }
-            // 官方先 `json.Unmarshal(rawUser, &protocol.User)`：元素不是对象直接报类型错，
-            // 不会退化到空用户（否则会误报成 `encryption` 缺失）。
-            user_obj = match list[0].as_object() {
-                Some(o) => o.clone(),
-                None if list[0].is_null() => Map::new(),
-                None => {
-                    return Err(format!(
-                        "VLESS users: invalid user > json: cannot unmarshal {} into Go value of type protocol.User",
-                        crate::app::validate::go_json_kind(&list[0])
-                    ))
-                }
-            };
-        }
-        None => {
-            // 简化写法：id/flow/encryption 等直接写在 settings 上
-            for key in [
-                "id",
-                "flow",
-                "encryption",
-                "testseed",
-                "testpre",
-                "level",
-                "email",
-            ] {
-                if let Some(v) = obj.get(key) {
-                    user_obj.insert(key.to_string(), v.clone());
-                }
-            }
+    for key in [
+        "id",
+        "flow",
+        "encryption",
+        "testseed",
+        "testpre",
+        "level",
+        "email",
+    ] {
+        if let Some(v) = obj.get_ci(key) {
+            user_obj.insert(key.to_string(), v.clone());
         }
     }
     let mut server = Map::new();
@@ -1521,64 +1435,22 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
         ],
         "vmess settings",
     )?;
-    let vnext: Vec<Value> = match obj.get_ci("vnext").and_then(|v| v.as_array()) {
-        Some(list) => list.clone(),
-        None => vec![Value::Object(Map::new())],
-    };
-    if vnext.len() != 1 {
-        return Err("VMess settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VMess outbounds and routing balancer instead".into());
+    // v26.12.22：`settings.vnext` 被移除，出站只剩扁平写法。
+    if let Some(e) = removed_nested_settings(&obj, "VMess", "vnext") {
+        return Err(e);
     }
-    let rec = vnext[0].as_object().cloned().unwrap_or_default();
-    // 官方 `VMessOutboundConfig.Build` 的顺序是：vnext 数量 → `users` 数量 → `address`。
-    // 简化写法（顶层 `address` 非 null）时官方自己塞 `Users: [{}]`，算 1 个成员；
-    // 显式写了 `vnext` 却没带 `users` 时 `len(nil) != 1`，直接报 users 那条。
-    let simplified = obj.get_ci("address").map(|v| !v.is_null()).unwrap_or(false);
-    let users = get_ci(&rec, "users").and_then(|v| v.as_array());
-    let users_ok = match users {
-        Some(list) => list.len() == 1,
-        None => simplified,
-    };
-    if !users_ok {
-        return Err("VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead".into());
-    }
-    let mut user_obj: Map<String, Value> = Map::new();
-    match users {
-        Some(list) => {
-            // 官方先 `json.Unmarshal(rawUser, &protocol.User)`，元素非对象报类型错；
-            // null 是零值成员，继续走 id 校验。
-            user_obj = match list[0].as_object() {
-                Some(o) => o.clone(),
-                None if list[0].is_null() => Map::new(),
-                None => {
-                    return Err(format!(
-                        "invalid VMess user > json: cannot unmarshal {} into Go value of type protocol.User",
-                        crate::app::validate::go_json_kind(&list[0])
-                    ))
-                }
-            };
-        }
-        None => {
-            for key in ["id", "security", "experiments", "level", "email"] {
-                if let Some(v) = obj.get_ci(key) {
-                    user_obj.insert(key.to_string(), v.clone());
-                }
-            }
-        }
-    }
-    let address = rec
-        .get("address")
+    let address = obj
+        .get_ci("address")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| obj.get_ci("address").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
-    if address.is_empty() {
-        return Err("VMess vnext: \"address\" is not set".into());
+    let port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut user_obj: Map<String, Value> = Map::new();
+    for key in ["id", "security", "experiments", "level", "email"] {
+        if let Some(v) = obj.get_ci(key) {
+            user_obj.insert(key.to_string(), v.clone());
+        }
     }
-    let port = get_ci(&rec, "port")
-        .and_then(|v| v.as_u64())
-        .or_else(|| obj.get_ci("port").and_then(|v| v.as_u64()))
-        .unwrap_or(0);
     let mut server = Map::new();
     server.insert("address".into(), json!(address));
     if port > 0 {
@@ -1832,44 +1704,28 @@ fn build_ss_outbound(settings: &Value) -> Result<Value, String> {
         ],
         "shadowsocks settings",
     )?;
-    let servers: Vec<Value> = match obj.get_ci("servers").and_then(|v| v.as_array()) {
-        Some(list) => list.clone(),
-        None => vec![Value::Object(Map::new())],
-    };
-    if servers.len() != 1 {
-        return Err("Shadowsocks settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Shadowsocks outbounds and routing balancer instead".into());
+    // v26.12.22：`settings.servers` 被移除，出站只剩扁平写法。
+    if let Some(e) = removed_nested_settings(&obj, "Shadowsocks", "servers") {
+        return Err(e);
     }
-    let rec = servers[0].as_object().cloned().unwrap_or_default();
-    let address = rec
-        .get("address")
+    let rec = Map::new();
+    let address = obj
+        .get_ci("address")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| obj.get_ci("address").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
-    if address.is_empty() {
-        return Err("Shadowsocks server address is not set.".into());
-    }
-    let port = rec
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .or_else(|| obj.get_ci("port").and_then(|v| v.as_u64()))
-        .unwrap_or(0);
+    let port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
     if port == 0 {
         return Err("Invalid Shadowsocks port.".into());
     }
-    let method = rec
-        .get("method")
+    let method = obj
+        .get_ci("method")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| obj.get_ci("method").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
-    let password = rec
-        .get("password")
+    let password = obj
+        .get_ci("password")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| obj.get_ci("password").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     if password.is_empty() {
@@ -1979,44 +1835,23 @@ fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
         ],
         "trojan settings",
     )?;
-    let servers: Vec<Value> = match obj.get_ci("servers").and_then(|v| v.as_array()) {
-        Some(list) => list.clone(),
-        None => vec![Value::Object(Map::new())],
-    };
-    if servers.len() != 1 {
-        return Err("Trojan settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead".into());
+    // v26.12.22：`settings.servers` 被移除，出站只剩扁平写法。
+    if let Some(e) = removed_nested_settings(&obj, "Trojan", "servers") {
+        return Err(e);
     }
-    let rec = servers[0].as_object().cloned().unwrap_or_default();
-    let address = rec
-        .get("address")
+    let rec = Map::new();
+    let address = obj
+        .get_ci("address")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| obj.get_ci("address").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
-    if address.is_empty() {
-        return Err("Trojan server address is not set.".into());
-    }
-    let port = rec
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .or_else(|| obj.get_ci("port").and_then(|v| v.as_u64()))
-        .unwrap_or(0);
+    let port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
     if port == 0 {
         return Err("Invalid Trojan port.".into());
     }
-    if rec
-        .get("flow")
+    let password = obj
+        .get_ci("password")
         .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.is_empty())
-    {
-        return Err("Flow for Trojan 已移除".into());
-    }
-    let password = rec
-        .get("password")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| obj.get_ci("password").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     if password.is_empty() {
@@ -9885,6 +9720,11 @@ pub fn build_inbound_for_api(raw: &Value) -> Result<Value, String> {
 /// for protocol <p> > <inner>`；handler 构建阶段（`VLESS settings: ...` 这类）报
 /// `infra/conf: failed to build inbound handler for protocol <p> > <inner>`。
 pub fn inbound_build_error(protocol: &str, err: &str) -> String {
+    // 已经带上 `infra/conf: failed to ...` 的文案不会再被外层包装一次：官方
+    // `InboundDetourConfig.Build()` 只包装一次，`adi`/`adu` 拿到的是同一个错误。
+    if err.starts_with("infra/conf: failed to ") {
+        return err.to_string();
+    }
     // `encoding/json` 的报错是解码器原文，官方不加 `infra/conf:` 前缀；
     // `common/uuid:`、`encoding/hex:` 这类自带包名的错误同样不叠。
     let json_err = err.starts_with("json: cannot unmarshal");

@@ -246,6 +246,14 @@ pub(crate) fn warn_protocol(protocol: &str) {
         ),
         "vmess" => deprecation("VMess (with no Forward Secrecy, etc.)", "VLESS Encryption"),
         "trojan" => deprecation("Trojan (with no Flow, etc.)", "VLESS with Flow & Seed"),
+        // v26.12.22 新增：blackhole 出站整体弃用（迁移到 freedom + firewall block 规则）。
+        // 官方用异步 logger：该出站自己报错时这一行会丢，成功路径稳定可见。
+        "blackhole" => warn_create_phase(
+            "common/errors: This feature \"blackhole\" outbound is deprecated, will be removed soon \
+and being migrated to \"freedom\" outbound with a blocking \"firewall\" rule. Please update your \
+config(s) according to release note and documentation before removal."
+                .to_string(),
+        ),
         _ => {}
     }
 }

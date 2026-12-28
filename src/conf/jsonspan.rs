@@ -6064,7 +6064,7 @@ fn inbound_settings_fields_error(
             if let Some(d) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("decryption")) {
                 if is_null(&d.value) {
                     return Some(format!(
-                        "{head}{handler}infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"
+                        "{head}{handler}infra/conf: VLESS settings: please add/set \"decryption\":\"none\""
                     ));
                 }
                 if !matches!(d.value.kind, Kind::Leaf("string")) {
@@ -6080,8 +6080,7 @@ fn inbound_settings_fields_error(
                 if let Some(dec) = node_str(raw, &d.value) {
                     if dec != "none" && crate::confpb::parse_mlkem(&dec, true).is_none() {
                         let e = if dec.is_empty() {
-                            "VLESS settings: please add/set \"decryption\":\"none\" to every settings"
-                                .to_string()
+                            "VLESS settings: please add/set \"decryption\":\"none\"".to_string()
                         } else {
                             format!("VLESS settings: unsupported \"decryption\": {dec}")
                         };
@@ -6129,7 +6128,7 @@ fn inbound_settings_fields_error(
             // 零值空串即报错。这条属入站构建期，必须早于后续出站解析。
             if proto == "vless" && !sf.iter().any(|f| f.key.eq_ignore_ascii_case("decryption")) {
                 return Some(format!(
-                    "{head}{handler}infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"
+                    "{head}{handler}infra/conf: VLESS settings: please add/set \"decryption\":\"none\""
                 ));
             }
         }
@@ -6922,6 +6921,26 @@ fn outbound_handler_required_error(
     let Kind::Object(sf) = &st.value.kind else {
         return None;
     };
+    // v26.12.22：出站的嵌套 settings（`vnext` / `servers`）被移除，官方只要看到这个键
+    // （哪怕 `null`）就在 `Build()` 最开头报迁移错误，早于 encryption/uuid/端口等所有校验。
+    let nested = match proto {
+        "vless" => Some(("vnext", "VLESS")),
+        "vmess" => Some(("vnext", "VMess")),
+        "shadowsocks" => Some(("servers", "Shadowsocks")),
+        "socks" => Some(("servers", "SOCKS")),
+        "trojan" => Some(("servers", "Trojan")),
+        "http" => Some(("servers", "HTTP")),
+        _ => None,
+    };
+    if let Some((key, feature)) = nested {
+        if sf.iter().any(|f| f.key.eq_ignore_ascii_case(key)) {
+            return Some(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol {proto} > \
+common/errors: The feature {feature} outbound \"settings.{key}\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
+            ));
+        }
+    }
     if proto == "vless" || proto == "vmess" {
         // 官方 `VLessOutboundConfig.Build`：每个 vnext 的每个 user 都要有
         // `encryption: "none"`（或缺省时由顶层补齐）。
@@ -7602,9 +7621,10 @@ infra/conf: unknown config id: {proto_lc}"
         }
         // settings 缺失 / null：官方按 `{}` 二次 unmarshal，协议 Build 期照样报
         // （vless/vmess/trojan/shadowsocks 的成员数断言），这条早于后续 outbound。
+        // Go 逐字段解码：`settings` 与 `SETTINGS` 同时出现时后者覆盖，取最后一个。
         let settings_absent = fields
             .iter()
-            .find(|f| f.key.eq_ignore_ascii_case("settings"))
+            .rfind(|f| f.key.eq_ignore_ascii_case("settings"))
             .map(|f| is_null(&f.value))
             .unwrap_or(true);
         if settings_absent {
@@ -7615,7 +7635,7 @@ infra/conf: unknown config id: {proto_lc}"
         }
         if let Some(f) = fields
             .iter()
-            .find(|f| f.key.eq_ignore_ascii_case("settings"))
+            .rfind(|f| f.key.eq_ignore_ascii_case("settings"))
         {
             if !is_null(&f.value) && matches!(f.value.kind, Kind::Object(_)) {
                 if let Some(msg) = proto_settings_error(raw, &f.value, &proto_lc, &tag) {
@@ -7646,7 +7666,7 @@ infra/conf: unknown config id: {proto_lc}"
         // 一律 `unknown config id`，settings 里写字符串、数组都放行（实测）。
         if let Some(f) = fields
             .iter()
-            .find(|f| f.key.eq_ignore_ascii_case("settings"))
+            .rfind(|f| f.key.eq_ignore_ascii_case("settings"))
         {
             if !is_null(&f.value)
                 && !matches!(f.value.kind, Kind::Object(_))
@@ -8257,7 +8277,7 @@ infra/conf: failed to load outbound detour config for protocol freedom > {inner}
                 }
                 let Kind::Array(items) = &f.value.kind else {
                     return Some(load(&format!(
-                        "json: cannot unmarshal {} into Go struct field FreedomConfig.finalRules of type []*conf.FreedomFinalRuleConfig",
+                        "json: cannot unmarshal {} into Go struct field FreedomConfig.finalRules of type []*conf.FreedomFirewallConfig",
                         kind_name(&f.value.kind)
                     )));
                 };
@@ -8265,7 +8285,7 @@ infra/conf: failed to load outbound detour config for protocol freedom > {inner}
                     // 元素不是对象：官方 `encoding/json` 直接报结构体名（不带 `Go struct field`）。
                     if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
                         return Some(load(&format!(
-                            "json: cannot unmarshal {} into FreedomConfig.finalRules.{i} of type conf.FreedomFinalRuleConfig",
+                            "json: cannot unmarshal {} into FreedomConfig.finalRules.{i} of type conf.FreedomFirewallConfig",
                             kind_name(&it.kind)
                         )));
                     }
@@ -8329,589 +8349,275 @@ fn range_ok(raw: &str, n: &Node) -> bool {
 /// vmess/vless（`vnext`）与 shadowsocks/trojan（`servers`）的 outbound settings：
 /// 官方先用 `jsontext.Value` 存 `settings`，再按协议结构体二次反序列化（解码错），
 /// 随后 `Build` 做地址/端口/用户的语义校验（批次 333）。
-fn proto_settings_error(raw: &str, settings: &Node, proto: &str, tag: &str) -> Option<String> {
-    let (key, struct_ty, elem_ty) = match proto {
-        "vmess" => ("vnext", "VMessOutboundConfig", "conf.VMessOutboundTarget"),
-        "vless" => ("vnext", "VLessOutboundConfig", "conf.VLessOutboundVnext"),
-        "shadowsocks" => (
-            "servers",
-            "ShadowsocksClientConfig",
-            "conf.ShadowsocksServerTarget",
-        ),
-        "trojan" => ("servers", "TrojanClientConfig", "conf.TrojanServerTarget"),
+/// 六种出站协议在 v26.12.22 里的旧嵌套键（`settings.vnext` / `settings.servers`）
+/// 与迁移错误里的特性名。
+fn nested_settings_key(proto: &str) -> Option<(&'static str, &'static str)> {
+    match proto {
+        "vless" => Some(("vnext", "VLESS")),
+        "vmess" => Some(("vnext", "VMess")),
+        "shadowsocks" => Some(("servers", "Shadowsocks")),
+        "socks" => Some(("servers", "SOCKS")),
+        "trojan" => Some(("servers", "Trojan")),
+        "http" => Some(("servers", "HTTP")),
+        _ => None,
+    }
+}
+
+/// 官方 `common/errors.PrintRemovedFeatureError` 的完整错误链（detour 阶段不包装时也用它）。
+fn removed_nested_settings_error(proto: &str, tag: &str, key: &str, feature: &str) -> String {
+    format!(
+        "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol {proto} > \
+common/errors: The feature {feature} outbound \"settings.{key}\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
+    )
+}
+
+/// 旧写法（`vnext` / `servers`）与扁平字段混写时的**解码期**类型错。
+/// 官方 struct 里旧键是 `json.RawMessage`，不解析内容；但扁平字段照常按 JSON 键序解码，
+/// 于是「扁平字段类型错」比 `Build()` 的迁移错误先报（实测 26.12.22）。
+fn flat_settings_decode_error(raw: &str, sf: &[Field], proto: &str, tag: &str) -> Option<String> {
+    let struct_ty = match proto {
+        "vless" => "VLessOutboundConfig",
+        "vmess" => "VMessOutboundConfig",
+        "shadowsocks" => "ShadowsocksClientConfig",
+        "trojan" => "TrojanClientConfig",
         _ => return None,
     };
-    let load = |inner: &str| {
+    let load = |msg: String| {
         format!(
             "infra/conf: failed to build outbound config with tag {tag} > \
-infra/conf: failed to load outbound detour config for protocol {proto} > {inner}"
+infra/conf: failed to load outbound detour config for protocol {proto} > {msg}"
         )
     };
-    let handler = |inner: &str| {
-        format!(
-            "infra/conf: failed to build outbound config with tag {tag} > \
-infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
-        )
-    };
-    let user_prefix = match proto {
-        "vmess" => "infra/conf: invalid VMess user > ",
-        "vless" => "infra/conf: VLESS users: invalid user > ",
-        _ => "",
-    };
+    for f in sf {
+        if is_null(&f.value) {
+            continue;
+        }
+        let key = f.key.to_ascii_lowercase();
+        let gotype = match (proto, key.as_str()) {
+            (_, "port") => "uint16",
+            ("vless", "level") | ("vmess", "level") => "uint32",
+            ("shadowsocks", "level") | ("trojan", "level") => "uint8",
+            (_, "email")
+            | ("vless", "id")
+            | ("vmess", "id")
+            | ("vless", "flow")
+            | ("vless", "seed")
+            | ("vless", "encryption")
+            | ("vmess", "security")
+            | ("vmess", "experiments")
+            | ("shadowsocks", "method")
+            | ("shadowsocks", "password")
+            | ("trojan", "password") => "string",
+            ("vless", "testpre") => "uint32",
+            _ => continue,
+        };
+        if !kind_matches(raw, &f.value, gotype) {
+            return Some(load(format!(
+                "json: cannot unmarshal {} into Go struct field {struct_ty}.{} of type {gotype}",
+                go_kind_text(raw, &f.value, gotype),
+                f.key
+            )));
+        }
+    }
+    // `address` 是自定义解码：只认字符串或对象，否则 `invalid address` 前缀。
+    if let Some(f) = sf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("address"))
+        .filter(|f| !is_null(&f.value))
+    {
+        if !matches!(f.value.kind, Kind::Leaf("string") | Kind::Object(_)) {
+            return Some(load(format!(
+                "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
+                &raw[f.value.start..f.value.end],
+                go_kind_text(raw, &f.value, "string")
+            )));
+        }
+    }
+    // `testseed []uint32`：非数组报字段级，元素错报元素路径（无 `Go struct field`）。
+    if let Some(f) = sf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("testseed"))
+        .filter(|f| !is_null(&f.value))
+    {
+        let Kind::Array(items) = &f.value.kind else {
+            return Some(load(format!(
+                "json: cannot unmarshal {} into Go struct field {struct_ty}.{} of type []uint32",
+                go_kind_text(raw, &f.value, "[]uint32"),
+                f.key
+            )));
+        };
+        for (i, it) in items.iter().enumerate() {
+            if is_null(it) {
+                continue;
+            }
+            if !kind_matches(raw, it, "uint32") {
+                return Some(load(format!(
+                    "json: cannot unmarshal {} into {struct_ty}.{}.{i} of type uint32",
+                    go_kind_text(raw, it, "uint32"),
+                    f.key
+                )));
+            }
+        }
+    }
+    // `multiplex *MultiplexConfig`
+    if let Some(f) = sf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("multiplex"))
+        .filter(|f| !is_null(&f.value))
+    {
+        if !matches!(f.value.kind, Kind::Object(_)) {
+            return Some(load(format!(
+                "json: cannot unmarshal {} into Go struct field {struct_ty}.{} of type conf.MultiplexConfig",
+                go_kind_text(raw, &f.value, "conf.MultiplexConfig"),
+                f.key
+            )));
+        }
+    }
+    // `reverse *VLessReverseConfig`（只有 vless 有）：`tag` 字符串、`sniffing` 对象。
+    if proto == "vless" {
+        if let Some(f) = sf
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("reverse"))
+            .filter(|f| !is_null(&f.value))
+        {
+            let Kind::Object(rf) = &f.value.kind else {
+                return Some(load(format!(
+                    "json: cannot unmarshal {} into Go struct field {struct_ty}.{} of type conf.VLessReverseConfig",
+                    go_kind_text(raw, &f.value, "conf.VLessReverseConfig"),
+                    f.key
+                )));
+            };
+            for k in rf {
+                if is_null(&k.value) {
+                    continue;
+                }
+                if k.key.eq_ignore_ascii_case("tag") {
+                    if !matches!(k.value.kind, Kind::Leaf("string")) {
+                        return Some(load(format!(
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{}.{} of type string",
+                            go_kind_text(raw, &k.value, "string"),
+                            f.key,
+                            k.key
+                        )));
+                    }
+                } else if k.key.eq_ignore_ascii_case("sniffing") {
+                    let Kind::Object(nf) = &k.value.kind else {
+                        return Some(load(format!(
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{}.{} of type conf.SniffingConfig",
+                            go_kind_text(raw, &k.value, "conf.SniffingConfig"),
+                            f.key,
+                            k.key
+                        )));
+                    };
+                    for n in nf {
+                        if is_null(&n.value) {
+                            continue;
+                        }
+                        if n.key.eq_ignore_ascii_case("enabled")
+                            || n.key.eq_ignore_ascii_case("routeOnly")
+                            || n.key.eq_ignore_ascii_case("metadataOnly")
+                        {
+                            if !kind_matches(raw, &n.value, "bool") {
+                                return Some(load(format!(
+                                    "json: cannot unmarshal {} into Go struct field {struct_ty}.{}.{}.{} of type bool",
+                                    go_kind_text(raw, &n.value, "bool"),
+                                    f.key,
+                                    k.key,
+                                    n.key
+                                )));
+                            }
+                        } else if n.key.eq_ignore_ascii_case("destOverride")
+                            || n.key.eq_ignore_ascii_case("domainsExcluded")
+                            || n.key.eq_ignore_ascii_case("ipsExcluded")
+                        {
+                            // `StringList` 只认字符串或字符串数组；数组里混了非字符串时
+                            // 报的是整个数组的原文（实测 `destOverride: [5]`）。
+                            let ok = match &n.value.kind {
+                                Kind::Leaf("string") => true,
+                                Kind::Array(items) => items
+                                    .iter()
+                                    .all(|it| matches!(it.kind, Kind::Leaf("string"))),
+                                _ => false,
+                            };
+                            if !ok {
+                                return Some(load(format!(
+                                    "infra/conf: unknown format of a string list: {}",
+                                    &raw[n.value.start..n.value.end]
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn proto_settings_error(raw: &str, settings: &Node, proto: &str, tag: &str) -> Option<String> {
+    // v26.12.22 起出站 settings 只剩扁平写法：官方 `<X>ClientConfig.Build()` 的第一件事
+    // 是迁移检查（旧 `vnext` / `servers`），随后依次是 uuid、端口、密码。
+    // 这里只复刻「会抢在后续出站之前报出来」的那几项，其余交给构建层。
     let Kind::Object(sf) = &settings.kind else {
         return None;
     };
-    // 批次 471（官方 k6b）：vless 出站 `settings.reverse` 是 VLESS Reverse Proxy 的简化写法
-    // （官方 `infra/conf/vless.go:217-220,254`），与顶层已移除的 legacy `reverse`（main.rs 守卫）
-    // 不是同一对象。官方把 settings 二次 unmarshal 进 `VLessOutboundConfig` 时校验 `reverse.TAG`
-    // 为 string，类型错回显**规范结构体路径** `VLessOutboundConfig.reverse.TAG`（不回显输入键大小写）。
-    // `sniffing` 子字段的类型错未在本批 33 例 oracle 取证，按「只收实测差异」原则不扩散。
-    if proto == "vless" {
-        // `VLessOutboundConfig` 的顶层字段（`infra/conf/vless.go:245`）。官方按 JSON
-        // 文档顺序解码、遇错即停，这里同样按 `sf` 顺序遍历。
-        for f in sf {
-            if is_null(&f.value) {
-                continue;
-            }
-            let key_lc = f.key.to_ascii_lowercase();
-            // Go 的 `UnmarshalTypeError.Field` 用**输入键原文**（`VNEXT`、`PORT`、`USERS`
-            // 各回显自己），只有 `match` 查表用规范小写。
-            let key_text = f.key.clone();
-            let num_lit = |want_u: &str| -> Option<String> {
-                let ok = matches!(f.value.kind, Kind::Leaf("number"))
-                    && match want_u {
-                        "uint32" => raw[f.value.start..f.value.end].parse::<u32>().is_ok(),
-                        _ => kind_matches(raw, &f.value, want_u),
-                    };
-                if ok {
-                    return None;
-                }
-                let shown = match (&f.value.kind, want_u) {
-                    (Kind::Leaf("number"), "uint32") => {
-                        format!("number {}", &raw[f.value.start..f.value.end])
-                    }
-                    (other, _) => kind_name(other).to_string(),
-                };
-                Some(load(&format!(
-                    "json: cannot unmarshal {shown} into Go struct field VLessOutboundConfig.{key_text} of type {want_u}"
-                )))
-            };
-            let str_err = || {
-                if matches!(f.value.kind, Kind::Leaf("string")) {
-                    None
-                } else {
-                    Some(load(&format!(
-                        "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.{key_text} of type string",
-                        kind_name(&f.value.kind)
-                    )))
-                }
-            };
-            match key_lc.as_str() {
-                "reverse" => {
-                    if !matches!(f.value.kind, Kind::Object(_)) {
-                        return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse of type conf.VLessReverseConfig",
-                            kind_name(&f.value.kind)
-                        )));
-                    }
-                    if let Kind::Object(rf) = &f.value.kind {
-                        for g in rf {
-                            if is_null(&g.value) {
-                                continue;
-                            }
-                            if g.key.eq_ignore_ascii_case("tag")
-                                && !matches!(g.value.kind, Kind::Leaf("string"))
-                            {
-                                // Go 的 `UnmarshalTypeError.Field` 用的是**输入键**原文
-                                // （`TAG`/`Tag`/`tag` 各回显自己），不是结构体字段名。
-                                return Some(load(&format!(
-                                    "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse.{} of type string",
-                                    kind_name(&g.value.kind),
-                                    g.key
-                                )));
-                            }
-                            // 官方 `VLessReverseConfig.sniffing *SniffingConfig`：非对象报
-                            // `... reverse.sniffing of type conf.SniffingConfig`；内层
-                            // `enabled`/`metadataOnly`/`routeOnly` 是 bool（回显**输入键**大小写），
-                            // `destOverride`/`domainsExcluded`/`ipsExcluded` 是 `StringList`，
-                            // 元素不是字符串时报 `unknown format of a string list: <原文>`（批次 460）。
-                            if g.key.eq_ignore_ascii_case("sniffing") {
-                                if !matches!(g.value.kind, Kind::Object(_)) {
-                                    return Some(load(&format!(
-                                        "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse.sniffing of type conf.SniffingConfig",
-                                        kind_name(&g.value.kind)
-                                    )));
-                                }
-                                if let Kind::Object(snf) = &g.value.kind {
-                                    for h in snf {
-                                        if is_null(&h.value) {
-                                            continue;
-                                        }
-                                        let hkey = h.key.to_ascii_lowercase();
-                                        if ["enabled", "metadataonly", "routeonly"].contains(&hkey.as_str())
-                                            && !matches!(h.value.kind, Kind::Leaf("bool"))
-                                        {
-                                            return Some(load(&format!(
-                                                "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse.sniffing.{} of type bool",
-                                                kind_name(&h.value.kind),
-                                                h.key
-                                            )));
-                                        }
-                                        if !["destoverride", "domainsexcluded", "ipsexcluded"]
-                                            .contains(&hkey.as_str())
-                                        {
-                                            continue;
-                                        }
-                                        let ok = matches!(h.value.kind, Kind::Leaf("string"))
-                                            || matches!(&h.value.kind, Kind::Array(items)
-                                                if items.iter().all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))));
-                                        if !ok {
-                                            return Some(load(&format!(
-                                                "infra/conf: unknown format of a string list: {}",
-                                                &raw[h.value.start..h.value.end]
-                                            )));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // 官方 `VLessOutboundConfig.Address *Address`：顶层 `address` 也走
-                // `SimpAddress` 解码，非字符串报 `invalid address: <原文>`。
-                "address" => {
-                    if !matches!(f.value.kind, Kind::Leaf("string")) {
-                        return Some(load(&format!(
-                            "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
-                            &raw[f.value.start..f.value.end],
-                            kind_name(&f.value.kind)
-                        )));
-                    }
-                }
-                "level" | "testpre" => {
-                    if let Some(e) = num_lit("uint32") {
-                        return Some(e);
-                    }
-                }
-                "port" => {
-                    if let Some(e) = num_lit("uint16") {
-                        return Some(e);
-                    }
-                }
-                "email" | "id" | "flow" | "seed" | "encryption" => {
-                    if let Some(e) = str_err() {
-                        return Some(e);
-                    }
-                }
-                "testseed" => match &f.value.kind {
-                    Kind::Array(items) => {
-                        for (j, it) in items.iter().enumerate() {
-                            if is_null(it)
-                                || (matches!(it.kind, Kind::Leaf("number"))
-                                    && raw[it.start..it.end].parse::<u32>().is_ok())
-                            {
-                                continue;
-                            }
-                            let shown = match it.kind {
-                                Kind::Leaf("number") => {
-                                    format!("number {}", &raw[it.start..it.end])
-                                }
-                                ref other => kind_name(other).to_string(),
-                            };
-                            return Some(load(&format!(
-                                "json: cannot unmarshal {shown} into VLessOutboundConfig.{key_text}.{j} of type uint32"
-                            )));
-                        }
-                    }
-                    other => {
-                        return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.{key_text} of type []uint32",
-                            kind_name(other)
-                        )))
-                    }
-                },
-                _ => {}
-            }
-        }
+    // 解码期（按 JSON 键序）先于任何 `Build()` 期检查：扁平字段的类型错最先报。
+    if let Some(e) = flat_settings_decode_error(raw, sf, proto, tag) {
+        return Some(e);
     }
-    let found = sf.iter().find(|f| f.key.eq_ignore_ascii_case(key));
-    let key_text = found
-        .map(|f| f.key.clone())
-        .unwrap_or_else(|| key.to_string());
-    let Some(node) = found.filter(|f| !is_null(&f.value)).map(|f| &f.value) else {
-        // 简化写法（顶层 `address` 非 null）下官方把 receivers 覆盖成单个 target，
-        // `vnext` / `servers` 不参与校验。
-        let simplified = sf
-            .iter()
-            .find(|f| f.key.eq_ignore_ascii_case("address"))
-            .map(|f| !is_null(&f.value))
-            .unwrap_or(false);
-        if simplified {
-            return None;
-        }
-        // `vnext` / `servers` 缺失或 null：官方解成空切片，Build 期断言成员数。
-        let label = match proto {
-            "vmess" => "VMess",
-            "vless" => "VLESS",
-            "shadowsocks" => "Shadowsocks",
-            _ => "Trojan",
-        };
-        let what = if matches!(proto, "shadowsocks" | "trojan") {
-            "servers"
-        } else {
-            "vnext"
-        };
-        return Some(handler(&format!(
-            "infra/conf: {label} settings: \"{what}\" should have one and only one member. \
-Multiple endpoints in \"{what}\" should use multiple {label} outbounds and routing balancer instead"
-        )));
+    let (legacy_key, feature) = nested_settings_key(proto)?;
+    let handler = |msg: &str| {
+        format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol {proto} > {msg}"
+        )
     };
-    let Kind::Array(items) = &node.kind else {
-        return Some(load(&format!(
-            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text} of type []*{elem_ty}",
-            kind_name(&node.kind)
-        )));
+    if sf.iter().any(|f| f.key.eq_ignore_ascii_case(legacy_key)) {
+        return Some(removed_nested_settings_error(
+            proto, tag, legacy_key, feature,
+        ));
+    }
+    let text = |name: &str| {
+        sf.iter()
+            .find(|f| f.key.eq_ignore_ascii_case(name))
+            .and_then(|f| node_str(raw, &f.value))
     };
-    // 官方解码阶段先把 `vnext` 逐元素解成 `[]*Vnext`（元素非对象即类型错），
-    // 之后 `Build` 才判成员数——所以元素形态检查要排在数量检查之前。
-    for (i, item) in items.iter().enumerate() {
-        if !is_null(item) && !matches!(item.kind, Kind::Object(_)) {
-            return Some(load(&format!(
-                "json: cannot unmarshal {} into {struct_ty}.{key_text}.{i} of type {elem_ty}",
-                kind_name(&item.kind)
-            )));
-        }
-        // 官方 detour 阶段按 JSON 键序逐字段解 vnext 元素：`address`（`*Address`）、
-        // `port`（uint16）、`users`（`[]jsontext.Value`）谁先出错报谁，且都早于
-        // handler 的成员数校验。
-        if matches!(proto, "vmess" | "vless") {
-            if let Kind::Object(ef) = &item.kind {
-                for f in ef {
-                    if is_null(&f.value) {
-                        continue;
-                    }
-                    match f.key.to_ascii_lowercase().as_str() {
-                        "address" => {
-                            if !matches!(f.value.kind, Kind::Leaf("string")) {
-                                return Some(load(&format!(
-                                    "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
-                                    &raw[f.value.start..f.value.end],
-                                    kind_name(&f.value.kind)
-                                )));
-                            }
-                        }
-                        "port" => {
-                            if !kind_matches(raw, &f.value, "uint16") {
-                                return Some(load(&format!(
-                                    "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type uint16",
-                                    go_kind_text(raw, &f.value, "uint16"),
-                                    f.key
-                                )));
-                            }
-                        }
-                        "users" if !matches!(f.value.kind, Kind::Array(_)) => {
-                            return Some(load(&format!(
-                                "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type []jsontext.Value",
-                                kind_name(&f.value.kind),
-                                f.key
-                            )));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        } else if let Kind::Object(ef) = &item.kind {
-            // `servers`（shadowsocks / trojan）：`address` 非字符串即报 `invalid address`。
-            if let Some(f) = ef
-                .iter()
-                .find(|f| f.key.eq_ignore_ascii_case("address"))
-                .filter(|f| !is_null(&f.value))
-            {
-                if !matches!(f.value.kind, Kind::Leaf("string")) {
-                    return Some(load(&format!(
-                        "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
-                        &raw[f.value.start..f.value.end],
-                        kind_name(&f.value.kind)
-                    )));
-                }
+    let port = sf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("port"))
+        .and_then(|f| node_num(raw, &f.value))
+        .unwrap_or(0);
+    match proto {
+        // `uuid.ParseString(c.Id)` 是 vless / vmess 扁平 Build 的第一项校验，
+        // 缺 `id` 与写空串都落到同一个空 UUID 文案。
+        "vless" | "vmess" => {
+            let id = text("id").unwrap_or_default();
+            if crate::app::validate::check_uuid_official(&id).is_err() {
+                return Some(handler(&format!("common/uuid: invalid UUID: {id}")));
             }
         }
-    }
-    // 官方 `VMess/VLessOutboundConfig.Build` 先判 `vnext` 成员数，再逐成员解 users：
-    // 成员数不为 1 时，users 里的类型错根本不会露出来。
-    if matches!(proto, "vmess" | "vless") && items.len() != 1 {
-        let label = if proto == "vmess" { "VMess" } else { "VLESS" };
-        return Some(handler(&format!(
-            "infra/conf: {label} settings: \"vnext\" should have one and only one member. \
-Multiple endpoints in \"vnext\" should use multiple {label} outbounds and routing balancer instead"
-        )));
-    }
-    for (i, item) in items.iter().enumerate() {
-        if is_null(item) {
-            continue; // 官方 nil 解引用崩溃，不复刻
-        }
-        let Kind::Object(ef) = &item.kind else {
-            return Some(load(&format!(
-                "json: cannot unmarshal {} into {struct_ty}.{key_text}.{i} of type {elem_ty}",
-                kind_name(&item.kind)
-            )));
-        };
-        for f in ef {
-            match f.key.as_str() {
-                "address" => {
-                    if is_null(&f.value) {
-                        continue;
-                    }
-                    if !matches!(f.value.kind, Kind::Leaf("string")) {
-                        return Some(load(&format!(
-                            "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
-                            &raw[f.value.start..f.value.end],
-                            kind_name(&f.value.kind)
-                        )));
-                    }
-                }
-                "port" => {
-                    if is_null(&f.value) {
-                        continue;
-                    }
-                    let ok = kind_matches(raw, &f.value, "uint16");
-                    if !ok {
-                        return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type uint16",
-                            go_kind_text(raw, &f.value, "uint16"),
-                            f.key
-                        )));
-                    }
-                }
-                "method" | "password" if proto == "shadowsocks" => {
-                    if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
-                        return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type string",
-                            kind_name(&f.value.kind),
-                            f.key
-                        )));
-                    }
-                }
-                "password" | "email" if proto == "trojan" => {
-                    if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
-                        return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type string",
-                            kind_name(&f.value.kind),
-                            f.key
-                        )));
-                    }
-                }
-                "email" if proto == "shadowsocks" => {
-                    if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
-                        return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type string",
-                            kind_name(&f.value.kind),
-                            f.key
-                        )));
-                    }
-                }
-                "level" if matches!(proto, "shadowsocks" | "trojan") => {
-                    if !is_null(&f.value) && !kind_matches(raw, &f.value, "uint8") {
-                        return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type uint8",
-                            go_kind_text(raw, &f.value, "uint8"),
-                            f.key
-                        )));
-                    }
-                }
-                "users" if matches!(proto, "vmess" | "vless") => {
-                    if is_null(&f.value) {
-                        continue;
-                    }
-                    // `users` 非数组是官方二次 unmarshal 的类型错（解码期），比 Build 期的
-                    // address 检查更早；address 前置只用来压过 `users[].id` 这类 Build 期错误。
-                    let Kind::Array(users) = &f.value.kind else {
-                        return Some(load(&format!(
-                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key_text}.{i}.{} of type []jsontext.Value",
-                            kind_name(&f.value.kind),
-                            f.key
-                        )));
-                    };
-                    // 两个协议的 Build 顺序不同：vmess 先断言 `len(Users) == 1` 再判
-                    // `Address == nil`；vless 先判地址再断言成员数。两者都排在逐个
-                    // unmarshal 成员之前，所以成员形状错（`users[0] = false`）会被压过。
-                    let simplified = sf
-                        .iter()
-                        .find(|f| f.key.eq_ignore_ascii_case("address"))
-                        .map(|f| !is_null(&f.value))
-                        .unwrap_or(false);
-                    if proto == "vmess" && !simplified && users.len() != 1 {
-                        return Some(handler("infra/conf: VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead"));
-                    }
-                    let bad = ef
-                        .iter()
-                        .find(|f| f.key.eq_ignore_ascii_case("address"))
-                        .map(|f| is_null(&f.value))
-                        .unwrap_or(true);
-                    if bad {
-                        let msg = if proto == "vmess" {
-                            "infra/conf: VMess vnext: \"address\" is not set"
-                        } else {
-                            "infra/conf: VLESS vnext: \"address\" is not set"
-                        };
-                        return Some(handler(msg));
-                    }
-                    if proto == "vless" && !simplified && users.len() != 1 {
-                        return Some(handler("infra/conf: VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead"));
-                    }
-                    for u in users {
-                        if is_null(u) {
-                            return Some(handler("common/uuid: invalid UUID: "));
-                        }
-                        let Kind::Object(uf) = &u.kind else {
-                            return Some(handler(&format!(
-                                "{user_prefix}json: cannot unmarshal {} into Go value of type protocol.User",
-                                kind_name(&u.kind)
-                            )));
-                        };
-                        for k in uf {
-                            let (ftype, fname) = match (proto, k.key.as_str()) {
-                                ("vmess", "level") | ("vless", "level") => ("uint32", "level"),
-                                ("vmess", "id") => ("string", "id"),
-                                ("vmess", "security") => ("string", "security"),
-                                ("vmess", "experiments") => ("string", "experiments"),
-                                ("vless", "id") => ("string", "id"),
-                                ("vless", "flow") => ("string", "flow"),
-                                ("vless", "encryption") => ("string", "encryption"),
-                                _ => continue,
-                            };
-                            if is_null(&k.value) {
-                                if fname == "id" {
-                                    return Some(handler("common/uuid: invalid UUID: "));
-                                }
-                                continue;
-                            }
-                            let ok = if ftype == "string" {
-                                matches!(k.value.kind, Kind::Leaf("string"))
-                            } else {
-                                kind_matches(raw, &k.value, ftype)
-                            };
-                            if ok {
-                                continue;
-                            }
-                            let owner = if proto == "vmess" {
-                                "VMessAccount"
-                            } else {
-                                "Account"
-                            };
-                            let path = if fname == "level" {
-                                "User.level".to_string()
-                            } else {
-                                format!("{owner}.{fname}")
-                            };
-                            return Some(handler(&format!(
-                                "{user_prefix}json: cannot unmarshal {} into Go struct field {path} of type {ftype}",
-                                go_kind_text(raw, &k.value, ftype)
-                            )));
-                        }
-                    }
-                }
-                _ => {}
+        "shadowsocks" => {
+            if port == 0 {
+                return Some(handler("infra/conf: Invalid Shadowsocks port."));
+            }
+            let password = text("password").unwrap_or_default();
+            if password.is_empty() {
+                return Some(handler(
+                    "infra/conf: Shadowsocks password is not specified.",
+                ));
             }
         }
-    }
-    // Build 期：成员个数先查。官方 `Build` 在逐个 unmarshal 成员**之前**就断言
-    // `len(members) == 1`，所以「多写一个成员」报的是成员数文案，而不是第一个
-    // 缺字段成员的具体错误。
-    if items.len() != 1 {
-        let msg = match proto {
-            "vmess" => "infra/conf: VMess settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VMess outbounds and routing balancer instead",
-            "vless" => "infra/conf: VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VLESS outbounds and routing balancer instead",
-            "shadowsocks" => "infra/conf: Shadowsocks settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Shadowsocks outbounds and routing balancer instead",
-            _ => "infra/conf: Trojan settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead",
-        };
-        return Some(handler(msg));
-    }
-    // Build 期：地址缺失 / ss、trojan 端口非法（vmess、vless 一律先查地址）。
-    for item in items.iter() {
-        let Kind::Object(ef) = &item.kind else {
-            continue;
-        };
-        // 官方 `VMessOutboundConfig.Build` 的每个 vnext 成员先断言 `len(Users) == 1`，
-        // 再判 `Address == nil`；VLESS 相反（先地址后用户）。顶层 `address` 非空时
-        // 官方把 receivers 覆盖成单个 target，`users` 固定 1 个，不参与校验。
-        // 这段属于 Build 期，必须排在解码期的字段类型检查之后。
-        if proto == "vmess" {
-            let simplified = sf
-                .iter()
-                .find(|f| f.key.eq_ignore_ascii_case("address"))
-                .map(|f| !is_null(&f.value))
-                .unwrap_or(false);
-            if !simplified {
-                let count = match ef
-                    .iter()
-                    .find(|f| f.key.eq_ignore_ascii_case("users"))
-                    .map(|f| &f.value.kind)
-                {
-                    None => Some(0usize),
-                    Some(Kind::Array(u)) => Some(u.len()),
-                    _ => None,
-                };
-                if let Some(n) = count {
-                    if n != 1 {
-                        return Some(handler("infra/conf: VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead"));
-                    }
-                }
+        "trojan" => {
+            if port == 0 {
+                return Some(handler("infra/conf: Invalid Trojan port."));
+            }
+            let password = text("password").unwrap_or_default();
+            if password.is_empty() {
+                return Some(handler("infra/conf: Trojan password is not specified."));
             }
         }
-        let addr = ef.iter().find(|f| f.key.eq_ignore_ascii_case("address"));
-        let addr_missing = addr.map(|f| is_null(&f.value)).unwrap_or(true);
-        if addr_missing {
-            let msg = match proto {
-                "vmess" => "infra/conf: VMess vnext: \"address\" is not set",
-                "vless" => "infra/conf: VLESS vnext: \"address\" is not set",
-                "shadowsocks" => "infra/conf: Shadowsocks server address is not set.",
-                _ => "infra/conf: Trojan server address is not set.",
-            };
-            return Some(handler(msg));
-        }
-        // VLESS 的 `users` 成员数在地址之后判：官方 `VLessOutboundConfig.Build` 先断言
-        // `Address`，再逐个成员检查 `len(Users) == 1`；这条要早于 users 内的 uuid 解析。
-        if proto == "vless" {
-            let simplified = sf
-                .iter()
-                .find(|f| f.key.eq_ignore_ascii_case("address"))
-                .map(|f| !is_null(&f.value))
-                .unwrap_or(false);
-            if !simplified {
-                let count = match ef
-                    .iter()
-                    .find(|f| f.key.eq_ignore_ascii_case("users"))
-                    .map(|f| &f.value.kind)
-                {
-                    None => Some(0usize),
-                    Some(Kind::Array(u)) => Some(u.len()),
-                    _ => None,
-                };
-                if let Some(n) = count {
-                    if n != 1 {
-                        return Some(handler("infra/conf: VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead"));
-                    }
-                }
-            }
-        }
-        if matches!(proto, "shadowsocks" | "trojan") {
-            let bad_port = ef
-                .iter()
-                .find(|f| f.key.eq_ignore_ascii_case("port"))
-                .map(|f| {
-                    is_null(&f.value) || node_num(raw, &f.value).map(|n| n == 0).unwrap_or(false)
-                })
-                .unwrap_or(true);
-            if bad_port {
-                let msg = if proto == "shadowsocks" {
-                    "infra/conf: Invalid Shadowsocks port."
-                } else {
-                    "infra/conf: Invalid Trojan port."
-                };
-                return Some(handler(msg));
-            }
-        }
+        _ => {}
     }
     None
 }
@@ -9959,9 +9665,7 @@ Config.routing.balancers.0.strategy.type of type string"
         let cfg = r#"{"inbounds":[{"tag":"t","protocol":"vless","port":443,"settings":{"users":[]}}],"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"ip":[{"xUnknownKey":1}]}]}}]}"#;
         let m = inbound_build_error(cfg).unwrap();
         assert!(
-            m.ends_with(
-                "infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"
-            ),
+            m.ends_with("infra/conf: VLESS settings: please add/set \"decryption\":\"none\""),
             "{m}"
         );
     }
@@ -12413,7 +12117,7 @@ mod batch322_tests {
             .ends_with("failed to load inbound detour config for protocol vless > json: cannot unmarshal number into Go struct field VLessInboundConfig.decryption of type string"));
         assert!(inbound_build_error(&ib("vless", r#"{"decryption":null}"#))
             .unwrap()
-            .ends_with("failed to build inbound handler for protocol vless > infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"));
+            .ends_with("failed to build inbound handler for protocol vless > infra/conf: VLESS settings: please add/set \"decryption\":\"none\""));
         assert!(inbound_build_error(r#"{"inbounds":[{"tag":"in","protocol":"vless","port":1,"settings":{"decryption":"none","clients":[{"id":1}]}}]}"#)
             .unwrap()
             .ends_with("failed to build inbound handler for protocol vless > infra/conf: VLESS users: invalid user > json: cannot unmarshal number into Go struct field Account.id of type string"));
@@ -14040,7 +13744,7 @@ mod freedom_settings_tests {
     fn freedom_validates_final_rules() {
         let e = err_of(r#"{"finalRules":"x"}"#, "t");
         assert!(
-            e.contains("FreedomConfig.finalRules of type []*conf.FreedomFinalRuleConfig"),
+            e.contains("FreedomConfig.finalRules of type []*conf.FreedomFirewallConfig"),
             "{}",
             e
         );
@@ -14085,7 +13789,7 @@ mod freedom_settings_tests {
             e
         );
 
-        // 元素非对象：官方解 `FreedomFinalRuleConfig` 失败并报元素路径。
+        // 元素非对象：官方解 `FreedomFirewallConfig` 失败并报元素路径。
         let e = freedom_settings_error(
             r#"{"finalRules":[123]}"#,
             &settings(r#"{"finalRules":[123]}"#),
@@ -14093,7 +13797,7 @@ mod freedom_settings_tests {
         )
         .expect("应报错");
         assert!(
-            e.contains("FreedomConfig.finalRules.0 of type conf.FreedomFinalRuleConfig"),
+            e.contains("FreedomConfig.finalRules.0 of type conf.FreedomFirewallConfig"),
             "{e}"
         );
     }

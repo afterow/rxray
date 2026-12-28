@@ -1851,3 +1851,63 @@ rxray 的严格 span 解析路径（`jsonspan`）早就有这段文案，但宽�
 载波建立的两行客户端日志（vless/vmess/ss/ss2022/trojan，含 ss 的 `TCP:` 前缀与 ss2022 的
 顺序相反）、载波被掐断后残留子流的收尾行、1MB 与 8192 字节的帧切分、ws/httpupgrade/grpc
 上的 TCP 子流与 xudp、以及官方当客户端打本仓四种入站（含 xudp）。
+
+## `adi`/`adu` 不重复包装 `Build()` 错误（2026-12-28）
+
+官方 `InboundDetourConfig.Build()` 只在两处包前缀：loader 阶段
+（`failed to load inbound detour config for protocol X > ...`，协议 id 不在注册表或 settings
+反序列化失败）与 handler 阶段（`failed to build inbound handler for protocol X > ...`）。
+`api adi` 与 `api adu` 拿到的就是这个错误本身，外面只再叠一层 `failed to build conf: `
+（adi）或 `failed to build config: `（adu），不会把同一层前缀包第二遍。
+
+本仓的问题：`confpb::build_inbound` 已经用 `inbound_build_error` 包过一次，`api_cli` 的两处
+调用又各包了一次，于是 `xray api adi` 报出的链多出一层
+`infra/conf: failed to build inbound handler for protocol socks > `（socks `accounts` 写成对象）
+或把 vless 的 `failed to build inbound handler for protocol vless` 打两遍（缺 `decryption`）。
+修法是让 `inbound_build_error` 对已带 `infra/conf: failed to ` 的文案直接透传，并让 `adu`
+只在文案不带 `infra/conf:` 时补前缀。
+
+CI 上是 `api_dynamic_inbound_e2e`（未知协议、vless 缺 decryption 两条）与
+`api_socks_settings_e2e`（`accounts`/`users` 写成对象两条）四舍五入到 4 条断言先红。
+
+## 基线升级到 v26.12.22：出站 settings 扁平化（2026-12-28）
+
+上游 v26.12.22 把六种出站协议的嵌套 settings 全部删掉：`vless`/`vmess` 的
+`settings.vnext`、`shadowsocks`/`trojan`/`socks`/`http` 的 `settings.servers`。
+官方 struct 里留着 `LegacyVnext` / `LegacyServers json.RawMessage`，只在 `Build()` 第一行
+做存在性判断，命中就 `PrintRemovedFeatureError`：
+
+    The feature <feature> outbound "settings.<key>" has been removed and migrated to flat
+    "settings" ("address", "port", ... directly in "settings"). Please update your config(s)
+    according to release note and documentation.
+
+由此带来三条必须按顺序复刻的语义：
+
+1. **解码期先于迁移检查**。`json.RawMessage` 不解析旧键内容，但扁平字段照常按 JSON 键序
+   解码，因此 `{"vnext": [...], "testpre": 1.5}` 报的是 `VLessOutboundConfig.testpre`
+   的类型错，而不是迁移错误；`reverse` / `sniffing` / `testseed` / `multiplex` 的字段
+   路径文案也都在这一层（`testseed` 元素错没有 `Go struct field` 前缀）。
+2. **迁移检查先于一切 Build 期校验**。命中旧键时 `encryption` / `uuid` / 端口 / 密码
+   一条都不会露出来，连协议的弃用告警也来不及打。
+3. **新扁平写法自己的 Build 顺序**：vless 是 uuid → flow → reverse → encryption；
+   vmess 是告警 → uuid；ss 是告警 → port → password → cipher；trojan 是告警 →
+   port → password。缺 address 不再报错（交给 `validateOutboundTransportSecurity`
+   报「without TLS or other encryption is prohibited」）。
+
+顺带对齐的几处新版行为：
+
+- 出站顶层 `mux` 整体失效，只剩一条提示 `The legacy "mux" setting is ignored. ...`，
+  不再校验 `xudpProxyUDP443`。
+- `finalRules` 变成 `firewall` 的迁移别名（`[]*FreedomFirewallConfig`），只要写了就整体
+  提示迁移；`blockDelay` 另外提示迁移到 `firewall.delay`；错误文案改为
+  `delay, logLevel and reply are only supported for firewall action block` 与
+  `unknown firewall.logLevel: X`。
+- `blackhole` 出站整体弃用（迁移到 freedom + firewall block 规则），并且任何 blackhole
+  出站都会先打这条提示。
+- vless 入站缺 `decryption` 的文案去掉了尾巴 ` to every settings`。
+
+这三条提示（finalRules / firewall.blockDelay / blackhole）在官方都是异步 logger，本仓按
+「该出站自身报错就丢弃、成功路径才输出」处理；官方在 geodata 解析这种毫秒级错误前仍可能
+把告警刷出来，`finalRules ip geoip 无 code` 与 `finalRules ip 文件缺失` 两条因此登记为已知差异。
+
+对拍结果：`config_diff` 从 1638 一致 / 93 不一致降到 **1724 一致 / 17 不一致 / 20 已知**。

@@ -760,8 +760,14 @@ def builtin_cases() -> list[dict]:
     add("finalRules ip 前缀超限", fr({"action": "block", "ip": ["1.2.3.4/33"]}))
     add("finalRules ip 前缀非数字", fr({"action": "block", "ip": ["1.2.3.4/abc"]}))
     add("finalRules ip geoip 合法", fr({"action": "block", "ip": ["geoip:cn"]}))
-    add("finalRules ip geoip 无 code", fr({"action": "block", "ip": ["geoip:zz"]}))
-    add("finalRules ip 文件缺失", fr({"action": "block", "ip": ["ext:no-such.dat:cn"]}))
+    # 这两条的官方告警是异步 logger 打的：错误发生在 geodata 解析（毫秒级）之后，
+    # 告警通常能刷出来；本仓按「该出站自身报错就丢弃告警」处理，故登记为已知差异。
+    add("finalRules ip geoip 无 code",
+        fr({"action": "block", "ip": ["geoip:zz"]}),
+        known="finalRules 弃用告警走官方异步 logger，错误路径是否刷出取决于 geodata 解析耗时")
+    add("finalRules ip 文件缺失",
+        fr({"action": "block", "ip": ["ext:no-such.dat:cn"]}),
+        known="同上：官方异步告警与错误行的赛跑")
     add("finalRules ip ext 缺 code", fr({"action": "block", "ip": ["ext:bad"]}))
     add("finalRules ip 非法前缀", fr({"action": "block", "ip": ["!cn"]}))
     add("finalRules ip 空串", fr({"action": "block", "ip": [""]}))

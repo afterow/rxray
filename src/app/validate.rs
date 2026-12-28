@@ -1430,34 +1430,31 @@ infra/conf: Failed to build Hysteria config. > infra/conf: {e}"
             ));
         }
     }
-    // 官方顺序：streamSettings → mux → 协议 handler（批次 283 实测）。
-    if let Some(m) = o.mux.as_ref() {
-        if let Some(v) = m.xudp_proxy_udp_443.as_deref().filter(|v| !v.is_empty()) {
-            if !matches!(v, "reject" | "skip" | "allow") {
-                return Err(format!(
-                    "infra/conf: failed to build outbound config with tag {tag} > \
-infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\": {v}"
-                ));
-            }
-        }
+    // v26.12.22：出站顶层 `mux` 已整体失效（改用 `settings.multiplex`），官方只在
+    // detour 解码之后打一条提示，不再对它做任何校验。
+    if o.mux.is_some() {
+        warn_pending(
+            "infra/conf: The legacy \"mux\" setting is ignored. To enable Multiplex for \
+VLESS or VMess outbounds, use \"settings.multiplex\". If Multiplex is disabled, Xray will use \
+ordinary outbound connections."
+                .to_string(),
+        );
     }
     match o.protocol.as_str() {
         "shadowsocks" => {
-            // 官方 `ShadowsocksClientConfig.Build` 第一行就 `PrintNonRemovalDeprecatedFeatureWarning`，
-            // 早于 servers/address/port/password 检查，所以 handler 报错时这行 Warning 照样出现。
-            warn_protocol("shadowsocks");
-            let servers = out_servers(&st);
-            if servers.len() != 1 {
+            // v26.12.22：`settings.servers` 已移除，官方在 `Build()` 第一行的迁移检查里
+            // 直接返回，连协议弃用告警都来不及打。
+            if st.servers.is_some() {
                 return Err(wrap(
-                    "Shadowsocks settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Shadowsocks outbounds and routing balancer instead"
+                    "common/errors: The feature Shadowsocks outbound \"settings.servers\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
                         .to_string(),
                 ));
             }
+            // 官方 `ShadowsocksClientConfig.Build` 第二行 `PrintNonRemovalDeprecatedFeatureWarning`，
+            // 早于 port/password 检查，所以 handler 报错时这行 Warning 照样出现。
+            warn_protocol("shadowsocks");
+            let servers = out_servers(&st);
             let srv = &servers[0];
-            // 官方 `ShadowsocksServerConfig.Build` 只判 `Address == nil`：空串合法。
-            if srv.address.is_none() {
-                return Err(wrap("Shadowsocks server address is not set.".into()));
-            }
             if srv.port.unwrap_or(0) == 0 {
                 return Err(wrap("Invalid Shadowsocks port.".into()));
             }
@@ -1472,22 +1469,18 @@ infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\"
             }
         }
         "trojan" => {
-            // 官方 `TrojanClientConfig.Build` 第一行就 `PrintNonRemovalDeprecatedFeatureWarning`，
-            // 早于 servers/address/port/password 的检查，所以 handler 报错时这行 Warning 照样出现。
-            warn_protocol("trojan");
-            let servers = out_servers(&st);
-            if servers.len() != 1 {
+            // v26.12.22：`settings.servers` 已移除，迁移错误压过协议弃用告警。
+            if st.servers.is_some() {
                 return Err(wrap(
-                    "Trojan settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead"
+                    "common/errors: The feature Trojan outbound \"settings.servers\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
                         .to_string(),
                 ));
             }
+            // 官方 `TrojanClientConfig.Build` 第二行 `PrintNonRemovalDeprecatedFeatureWarning`，
+            // 早于 port/password 的检查，所以 handler 报错时这行 Warning 照样出现。
+            warn_protocol("trojan");
+            let servers = out_servers(&st);
             let srv = &servers[0];
-            // 官方判 `rec.Address == nil`：只有字段缺省/`null` 才算没写，空串是合法值
-            // （后面 `validateOutboundTransportSecurity` 把空串当非公网地址放行）。
-            if srv.address.is_none() {
-                return Err(wrap("Trojan server address is not set.".into()));
-            }
             if srv.port.unwrap_or(0) == 0 {
                 return Err(wrap("Invalid Trojan port.".into()));
             }
@@ -1503,41 +1496,32 @@ infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\"
             }
         }
         "vmess" => {
-            let vnext = out_vnexts(&st);
-            if vnext.len() != 1 {
+            // v26.12.22：`settings.vnext` 已移除，只剩扁平写法（address/port/id 在 settings 上）。
+            if st.vnext.is_some() {
                 return Err(wrap(
-                    "VMess settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VMess outbounds and routing balancer instead"
+                    "common/errors: The feature VMess outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
                         .to_string(),
                 ));
             }
-            let rec = &vnext[0];
-            if rec.users.len() != 1 {
-                return Err(wrap(
-                    "VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead"
-                        .to_string(),
-                ));
-            }
-            // 同 vless：只有字段缺省/`null` 才算未设置。
-            if rec.address.is_none() {
-                return Err(wrap("VMess vnext: \"address\" is not set".into()));
-            }
+            let rec = &out_vnexts(&st)[0];
             check_uuid_official(&rec.users[0].id).map_err(wrap)?;
         }
         "socks" | "http" => {
-            let up = o.protocol.to_ascii_uppercase();
-            let servers = out_servers(&st);
-            if servers.len() != 1 {
+            // v26.12.22：`settings.servers` 已移除，只剩扁平写法。
+            let feature = if o.protocol == "socks" {
+                "SOCKS"
+            } else {
+                "HTTP"
+            };
+            if st.servers.is_some() {
                 return Err(wrap(format!(
-                    "{up} settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple {up} outbounds and routing balancer instead"
-                )));
-            }
-            if servers[0].users.len() > 1 {
-                return Err(wrap(format!(
-                    "{up} servers: \"users\" should have one member at most. Multiple members in \"users\" should use multiple {up} outbounds and routing balancer instead"
+                    "common/errors: The feature {feature} outbound \"settings.servers\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
                 )));
             }
         }
         "blackhole" => {
+            // 官方 `BlackholeConfig.Build` 第一行就打弃用提示，成功路径同样可见。
+            warn_protocol("blackhole");
             if let Some(r) = st.response.as_ref() {
                 let kind = r.kind.clone().unwrap_or_default().to_ascii_lowercase();
                 match kind.as_str() {
@@ -1722,7 +1706,7 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                     let has_level = r.log_level.as_deref().is_some_and(|s| !s.is_empty());
                     if !block && (delay || has_level) {
                         return Err(wrap(
-                            "delay and logLevel are only supported for block finalRules".into(),
+                            "delay, logLevel and reply are only supported for firewall action block".into(),
                         ));
                     }
                     if block && has_level {
@@ -1730,7 +1714,7 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                         match level.as_str() {
                             "" | "info" | "none" | "debug" | "warning" | "error" => {}
                             other => {
-                                return Err(wrap(format!("unknown finalRules.logLevel: {other}")))
+                                return Err(wrap(format!("unknown firewall.logLevel: {other}")))
                             }
                         }
                     }
@@ -1747,19 +1731,14 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
             }
         }
         "vless" => {
-            let vnext = out_vnexts(&st);
-            if vnext.len() != 1 {
+            // v26.12.22：`settings.vnext` 已移除，只剩扁平写法。
+            if st.vnext.is_some() {
                 return Err(wrap(
-                    "VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VLESS outbounds and routing balancer instead"
+                    "common/errors: The feature VLESS outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
                         .to_string(),
                 ));
             }
-            let rec = &vnext[0];
-            // 官方判的是 `rec.Address == nil`（字段缺省或 `null`）；空串是合法值，
-            // 会一路走到 `validateOutboundTransportSecurity` 再报安全传输。
-            if rec.address.is_none() {
-                return Err(wrap("VLESS vnext: \"address\" is not set".into()));
-            }
+            let rec = &out_vnexts(&st)[0];
             // 简化写法（顶层 `address`）下官方在用户循环里调 `c.Reverse.Build()`，
             // 位置早于 `uuid.ParseString`：`reverse` 存在但 `tag` 缺失/为空就报这条。
             if st.address.is_some() {
@@ -1821,12 +1800,6 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                         }
                     }
                 }
-            }
-            if rec.users.len() != 1 {
-                return Err(wrap(
-                    "VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead"
-                        .to_string(),
-                ));
             }
             let user = &rec.users[0];
             check_uuid_official(&user.id).map_err(wrap)?;
@@ -2457,8 +2430,7 @@ infra/conf: failed to build inbound handler for protocol vless > {e}"
             let dec = st.decryption.clone().unwrap_or_default();
             if crate::confpb::parse_mlkem(&dec, true).is_none() && dec != "none" {
                 let e = if dec.is_empty() {
-                    "VLESS settings: please add/set \"decryption\":\"none\" to every settings"
-                        .to_string()
+                    "VLESS settings: please add/set \"decryption\":\"none\"".to_string()
                 } else {
                     format!("VLESS settings: unsupported \"decryption\": {dec}")
                 };
@@ -3060,8 +3032,23 @@ infra/conf: Failed to build MASQUE config. > infra/conf: {e}"
                 return Err("masque outbound: empty path".to_string());
             }
         }
-        // 官方 `buildFinalRule` 对仍在用 `blockDelay` 的规则逐条提示迁移到 `delay`。
+        // 官方 `FreedomClientConfig.Build`：只要写了 `finalRules` 就先整体提示迁移到
+        // `firewall`，逐条 Build 时再对 `blockDelay` 单独提示迁移到 `firewall.delay`。
         if o.protocol_is("freedom") {
+            let has_final_rules = o
+                .settings
+                .as_ref()
+                .and_then(|s| s.final_rules.as_ref())
+                .is_some();
+            if has_final_rules {
+                // 官方同样走异步 logger：freedom 自己报错时这一行会丢，成功路径稳定可见。
+                crate::app::log::warn_create_phase(
+                    "common/errors: This feature finalRules is deprecated, will be removed soon \
+and being migrated to firewall. Please update your config(s) according to release note and \
+documentation before removal."
+                        .to_string(),
+                );
+            }
             let has_block_delay = o
                 .settings
                 .as_ref()
@@ -3069,9 +3056,9 @@ infra/conf: Failed to build MASQUE config. > infra/conf: {e}"
                 .map(|rules| rules.iter().any(|r| r.block_delay.is_some()))
                 .unwrap_or(false);
             if has_block_delay {
-                warn_pending(
-                    "common/errors: This feature finalRules.blockDelay is deprecated, will be removed soon \
-and being migrated to finalRules.delay. Please update your config(s) according to release note and \
+                crate::app::log::warn_create_phase(
+                    "common/errors: This feature firewall.blockDelay is deprecated, will be removed soon \
+and being migrated to firewall.delay. Please update your config(s) according to release note and \
 documentation before removal."
                         .to_string(),
                 );
@@ -3101,7 +3088,7 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
         validate_out_protocol(o)?;
         // trojan / shadowsocks 出站的弃用告警已在 handler 分支开头打（要早于 handler 自己的
         // 报错），这里跳过避免重复（实测 ss 出站成功时原本会打两遍）。
-        if !o.protocol_is_any(&["trojan", "shadowsocks"]) {
+        if !o.protocol_is_any(&["trojan", "shadowsocks", "blackhole"]) {
             warn_protocol(&o.protocol);
         }
         warn_freedom_strategy(o);
