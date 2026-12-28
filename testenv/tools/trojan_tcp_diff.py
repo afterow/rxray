@@ -122,19 +122,41 @@ def freedom_settings(case):
     }
 
 
-def connect(port, dst_host, dst_port, password=PASSWORD, cmd=1):
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
-    s = ctx.wrap_socket(raw, server_hostname="localhost")
-    s.sendall(
+def stream_of(case, crt, key):
+    if case.get("plain"):
+        return {"network": "tcp", "security": "none"}
+    return {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {"certificates": [{"certificateFile": crt, "keyFile": key}]},
+    }
+
+
+def connect(port, dst_host, dst_port, password=PASSWORD, cmd=1, plain=False, split=0):
+    """`plain=True` 时走 `security: none` 的裸 TCP；`split` 为握手头分几段写。"""
+    if plain:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    else:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s = ctx.wrap_socket(raw, server_hostname="localhost")
+    head = (
         hashlib.sha224(password.encode()).hexdigest().encode()
         + b"\r\n"
         + bytes([cmd])
         + addr_header(dst_host, dst_port)
         + b"\r\n"
     )
+    if split <= 1:
+        s.sendall(head)
+    else:
+        # 每段长度均分，段间小睡，模拟分片写。
+        step = max(1, len(head) // split)
+        for off in range(0, len(head), step):
+            s.sendall(head[off:off + step])
+            time.sleep(0.03)
     return s
 
 
@@ -158,13 +180,7 @@ def run(binary, case, backend, silent):
                 "port": port,
                 "protocol": "trojan",
                 "settings": {"clients": [{"password": PASSWORD}]},
-                "streamSettings": {
-                    "network": "tcp",
-                    "security": "tls",
-                    "tlsSettings": {
-                        "certificates": [{"certificateFile": crt, "keyFile": key}]
-                    },
-                },
+                "streamSettings": stream_of(case, crt, key),
             }
         ],
         "outbounds": [{"protocol": "freedom", "settings": freedom_settings(case)}],
@@ -188,7 +204,7 @@ def run(binary, case, backend, silent):
     deadline = time.time() + 8.0
     while time.time() < deadline:
         try:
-            s = connect(port, "127.0.0.1", backend.port)
+            s = connect(port, "127.0.0.1", backend.port, plain=case.get("plain", False), split=case.get("split", 0))
         except OSError:
             time.sleep(0.2)
             continue
@@ -200,7 +216,7 @@ def run(binary, case, backend, silent):
         time.sleep(0.2)
     if res["up"]:
         try:
-            res.update(case["probe"](port, backend, silent))
+            res.update(case["probe"](port, backend, silent, case))
         except OSError as e:
             res["io_error"] = str(e)[:60]
     p.terminate()
@@ -212,24 +228,24 @@ def run(binary, case, backend, silent):
     return res
 
 
-def probe_roundtrip(port, backend, silent):
-    s = connect(port, "127.0.0.1", backend.port)
+def probe_roundtrip(port, backend, silent, case):
+    s = connect(port, "127.0.0.1", backend.port, plain=case.get("plain", False), split=case.get("split", 0))
     s.sendall(b"ping")
     out = recv_some(s, 64, 2.0)
     s.close()
     return {"data": out}
 
 
-def probe_domain(port, backend, silent):
-    s = connect(port, "localhost", backend.port)
+def probe_domain(port, backend, silent, case):
+    s = connect(port, "localhost", backend.port, plain=case.get("plain", False))
     s.sendall(b"ping")
     out = recv_some(s, 64, 2.0)
     s.close()
     return {"data": out}
 
 
-def probe_big(port, backend, silent):
-    s = connect(port, "127.0.0.1", backend.port)
+def probe_big(port, backend, silent, case):
+    s = connect(port, "127.0.0.1", backend.port, plain=case.get("plain", False), split=case.get("split", 0))
     payload = b"x" * 200000
     got = b""
     try:
@@ -246,9 +262,27 @@ def probe_big(port, backend, silent):
     return {"len": len(got), "head": got[:5], "tail_ok": got[-4:] == b"xxxx"}
 
 
-def probe_half_close(port, backend, silent):
-    """写完后半关：官方把 EOF 透传给后端，后端回完数据再关。"""
+def probe_big_1m(port, backend, silent, case):
     s = connect(port, "127.0.0.1", backend.port)
+    payload = b"z" * (1 << 20)
+    got = b""
+    try:
+        s.sendall(payload)
+        s.settimeout(15.0)
+        while len(got) < len(payload) + 5:
+            b = s.recv(65536)
+            if not b:
+                break
+            got += b
+    except OSError:
+        pass
+    s.close()
+    return {"full": len(got) >= len(payload) + 5, "head": got[:5], "tail_ok": got[-4:] == b"zzzz"}
+
+
+def probe_half_close(port, backend, silent, case):
+    """写完后半关：官方把 EOF 透传给后端，后端回完数据再关。"""
+    s = connect(port, "127.0.0.1", backend.port, plain=case.get("plain", False), split=case.get("split", 0))
     s.sendall(b"bye")
     try:
         s.unwrap()
@@ -259,18 +293,18 @@ def probe_half_close(port, backend, silent):
     return {"closed": True}
 
 
-def probe_refused(port, backend, silent):
+def probe_refused(port, backend, silent, case):
     """目标端口没人监听：官方直接关连接（不回数据）。"""
     dead = free_tcp_port(31500, 200)
-    s = connect(port, "127.0.0.1", dead)
+    s = connect(port, "127.0.0.1", dead, plain=case.get("plain", False))
     s.sendall(b"ping")
     out = recv_some(s, 64, 1.5)
     s.close()
     return {"data": out}
 
 
-def probe_default_block(port, backend, silent):
-    s = connect(port, "127.0.0.1", backend.port)
+def probe_default_block(port, backend, silent, case):
+    s = connect(port, "127.0.0.1", backend.port, plain=case.get("plain", False), split=case.get("split", 0))
     s.sendall(b"ping")
     out = recv_some(s, 64, 1.0)
     s.close()
@@ -284,6 +318,9 @@ CASES = [
     {"name": "客户端半关", "probe": probe_half_close},
     {"name": "目标端口无人监听", "probe": probe_refused},
     {"name": "默认私网阻断（无 finalRules）", "default_block": True, "probe": probe_default_block},
+    {"name": "明文 tcp（security none）", "plain": True, "probe": probe_roundtrip},
+    {"name": "握手头分三段写", "split": 3, "probe": probe_roundtrip},
+    {"name": "1MB 双向", "probe": probe_big_1m},
 ]
 
 

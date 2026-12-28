@@ -114,6 +114,11 @@ async fn fallback_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     crate::vless_server::fallback_forward(stream, pick.fb, first, peer, local).await
 }
 
+/// 官方 `proxy/trojan/server.go:174` 的首包判定：`firstLen < 58 || first[56] != '\r'` 即非 trojan。
+fn first_looks_like_trojan(n: usize, buf: &[u8]) -> bool {
+    n >= 58 && buf.get(56) == Some(&b'\r')
+}
+
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     users: &TrojanUserTable,
@@ -175,40 +180,14 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     };
     // 官方 `proxy/trojan/server.go:163`：先读首包（`buf.FromBytes` 一次读），
     // `firstLen < 58 || first[56] != '\r'` 判为非 trojan；失败且配了 fallbacks 时回放首包转发。
-    // 官方 `first.ReadFrom(conn)` 一次读到多少算多少；这里在不足 58 字节时最多再等 100ms，
-    // 避免分两次写的合法客户端被误判成非 trojan（rxray 客户端即如此）。
-    let mut first = vec![0u8; 2048];
-    let mut n = 0usize;
+    // 官方 `first.ReadFrom(conn)` 是**一次**读：读到多少算多少，不足 58 字节直接判非 trojan，
+    // 不再等后续分片（官方实测：握手头分三段写时 `firstLen = 22` → `not trojan protocol` 并断链）。
+    // 缓冲取官方的 `buf.Size`（64KiB），保证 `firstLen` 与之同量级。
+    let mut first = vec![0u8; 64 * 1024];
     let handshake_deadline = tokio::time::Instant::now() + crate::app::policy::handshake_timeout();
     // 官方 `proxy/trojan/server.go`：首包及后续请求字段共用一个握手读截止时间。
-    crate::app::policy::handshake_read_until(handshake_deadline, async {
-        loop {
-            let r = if n == 0 {
-                stream.read(&mut first).await
-            } else {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    stream.read(&mut first[n..]),
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(_) => break Ok(()),
-                }
-            };
-            match r {
-                Ok(0) => break Ok(()),
-                Ok(k) => {
-                    n += k;
-                    if n >= 58 {
-                        break Ok(());
-                    }
-                }
-                Err(e) => break Err(e),
-            }
-        }
-    })
-    .await?;
+    let n = crate::app::policy::handshake_read_until(handshake_deadline, stream.read(&mut first))
+        .await?;
     // 官方 `first.ReadFrom(conn)` 一个字节都没读到（对端连上就关，如健康检查探活）时
     // 直接返回 `failed to read first request`，由入站层打成
     // `connection ends > proxy/trojan: failed to read first request > EOF`，且**不**打
@@ -221,7 +200,7 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
     }
     crate::session::log_info(sid, &format!("proxy/trojan: firstLen = {n}"));
-    if n < 58 || first[56] != b'\r' {
+    if !first_looks_like_trojan(n, &first) {
         rejected("proxy/trojan: not trojan protocol");
         if !fallbacks.is_empty() {
             return run_fallback(
@@ -1181,6 +1160,22 @@ mod route_tests {
             "proxy/trojan: not a valid user",
             "proxy/trojan: not a valid user"
         );
+    }
+
+    #[test]
+    fn first_read_must_contain_full_password_line() {
+        // 官方 `first.ReadFrom(conn)` 只读一次：握手头分片写时首读只有 22 字节 → 判非 trojan。
+        let mut buf = vec![0u8; 64 * 1024];
+        buf[..56].fill(b'0');
+        buf[56] = b'\r';
+        buf[57] = b'\n';
+        assert!(first_looks_like_trojan(58, &buf));
+        assert!(first_looks_like_trojan(200, &buf));
+        assert!(!first_looks_like_trojan(57, &buf));
+        assert!(!first_looks_like_trojan(22, &buf));
+        assert!(!first_looks_like_trojan(0, &buf));
+        buf[56] = b'x';
+        assert!(!first_looks_like_trojan(58, &buf));
     }
 
     #[test]
