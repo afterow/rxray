@@ -1720,3 +1720,34 @@ socksout / mux / trojan_server / `socks_connect_line`）统一改走它，源地
 - 告警落盘时点：入站 handler 失败（如 vless 空 uuid）时 transport 与 REALITY 的 Warning
   已经在输出里；出站失败时全部入站的 transport / REALITY / 协议告警都已在输出里。
   jsonspan 的失败快速路径因此要按入站顺序补打，而不是等到实体校验末尾统一入队。
+
+## mux / xudp 侧的已知差异（2026-12-28）
+
+这一轮把 mux 的收尾路径、大流量、非裸传输、入站方向都补成了对拍工具，逐条实测下来还剩
+四处「官方行为已确认、本仓暂未实现或实现路径不同」的差异，都写在对应工具的说明里，
+脚本会把它们单列、不判失败。汇总在这里，方便后续决定要不要动：
+
+- **载波写失败的那一行**：官方在载波 socket 写失败时打
+  `common/mux: failed to handler mux client connection > <pkg>: connection ends > <pkg>:
+  failed to transfer request payload > write tcp <local>-><carrier_peer>: write: broken pipe`。
+  它需要载波的本端随机端口，而本仓的 mux worker 只拿到包好的 `Transport`，拨号时的
+  `local_addr` 没有贯通下来；补齐要把 `open_transport` 的返回改成带地址的结构，牵动四条
+  载波路径与 xudp 池的调用点。见 `testenv/tools/mux_carrier_drop_diff.py`。
+- **xudp 的子流归属**：官方服务端按 `GlobalID` 建**一个**会话，首个目标 dispatch 后，后续
+  目标的数据报自带头、目标在包里，info 级别不再出行（`received request` 1 条、
+  `XUDP new` 1 条、`hit` 0 条）；`XUDP hit` 的真实语义是「同 global_id 的第二条子流迁移会话」，
+  不是「第二个目标」。本仓按 `(host, port)` 拆子流，于是 received=N、hit=N-1。端到端行为
+  等价（N 个目标全通）。要改成官方那样得重做 xudp 的帧头与分发。
+  见 `testenv/tools/xudp_multi_target_diff.py`。
+- **xhttp 上的 mux 载波**：官方与本仓都不通（三条请求都没回显），但官方客户端会多打三条
+  `common/mux: failed to read metadata > io: read/write on closed pipe`，本仓没有。本仓协议层
+  没有「子流建立时读回程 metadata」这一步，凭空补这行不严谨，先记着。
+  见 `testenv/tools/mux_ws_transport_diff.py` 的说明。
+- **`udp443: skip` 且首包就是 443**：官方把整条关联绑到该目标、后续非 443 的包被丢弃
+  （载波 0、回显 False），本仓后续包仍照常走载波。这条只在「skip + 首包 443」这种组合下
+  可观测，改动点在 socks UDP 关联的首包判定。
+
+反过来说，这一轮确认**已经等价**的：子流半关时发 END 帧与 `session N ends.` 行（五种出站）、
+载波建立的两行客户端日志（vless/vmess/ss/ss2022/trojan，含 ss 的 `TCP:` 前缀与 ss2022 的
+顺序相反）、载波被掐断后残留子流的收尾行、1MB 与 8192 字节的帧切分、ws/httpupgrade/grpc
+上的 TCP 子流与 xudp、以及官方当客户端打本仓四种入站（含 xudp）。
