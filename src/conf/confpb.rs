@@ -1356,11 +1356,12 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
     let multiplex = build_vless_multiplex(obj.get_ci("multiplex").unwrap_or(&Value::Null))?;
     // 扁平写法下 address 缺失/空串都不报地址错：官方用零值 Address 继续走，由
     // 「vless without TLS …」这条前置校验兜底。
-    let address = obj
-        .get_ci("address")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    // 与 vmess 同源：官方 `VLessOutboundConfig.Address` 也是值类型 `conf.Address`，
+    // 字段缺省 → `net.AnyIP`（`0.0.0.0` 的 IPv4 零地址），显式空串才是空域名。
+    let address = match obj.get_ci("address").and_then(|v| v.as_str()) {
+        Some(text) => text.to_string(),
+        None => "0.0.0.0".to_string(),
+    };
     let port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
     let mut user_obj: Map<String, Value> = Map::new();
     for key in [
@@ -1512,11 +1513,13 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
     if let Some(e) = removed_nested_settings(&obj, "VMess", "vnext") {
         return Err(e);
     }
-    let address = obj
-        .get_ci("address")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    // 官方 `VMessOutboundConfig.Address` 是值类型 `conf.Address`：字段缺省时内嵌的
+    // `net.Address` 为 nil，`Build()` 走 `net.NewIPOrDomain(net.AnyIP)`（写 `0.0.0.0`
+    // 的 IPv4 零地址）；只有显式 `"address": ""` 才会被解析成空域名。
+    let address = match obj.get_ci("address").and_then(|v| v.as_str()) {
+        Some(text) => text.to_string(),
+        None => "0.0.0.0".to_string(),
+    };
     let port = obj.get_ci("port").and_then(|v| v.as_u64()).unwrap_or(0);
     let mut user_obj: Map<String, Value> = Map::new();
     for key in ["id", "security", "experiments", "level", "email"] {
@@ -26495,7 +26498,7 @@ mod vless_outbound_build_gap_tests {
             "encryption": "none"
         }))
         .unwrap();
-        assert_eq!(out["vnext"]["address"].as_str(), Some(""));
+        assert_eq!(out["vnext"]["address"].as_str(), Some("0.0.0.0"));
     }
 
     #[test]
@@ -26842,11 +26845,19 @@ mod vmess_outbound_build_gap_tests {
 
     #[test]
     fn vmo_missing_address_tolerated() {
-        // 扁平 vmess 出站不校验 address：官方 ServerEndpoint 的地址为 nil，序列化时整个
-        // 字段缺省（vless 侧同位置写成空串，沿用既有差异）。
+        // 扁平 vmess 出站不校验 address：字段缺省时官方 `conf.Address.Build()` 给
+        // `net.AnyIP`，序列化成 IPv4 零地址 `0.0.0.0`（实测 `convert pb` 字节可对拍）。
         let out = build_vmess_outbound(&json!({"port": 443, "id": UUID_A})).unwrap();
-        assert_eq!(out["port"].as_u64(), Some(443));
-        assert!(!out.as_object().unwrap().contains_key("address"));
+        let rec = out["Receiver"].as_object().expect("Receiver");
+        assert_eq!(rec["address"].as_str(), Some("0.0.0.0"));
+        assert_eq!(rec["port"].as_u64(), Some(443));
+    }
+
+    #[test]
+    fn vmo_explicit_empty_address_is_empty_domain() {
+        // 显式 `"address": ""` 走 `ParseAddress("")`，得到空域名而不是 AnyIP。
+        let out = build_vmess_outbound(&json!({"address": "", "port": 443, "id": UUID_A})).unwrap();
+        assert_eq!(out["Receiver"]["address"].as_str(), Some(""));
     }
 
     #[test]
