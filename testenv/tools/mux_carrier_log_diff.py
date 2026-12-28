@@ -43,7 +43,8 @@ SERVER_CARRIER = {
     "vless": "received request for tcp:v1.mux.cool:0",
     "vmess": "received request for tcp:v1.mux.cool:0",
     "ss": "tunnelling request to tcp:v1.mux.cool:9527",
-    "ss2022": "tunnelling request to tcp:v1.mux.cool:9527",
+    # ss2022 的入站文案是单 l 的 `tunneling`，且带自己的包名前缀。
+    "ss2022": "proxy/shadowsocks_2022: tunneling request to tcp:v1.mux.cool:9527",
     "trojan": "received request for tcp:v1.mux.cool:9527",
 }
 

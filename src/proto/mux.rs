@@ -1319,6 +1319,7 @@ impl Worker {
             id,
             target,
             started: false,
+            ended: false,
             rx,
             pending: None,
             worker: Arc::clone(self),
@@ -1330,6 +1331,8 @@ pub struct MuxSession {
     id: u16,
     target: Target,
     started: bool,
+    /// 已经发过 END 帧（半关写侧或 Drop）。官方子流的 END 只发一次。
+    ended: bool,
     rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     pending: Option<Vec<u8>>,
     worker: Arc<Worker>,
@@ -1425,6 +1428,10 @@ impl Drop for MuxSession {
     fn drop(&mut self) {
         self.worker.sessions.lock_ok().remove(&self.id);
         self.worker.active.fetch_sub(1, Ordering::SeqCst);
+        if self.ended {
+            return;
+        }
+        self.ended = true;
         let frame = encode_frame(self.id, STATUS_END, 0, None, None);
         let _ = self.worker.out.send(frame);
     }
@@ -1465,6 +1472,17 @@ impl AsyncWrite for MuxSession {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // 官方 `common/mux/client.go` 的子流读到 EOF 后调 `Close()`，给对端发一帧
+        // END（不带数据）；服务端据此关掉整条子流并打 `session N ends.`。
+        // 本仓原先 shutdown 是空实现，上行半关时对端收不到 END，服务端就少了这一行
+        // （2026-12-28 逐行对拍：仅本仓缺 `common/mux: session 1 ends. > io: read/write
+        // on closed pipe`，数据面双方一致都不回包）。
+        let me = self.get_mut();
+        if !me.ended {
+            me.ended = true;
+            let frame = encode_frame(me.id, STATUS_END, 0, None, None);
+            let _ = me.worker.out.send(frame);
+        }
         Poll::Ready(Ok(()))
     }
 }
