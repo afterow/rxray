@@ -732,7 +732,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Ss2022Io<S> {
         // 服务端把头部与首个载荷一起发出，因此
         // 客户端不能在读数据前阻塞等待头部。
         while self.is_client && !self.r_header_done {
-            let need = self.method.key_len() + 11 + 2 * self.method.key_len() + 16;
+            // 响应头 = 服务端 salt(key_len) + AEAD(1 类型 + 8 时间戳 + key_len 回显
+            // 客户端 salt + 2 首块长度)，标签 16 字节。首块载荷紧随其后，
+            // 其长度由 fixed 里的 u16 给出，无法预先并入阈值——按官方布局只等到 fixed 收全。
+            let need = self.method.key_len() + (11 + self.method.key_len() + 16);
             if self.in_buf.len() >= need {
                 if let Err(e) = self.parse_response_header() {
                     return Poll::Ready(Err(e));
@@ -943,6 +946,49 @@ mod tests {
         // 官方 `ErrInvalidRequest` = `invalid request`（由 inbound 收尾行原样带出）。
         assert_eq!(err.to_string(), "invalid request");
         assert!(io.chosen_user.is_none());
+    }
+
+    /// 客户端读响应头：官方布局是「salt + AEAD(1 类型 + 8 时间戳 + 回显 salt + u16 首块长度)
+    /// + AEAD(首块载荷)」，首块长度由 fixed 里的 u16 给出。此前阈值按固定的
+    /// `11 + 2*key_len + 16` 估算，会把只在 fixed 收全时就该出数据的短响应一直挂着。
+    #[tokio::test]
+    async fn client_reads_short_response_header_without_extra_bytes() {
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let method = Method::Aes256Gcm;
+        let klen = method.key_len();
+        let psk = vec![0x21u8; 32];
+        let pw = base64::engine::general_purpose::STANDARD.encode(&psk);
+        let (mut peer, local) = tokio::io::duplex(4096);
+        let mut io = client(local, method, &pw).expect("client");
+        io.write_request_header("1.2.3.4", 80, b"").await.unwrap();
+        let own_salt = io.own_salt.clone();
+        assert_eq!(own_salt.len(), klen);
+
+        let mut salt = vec![0x5au8; klen];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut salt[..]);
+        let sub = session_key(&psk, &salt, method);
+        let key = LessSafeKey::new(UnboundKey::new(method.algorithm(), &sub).unwrap());
+
+        let payload = b"hello";
+        let mut fixed = vec![1u8];
+        fixed.extend_from_slice(&now_secs().to_be_bytes());
+        fixed.extend_from_slice(&own_salt);
+        fixed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+
+        let mut wire = salt;
+        wire.extend_from_slice(&seal(&key, &fixed, 0));
+        wire.extend_from_slice(&seal(&key, payload, 1));
+        peer.write_all(&wire).await.unwrap();
+
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut out = [0u8; 5];
+            io.read_exact(&mut out).await.unwrap();
+            out
+        })
+        .await
+        .expect("短响应头必须在 fixed 收全后即可出数据");
+        assert_eq!(&got, payload);
     }
 
     #[test]
