@@ -1264,9 +1264,21 @@ pub(crate) async fn mux_acquire(
         });
         stream = Transport::Enc(plain);
     }
+    // 载波本端/对端地址：只有裸 TCP 载波拿得到，TLS / ws 等封装后取不到（传 None 不打）。
+    let carrier = match &stream {
+        Transport::Tcp(t) => match (t.local_addr(), t.peer_addr()) {
+            (Ok(l), Ok(p)) => Some((
+                "proxy/vless/outbound".to_string(),
+                l.to_string(),
+                p.to_string(),
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
     vless::write_mux_request(&mut stream, uuid, flow).await?;
     log_mux_carrier_tunnel("proxy/vless/outbound", server);
-    let worker = mux::Worker::new(stream, 2).await?;
+    let worker = mux::Worker::new_with_carrier(stream, 2, carrier).await?;
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
     list.retain(|e| e.worker.is_alive());

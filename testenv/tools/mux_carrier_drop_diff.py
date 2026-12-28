@@ -10,9 +10,9 @@
   common/mux: failed to handler mux client connection > <pkg>: connection ends > <pkg>:
   failed to transfer request payload > write tcp <local>-><carrier_peer>: write: broken pipe
 
-已知差异（登记，不判失败）：本仓目前**没有**最后这一行 —— 它需要载波 socket 的本端地址
-（随机端口），而本仓的 mux worker 只拿到包好的 Transport，没把拨号时的 local_addr 贯通下来。
-补齐要把 open_transport 的返回改成带地址的结构，改动面大，先登记。脚本会把它单列出来。
+这一行需要载波 socket 的本端地址：裸 TCP 载波能取到，本仓在 vless 的 mux 载波拨号后把
+(local, peer) 传给 worker，写失败时补打；TLS / ws 等被封装的传输取不到地址，不打
+（这条用例就是裸 TCP，两侧都该有）。
 
 用法：python3 testenv/tools/mux_carrier_drop_diff.py --rxray /abs/path/rxray
 """
@@ -79,16 +79,16 @@ def run(server_bin, client_bin):
         time.sleep(0.5)
         srv.stop()
         time.sleep(1.5)
-        keep, known = [], 0
+        keep, known = [], []
         for raw in open(cli.log_path, errors="replace").read().splitlines():
             body = raw.split("] ", 1)[-1] if "] " in raw else raw
             if "mux" not in body:
                 continue
             if KNOWN in body:
-                known += 1
+                known.append(norm(body))
                 continue
             keep.append(norm(body))
-        return sorted(keep), known
+        return sorted(keep), sorted(known)
     finally:
         for c in cons:
             try:
@@ -106,10 +106,10 @@ def main():
     mine = os.path.abspath(a.rxray)
     base, base_known = run(V.OFFICIAL, V.OFFICIAL)
     got, got_known = run(V.OFFICIAL, mine)
-    print(f"官方：子流行 {len(base)} 条，known 行 {base_known} 条")
-    print(f"本仓：子流行 {len(got)} 条，known 行 {got_known} 条")
-    if base == got:
-        print("OK   载波断开后残留子流的收尾日志一致（已知差异行已单列）")
+    print(f"官方：子流行 {len(base)} 条，载波收尾行 {len(base_known)} 条")
+    print(f"本仓：子流行 {len(got)} 条，载波收尾行 {len(got_known)} 条")
+    if base == got and base_known == got_known:
+        print("OK   载波断开后残留子流的收尾日志一致（含载波写失败那一行）")
         code = 0
     else:
         print("DIFF 载波断开后收尾日志不一致")
@@ -121,6 +121,13 @@ def main():
             print("   仅本仓:", l)
         code = 1
     if base_known != got_known:
+        print("DIFF 载波写失败那一行不一致")
+        for l in base_known:
+            if l not in got_known:
+                print("   仅官方:", l)
+        for l in got_known:
+            if l not in base_known:
+                print("   仅本仓:", l)
         print(f"NOTE 已知差异行数不同（官方 {base_known} / 本仓 {got_known}）：{KNOWN} 未实现")
     return code
 

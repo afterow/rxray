@@ -1210,11 +1210,40 @@ impl Worker {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
     {
+        Self::new_with_carrier(stream, skip, None).await
+    }
+
+    /// 与 [`Worker::new`] 相同，额外带上载波的 (包名, 本端, 对端) 三元组。
+    ///
+    /// 官方 `common/mux/client.go` 的载波写失败时打
+    /// `failed to handler mux client connection > <pkg>: connection ends > <pkg>:
+    /// failed to transfer request payload > write tcp <local>-><peer>: write: broken pipe`；
+    /// 这行需要载波 socket 的本端地址，所以由拨号方在能拿到时传进来（裸 TCP 才有，
+    /// TLS / ws 等被封装的传输拿不到，传 `None` 时不打）。
+    pub async fn new_with_carrier<S>(
+        stream: S,
+        skip: usize,
+        carrier: Option<(String, String, String)>,
+    ) -> io::Result<Arc<Worker>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+    {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let carrier_task = carrier.clone();
         tokio::spawn(async move {
             while let Some(frame) = out_rx.recv().await {
                 if wr.write_all(&frame).await.is_err() {
+                    if let Some((pkg, local, peer)) = carrier_task.as_ref() {
+                        crate::log_line(
+                            crate::LogLevel::Info,
+                            &format!(
+                                "common/mux: failed to handler mux client connection > {pkg}: \
+connection ends > {pkg}: failed to transfer request payload > write tcp {local}->{peer}: \
+write: broken pipe"
+                            ),
+                        );
+                    }
                     break;
                 }
             }
