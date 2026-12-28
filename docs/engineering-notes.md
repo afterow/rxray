@@ -1743,8 +1743,11 @@ socksout / mux / trojan_server / `socks_connect_line`）统一改走它，源地
   可观测，改动点在 socks UDP 关联的首包判定。
 
 反过来说，这一轮确认**已经等价**的：载波写失败那一行（`Worker::new_with_carrier` 把裸 TCP
-载波的 local/peer 传进写任务，失败时按官方文案打；TLS / ws 这类封装传输取不到本端地址，
-官方那边这行同样依赖底层 socket，先只在裸 TCP 载波上对齐）、子流半关时发 END 帧与 `session N ends.` 行（五种出站）、
+载波的 local/peer 传进写任务，失败时按官方文案打；文案分两型——vless 带
+`proxy/vless/outbound: failed to transfer request payload` 段、shadowsocks 不带，由
+`CarrierFail.nested` 区分；另官方同一行里 syscall 名可能是 `write` 也可能是合并写导致的
+`writev`，属同一条日志的两种内核报错写法。TLS / ws 这类封装传输取不到本端地址，官方那边
+这行同样依赖底层 socket，先只在裸 TCP 载波上对齐）、子流半关时发 END 帧与 `session N ends.` 行（五种出站）、
 载波建立的两行客户端日志（vless/vmess/ss/ss2022/trojan，含 ss 的 `TCP:` 前缀与 ss2022 的
 顺序相反）、载波被掐断后残留子流的收尾行、1MB 与 8192 字节的帧切分、ws/httpupgrade/grpc
 上的 TCP 子流与 xudp、以及官方当客户端打本仓四种入站（含 xudp）。

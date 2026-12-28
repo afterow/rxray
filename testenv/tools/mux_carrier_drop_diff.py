@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""mux 载波被掐断后，客户端残留子流的收尾日志对拍。
+"""mux 载波被掐断后，客户端残留子流的收尾日志对拍（vless / shadowsocks）。
 
-场景：vless 出站开 mux，先顺序开 3 条子流（3 个 socks 长连到同一个 TCP 后端，都保持
-不关），再直接把服务端进程停掉，让载波 socket 断掉。随后观察客户端日志。
+场景：出站开 mux，先顺序开 3 条子流（3 个 socks 长连到同一个 TCP 后端，都保持不关），
+再直接把服务端进程停掉，让载波 socket 断掉。随后观察客户端日志。
 
 官方行为：每条存活的子流各打一行
   common/mux: failed to fetch all input > read tcp <local>-><sub_local>: use of closed network connection
 另外载波写失败时官方还打一行
-  common/mux: failed to handler mux client connection > <pkg>: connection ends > <pkg>:
-  failed to transfer request payload > write tcp <local>-><carrier_peer>: write: broken pipe
+  common/mux: failed to handler mux client connection > <pkg>: connection ends >
+  [<pkg>: failed to transfer request payload >] write tcp <local>-><carrier_peer>: write: broken pipe
 
-这一行需要载波 socket 的本端地址：裸 TCP 载波能取到，本仓在 vless 的 mux 载波拨号后把
-(local, peer) 传给 worker，写失败时补打；TLS / ws 等被封装的传输取不到地址，不打
-（这条用例就是裸 TCP，两侧都该有）。
+注意两种协议的文案不同：vless 带 `proxy/vless/outbound: failed to transfer request payload`
+这一段，shadowsocks 不带（实测）。这一行需要载波 socket 的本端地址：裸 TCP 载波能取到，
+本仓在 vless / 经典 ss 的 mux 载波拨号后把 (local, peer) 传给 worker，写失败时补打；
+TLS / ws 等被封装的传输取不到地址，不打。
 
 用法：python3 testenv/tools/mux_carrier_drop_diff.py --rxray /abs/path/rxray
 """
@@ -28,10 +29,12 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vmess_tcp_interop as V  # noqa: E402
 import xudp_diff as XU  # noqa: E402
+import ss_tcp_interop as ST  # noqa: E402
 
 SUBS = 3
 MUX = {"enabled": True, "concurrency": 8}
 KNOWN = "failed to handler mux client connection"
+SS_CASE = {"method": "aes-256-gcm", "password": "ss-a256", "final_rules": V.ALLOW_LOCAL}
 
 
 def s5(port, host, dport):
@@ -46,17 +49,37 @@ def s5(port, host, dport):
 def norm(line):
     line = re.sub(r"\[\d+\]", "[ID]", line)
     line = re.sub(r"(\d+\.\d+\.\d+\.\d+):\d+", r"\1:PORT", line)
+    # 官方把待写数据合并成一次 writev 时，syscall 名会是 writev；单次 write 时是 write。
+    # 两者是同一条收尾日志的两种内核报错写法，不构成差异。
+    line = re.sub(r"\bwritev\b", "write", line)
     return line
 
 
-def run(server_bin, client_bin):
+def cfg_vless(server_port, socks_port):
+    return XU.server_config(server_port), XU.client_config(socks_port, server_port, dict(MUX))
+
+
+def cfg_ss(server_port, socks_port):
+    case = dict(SS_CASE, mux=dict(MUX))
+    srv_cfg = ST.server_config(case, server_port)
+    cli_cfg = ST.client_config(case, socks_port, server_port)
+    srv_cfg["log"]["loglevel"] = "info"
+    cli_cfg["log"]["loglevel"] = "info"
+    return srv_cfg, cli_cfg
+
+
+CASES = [("vless", cfg_vless), ("ss", cfg_ss)]
+
+
+def run(server_bin, client_bin, make_cfg):
     tmp = tempfile.mkdtemp()
     be = V.TcpEcho()
     sp, cp = V.free_port(), V.free_port()
     while cp == sp:
         cp = V.free_port()
-    srv = V.Instance(server_bin, XU.server_config(sp), tmp, "srv")
-    cli = V.Instance(client_bin, XU.client_config(cp, sp, dict(MUX)), tmp, "cli")
+    srv_cfg, cli_cfg = make_cfg(sp, cp)
+    srv = V.Instance(server_bin, srv_cfg, tmp, "srv")
+    cli = V.Instance(client_bin, cli_cfg, tmp, "cli")
     cons = []
     try:
         end = time.time() + 8
@@ -104,31 +127,39 @@ def main():
     ap.add_argument("--rxray", required=True)
     a = ap.parse_args()
     mine = os.path.abspath(a.rxray)
-    base, base_known = run(V.OFFICIAL, V.OFFICIAL)
-    got, got_known = run(V.OFFICIAL, mine)
-    print(f"官方：子流行 {len(base)} 条，载波收尾行 {len(base_known)} 条")
-    print(f"本仓：子流行 {len(got)} 条，载波收尾行 {len(got_known)} 条")
-    if base == got and base_known == got_known:
-        print("OK   载波断开后残留子流的收尾日志一致（含载波写失败那一行）")
-        code = 0
-    else:
-        print("DIFF 载波断开后收尾日志不一致")
-        only_b = [l for l in base if l not in got]
-        only_g = [l for l in got if l not in base]
-        for l in only_b:
-            print("   仅官方:", l)
-        for l in only_g:
-            print("   仅本仓:", l)
-        code = 1
-    if base_known != got_known:
-        print("DIFF 载波写失败那一行不一致")
-        for l in base_known:
-            if l not in got_known:
-                print("   仅官方:", l)
-        for l in got_known:
-            if l not in base_known:
-                print("   仅本仓:", l)
-        print(f"NOTE 已知差异行数不同（官方 {base_known} / 本仓 {got_known}）：{KNOWN} 未实现")
+    code = 0
+    for name, cfg in CASES:
+        base, base_known = run(V.OFFICIAL, V.OFFICIAL, cfg)
+        got, got_known = run(V.OFFICIAL, mine, cfg)
+        print(f"[{name}] 官方：子流行 {len(base)} 条，载波收尾行 {len(base_known)} 条")
+        print(f"[{name}] 本仓：子流行 {len(got)} 条，载波收尾行 {len(got_known)} 条")
+        ok = True
+        if base == got:
+            print(f"[{name}] OK   载波断开后残留子流的收尾日志一致")
+        else:
+            print(f"[{name}] DIFF 载波断开后收尾日志不一致")
+            for l in base:
+                if l not in got:
+                    print("   仅官方:", l)
+            for l in got:
+                if l not in base:
+                    print("   仅本仓:", l)
+            ok = False
+        if base_known == got_known:
+            print(f"[{name}] OK   载波写失败那一行一致（含分段写法）")
+        else:
+            print(f"[{name}] DIFF 载波写失败那一行不一致")
+            for l in base_known:
+                if l not in got_known:
+                    print("   仅官方:", l)
+            for l in got_known:
+                if l not in base_known:
+                    print("   仅本仓:", l)
+            print(f"NOTE 官方 {len(base_known)} 条 / 本仓 {len(got_known)} 条")
+            ok = False
+        if not ok:
+            code = 1
+    print("全部一致" if code == 0 else "存在差异")
     return code
 
 
