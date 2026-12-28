@@ -4670,8 +4670,16 @@ mod outbound_detour_extract_gap_tests {
     }
 
     #[test]
-    fn oed_out_servers_empty_when_no_address_no_servers() {
-        assert!(out_servers(&config::OutSettings::default()).is_empty());
+    fn oed_out_servers_flat_default_is_single_endpoint() {
+        // 扁平写法永远只有一个端点（address 缺省给零值），旧 `servers` 才可能为空表。
+        let flat = out_servers(&config::OutSettings::default());
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].address, None);
+        let legacy = out_servers(&config::OutSettings {
+            servers: Some(Vec::new()),
+            ..Default::default()
+        });
+        assert!(legacy.is_empty());
     }
 
     // ---------- out_vnexts ----------

@@ -363,10 +363,11 @@ mod tests {
     }
 
     #[test]
-    fn shadowsocks_missing_servers_errors() {
+    fn shadowsocks_empty_settings_reports_port() {
+        // 26.12.22 的出站只剩扁平写法：空 settings 落到端口校验（旧 `servers` 缺失文案已废）。
         let err =
             build_err(r#"{"outbounds":[{"tag":"ss","protocol":"shadowsocks","settings":{}}]}"#);
-        assert!(err.contains("needs settings.servers"), "实际: {err}");
+        assert!(err.contains("Invalid Shadowsocks port."), "实际: {err}");
     }
 
     #[test]

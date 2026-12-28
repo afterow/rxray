@@ -11238,7 +11238,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
             serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("CrcCCgFpEowCCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxLnAQoICgYIuAgQuAga2gEqA3RjcFJFCjh4cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5maW5hbG1hc2suc2FsYW1hbmRlci5HZWNrb0NvbmZpZxIJCgJwdxAKGIAQUkcKNHhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay5ta2NwLmhlYWRlci5Db25maWcSDxINd3d3LmJhaWR1LmNvbVpDCi94cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5maW5hbG1hc2suc3Vkb2t1LkNvbmZpZxIQCgFzEgF4IAMoCToBYToBYhojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .decode("CrcCCgFpEowCCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxLnAQoICgYIuAgQuAga2gEqA3Jhd1JFCjh4cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5maW5hbG1hc2suc2FsYW1hbmRlci5HZWNrb0NvbmZpZxIJCgJwdxAKGIAQUkcKNHhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay5ta2NwLmhlYWRlci5Db25maWcSDxINd3d3LmJhaWR1LmNvbVpDCi94cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5maW5hbG1hc2suc3Vkb2t1LkNvbmZpZxIQCgFzEgF4IAMoCToBYToBYhojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -11251,7 +11251,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
         .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("CqoBCgFpEoMBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxJfCggKBgi4CBC4CBpTKgN0Y3BaTAo5eHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLmhlYWRlci5jdXN0b20uVENQQ29uZmlnEg8KAAoLCgko/wEyAQE6AXgaHwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .decode("CqoBCgFpEoMBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxJfCggKBgi4CBC4CBpTKgNyYXdaTAo5eHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLmhlYWRlci5jdXN0b20uVENQQ29uZmlnEg8KAAoLCgko/wEyAQE6AXgaHwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -11264,7 +11264,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
         .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("CtMBCgFpEqgBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKDAQoICgYIuAgQuAgadyoDdGNwUnAKLnhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay5ub2lzZS5Db25maWcSPggBEAIaLDgCQgQSAgECQgYIARgKIBRCAggEQgIIBUICCAZCBggCGAUgBUIGCAMYASADGgoIBRAGIAMwATgCGiMKHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEgIgARJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .decode("CtMBCgFpEqgBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKDAQoICgYIuAgQuAgadyoDcmF3UnAKLnhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay5ub2lzZS5Db25maWcSPggBEAIaLDgCQgQSAgECQgYIARgKIBRCAggEQgIIBUICCAZCBggCGAUgBUIGCAMYASADGgoIBRAGIAMwATgCGiMKHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEgIgARJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -11290,7 +11290,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
                 .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("CtUBCgFpEq4BCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKJAQoICgYIuAgQuAgafSoDdGNwUnYKLXhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay54ZG5zLkNvbmZpZxJFChoKFHN1Yi5sb25nLmV4YW1wbGUuY29tEDwYFBIlCgN1ZHASCjkuOS45Ljk6NTMYASoQCgRyZW5vEghzdGFuZGFyZBgCGh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
+            .decode("CtUBCgFpEq4BCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKJAQoICgYIuAgQuAgafSoDcmF3UnYKLXhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay54ZG5zLkNvbmZpZxJFChoKFHN1Yi5sb25nLmV4YW1wbGUuY29tEDwYFBIlCgN1ZHASCjkuOS45Ljk6NTMYASoQCgRyZW5vEghzdGFuZGFyZBgCGh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -11302,7 +11302,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
                 .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("Cp4BCgFpEnQKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnElAKCAoGCLgIELgIGkQqA3RjcGI9CgNiYnISCmFnZ3Jlc3NpdmUYgICgBiCAgJADKAEwgIAEOICAQECAgAhIgICAAVAeWApgAWgBcAF4ZIABARojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .decode("Cp4BCgFpEnQKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnElAKCAoGCLgIELgIGkQqA3Jhd2I9CgNiYnISCmFnZ3Jlc3NpdmUYgICgBiCAgJADKAEwgIAEOICAQECAgAhIgICAAVAeWApgAWgBcAF4ZIABARojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -11314,7 +11314,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
                 .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("CtAHCgFpEqkHCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKEBwoICgYIuAgQuAga9wYqA3RjcFrvBgoseHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnhtYy5Db25maWcSvgYKAnBhQt8EMIICWwIBAAKBgQCtynyKzpWGfxBx/ytcW1U0w4QBED5WhKT5bdu3Jrzn+vXbidpFXDlW0lx3Jjm8lWyHa9Wt8I3N0d5mCEkWSYqh2ASgATRlb1m09F5c9/5tMsw2jw/w5PQGaW+eSxOKSQEwPAUFrwfo3uFV9TBNAqEblSEb36ob84VfvpmP3drzmQIDAQABAoGAa1r9/DEJJQAxBHqAKpkw1VtBm/aQy5k83+gBJe6EGzlnzqolb1s9AGkKPYAbgmc7l5wBb2V983qFS7oqi936CGJp2IuGpnHui+c+RGDEi3YxFebcUBksmWdF0sbcpz2cUOlNpuy+6e4AZEfy4BCwtXCaPM3E6sx30+Wh5BHaZkECQQDmpNWXI3B2xtFQagnEyHAIbCbGRMLgi1Kek1L4o839x21jDVZlDnvIG46YvGO5dD0H8y1O8NxdldW0TP23IF41AkEAwOWaK4txadvtMLOTLK3hegW8hFwLdM+U70NuElHmki2NsdjMo9t8iasURyKkSWXkynGCJ8sgqvA4R+3cD9J8VQJAX/iav8cJVwMnubRF2FIm+/o0sC+Qf2q5uC5JShiu8Dh5dcvo9SfvrbZ5wWgyfsq1UoeHhN+IcpCUWe/narnXOQJAeK9uPK46n/ucM6s2em6zsm9iWgFonYW+bc/nTwj01CIyE8JLjn0lNtDVmAgBd3aLpWlNAG6jGq++1qnn0/JiHQJAD5QlQTU5yzPDgJSXL2L+W1N1Qqj822hgHc1ubj6BhNnREypQvwE4Cm6yieR7d/sCnZ4eWD/gsbLPxGrQh1IbeEqiATCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArcp8is6Vhn8Qcf8rXFtVNMOEARA+VoSk+W3btya85/r124naRVw5VtJcdyY5vJVsh2vVrfCNzdHeZghJFkmKodgEoAE0ZW9ZtPReXPf+bTLMNo8P8OT0BmlvnksTikkBMDwFBa8H6N7hVfUwTQKhG5UhG9+qG/OFX76Zj93a85kCAwEAAVIObWMuZXhhbXBsZS5jb21aIQoFU3RldmUSEFUOhADim0HUpxZEZlVEAAAaAnR2IgJ0cxofCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .decode("CtAHCgFpEqkHCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKEBwoICgYIuAgQuAga9wYqA3Jhd1rvBgoseHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnhtYy5Db25maWcSvgYKAnBhQt8EMIICWwIBAAKBgQCtynyKzpWGfxBx/ytcW1U0w4QBED5WhKT5bdu3Jrzn+vXbidpFXDlW0lx3Jjm8lWyHa9Wt8I3N0d5mCEkWSYqh2ASgATRlb1m09F5c9/5tMsw2jw/w5PQGaW+eSxOKSQEwPAUFrwfo3uFV9TBNAqEblSEb36ob84VfvpmP3drzmQIDAQABAoGAa1r9/DEJJQAxBHqAKpkw1VtBm/aQy5k83+gBJe6EGzlnzqolb1s9AGkKPYAbgmc7l5wBb2V983qFS7oqi936CGJp2IuGpnHui+c+RGDEi3YxFebcUBksmWdF0sbcpz2cUOlNpuy+6e4AZEfy4BCwtXCaPM3E6sx30+Wh5BHaZkECQQDmpNWXI3B2xtFQagnEyHAIbCbGRMLgi1Kek1L4o839x21jDVZlDnvIG46YvGO5dD0H8y1O8NxdldW0TP23IF41AkEAwOWaK4txadvtMLOTLK3hegW8hFwLdM+U70NuElHmki2NsdjMo9t8iasURyKkSWXkynGCJ8sgqvA4R+3cD9J8VQJAX/iav8cJVwMnubRF2FIm+/o0sC+Qf2q5uC5JShiu8Dh5dcvo9SfvrbZ5wWgyfsq1UoeHhN+IcpCUWe/narnXOQJAeK9uPK46n/ucM6s2em6zsm9iWgFonYW+bc/nTwj01CIyE8JLjn0lNtDVmAgBd3aLpWlNAG6jGq++1qnn0/JiHQJAD5QlQTU5yzPDgJSXL2L+W1N1Qqj822hgHc1ubj6BhNnREypQvwE4Cm6yieR7d/sCnZ4eWD/gsbLPxGrQh1IbeEqiATCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArcp8is6Vhn8Qcf8rXFtVNMOEARA+VoSk+W3btya85/r124naRVw5VtJcdyY5vJVsh2vVrfCNzdHeZghJFkmKodgEoAE0ZW9ZtPReXPf+bTLMNo8P8OT0BmlvnksTikkBMDwFBa8H6N7hVfUwTQKhG5UhG9+qG/OFX76Zj93a85kCAwEAAVIObWMuZXhhbXBsZS5jb21aIQoFU3RldmUSEFUOhADim0HUpxZEZlVEAAAaAnR2IgJ0cxofCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -11327,7 +11327,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
         .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("CskBCgFpEqIBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxJ+CggKBgi4CBC4CBpyKgN0Y3BSawoueHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnJlYWxtLkNvbmZpZxI5CgRodHRwEg1oLmV4YW1wbGUuY29tGgI4MCIFdG9rLzEqA2EgYjIMMS4yLjMuNDozNDc4QgRpcHY0Gh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
+            .decode("CskBCgFpEqIBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxJ+CggKBgi4CBC4CBpyKgNyYXdSawoueHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnJlYWxtLkNvbmZpZxI5CgRodHRwEg1oLmV4YW1wbGUuY29tGgI4MCIFdG9rLzEqA2EgYjIMMS4yLjMuNDozNDc4QgRpcHY0Gh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -25120,9 +25120,9 @@ mod stream_settings_build_gap_tests {
     #[test]
     fn ss_network_mapping_table() {
         let cases = [
-            ("raw", "tcp"),
-            ("tcp", "tcp"),
-            ("TCP", "tcp"),
+            ("raw", "raw"),
+            ("tcp", "raw"),
+            ("TCP", "raw"),
             ("xhttp", "splithttp"),
             ("splithttp", "splithttp"),
             ("kcp", "mkcp"),
@@ -26842,9 +26842,10 @@ mod vmess_outbound_build_gap_tests {
 
     #[test]
     fn vmo_missing_address_tolerated() {
-        // 扁平 vmess 出站不校验 address：缺省就是零值地址。
+        // 扁平 vmess 出站不校验 address：官方 ServerEndpoint 的地址为 nil，序列化时整个
+        // 字段缺省（vless 侧同位置写成空串，沿用既有差异）。
         let out = build_vmess_outbound(&json!({"port": 443, "id": UUID_A})).unwrap();
-        assert_eq!(out["vnext"]["address"].as_str(), Some(""));
+        assert!(!out["vnext"].as_object().unwrap().contains_key("address"));
     }
 
     #[test]
