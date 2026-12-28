@@ -70,7 +70,7 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
     if !p.starts_with("stdin:") && crate::pbjson::format_of(p).is_empty() {
         return match crate::configfmt::format_override() {
             Some(_) => Err(format!(
-                "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > main/confloader/external: unsupported config file extension: {p}"
+                "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > main/confloader: unsupported config file extension: {p}"
             )),
             None => Err(format!("core: Failed to get format of {p}")),
         };

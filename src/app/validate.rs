@@ -3196,21 +3196,31 @@ infra/conf: empty selector list"
                 validate_balancer_strategy(st)?;
             }
         }
-        // 官方 `app/router` 里 `leastLoad`/`leastPing` 策略依赖 observatory 或
-        // burstObservatory（`core: not all dependencies are resolved.`，建 server 期）。
-        let needs_obs = routing.balancers.iter().any(|b| {
-            matches!(
-                b.strategy
+        // 官方 `app/router` 的 `BalancingRule.Build`：策略走 `strings.ToLower` 后
+        // leastping / leastload，或（fallbackTag 非空且策略为 ""/random/roundrobin）
+        // 都要求 observatory，缺失时报 `balancing strategy <lc> requires an observatory`。
+        let no_obs = cfg.observatory.is_none() && cfg.burst_observatory.is_none();
+        if no_obs {
+            for b in &routing.balancers {
+                let lc = b
+                    .strategy
                     .as_ref()
                     .and_then(|s| s.kind.clone())
                     .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "leastload" | "leastping"
-            )
-        });
-        if needs_obs && cfg.observatory.is_none() && cfg.burst_observatory.is_none() {
-            return Err("CREATE_ANY:core: not all dependencies are resolved.".to_string());
+                    .to_ascii_lowercase();
+                let has_fb = b
+                    .fallback_tag
+                    .as_deref()
+                    .map(|t| !t.is_empty())
+                    .unwrap_or(false);
+                let needs = matches!(lc.as_str(), "leastping" | "leastload")
+                    || (has_fb && matches!(lc.as_str(), "" | "random" | "roundrobin"));
+                if needs {
+                    return Err(format!(
+                        "CREATE_ANY:app/router: balancing strategy {lc} requires an observatory"
+                    ));
+                }
+            }
         }
         // 官方 `app/router` 不在加载期校验 `rule.outboundTag` 是否存在（`-test` 放行），
         // 缺 tag 只在运行期 `routedDispatch` 里 `non existing outTag` 并关掉这条 link，
@@ -3244,6 +3254,23 @@ infra/conf: empty selector list"
             }
         }
     }
+    // 官方 `app/proxyman/inbound/always.go`：PortList 展开后命中 0 且协议支持 TCP 时
+    // 报 `port 0 is not allowed for listening on TCP`（数字 0 解出空 PortList，不报错）。
+    for (in_idx, i) in cfg.inbounds.iter().enumerate() {
+        // 数字形态 `"port": 0` 解出的是空 PortList（`inbound_port_counts` 记 0），官方
+        // 既不建 worker 也不报错；只有字符串形态（`"null"`/`"0"`/`"0-0"`）落成
+        // `Range{0,0}` 时才报 `port 0 is not allowed for listening on TCP`。
+        let expands_to_zero = cfg.inbound_port_counts.get(in_idx).and_then(|c| *c) == Some(1);
+        if i.port == Some(0)
+            && expands_to_zero
+            && !matches!(i.protocol.to_ascii_lowercase().as_str(), "wireguard")
+        {
+            return Err(
+                "CREATE_ANY:app/proxyman/inbound: port 0 is not allowed for listening on TCP"
+                    .to_string(),
+            );
+        }
+    }
     // create 期（Build 全部通过之后）才报重复 handler tag：官方先建入站再建出站，
     // 所以两者的冲突顺序也是「入站优先」。
     if let Some(e) = pending_create {
@@ -3256,7 +3283,7 @@ infra/conf: empty selector list"
     }
     if let Some(tag) = dup_outbound {
         return Err(format!(
-            "CREATE_ANY:app/proxyman/outbound: existing tag found: {tag}"
+            "CREATE_ANY:multierr: app/proxyman/outbound: existing tag found: {tag} | "
         ));
     }
     Ok(())

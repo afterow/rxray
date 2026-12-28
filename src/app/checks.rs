@@ -913,6 +913,15 @@ pub(crate) fn xhttp_build_check(xs: &config::XhttpSettings, pfx: &str) -> Result
             "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: invalid negative value of maxHeaderBytes"
         ));
     }
+    // 官方 `SplitHTTPConfig.Build`：`scMaxEachPostBytes` 的 From/To 任一为负，或
+    // To > 0 且 From <= 0 时报 must be greater than 0。
+    if let Some(r) = xs.sc_max_each_post_bytes.as_ref() {
+        if r.from < 0 || r.to < 0 || (r.to > 0 && r.from <= 0) {
+            return Err(format!(
+                "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: `scMaxEachPostBytes` must be greater than 0"
+            ));
+        }
+    }
     if let Some(xm) = xs.xmux.as_ref() {
         let to = |r: Option<config::XmuxIntRange>| r.map(|v| v.to).unwrap_or(0);
         if to(xm.max_connections) > 0 && to(xm.max_concurrency) > 0 {

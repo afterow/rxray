@@ -359,6 +359,14 @@ pub struct Balancer {
     pub selector: Vec<String>,
     #[serde(default)]
     pub strategy: Option<BalancerStrategy>,
+    /// 官方 `BalancerConfig.FallbackTag`：非空时即使策略是 ""/"random"/"roundRobin"
+    /// 也需要 observatory（`app/router` 的 `needsObserver`）。
+    #[serde(
+        default,
+        rename = "fallbackTag",
+        deserialize_with = "de_lenient_string"
+    )]
+    pub fallback_tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -917,7 +925,9 @@ fn port_count_of(v: &serde_json::Value) -> usize {
                         }
                     }
                     None => {
-                        if p.parse::<u32>().is_ok() {
+                        // 官方 `parseIntPort`：走 JSON 解码，`null` 对非指针是 no-op，
+                        // 解出 0 并落成 `Range{0,0}`，所以 `"port":"null"` 也算 1 个。
+                        if p.parse::<u32>().is_ok() || p.eq_ignore_ascii_case("null") {
                             total += 1;
                         }
                     }
@@ -1014,6 +1024,7 @@ pub struct Inbound {
     /// 非法形态由 `jsonspan::inbound_port_error` 在解码前按官方文案拦截，这里只兜底。
     #[serde(default, deserialize_with = "de_opt_inbound_port")]
     pub port: Option<u16>,
+
     pub settings: Option<InSettings>,
     #[serde(rename = "streamSettings")]
     pub stream_settings: Option<StreamSettings>,

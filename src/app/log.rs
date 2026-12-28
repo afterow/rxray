@@ -101,11 +101,33 @@ pub(crate) static WARN_CREATE_QUEUE: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn warn_pending(message: String) {
+    // jsonspan 的顺序补检（只在 legacy 写法下跑）只借校验结果，不能重复打告警。
+    if quiet_checks() {
+        return;
+    }
     WARN_QUEUE.lock_ok().push(message);
+}
+
+static QUIET_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn quiet_checks() -> bool {
+    QUIET_CHECKS.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// 在「只要错误、不要告警」的校验调用外面套一层：期间 `warn_pending`/
+/// `warn_create_phase` 入队全部丢弃（真正的告警留给后面的正常构建路径打）。
+pub(crate) fn with_quiet<T>(f: impl FnOnce() -> T) -> T {
+    QUIET_CHECKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let out = f();
+    QUIET_CHECKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    out
 }
 
 /// 建 server 期的 Warning：失败退出时丢弃、成功时输出（对齐官方异步 logger 的可见性）。
 pub(crate) fn warn_create_phase(message: String) {
+    if quiet_checks() {
+        return;
+    }
     WARN_CREATE_QUEUE.lock_ok().push(message);
 }
 

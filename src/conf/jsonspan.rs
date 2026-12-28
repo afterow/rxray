@@ -6078,13 +6078,22 @@ fn inbound_settings_fields_error(
             // 只接受 `none` 与可解析的 `mlkem768x25519plus.<xor>.<ttl>.<padding…>`。
             if let Some(d) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("decryption")) {
                 if let Some(dec) = node_str(raw, &d.value) {
-                    if dec != "none" && crate::confpb::parse_mlkem(&dec, true).is_none() {
-                        let e = if dec.is_empty() {
-                            "VLESS settings: please add/set \"decryption\":\"none\"".to_string()
-                        } else {
-                            format!("VLESS settings: unsupported \"decryption\": {dec}")
-                        };
-                        return Some(format!("{head}{handler}infra/conf: {e}"));
+                    if dec.is_empty() {
+                        return Some(format!(
+                            "{head}{handler}infra/conf: VLESS settings: please add/set \"decryption\":\"none\""
+                        ));
+                    }
+                    if dec != "none" {
+                        // 官方 `parseVLESSEncryption` 的逐段错误：结构/mode 之后是 seconds，
+                        // `strconv.Atoi` 失败带 `> strconv.Atoi: parsing \"…\": invalid syntax`。
+                        if let Some(e) = vless_decryption_segment_error(&dec) {
+                            return Some(format!("{head}{handler}infra/conf: {e}"));
+                        }
+                        if crate::confpb::parse_mlkem(&dec, true).is_none() {
+                            return Some(format!(
+                                "{head}{handler}infra/conf: VLESS settings: unsupported \"decryption\": {dec}"
+                            ));
+                        }
                     }
                 }
             }
@@ -7597,6 +7606,41 @@ fn outbound_settings_error_inner(raw: &str) -> Option<String> {
         if let Some(msg) = stream_build_for(raw, fields, &tag, false) {
             return Some(msg);
         }
+        // 官方 `OutboundDetourConfig.Build` 的顺序是 `StreamSetting.Build` → detour 解码
+        // → handler `Build`，所以旧写法（`vnext`/`servers`）的出站里，stream 阶段的错
+        // （TLS 证书、XDRIVE、XHTTP 参数…）会抢在迁移错误之前报出来（实测 26.12.22）。
+        // 只在含旧键时补这一层完整校验：正常扁平配置的顺序早已由后续构建对齐。
+        if settings_has_legacy_key(fields, &proto_lc) {
+            // 官方 `StreamConfig.Build` 里的传输告警（network 弃用 + ws
+            // `"host" in "headers"`）早于 handler 期的迁移错误，所以要在这里先打。
+            if let Some(ssf) = fields
+                .iter()
+                .rfind(|f| f.key.eq_ignore_ascii_case("streamSettings"))
+            {
+                if matches!(ssf.value.kind, Kind::Object(_)) {
+                    if let Ok(ss) = serde_json::from_str::<crate::conf::config::StreamSettings>(
+                        &raw[ssf.value.start..ssf.value.end],
+                    ) {
+                        crate::app::log::warn_transport(Some(&ss));
+                        let prefix = format!(
+                            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour"
+                        );
+                        let res = crate::app::log::with_quiet(|| {
+                            crate::app::validate::check_stream("out", &prefix, &ss).and_then(|_| {
+                                crate::app::checks::check_xdrive_build(&ss)
+                                    .map_err(|e| format!("{prefix} > {e}"))
+                            })
+                        });
+                        if let Err(msg) = res {
+                            return Some(msg);
+                        }
+                    } else {
+                        emit_stream_warning(raw, fields);
+                    }
+                }
+            }
+        }
         let proto_null = fields
             .iter()
             .find(|f| f.key.eq_ignore_ascii_case("protocol"))
@@ -7618,6 +7662,32 @@ fn outbound_settings_error_inner(raw: &str) -> Option<String> {
 infra/conf: failed to load outbound detour config for protocol {proto} > \
 infra/conf: unknown config id: {proto_lc}"
             ));
+        }
+        // 官方 `OutboundDetourConfig.Build` 的 `LoadWithID(settings)`：`settings` 不是
+        // 对象时 detour 解码直接失败，早于 handler 期的旧写法迁移检查；已注册的出站
+        // 协议报 `cannot unmarshal … into Go value of type <T>`，未注册的报 unknown。
+        if let Some(f) = fields
+            .iter()
+            .rfind(|f| f.key.eq_ignore_ascii_case("settings"))
+        {
+            if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
+                return match outbound_settings_type(&proto_lc) {
+                    None => Some(format!(
+                        "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol {proto} > \
+infra/conf: unknown config id: {proto_lc}"
+                    )),
+                    Some(go) => {
+                        emit_stream_warning(raw, fields);
+                        Some(format!(
+                            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol {proto} > \
+json: cannot unmarshal {} into Go value of type {go}",
+                            kind_name(&f.value.kind)
+                        ))
+                    }
+                };
+            }
         }
         // settings 缺失 / null：官方按 `{}` 二次 unmarshal，协议 Build 期照样报
         // （vless/vmess/trojan/shadowsocks 的成员数断言），这条早于后续 outbound。
@@ -7683,23 +7753,6 @@ infra/conf: unknown config id: {proto_lc}"
         // 出站 1 的 `protocol` 缺失（否则空元素会抢跑真正的 cipher 错）。
         if let Some(msg) = outbound_handler_required_error(raw, fields, &tag, &proto_lc) {
             return Some(msg);
-        }
-        if let Some(go) = outbound_settings_type(&proto_lc) {
-            // 重复键（如同时写 `settings` 与 `SETTINGS`）时 Go 是后者覆盖，取最后一个。
-            if let Some(f) = fields
-                .iter()
-                .rfind(|f| f.key.eq_ignore_ascii_case("settings"))
-            {
-                if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
-                    emit_stream_warning(raw, fields);
-                    return Some(format!(
-                        "infra/conf: failed to build outbound config with tag {tag} > \
-infra/conf: failed to load outbound detour config for protocol {proto} > \
-json: cannot unmarshal {} into Go value of type {go}",
-                        kind_name(&f.value.kind)
-                    ));
-                }
-            }
         }
     }
     None
@@ -8364,6 +8417,58 @@ fn nested_settings_key(proto: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// 官方 `common/errors.PrintRemovedFeatureError` 的完整错误链（detour 阶段不包装时也用它）。
+/// 官方 `parseVLESSEncryption` 的前半段（结构 / xor mode / seconds）逐条报错；
+/// key segment 部分留给 `parse_mlkem` 兜底，返回 `None` 表示继续往下走。
+fn vless_decryption_segment_error(dec: &str) -> Option<String> {
+    let s: Vec<&str> = dec.split('.').collect();
+    if s.len() < 4 || s[0] != "mlkem768x25519plus" {
+        return Some(format!("VLESS settings: unsupported \"decryption\": {dec}"));
+    }
+    match s[1] {
+        "native" | "xorpub" | "random" => {}
+        other => {
+            return Some(format!(
+                "VLESS settings: unsupported \"decryption\" mode: {other}"
+            ))
+        }
+    }
+    let ttl = s[2].trim_end_matches('s');
+    let mut it = ttl.splitn(2, '-');
+    let first = it.next().unwrap_or("");
+    if first.parse::<i64>().is_err() {
+        return Some(format!(
+            "VLESS settings: invalid \"decryption\" seconds: {} > strconv.Atoi: parsing \"{}\": invalid syntax",
+            s[2], first
+        ));
+    }
+    if let Some(second) = it.next() {
+        if second.parse::<i64>().is_err() {
+            return Some(format!(
+                "VLESS settings: invalid \"decryption\" seconds: {} > strconv.Atoi: parsing \"{}\": invalid syntax",
+                s[2], second
+            ));
+        }
+    }
+    None
+}
+
+/// 出站 `settings` 里是否还留着已被移除的旧键（`vnext` / `servers`）。
+fn settings_has_legacy_key(fields: &[Field], proto: &str) -> bool {
+    let Some((key, _)) = nested_settings_key(proto) else {
+        return false;
+    };
+    let Some(f) = fields
+        .iter()
+        .rfind(|f| f.key.eq_ignore_ascii_case("settings"))
+    else {
+        return false;
+    };
+    let Kind::Object(sf) = &f.value.kind else {
+        return false;
+    };
+    sf.iter().any(|g| g.key.eq_ignore_ascii_case(key))
+}
+
 fn removed_nested_settings_error(proto: &str, tag: &str, key: &str, feature: &str) -> String {
     format!(
         "infra/conf: failed to build outbound config with tag {tag} > \
