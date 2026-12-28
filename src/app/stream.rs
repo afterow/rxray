@@ -245,9 +245,109 @@ where
     tokio::io::copy_bidirectional_with_sizes(a, b, RELAY_BUF, RELAY_BUF).await
 }
 
+/// 惰性前缀写入器：前缀只在**第一次真实写入**时先发出去，之后再原样透传字节。
+///
+/// 官方 VLESS 入站的响应头（版本 0 + addons 长度 0）是先写进
+/// `buf.NewBufferedWriter` 再 `SetFlushNext()`（`proxy/vless/inbound/inbound.go:610-621`），
+/// 所以这 2 字节只会跟着首个下行载荷一起冲刷：链路被 finalRules 黑洞、或目标连上后
+/// 一直静默时，客户端一个字节都收不到，连关闭也不补发（26.11.9 实测）。本仓原先在
+/// 分发前直接 `write_all`，客户端立刻能读到空载荷的响应头，时序与官方不同。
+pub(crate) struct LazyHeader<S> {
+    inner: S,
+    header: Vec<u8>,
+    sent: usize,
+}
+
+impl<S> LazyHeader<S> {
+    pub(crate) fn new(inner: S, header: Vec<u8>) -> Self {
+        Self {
+            inner,
+            header,
+            sent: 0,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for LazyHeader<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for LazyHeader<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let me = self.get_mut();
+        // 前缀没发完就一直推进它；此时借用客户端这次写的数据当「有载荷了」的信号。
+        while me.sent < me.header.len() {
+            if buf.is_empty() {
+                // 空写入不代表有载荷，别把前缀提前抖出去。
+                return Poll::Ready(Ok(0));
+            }
+            let rest = &me.header[me.sent..];
+            match Pin::new(&mut me.inner).poll_write(cx, rest)? {
+                Poll::Ready(n) => me.sent += n,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Pin::new(&mut me.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // 只冲刷底层：前缀不单独 flush（官方 `SetFlushNext` 之后也没有额外 flush）。
+        let me = self.get_mut();
+        Pin::new(&mut me.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // 官方在连接关闭时同样不会补发响应头，所以 shutdown 也不写前缀。
+        let me = self.get_mut();
+        Pin::new(&mut me.inner).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lazy_header_goes_out_with_first_write_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, b) = tokio::io::duplex(64);
+        let mut a = LazyHeader::new(a, vec![0u8, 0u8]);
+        let mut b = b;
+        // 前缀没有随 flush 提前出去。
+        a.flush().await.unwrap();
+        let mut probe = [0u8; 8];
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), b.read(&mut probe))
+                .await
+                .is_err()
+        );
+        // 首个载荷把前缀一起带出去。
+        a.write_all(b"ping").await.unwrap();
+        a.flush().await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = b.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"\x00\x00ping");
+    }
+
+    #[tokio::test]
+    async fn lazy_header_not_sent_on_shutdown() {
+        use tokio::io::AsyncWriteExt;
+        let (a, b) = tokio::io::duplex(64);
+        let (mut a, mut b) = (LazyHeader::new(a, vec![0u8, 0u8]), b);
+        a.shutdown().await.unwrap();
+        let mut buf = [0u8; 8];
+        assert!(matches!(b.read(&mut buf).await, Ok(0)));
+    }
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     /// 双向拷贝把两侧数据原样搬到对端，并如实返回两个方向的字节数。

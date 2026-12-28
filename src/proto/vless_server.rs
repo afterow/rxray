@@ -8,6 +8,8 @@ use tokio::net::TcpStream;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::LazyHeader;
+
 pub struct Request {
     pub uuid: [u8; 16],
     pub target: String,
@@ -1115,8 +1117,8 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // 官方 vless 入站 TCP 走 `dispatcher.DispatchLink`：整条流交给统一分发
     // （routing.Context 的 source/user/protocol、嗅探、出站转发都在那里）。
     if let Some((ctx, tag)) = tcp {
-        stream.write_all(&[0u8, 0u8]).await?;
-        stream.flush().await?;
+        // 官方响应头是惰性冲刷的（见 `LazyHeader` 的说明）：只在首个下行载荷出现时
+        // 连同 2 字节一起发出，因此这里不再预先写。
         // 官方明文 vless 的 inbound uplink 含请求头（26.11.9 实测：5 字节回环
         // `firstLen = 31`、uplink 31）；payload 由 dispatcher 的泵另行记账。
         crate::stats::add_inbound(&tag, hdr_len, 0);
@@ -1139,7 +1141,11 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         });
         crate::dispatch_stream(
             ctx,
-            crate::stats::meter(stream, req.email.clone(), req.level),
+            crate::stats::meter(
+                LazyHeader::new(stream, vec![0u8, 0u8]),
+                req.email.clone(),
+                req.level,
+            ),
             crate::socks::Request {
                 host: req.target.clone(),
                 port: req.port,
@@ -1171,18 +1177,16 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             )
         })?;
     if let Some(delay) = crate::finalrule::server_gate("tcp", addr.port(), addr.ip()) {
-        stream.write_all(&[0u8, 0u8]).await?;
-        stream.flush().await?;
+        // 官方命中 finalRules 时也是先睡够 blockDelay 才关，期间不发响应头。
         tokio::time::sleep(delay).await;
         return Ok(());
     }
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG dialing {addr}");
     }
-    // VLESS 响应头：版本 0、无 addons。xray 客户端在接收载荷前
-    // 一定会先读它，因此必须在请求合法后立即发送。
-    stream.write_all(&[0u8, 0u8]).await?;
-    stream.flush().await?;
+    // VLESS 响应头：版本 0、无 addons。官方把它缓在 `buf.BufferedWriter` 里，
+    // 首个下行载荷才冲刷（`LazyHeader`），这里同样不预先写。
+    let stream = LazyHeader::new(stream, vec![0u8, 0u8]);
 
     let upstream = TcpStream::connect(addr).await?;
     if std::env::var_os("RXRAY_DBG").is_some() {
