@@ -60,33 +60,6 @@ pub(crate) fn uuid_v5_nil(name: &str) -> [u8; 16] {
     u
 }
 
-/// 官方 ASCII 大小写不敏感地解析 UUID 文本：8-4-4-4-12 十六进制分组。
-fn parse_uuid_text(text: &str) -> Option<[u8; 16]> {
-    const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
-    let mut rest = text;
-    let mut out = [0u8; 16];
-    let mut off = 0usize;
-    for (idx, group) in GROUPS.iter().enumerate() {
-        if idx > 0 && rest.starts_with('-') {
-            rest = &rest[1..];
-        }
-        if rest.len() < *group {
-            return None;
-        }
-        let (head, tail) = rest.split_at(*group);
-        for k in 0..group / 2 {
-            let hi = head.as_bytes()[k * 2];
-            let lo = head.as_bytes()[k * 2 + 1];
-            let hv = (hi as char).to_digit(16)? as u8;
-            let lv = (lo as char).to_digit(16)? as u8;
-            out[off + k] = (hv << 4) | lv;
-        }
-        off += group / 2;
-        rest = tail;
-    }
-    Some(out)
-}
-
 /// 官方 `xray uuid [-i "example"]`：
 /// 无 `-i` 出 UUIDv4；1..=30 字节输入按 UUIDv5（SHA-1，nil 命名空间）派生；超长回错误文案。
 pub fn cmd_uuid(input: &str) -> String {
@@ -99,12 +72,6 @@ pub fn cmd_uuid(input: &str) -> String {
     let len = input.len();
     if len > 30 {
         return "Input must be within 30 bytes.".to_string();
-    }
-    // 32..=36 字节是合法 UUID 文本，直接解析；其余按 UUIDv5 派生。
-    if (32..=36).contains(&len) {
-        if let Some(u) = parse_uuid_text(input) {
-            return fmt_uuid(&u);
-        }
     }
     fmt_uuid(&uuid_v5_nil(input))
 }
@@ -635,45 +602,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_uuid_text_parses_groups_case_insensitive() {
-        // 标准带连字符 UUID（大写）。
-        let u = parse_uuid_text("12345678-90AB-CDEF-1234-567890ABCDEF").unwrap();
-        assert_eq!(
-            u,
-            [
-                0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB,
-                0xCD, 0xEF
-            ]
-        );
-        // 小写与无连字符的 32 位 hex 也接受。
-        let lower = parse_uuid_text("12345678-90ab-cdef-1234-567890abcdef").unwrap();
-        assert_eq!(lower, u);
-        let compact = parse_uuid_text("1234567890abcdef1234567890abcdef").unwrap();
-        assert_eq!(compact, u);
-    }
-
-    #[test]
-    fn parse_uuid_text_rejects_malformed() {
-        // 长度不足。
-        assert!(parse_uuid_text("12345678-90AB-CDEF-1234").is_none());
-        // 非法 hex 字符。
-        assert!(parse_uuid_text("12345678-90AB-CDEF-1234-567890ABCDEG").is_none());
-        // 分组长度错误（末组少一位）。
-        assert!(parse_uuid_text("12345678-90AB-CDEF-1234-567890ABCDE").is_none());
-        // 空串。
-        assert!(parse_uuid_text("").is_none());
-        // 实现按固定 5 组读取，尾部多余字符被忽略（不报错），此处固化该行为。
-        let trailing = parse_uuid_text("12345678-90AB-CDEF-1234-567890ABCDEF0").unwrap();
-        assert_eq!(
-            trailing,
-            [
-                0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB,
-                0xCD, 0xEF
-            ]
-        );
-    }
-
-    #[test]
     fn gzip_roundtrip_and_corrupt_input() {
         let data = b"the quick brown fox jumps over the lazy dog".repeat(8);
         let compressed = gzip_compress(&data).unwrap();
@@ -768,10 +696,6 @@ mod tests {
             0xcd, 0xef,
         ];
         assert_eq!(fmt_uuid(&bytes), "12345678-90ab-cdef-1234-567890abcdef");
-
-        // 与 parse_uuid_text 往返：大写输入解析后格式化为小写标准形式。
-        let parsed = parse_uuid_text("12345678-90AB-CDEF-1234-567890ABCDEF").unwrap();
-        assert_eq!(fmt_uuid(&parsed), "12345678-90ab-cdef-1234-567890abcdef");
 
         // 与官方固定向量 cmd_uuid("example") 一致（cmd_uuid 内部走 fmt_uuid）。
         assert_eq!(cmd_uuid("example"), "feb54431-301b-52bb-a6dd-e1e93e81bb9e");

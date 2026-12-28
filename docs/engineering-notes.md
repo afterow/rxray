@@ -1755,6 +1755,20 @@ finalmask 的是 `infra/conf: failed to build mask with type <t> > <inner>`（�
 入站与出站）× 3 个入口（convert / `-test` / `-dump`）共 252 项逐字对拍，当前 252/252
 一致；`convert_fuzz_diff.py --seed 20261228 --rounds 60` 也回到 0 差异。
 
+### `xray uuid` 子命令也是同一套语义（2026-12-28）
+
+`uuid -i <示例>` 走的就是上文的派生逻辑，赋值口径另有两条：**超过 30 字节**（含 32 字节
+纯 hex、34 字节的 `[]` 包裹）直接回 `Input must be within 30 bytes.`，退出码仍是 0，
+根本到不了 hex 解码分支；**无 `-i` 或 `-i ""`** 才生成 UUIDv4（第 13 位 `4`、第 17 位属
+`89ab`）。参数层跟 Go `flag` 一致：`uuid -i` 缺值报 `flag needs an argument: -i` 加 usage、
+退出码 2；缺 `-i x` 位置参数被忽略；`-i` 重复时取最后一次；未知 flag（`-c`）打 usage 但
+退出码 0。
+
+顺带清掉了 `cmd_uuid` 里一段不可达的分支：早期写的是「>30 报错」之后又去判
+`32..=36` 走文本解析，而该区间早已被上一条 return 拦掉，连带的 `parse_uuid_text`
+与其单测一起删掉。`testenv/tools/uuid_cli_diff.py` 覆盖 27 个取值/参数用例加 4 个随机
+v4（只比 version·variant 位），当前 31/31 一致。
+
 ## mux / xudp 侧的已知差异（2026-12-28）
 
 这一轮把 mux 的收尾路径、大流量、非裸传输、入站方向都补成了对拍工具，逐条实测下来还剩
