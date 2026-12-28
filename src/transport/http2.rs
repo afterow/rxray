@@ -772,8 +772,16 @@ where
     tokio::spawn(async move {
         let resp = match get_resp.await {
             Ok(r) => r,
-            Err(_) => return,
+            Err(e) => {
+                if dbg {
+                    eprintln!("H2DBG get resp err {e}");
+                }
+                return;
+            }
         };
+        if dbg {
+            eprintln!("H2DBG get status {}", resp.status());
+        }
         if resp.status() != http::StatusCode::OK {
             return;
         }
@@ -787,26 +795,33 @@ where
                         return;
                     }
                 }
-                Err(_) => return,
+                Err(e) => {
+                    if dbg {
+                        eprintln!("H2DBG dl err {e}");
+                    }
+                    return;
+                }
             }
         }
     });
 
+    // 官方 Go 客户端把 POST 的响应放在独立 goroutine 里消费
+    // （`OpenStream` 的 `go func` 分支）。这里必须同样异步：Go 侧 stream-up 的
+    // POST handler 要等上行流结束才写响应头，若在上行循环里 await 响应，
+    // 第二块之后的数据就发不出去了（表现为官方服务端只解出 vless 头、
+    // 后续数据永久停滞）。
+    tokio::spawn(async move {
+        if let Ok(r) = post_resp.await {
+            if dbg {
+                eprintln!("H2DBG post status {}", r.status());
+            }
+        }
+    });
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
-        let mut post_resp = Some(post_resp);
         while let Some(chunk) = up_rx.recv().await {
             if post_send.send_data(Bytes::from(chunk), false).is_err() {
                 return;
-            }
-            if let Some(resp) = post_resp.take() {
-                if dbg {
-                    if let Ok(r) = resp.await {
-                        eprintln!("H2DBG post status {}", r.status());
-                    }
-                } else {
-                    let _ = resp.await;
-                }
             }
         }
         let _ = post_send.send_data(Bytes::new(), true);
