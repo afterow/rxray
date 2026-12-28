@@ -124,8 +124,9 @@ def split_addr(d: bytes):
 class Client:
     """最小 ss（传统 AEAD）TCP 客户端：写侧分块加密，读侧按 chunk 解。"""
 
-    def __init__(self, port, method, password=PASSWORD):
+    def __init__(self, port, method, password=PASSWORD, split=False):
         self.method = method
+        self.split = split
         self.klen = KEY_LEN[method]
         self.key = evp_bytes_to_key(password.encode(), self.klen)
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -146,7 +147,13 @@ class Client:
             pay_ct = aead(self.method, self.wsub).encrypt(
                 nonce_of(self.wctr), chunk, None)
             self.wctr += 1
-            self.sock.sendall(len_ct + pay_ct)
+            if self.split:
+                # 长度帧与载荷帧分两次 TCP 写（官方客户端常这样分片）。
+                self.sock.sendall(len_ct)
+                time.sleep(0.02)
+                self.sock.sendall(pay_ct)
+            else:
+                self.sock.sendall(len_ct + pay_ct)
 
     def start(self, host, port):
         self.sock.sendall(self.salt)
@@ -215,6 +222,23 @@ def free_tcp_port(start=28000, span=400):
     raise RuntimeError("no free port")
 
 
+def settings_of(case, method):
+    """单口令形态 `settings.password`；多用户形态 `settings.clients`（各自带 email）。"""
+    if case.get("clients"):
+        return {
+            "method": method,
+            "clients": [
+                {"password": pw, "email": em} for pw, em in case["clients"]
+            ],
+            "network": "tcp",
+        }
+    return {
+        "method": method,
+        "password": case.get("server_password", PASSWORD),
+        "network": "tcp",
+    }
+
+
 def freedom_settings(case):
     if case.get("default_block"):
         return {}
@@ -236,11 +260,7 @@ def run(binary, case, backend):
                 "listen": "127.0.0.1",
                 "port": port,
                 "protocol": "shadowsocks",
-                "settings": {
-                    "method": method,
-                    "password": case.get("server_password", PASSWORD),
-                    "network": "tcp",
-                },
+                "settings": settings_of(case, method),
             }
         ],
         "outbounds": [{"protocol": "freedom", "settings": freedom_settings(case)}],
@@ -277,7 +297,7 @@ def run(binary, case, backend):
         time.sleep(0.2)
     if res["up"]:
         try:
-            res.update(case["probe"](port, backend, method))
+            res.update(case["probe"](port, backend, case))
         except OSError as e:
             res["io_error"] = str(e)[:60]
     p.terminate()
@@ -289,8 +309,8 @@ def run(binary, case, backend):
     return res
 
 
-def probe_roundtrip(port, backend, method):
-    c = Client(port, method)
+def probe_roundtrip(port, backend, case):
+    c = Client(port, case["method"], case.get("client_password", PASSWORD), case.get("split", False))
     c.start("127.0.0.1", backend.port)
     c.send_plain(b"ping")
     out = c.read_all(1.5)
@@ -298,8 +318,8 @@ def probe_roundtrip(port, backend, method):
     return {"data": out}
 
 
-def probe_domain(port, backend, method):
-    c = Client(port, method)
+def probe_domain(port, backend, case):
+    c = Client(port, case["method"], case.get("client_password", PASSWORD), case.get("split", False))
     c.start("localhost", backend.port)
     c.send_plain(b"ping")
     out = c.read_all(1.5)
@@ -307,8 +327,8 @@ def probe_domain(port, backend, method):
     return {"data": out}
 
 
-def probe_big(port, backend, method):
-    c = Client(port, method)
+def probe_big(port, backend, case):
+    c = Client(port, case["method"], case.get("client_password", PASSWORD), case.get("split", False))
     c.start("127.0.0.1", backend.port)
     payload = b"x" * 200000
     c.send_plain(payload)
@@ -323,8 +343,8 @@ def probe_big(port, backend, method):
     return {"full": len(got) >= len(payload) + 5, "head": got[:5], "tail_ok": got[-4:] == b"xxxx"}
 
 
-def probe_half_close(port, backend, method):
-    c = Client(port, method)
+def probe_half_close(port, backend, case):
+    c = Client(port, case["method"], case.get("client_password", PASSWORD), case.get("split", False))
     c.start("127.0.0.1", backend.port)
     c.send_plain(b"bye")
     try:
@@ -336,9 +356,9 @@ def probe_half_close(port, backend, method):
     return {"closed": True}
 
 
-def probe_refused(port, backend, method):
+def probe_refused(port, backend, case):
     dead = free_tcp_port(33000, 200)
-    c = Client(port, method)
+    c = Client(port, case["method"], case.get("client_password", PASSWORD), case.get("split", False))
     c.start("127.0.0.1", dead)
     c.send_plain(b"ping")
     out = c.read_all(1.5)
@@ -346,8 +366,8 @@ def probe_refused(port, backend, method):
     return {"data": out}
 
 
-def probe_bad_password(port, backend, method):
-    c = Client(port, method, "wrong-password")
+def probe_bad_password(port, backend, case):
+    c = Client(port, case["method"], "wrong-password")
     c.start("127.0.0.1", backend.port)
     c.send_plain(b"ping")
     out = c.read_all(1.2)
@@ -355,8 +375,8 @@ def probe_bad_password(port, backend, method):
     return {"data": out}
 
 
-def probe_default_block(port, backend, method):
-    c = Client(port, method)
+def probe_default_block(port, backend, case):
+    c = Client(port, case["method"], case.get("client_password", PASSWORD), case.get("split", False))
     c.start("127.0.0.1", backend.port)
     c.send_plain(b"ping")
     out = c.read_all(1.0)
@@ -375,6 +395,26 @@ CASES = [
     {"name": "密码错误", "method": "aes-128-gcm", "probe": probe_bad_password, "client_password": "wrong-password"},
     {"name": "默认私网阻断（无 finalRules）", "method": "aes-128-gcm", "default_block": True,
      "probe": probe_default_block},
+    {
+        "name": "多用户表（传统 AEAD 不支持，两侧都静默）",
+        "method": "aes-256-gcm",
+        "clients": [("user-a-pass", "a@x"), ("user-b-pass", "b@x")],
+        "client_password": "user-b-pass",
+        "probe": probe_roundtrip,
+    },
+    {
+        "name": "多用户表 + 表外密码",
+        "method": "aes-256-gcm",
+        "clients": [("user-a-pass", "a@x"), ("user-b-pass", "b@x")],
+        "client_password": "nobody-pass",
+        "probe": probe_bad_password,
+    },
+    {
+        "name": "长度帧与载荷帧分两次写",
+        "method": "chacha20-ietf-poly1305",
+        "split": True,
+        "probe": probe_roundtrip,
+    },
 ]
 
 
