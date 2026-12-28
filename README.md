@@ -169,6 +169,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | xudp 同一 socks 关联多目标对拍（5 个目标全部回显；数据面一致，但官方「首目标一条会话多目标复用」vs 本仓按 (host, port) 拆子流：服务端 received 1/5、new 1/1、hit 0/4，登记为已知差异） | `python3 testenv/tools/xudp_multi_target_diff.py --rxray target/devthin/rxray` |
 | mux 载波跑在 ws / httpupgrade / grpc 传输上的对拍（各 3 条请求全回显、载波 1 条、两端日志 4 行一致；非裸 TCP 传输上官方不打 `dialing TCP` 行，本仓同样不打，3 条） | `python3 testenv/tools/mux_ws_transport_diff.py --rxray target/devthin/rxray` |
 | xudp（UDP over mux）跑在 ws / httpupgrade / grpc 传输上的对拍（单目标回显、载波 1 条、客户端日志逐行一致，3 条；用单目标避开已登记的多目标拆流差异） | `python3 testenv/tools/xudp_ws_transport_diff.py --rxray target/devthin/rxray` |
+| mux 入站侧互操作（官方 xray 当客户端、本仓当服务端：vless/vmess/ss/trojan 四种入站接官方 mux 载波，各 3 条请求全回显、服务端子流请求条数与官方一致，4 条） | `python3 testenv/tools/mux_inbound_interop.py --rxray target/devthin/rxray` |
 | socks/http 出站 + `mux.enabled` 的 UDP 对拍（官方把 UDP 也交给 `mux.Dispatch`：载波是到 `v1.mux.cool:9527` 的 socks/http CONNECT 隧道、xudp 子流跑在上面；mux 关闭时 socks 出站走独立 UDP ASSOCIATE、http 出站报 `UDP is not supported by HTTP outbound`。四组数据面/载波数/服务端与客户端日志一致，4 条） | `python3 testenv/tools/mux_udp_outbound_diff.py --rxray target/devthin/rxray` |
 | mux 入站日志对拍（官方客户端开 `mux.concurrency=8` 打两条请求，官方服务端与本仓服务端各跑一遍：socks/ss/trojan/vless/vmess 五种入站的服务端 mux 日志内容与条数一致，含 `session N ends.` 行，5 条） | `python3 testenv/tools/mux_inbound_log_diff.py --rxray target/devthin/rxray` |
 | 运行期非正常路径对拍（socks 方法协商/口令错/BIND/未知命令/非法 ATYP/版本号异常/UDP 未启用、`freedom` 拨号失败、域名解析失败、http 垃圾字节与 407、trojan 垃圾字节、`blackhole`，18 条） | `python3 testenv/tools/runtime_diff.py --rxray target/debug/rxray` |
