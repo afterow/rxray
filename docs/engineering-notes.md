@@ -1769,6 +1769,39 @@ finalmask 的是 `infra/conf: failed to build mask with type <t> > <inner>`（�
 与其单测一起删掉。`testenv/tools/uuid_cli_diff.py` 覆盖 27 个取值/参数用例加 4 个随机
 v4（只比 version·variant 位），当前 31/31 一致。
 
+## 出站拨号重试的打点位置（2026-12-28）
+
+官方把 5 次指数退避包在出站 handler 里（`proxy/vless|vmess/outbound` 5×200ms、
+`proxy/trojan/client.go` 5×100ms、`proxy/shadowsocks/client.go` 5 次），而
+`transport/internet/tcp/dialer.go:21` 的 `dialing TCP to` 与
+`transport/internet: dialing to`（Debug）都在 `Dial` 内部 —— 所以**每一次尝试都会再打一遍
+这两行**。rxray 早期把这两行放在退避循环外面，次数对不上（官方 5 次、本仓 1 次），
+错误链却已经一致，容易漏看。
+
+现在四个出站（vless / vmess / ss / trojan）都把 `log_outbound_tcp_dial` 挪进重试闭包。
+`testenv/tools/dial_retry_diff.py` 覆盖四个协议各打一次死端口，断言 `dialing TCP to`
+恰好 5 次、末行错误链 `failed to find an available destination > common/retry: [..] >
+all retry attempts failed` 逐字一致，并把客户端整篇日志归一化后逐行比对（4/4 一致）。
+
+归一化上要注意两处噪声：`from … accepted …` 由入站的 accept 循环在另一 goroutine 打，
+官方稳定落在第 2 次 dialing 之前、本仓稳定落在第 1 次之前，按「位置无关」单独成序列比；
+`[Debug] app/log: Logger closing` 是退出时异步 logger 的竞态丢行（同一配置时有时无）。
+
+## 用户元素不是对象时的报错（2026-12-28）
+
+`users` / `clients` 的成员在官方是 `json.RawMessage`，先
+`json.Unmarshal(rawUser, &protocol.User)`：元素是 string / number / bool / array 时报
+`json: cannot unmarshal <kind> into Go value of type protocol.User`，外层分别加
+`invalid VMess user > ` 或 `VLESS users: invalid user > `；元素是 `null` 时 unmarshal 合法
+（零值用户），继续走 id 校验报 `common/uuid: invalid UUID: `。
+
+rxray 的严格 span 解析路径（`jsonspan`）早就有这段文案，但宽松的 `confpb` 路径
+（`build_vmess_outbound` / `build_vmess_inbound` / `build_vless_inbound`）对非对象成员
+直接 `as_object().unwrap_or_default()` 或只报裸前缀，于是单测走宽松路径时报错文案与官方
+不一致（`common/uuid: invalid UUID: ` 而不是 unmarshal 那把）。三处都改成
+「null 当空对象、其余按 `go_json_kind` 报 unmarshal 文案」，14 种形态（vless/vmess ×
+入站/出站 × string/number/bool/array/null/{}/合法用户）与官方逐字一致。
+
 ## mux / xudp 侧的已知差异（2026-12-28）
 
 这一轮把 mux 的收尾路径、大流量、非裸传输、入站方向都补成了对拍工具，逐条实测下来还剩

@@ -1242,9 +1242,20 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
     if let Some(list) = users {
         let mut users_out = Vec::new();
         for u in list {
-            let uobj = u.as_object().ok_or("VLESS users: invalid user")?;
-            let account = build_vless_account(uobj, inherit_flow, &testseed, false)?;
-            users_out.push(build_user_message(uobj, account));
+            // 官方先 `json.Unmarshal(rawUser, &protocol.User)`：元素不是对象报类型错，
+            // null 按零值处理（与出站侧一致）。
+            let uobj: Map<String, Value> = match u.as_object() {
+                Some(o) => o.clone(),
+                None if u.is_null() => Map::new(),
+                None => {
+                    return Err(format!(
+                        "VLESS users: invalid user > json: cannot unmarshal {} into Go value of type protocol.User",
+                        crate::app::validate::go_json_kind(u)
+                    ))
+                }
+            };
+            let account = build_vless_account(&uobj, inherit_flow, &testseed, false)?;
+            users_out.push(build_user_message(&uobj, account));
         }
         if !users_out.is_empty() {
             out.insert("users".into(), Value::Array(users_out));
@@ -1474,9 +1485,18 @@ fn build_vmess_inbound(settings: &Value) -> Result<Value, String> {
     if let Some(list) = users {
         let mut users_out = Vec::new();
         for u in list {
-            let uobj = u.as_object().ok_or("invalid VMess user")?;
-            let account = build_vmess_account(uobj, false)?;
-            users_out.push(build_user_message(uobj, account));
+            let uobj: Map<String, Value> = match u.as_object() {
+                Some(o) => o.clone(),
+                None if u.is_null() => Map::new(),
+                None => {
+                    return Err(format!(
+                        "invalid VMess user > json: cannot unmarshal {} into Go value of type protocol.User",
+                        crate::app::validate::go_json_kind(u)
+                    ))
+                }
+            };
+            let account = build_vmess_account(&uobj, false)?;
+            users_out.push(build_user_message(&uobj, account));
         }
         if !users_out.is_empty() {
             out.insert("user".into(), Value::Array(users_out));
@@ -1524,7 +1544,18 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
     let mut user_obj: Map<String, Value> = Map::new();
     match users {
         Some(list) => {
-            user_obj = list[0].as_object().cloned().unwrap_or_default();
+            // 官方先 `json.Unmarshal(rawUser, &protocol.User)`，元素非对象报类型错；
+            // null 是零值成员，继续走 id 校验。
+            user_obj = match list[0].as_object() {
+                Some(o) => o.clone(),
+                None if list[0].is_null() => Map::new(),
+                None => {
+                    return Err(format!(
+                        "invalid VMess user > json: cannot unmarshal {} into Go value of type protocol.User",
+                        crate::app::validate::go_json_kind(&list[0])
+                    ))
+                }
+            };
         }
         None => {
             for key in ["id", "security", "experiments", "level", "email"] {
@@ -27391,11 +27422,13 @@ mod vmess_outbound_build_gap_tests {
 
     #[test]
     fn vmo_invalid_uuid_errors() {
+        // 10 字节短名会走 UUIDv5 派生，31 字节才是官方认定的非法长度。
         let err = build_vmess_outbound(&json!({
             "address": "1.2.3.4",
-            "id": "not-a-uuid"
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }))
         .unwrap_err();
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
         assert!(!err.contains(OUTBOUND_MARKER));
     }
 

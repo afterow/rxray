@@ -184,10 +184,12 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         // 官方 `proxy/vmess/outbound/outbound.go:71`：`ExponentialBackoff(5, 200)`。
         let dest = server.to_string();
         let ss2 = ss.clone();
-        log_outbound_tcp_dial(sid, &dest, &ss);
+        // 官方 `transport/internet/tcp/dialer.go:21` 的 `dialing TCP to` 在 `Dial` 内部，
+        // 退避重试的每一次尝试都会再打一遍，所以日志要放在闭包里。
         let tcp = send_through::retry_with(5, 200, || {
             let dest = dest.clone();
             let ss2 = ss2.clone();
+            log_outbound_tcp_dial(sid, &dest, &ss2);
             async move {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(10),
@@ -310,11 +312,11 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         let (ss_host, ss_port) = split_host_port(addr)?;
         // 官方 `proxy/shadowsocks/client.go:64`：出站拨号 5 次指数退避（批次 390）。
         let dest = addr.clone();
-        // ss 出站总是裸 TCP，官方 `transport/internet/tcp` 的两行照样打。
-        log_outbound_tcp_dial(sid, &dest, &StreamSettings::default());
+        // ss 出站总是裸 TCP，官方 `transport/internet/tcp` 的两行照样打；重试的每次尝试都打。
         let tcp = send_through::retry(|| {
             let dest = dest.clone();
             let host = ss_host.to_string();
+            log_outbound_tcp_dial(sid, &dest, &StreamSettings::default());
             async move {
                 dial_retry_once(
                     tokio::time::timeout(
@@ -400,13 +402,13 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     }
     // 官方 `proxy/trojan/client.go:62`（5×100）与 `proxy/vless/outbound/outbound.go:190`
     // （5×200）都在出站拨号处套退避；vless/vmess 的步长是 200ms（批次 390）。
-    log_outbound_tcp_dial(sid, server, &ss);
     let mut stream = if trojan_password.is_some() {
         let dest = server.to_string();
         let ss2 = ss.clone();
         send_through::retry(|| {
             let dest = dest.clone();
             let ss2 = ss2.clone();
+            log_outbound_tcp_dial(sid, &dest, &ss2);
             async move {
                 open_transport(&dest, &ss2, via).await.map_err(|e| {
                     if e.raw_os_error().is_some() {
@@ -430,6 +432,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         send_through::retry_with(5, 200, || {
             let dest = dest.clone();
             let ss2 = ss2.clone();
+            log_outbound_tcp_dial(sid, &dest, &ss2);
             async move {
                 open_transport(&dest, &ss2, via).await.map_err(|e| {
                     if e.raw_os_error().is_some() {
