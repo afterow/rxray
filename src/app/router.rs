@@ -1322,6 +1322,7 @@ impl Ctx {
                         via,
                         &inbound_tag,
                         Some(conn_sid),
+                        client_addrs,
                     )
                     .await
                 }
@@ -1552,6 +1553,9 @@ async fn handle_mux_hop<C>(
     prelude: &[u8],
     concurrency: usize,
     sid: Option<u32>,
+    // 客户端 socket 的真实两端地址：载波断开时官方会补
+    // `failed to fetch all input > read tcp <local>-><peer>: use of closed network connection`。
+    client_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
 ) -> io::Result<()>
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1588,7 +1592,7 @@ where
         session.flush().await?;
     }
     // 应答与 prelude 已写过，这里只要双向搬运 + 官方失败文案。
-    crate::app::serve::mux_relay(client, session, mux_id, None, Reply::Silent).await
+    crate::app::serve::mux_relay(client, session, mux_id, client_addrs, Reply::Silent).await
 }
 
 pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -1602,6 +1606,8 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
     inbound_tag: &str,
     // 本次连接的日志 id（官方同一 ctx 的 `dialing to` / `tunneling request` 共用）。
     sid: Option<u32>,
+    // 客户端 socket 的两端地址，仅 socks/http 出站的 mux 收尾日志用得到。
+    client_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
 ) -> io::Result<()> {
     use base64::Engine as _;
     use tokio::io::AsyncWriteExt as _;
@@ -1775,6 +1781,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                     prelude,
                     concurrency,
                     sid,
+                    client_addrs,
                 )
                 .await;
             }
@@ -1849,6 +1856,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                     prelude,
                     concurrency,
                     sid,
+                    client_addrs,
                 )
                 .await;
             }

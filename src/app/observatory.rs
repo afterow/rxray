@@ -383,6 +383,7 @@ pub(crate) async fn observatory_misc_probe(
             None,
             "",
             None,
+            None,
         )
         .await;
         if let Err(e) = r {

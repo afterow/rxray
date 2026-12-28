@@ -628,6 +628,7 @@ pub(crate) async fn dispatch_stream_resolved<C>(
                 via,
                 &inbound_tag,
                 access_sid,
+                None,
             )
             .await
         }

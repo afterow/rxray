@@ -1535,7 +1535,22 @@ pub(crate) async fn mux_acquire_hop(
     let stream =
         crate::app::socksout::dial_via_dialer_hop(hop, mux::MUX_COOL_HOST, mux::MUX_COOL_PORT)
             .await?;
-    let worker = mux::Worker::new(stream, 0).await?;
+    // 载波是到上游 socks/http 服务器的裸 TCP，官方写失败时打 `proxy/socks` / `proxy/http`
+    // 的收尾行（都不带 `failed to transfer request payload` 段，实测 socks）。
+    let pkg = match hop.kind {
+        crate::sockopt::DialerHopKind::Socks => "proxy/socks",
+        _ => "proxy/http",
+    };
+    let carrier = match (stream.local_addr(), stream.peer_addr()) {
+        (Ok(l), Ok(p)) => Some(mux::CarrierFail {
+            pkg: pkg.to_string(),
+            local: l.to_string(),
+            peer: p.to_string(),
+            nested: false,
+        }),
+        _ => None,
+    };
+    let worker = mux::Worker::new_with_carrier(stream, 0, carrier).await?;
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
     list.retain(|e| e.worker.is_alive());
