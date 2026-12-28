@@ -561,7 +561,7 @@ pub(crate) async fn dispatch_stream_resolved<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(
+            let r = handle_direct(
                 &mut client,
                 &req,
                 &inbound_tag,
@@ -578,14 +578,20 @@ pub(crate) async fn dispatch_stream_resolved<C>(
                 access_sid,
                 Some(&ctx.resolver),
             )
-            .await
+            .await;
+            if r.is_err() {
+                // 官方 `buf.Writer` 在连接关闭时会把尚未冲刷的响应头写出；对 vless 来说
+                // 就是那 2 字节头。拨号失败是唯一「此前一个下行字节都没写」却要关连接的情形。
+                let _ = tokio::io::AsyncWriteExt::flush(&mut client).await;
+            }
+            r
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(
+            let r = handle_direct(
                 &mut client,
                 &req,
                 &inbound_tag,
@@ -602,7 +608,13 @@ pub(crate) async fn dispatch_stream_resolved<C>(
                 access_sid,
                 Some(&ctx.resolver),
             )
-            .await
+            .await;
+            if r.is_err() {
+                // 官方 `buf.Writer` 在连接关闭时会把尚未冲刷的响应头写出；对 vless 来说
+                // 就是那 2 字节头。拨号失败是唯一「此前一个下行字节都没写」却要关连接的情形。
+                let _ = tokio::io::AsyncWriteExt::flush(&mut client).await;
+            }
+            r
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);

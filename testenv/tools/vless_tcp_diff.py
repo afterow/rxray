@@ -347,12 +347,9 @@ CASES = [
     {"name": "200KB 双向回显", "probe": probe_big_echo},
     {"name": "100KB 单向下行", "probe": probe_big_down},
     {"name": "客户端半关", "probe": probe_half_close},
-    {
-        "name": "目标端口无人监听",
-        "probe": probe_refused,
-        "known": "官方在拨号失败、服务端先关连接时会补发 2 字节响应头；本仓的惰性响应头只在"
-                 "首个下行载荷出现时发（成功路径已一致），错误路径少这 2 字节",
-    },
+    # 官方在拨号失败、服务端先关连接时仍会把 `buf.Writer` 里的响应头冲刷出去，
+    # 所以这条两侧都应收到 `00 00` 后 EOF。
+    {"name": "目标端口无人监听", "probe": probe_refused},
     {"name": "未授权 uuid", "probe": probe_bad_uuid},
     {"name": "默认私网阻断（无 finalRules）", "default_block": True, "probe": probe_default_block},
 ]
