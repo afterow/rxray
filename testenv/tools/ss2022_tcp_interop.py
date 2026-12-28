@@ -72,6 +72,23 @@ def psk_for(method):
 
 
 def client_config(case, socks_port, server_port):
+    outbound = {
+        "protocol": "shadowsocks",
+        "settings": {
+            "servers": [
+                {
+                    "address": "127.0.0.1",
+                    "port": server_port,
+                    "method": case["method"],
+                    "password": case.get("client_psw", psk_for(case["method"])),
+                }
+            ]
+        },
+    }
+    if case.get("mux"):
+        # 官方 mux 是出站级开关，ss-2022 同样生效：首条 worker 是指向
+        # `v1.mux.cool:9527` 的普通 2022 隧道。
+        outbound["mux"] = {"enabled": True, "concurrency": 8}
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [
@@ -82,21 +99,7 @@ def client_config(case, socks_port, server_port):
                 "settings": {"udp": False},
             }
         ],
-        "outbounds": [
-            {
-                "protocol": "shadowsocks",
-                "settings": {
-                    "servers": [
-                        {
-                            "address": "127.0.0.1",
-                            "port": server_port,
-                            "method": case["method"],
-                            "password": case.get("client_psw", psk_for(case["method"])),
-                        }
-                    ]
-                },
-            }
-        ],
+        "outbounds": [outbound],
     }
 
 
@@ -207,6 +210,19 @@ def probe_block(port, backend, silent, case):
     return {"up": up, "data": data}
 
 
+def probe_mux(port, backend, silent, case):
+    """同一 mux carrier 上顺序开三条子流，验证复用而不是每条新建隧道。"""
+    datas = []
+    for i in range(3):
+        up, data, err = V.probe_socks(
+            port, "127.0.0.1", backend.port, delay_ok=8.0 if i == 0 else 4.0
+        )
+        if not up:
+            return {"up": False, "round": i, "err": err}
+        datas.append(data)
+    return {"up": True, "data": datas}
+
+
 def build_cases():
     cases = []
     for method, _n in METHODS:
@@ -288,6 +304,15 @@ def build_cases():
             "final_rules": V.ALLOW_LOCAL,
             "client_psw": PSK_BAD,
             "probe": probe_bad_psw,
+        }
+    )
+    cases.append(
+        {
+            "name": "mux 回环",
+            "method": "2022-blake3-aes-256-gcm",
+            "final_rules": V.ALLOW_LOCAL,
+            "mux": True,
+            "probe": probe_mux,
         }
     )
     cases.append(
