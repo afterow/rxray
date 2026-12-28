@@ -208,7 +208,7 @@ def server_config(case, port, crt, key):
 
 
 def client_config(case, socks_port, server_port, crt):
-    return {
+    cfg = {
         "log": {"loglevel": "warning"},
         "inbounds": [
             {
@@ -229,7 +229,7 @@ def client_config(case, socks_port, server_port, crt):
                             "users": [
                                 {
                                     "id": case.get("client_uuid", UUID),
-                                    "security": "auto",
+                                    "security": case.get("security", "auto"),
                                     "alterId": 0,
                                 }
                             ],
@@ -247,6 +247,13 @@ def client_config(case, socks_port, server_port, crt):
             }
         ],
     }
+    if case.get("mux"):
+        cfg = dict(cfg)
+        out = dict(cfg["outbounds"][0])
+        out["mux"] = {"enabled": True, "concurrency": 8, "xudpConcurrency": 8}
+        cfg["outbounds"] = [out]
+        return cfg
+    return cfg
 
 
 ALLOW_LOCAL = [
@@ -330,6 +337,69 @@ def probe_big(port, backend, silent, case):
             pass
 
 
+def probe_half_close(port, backend, silent, case):
+    """发完立刻半关（FIN）：官方双向回显后随对端关闭一起收尾。"""
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    except OSError as e:
+        return {"up": False, "err": f"{e}"}
+    try:
+        s.sendall(b"\x05\x01\x00")
+        if recv_exact(s, 2, 3.0) != b"\x05\x00":
+            return {"up": False, "err": "greeting"}
+        s.sendall(
+            b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + backend.port.to_bytes(2, "big")
+        )
+        rep = recv_exact(s, 10, 5.0)
+        if len(rep) < 2 or rep[1] != 0:
+            return {"up": False, "err": f"rep {rep!r}"}
+        s.sendall(b"half")
+        s.shutdown(socket.SHUT_WR)
+        got = recv_some(s, 9, 5.0)
+        closed = False
+        try:
+            s.settimeout(3.0)
+            closed = s.recv(1) == b""
+        except OSError:
+            closed = True
+        return {"up": got == b"echo:half", "data": got, "closed": closed}
+    except OSError as e:
+        return {"up": False, "err": f"{e}"}
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def probe_1m(port, backend, silent, case):
+    payload = b"m" * 1_000_000
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    except OSError as e:
+        return {"up": False, "err": f"{e}"}
+    try:
+        s.sendall(b"\x05\x01\x00")
+        if recv_exact(s, 2, 3.0) != b"\x05\x00":
+            return {"up": False, "err": "greeting"}
+        s.sendall(
+            b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + backend.port.to_bytes(2, "big")
+        )
+        rep = recv_exact(s, 10, 5.0)
+        if len(rep) < 2 or rep[1] != 0:
+            return {"up": False, "err": f"rep {rep!r}"}
+        s.sendall(payload)
+        got = recv_some(s, len(payload) + 5, 40.0)
+        return {"up": True, "len": len(got), "head": got[:5], "tail_ok": got[-4:] == b"mmmm"}
+    except OSError as e:
+        return {"up": False, "err": f"{e}"}
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
 def probe_stderr(port, backend, silent, case):
     return {"up": False}
 
@@ -345,6 +415,11 @@ CASES = [
         "probe": probe_bad_uuid,
     },
     {"name": "默认私网阻断", "final_rules": [], "probe": probe_stderr},
+    {"name": "aes-128-gcm 加密", "final_rules": ALLOW_LOCAL,
+     "security": "aes-128-gcm", "probe": probe_roundtrip},
+    {"name": "客户端半关", "final_rules": ALLOW_LOCAL, "probe": probe_half_close},
+    {"name": "1MB 双向", "final_rules": ALLOW_LOCAL, "probe": probe_1m},
+    {"name": "mux 回环", "final_rules": ALLOW_LOCAL, "mux": True, "probe": probe_roundtrip},
 ]
 
 
