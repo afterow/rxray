@@ -1146,7 +1146,31 @@ health check connection"
                         Err(e) => Err(e),
                     };
                     match accepted {
-                        Ok((c, r, hs_read, hs_written)) => {
+                        Ok((mut c, r, hs_read, hs_written)) => {
+                            // 官方把 dispatcher 包在 `common/mux.Server` 里：socks 客户端
+                            // 开 mux 时请求的就是 `v1.mux.cool:9527`，握手成功后应立即回
+                            // 成功响应，再把这条连接交给 mux 会话（后续子流各自独立）。
+                            if r.host == crate::mux::MUX_COOL_HOST
+                                && r.port == crate::mux::MUX_COOL_PORT
+                                && !r.socks4
+                            {
+                                let peer_addr = c.peer_addr().ok();
+                                crate::stats::add_inbound(&tag, hs_read, hs_written + 10);
+                                if socks::reply_ok(&mut c).await.is_err() {
+                                    continue;
+                                }
+                                let sid = crate::session::new_id();
+                                let mux_access = crate::mux::MuxAccess {
+                                    from: peer_addr.map(|p| format!("tcp:{p}")).unwrap_or_default(),
+                                    in_tag: tag.clone(),
+                                    email: None,
+                                    out_tag: crate::logsink::default_out_tag()
+                                        .unwrap_or_else(|| "direct".to_string()),
+                                    sid,
+                                };
+                                let _ = crate::mux::serve(c, None, Some(mux_access), None).await;
+                                continue;
+                            }
                             // 官方 inbound 统计含 SOCKS 握手、请求与成功应答字节：
                             // 应答是 v4 的 8 字节或 v5 的 10 字节（BND 为 IPv4 时）。
                             let reply_len = if r.socks4 { 8 } else { 10 };
@@ -1335,7 +1359,40 @@ health check connection"
             out.push(tokio::spawn(async move {
                 loop {
                     match h.accept().await {
-                        Ok((c, r, mode, pre, attrs, url, hs_sid, hs_read)) => {
+                        Ok((mut c, r, mode, pre, attrs, url, hs_sid, hs_read)) => {
+                            // 官方 dispatcher 外面包的是 `common/mux.Server`：http 出站开 mux 时
+                            // 第一条请求就是 `CONNECT v1.mux.cool:9527`，这里把它当 mux 载波。
+                            // 握手阶段可能已经把部分 smux 帧一起读进 `pre`，需要用 Prefixed 补回去。
+                            if matches!(mode, httpin::Mode::Tunnel)
+                                && r.host == crate::mux::MUX_COOL_HOST
+                                && r.port == crate::mux::MUX_COOL_PORT
+                            {
+                                use tokio::io::AsyncWriteExt as _;
+                                let peer_addr = c.peer_addr().ok();
+                                crate::stats::add_inbound(&tag, hs_read, 39);
+                                if c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    continue;
+                                }
+                                let mux_access = crate::mux::MuxAccess {
+                                    from: peer_addr.map(|p| format!("tcp:{p}")).unwrap_or_default(),
+                                    in_tag: tag.clone(),
+                                    email: None,
+                                    out_tag: crate::logsink::default_out_tag()
+                                        .unwrap_or_else(|| "direct".to_string()),
+                                    sid: crate::session::new_id(),
+                                };
+                                let stream = crate::trojan_server::Prefixed {
+                                    prefix: pre,
+                                    pos: 0,
+                                    inner: c,
+                                };
+                                let _ =
+                                    crate::mux::serve(stream, None, Some(mux_access), None).await;
+                                continue;
+                            }
                             let reply = match mode {
                                 httpin::Mode::Tunnel => Reply::Http200,
                                 httpin::Mode::Forward => Reply::Silent,
