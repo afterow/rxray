@@ -169,9 +169,9 @@ def run_case(bin_path, tag):
                     "address": "127.0.0.1",
                     "port": SRV,
                     "id": UUID,
-                    "security": "auto"
+                    "security": "auto",
+                    "multiplex": {"maxInnerConns": 8, "xudpMaxInnerConns": 8}
                 },
-                "mux": {"enabled": True, "concurrency": 8, "xudpConcurrency": 8},
             }
         ],
     }

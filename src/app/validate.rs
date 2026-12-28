@@ -1503,6 +1503,13 @@ ordinary outbound connections."
                         .to_string(),
                 ));
             }
+            // 官方 `VMessOutboundConfig.Build`：legacy vnext 检查后先 `Multiplex.Build()`，
+            // 再打协议弃用告警，最后才 `uuid.ParseString(id)`。
+            if let Some(mp) = st.multiplex.as_ref() {
+                if let Err(e) = mp.check() {
+                    return Err(wrap(e));
+                }
+            }
             let rec = &out_vnexts(&st)[0];
             check_uuid_official(&rec.users[0].id).map_err(wrap)?;
         }
@@ -1738,6 +1745,13 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                         .to_string(),
                 ));
             }
+            // 官方 `VLessOutboundConfig.Build` 紧接着调 `c.Multiplex.Build()`，
+            // 所以 multiplex 的归一错误早于 `uuid.ParseString` 与 flow/encryption 校验。
+            if let Some(mp) = st.multiplex.as_ref() {
+                if let Err(e) = mp.check() {
+                    return Err(wrap(e));
+                }
+            }
             let rec = &out_vnexts(&st)[0];
             // 简化写法（顶层 `address`）下官方在用户循环里调 `c.Reverse.Build()`，
             // 位置早于 `uuid.ParseString`：`reverse` 存在但 `tag` 缺失/为空就报这条。
@@ -1824,7 +1838,7 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
             if enc != "none" {
                 if enc.is_empty() {
                     return Err(wrap(
-                        "VLESS users: please add/set \"encryption\":\"none\" for every user".into(),
+                        "VLESS users: please add/set \"encryption\":\"none\"".into(),
                     ));
                 }
                 // VLESS Encryption（`xray vlessenc` 生成的 `mlkem768x25519plus.*`）
@@ -1838,6 +1852,22 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
             }
         }
         _ => {}
+    }
+    // 官方 `infra/conf` 在出站 handler 构建成功后、`validateXDrive` 之前提示：
+    // XHTTP 传输上再叠 VLESS Multiplex 会与 XMUX 抢连接，只认 `maxInnerConns != 0`
+    // （`NormalizeConfig` 归一后：仅 `xudpMaxInnerConns` 开池不算）。
+    if matches!(o.protocol.as_str(), "vless" | "vmess")
+        && o.stream_settings
+            .as_ref()
+            .and_then(|s| s.network.as_deref())
+            == Some("xhttp")
+        && st
+            .multiplex
+            .as_ref()
+            .map(|m| m.max_inner_conns.unwrap_or(0) != 0)
+            .unwrap_or(false)
+    {
+        warn_pending("infra/conf: ATTENTION: Using VLESS Multiplex over XHTTP XMUX".to_string());
     }
     // 官方 `validateOutboundTransportSecurity`：`streamSettings.security` 为空时，vless
     // （`encryption` 为空或 `none`）与 trojan 的服务器必须是非公网地址或私有域名。

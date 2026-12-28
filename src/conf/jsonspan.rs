@@ -2076,51 +2076,9 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                         }
                     }
                 }
-            } else if let Some(v) = field(item, "mux").filter(|v| !is_null(v)) {
-                if !matches!(v.kind, Kind::Object(_)) {
-                    errs.push(type_err(
-                        v,
-                        &format!("Config.outbounds.{i}.mux"),
-                        "conf.MuxConfig",
-                        true,
-                    ));
-                } else {
-                    if let Some(e) = field(v, "enabled").filter(|e| !is_null(e)) {
-                        if !matches!(e.kind, Kind::Leaf("bool")) {
-                            errs.push(type_err(
-                                e,
-                                &format!("Config.outbounds.{i}.mux.enabled"),
-                                "bool",
-                                true,
-                            ));
-                        }
-                    }
-                    for mk in ["concurrency", "xudpConcurrency"] {
-                        let Some(c) = field(v, mk).filter(|c| !is_null(c)) else {
-                            continue;
-                        };
-                        // 官方是 `int16`：浮点与越界都报 `number <字面量>`（批次 330）
-                        if !int16_ok(raw, c) {
-                            errs.push(type_err_int(
-                                raw,
-                                c,
-                                &format!("Config.outbounds.{i}.mux.{mk}"),
-                                "int16",
-                            ));
-                        }
-                    }
-                    if let Some(f) = field(v, "xudpProxyUDP443").filter(|f| !is_null(f)) {
-                        if !matches!(f.kind, Kind::Leaf("string")) {
-                            errs.push(type_err(
-                                f,
-                                &format!("Config.outbounds.{i}.mux.xudpProxyUDP443"),
-                                "string",
-                                true,
-                            ));
-                        }
-                    }
-                }
             }
+            // v26.12.22：顶层 `mux` 在官方是 `json.RawMessage`，任何 JSON 值都照收，
+            // 所以这里不再做类型检查（只有 Build 期一条「已失效」提示）。
         }
     }
 
@@ -7016,7 +6974,7 @@ common/uuid: invalid UUID: "
                 return Some(format!(
                     "infra/conf: failed to build outbound config with tag {tag} > \
 infra/conf: failed to build outbound handler for protocol vless > \
-infra/conf: VLESS users: please add/set \"encryption\":\"none\" for every user"
+infra/conf: VLESS users: please add/set \"encryption\":\"none\""
                 ));
             }
         }
@@ -11155,31 +11113,17 @@ mod elem_tests {
         .unwrap()
         .1
         .contains("Config.outbounds.0.streamSettings of type conf.StreamConfig"));
-        assert!(schema_decode_error(
-            r#"{"outbounds":[{"protocol":"freedom","mux":{"enabled":5}}]}"#
-        )
-        .unwrap()
-        .1
-        .contains("Config.outbounds.0.mux.enabled of type bool"));
-        assert!(schema_decode_error(
-            r#"{"outbounds":[{"protocol":"freedom","mux":{"concurrency":"x"}}]}"#
-        )
-        .unwrap()
-        .1
-        .contains("Config.outbounds.0.mux.concurrency of type int16"));
-        // 批次 330：mux 的 int16 越界/浮点、sockopt 的 customSockopt 与 happyEyeballs
-        assert!(schema_decode_error(
-            r#"{"outbounds":[{"protocol":"freedom","mux":{"xudpConcurrency":"x"}}]}"#
-        )
-        .unwrap()
-        .1
-        .contains("Config.outbounds.0.mux.xudpConcurrency of type int16"));
-        assert!(schema_decode_error(
-            r#"{"outbounds":[{"protocol":"freedom","mux":{"concurrency":70000}}]}"#
-        )
-        .unwrap()
-        .1
-        .contains("cannot unmarshal number 70000 into Go struct field Config.outbounds.0.mux.concurrency of type int16"));
+        // v26.12.22：顶层 `mux` 是 `json.RawMessage`，任何值都不报类型错。
+        for bad in [
+            r#"{"outbounds":[{"protocol":"freedom","mux":{"enabled":5}}]}"#,
+            r#"{"outbounds":[{"protocol":"freedom","mux":{"concurrency":"x"}}]}"#,
+            r#"{"outbounds":[{"protocol":"freedom","mux":{"xudpConcurrency":"x"}}]}"#,
+            r#"{"outbounds":[{"protocol":"freedom","mux":{"concurrency":70000}}]}"#,
+            r#"{"outbounds":[{"protocol":"freedom","mux":5}]}"#,
+            r#"{"outbounds":[{"protocol":"freedom","mux":[1,2]}]}"#,
+        ] {
+            assert!(schema_decode_error(bad).is_none(), "{bad}");
+        }
         assert!(stream_settings_error(
             r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"sockopt":{"trustedXForwardedFor":[1]}}}]}"#
         )

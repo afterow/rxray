@@ -1455,27 +1455,73 @@ pub struct Outbound {
     pub settings: Option<OutSettings>,
     #[serde(rename = "streamSettings")]
     pub stream_settings: Option<StreamSettings>,
-    pub mux: Option<MuxSettings>,
+    /// v26.12.22：顶层 `mux` 只剩「存在即提示已失效」的作用。官方把它解到
+    /// `json.RawMessage`（不做任何字段校验），所以这里也按原样存 `Value`。
+    pub mux: Option<serde_json::Value>,
 }
 
+/// 官方 26.12.22 `infra/conf.MultiplexConfig`：出站 `settings.multiplex`。
+///
+/// 与 26.11 的顶层 `mux` 完全不是一套语义：这里是「连接池」参数，
+/// `maxInnerConns`/`xudpMaxInnerConns` 决定每条载波最多承载多少内层连接，
+/// 两者都为 0 表示不启用 mux（`NormalizeConfig` 返回 nil）。
 #[derive(Debug, Deserialize, Clone, Default)]
-pub struct MuxSettings {
-    /// 官方 `bool`：`null` 解成 false（批次 326）
-    #[serde(default, deserialize_with = "de_lenient_bool_plain")]
-    pub enabled: bool,
-    /// 官方是 `int16`：负数（v2rayN 写 -1）表示「完全关闭 mux」，0 表示用默认 8。
-    #[serde(default)]
-    pub concurrency: Option<i32>,
-    /// 官方 `int16`（批次 330 补齐解析；类型与范围由 `jsonspan` 预检）。
-    #[serde(default, rename = "xudpConcurrency")]
-    pub xudp_concurrency: Option<i32>,
-    /// 官方 `xudpProxyUDP443`：`reject`/`skip`/`allow` 三选一（大小写敏感，批次 283）。
+pub struct MultiplexCfg {
+    #[serde(default, rename = "maxInnerConns")]
+    pub max_inner_conns: Option<i32>,
+    #[serde(default, rename = "xudpMaxInnerConns")]
+    pub xudp_max_inner_conns: Option<i32>,
     #[serde(
         default,
         rename = "xudpProxyUDP443",
         deserialize_with = "de_lenient_string"
     )]
     pub xudp_proxy_udp_443: Option<String>,
+    #[serde(default, rename = "maxReuseTimes")]
+    pub max_reuse_times: Option<i32>,
+    #[serde(default, rename = "xudpMaxReuseTimes")]
+    pub xudp_max_reuse_times: Option<i32>,
+}
+
+impl MultiplexCfg {
+    /// `NormalizeConfig` 的校验部分（默认值归一在调用方做）。
+    pub fn check(&self) -> Result<(), String> {
+        let neg = |v: Option<i32>| v.map(|x| x < 0).unwrap_or(false);
+        if neg(self.max_inner_conns)
+            || neg(self.xudp_max_inner_conns)
+            || neg(self.max_reuse_times)
+            || neg(self.xudp_max_reuse_times)
+        {
+            return Err(
+                "multiplex \"maxInnerConns\", \"xudpMaxInnerConns\", \"maxReuseTimes\" and \"xudpMaxReuseTimes\" must be non-negative"
+                    .to_string(),
+            );
+        }
+        match self.xudp_proxy_udp_443.as_deref().unwrap_or("") {
+            "" | "reject" | "allow" | "skip" => Ok(()),
+            v => Err(format!("unknown \"xudpProxyUDP443\": {v}")),
+        }
+    }
+
+    /// `NormalizeConfig` 之后的 TCP 池上限；`None` 表示不开 TCP mux。
+    pub fn tcp_inner_conns(&self) -> Option<i32> {
+        let v = self.max_inner_conns.unwrap_or(0);
+        if v > 0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    /// UDP（XUDP）池上限；`None` 表示不开 UDP mux。
+    pub fn udp_inner_conns(&self) -> Option<i32> {
+        let v = self.xudp_max_inner_conns.unwrap_or(0);
+        if v > 0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -1511,6 +1557,15 @@ pub struct OutSettings {
     /// 扁平 vless：`flow`（如 `xtls-rprx-vision`）。
     #[serde(default)]
     pub flow: Option<String>,
+    /// vless/vmess 出站：26.12.22 的 `settings.multiplex`（连接池参数）。
+    #[serde(default)]
+    pub multiplex: Option<MultiplexCfg>,
+    /// 扁平 vless 出站：`testpre`（官方 `uint32`，xdrive 场景在 `validateXDrive` 里判 0）。
+    #[serde(default)]
+    pub testpre: Option<u32>,
+    /// 扁平 vless 出站：`testseed`（官方 `[]uint32`）。
+    #[serde(default)]
+    pub testseed: Option<Vec<u32>>,
     /// 扁平 vless/vmess：`encryption`（vless outbound 为 `none`）。
     #[serde(default)]
     pub encryption: Option<String>,

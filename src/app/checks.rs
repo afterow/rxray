@@ -490,21 +490,36 @@ pub(crate) fn check_xdrive_transport_out(
                 .unwrap_or_default()
         })
         .unwrap_or_default();
+    // v26.12.22 的 `validateXDrive`：`flow` 先判，随后是 encryption；mux 不再是前置
+    // 要求——没有 `settings.multiplex` 时官方直接补一条 `MaxInnerConns=128` 的池，
+    // 只拒绝 `xudpProxyUDP443:"skip"`；最后判 `testpre`。
+    let flow = vnexts
+        .first()
+        .and_then(|v| v.users.first())
+        .map(|u| u.flow.clone())
+        .filter(|f| !f.is_empty())
+        .or_else(|| st.flow.clone().filter(|f| !f.is_empty()))
+        .unwrap_or_default();
+    if !flow.is_empty() {
+        return Err("the xdrive transport doesn't support VLESS \"flow\"".into());
+    }
     if enc.is_empty() || enc == "none" {
         return Err(
             "the xdrive transport needs VLESS \"encryption\", run \"xray vlessenc\" to get one"
                 .into(),
         );
     }
-    let mux_ok = o
-        .mux
-        .as_ref()
-        .map(|m| m.enabled && m.concurrency.map(|c| c > 0).unwrap_or(true))
-        .unwrap_or(false);
-    if !mux_ok {
-        return Err(
-            "the xdrive transport needs \"mux\" enabled, with no negative \"concurrency\" or \"xudpConcurrency\" and no \"xudpProxyUDP443\":\"skip\"".into(),
-        );
+    if st.reverse.is_none()
+        && st
+            .multiplex
+            .as_ref()
+            .and_then(|m| m.xudp_proxy_udp_443.as_deref())
+            == Some("skip")
+    {
+        return Err("the xdrive transport does not support \"xudpProxyUDP443\":\"skip\"".into());
+    }
+    if st.testpre.unwrap_or(0) != 0 {
+        return Err("the xdrive transport doesn't support VLESS \"testpre\"".into());
     }
     Ok(())
 }
@@ -1685,7 +1700,7 @@ mod tests {
         );
     }
 
-    fn xd_out(protocol: &str, mux: Option<config::MuxSettings>) -> config::Outbound {
+    fn xd_out(protocol: &str, mux: Option<serde_json::Value>) -> config::Outbound {
         config::Outbound {
             protocol: protocol.to_string(),
             mux,
@@ -1701,12 +1716,8 @@ mod tests {
         }
     }
 
-    fn xd_mux(enabled: bool, concurrency: Option<i32>) -> config::MuxSettings {
-        config::MuxSettings {
-            enabled,
-            concurrency,
-            ..Default::default()
-        }
+    fn xd_mux(enabled: bool, concurrency: Option<i32>) -> serde_json::Value {
+        serde_json::json!({"enabled": enabled, "concurrency": concurrency})
     }
 
     fn xd_vnext(enc: Option<&str>) -> config::VNext {

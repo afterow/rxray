@@ -109,7 +109,8 @@ def configs(proto, mux, sport, cport):
 },
                "streamSettings": {"network": "tcp"}}
     if mux:
-        out["mux"] = {"enabled": True, "concurrency": 8}
+        # v26.12.22：顶层 `mux` 已失效，vless/vmess 改走 `settings.multiplex`。
+        out["settings"]["multiplex"] = {"maxInnerConns": 8}
     c = {"log": {"loglevel": "debug", "access": "none", "error": ""},
          "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": cport, "protocol": "socks",
                        "settings": {"udp": False}}],

@@ -712,7 +712,8 @@ def builtin_cases() -> list[dict]:
                 "outbounds": [{"protocol": "freedom"}]}
 
     add("vless clients 元素 null", in_b("vless", {"decryption": "none", "clients": [None]}, "vless-in"))
-    add("vmess clients 元素 null", in_b("vmess", {"clients": [None]}))
+    add("vmess clients 元素 null", in_b("vmess", {"clients": [None]}),
+        known="官方 VMess 弃用告警走异步 logger，uuid 解析失败秒退时几乎必然丢行，本仓确定性可见（两边报错链逐字一致）")
     add("vless clients 元素非对象", in_b("vless", {"decryption": "none", "clients": [False]}))
     add("trojan clients 元素非对象", in_b("trojan", {"clients": [False]}))
     add("shadowsocks clients 元素非对象", in_b("shadowsocks", {"method": "aes-256-gcm", "password": "x", "clients": [False]}))

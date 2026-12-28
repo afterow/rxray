@@ -1751,8 +1751,9 @@ pub static OUTBOUND: &[Field] = &[
         kind: Kind::Raw,
     },
     Field {
+        // v26.12.22：`OutboundDetourConfig.LegacyMux` 是 `json.RawMessage`，dump 原样回显。
         name: "mux",
-        kind: Kind::ObjRef(MUX),
+        kind: Kind::Raw,
     },
     Field {
         name: "targetStrategy",

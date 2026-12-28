@@ -373,23 +373,10 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         });
     // 不经过代理握手就接入路由的出站。
     //
-    /// 官方 `MuxConfig.Build`：`enabled && concurrency > 0` 才开 mux（负数关闭、0 用默认 8）。
-    /// 与 `proxies.rs` 对 vless/vmess/trojan/ss 出站的判定保持一致。
-    fn outbound_mux(ob: &config::Outbound) -> Option<usize> {
-        let m = ob.mux.as_ref()?;
-        if !m.enabled {
-            return None;
-        }
-        // 官方 `app/proxyman/outbound/handler.go`：Concurrency < 0 关闭；
-        // 0..=128（含显式 0 与缺省）归一为 128；>128 用原值。
-        let raw = m.concurrency.unwrap_or(0);
-        if raw < 0 {
-            None
-        } else if raw > 128 {
-            Some(raw as usize)
-        } else {
-            Some(128)
-        }
+    /// v26.12.22：出站顶层 `mux` 已被官方整体忽略（改用 `settings.multiplex`，且只有
+    /// vless/vmess 认），socks/http 出站不再有 mux 通路，一律按普通隧道处理。
+    fn outbound_mux(_ob: &config::Outbound) -> Option<usize> {
+        None
     }
 
     // socks/http 出站端点：官方两种 JSON 写法二选一，`servers` 必须单成员。

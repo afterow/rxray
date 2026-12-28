@@ -278,9 +278,9 @@ def cli_cfg(enc, folder, socks_port):
     "address": "127.0.0.1",
     "port": 1,
     "id": UUID,
-    "encryption": enc
+    "encryption": enc,
+    "multiplex": {"maxInnerConns": 8}
 },
-            "mux": {"enabled": True, "concurrency": 8},
             "streamSettings": {"network": "xdrive",
                                "xdriveSettings": xdrive(None, None, folder)},
         }],

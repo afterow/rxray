@@ -85,10 +85,10 @@ def cfg(which):
     "address": "127.0.0.1",
     "port": sport,
     "id": UU,
-    "encryption": "none"
+    "encryption": "none",
+    "multiplex": {"maxInnerConns": 8}
 },
-                        "streamSettings": {"network": "tcp"},
-                        "mux": {"enabled": True, "concurrency": 8}}]}
+                        "streamSettings": {"network": "tcp"}}]}
     return s, c
 
 

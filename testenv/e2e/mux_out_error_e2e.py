@@ -44,7 +44,8 @@ def cfg(inport, mux):
 },
           "streamSettings": {"network": "tcp"}}
     if mux:
-        ob["mux"] = {"enabled": True, "concurrency": 8}
+        # v26.12.22：顶层 `mux` 已失效，vless 改走 `settings.multiplex`。
+        ob["settings"]["multiplex"] = {"maxInnerConns": 8}
     return {
         "log": {"loglevel": "debug", "access": "none", "error": ""},
         "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": inport,

@@ -188,31 +188,34 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
                 );
             }
         }
-        // 官方 `MuxConfig.Build` 只把 int16 原样透传，归一化发生在
-        // `app/proxyman/outbound/handler.go`：Concurrency < 0 完全关闭 mux；
-        // 0..=128（含显式 0 与缺省）一律置为 128；>128 用原值。
-        let mux_concurrency_raw = ob.mux.as_ref().and_then(|m| m.concurrency).unwrap_or(0);
-        let mux_enabled =
-            ob.mux.as_ref().map(|m| m.enabled).unwrap_or(false) && mux_concurrency_raw >= 0;
-        let mux_concurrency = if mux_concurrency_raw > 128 {
-            mux_concurrency_raw as usize
+        // v26.12.22：出站顶层 `mux`（enabled/concurrency/xudpConcurrency）整套失效，
+        // 只剩 `settings.multiplex` 的连接池参数；且只有 vless/vmess 的
+        // `OutboundConfig` 带 `multiplex` 字段，其它协议写了也不认。
+        let is_mux_proto = matches!(ob.protocol.as_str(), "vless" | "vmess");
+        let mp = if is_mux_proto {
+            ob.settings.as_ref().and_then(|s| s.multiplex.as_ref())
         } else {
-            128
+            None
         };
-        let udp443 = ob
-            .mux
-            .as_ref()
+        // 官方 `multiplex.NewClient`：`network == "xdrive"` 时无条件建 TCP 池，
+        // 并把 maxInnerConns 抬到至少 128、maxReuseTimes 固定 65535。
+        let xdrive_carrier =
+            stream_settings.as_ref().and_then(|s| s.network.as_deref()) == Some("xdrive");
+        let tcp_inner = mp.and_then(|m| m.tcp_inner_conns());
+        let mux_enabled = tcp_inner.is_some() || xdrive_carrier;
+        let mux_concurrency = if xdrive_carrier {
+            tcp_inner.unwrap_or(0).max(128) as usize
+        } else {
+            tcp_inner.unwrap_or(0) as usize
+        };
+        let udp443 = mp
             .and_then(|m| m.xudp_proxy_udp_443.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "reject".to_string());
-        // 官方 `handler.go`：`xudpConcurrency < 0` 完全关掉 xudp；`== 0` 把
-        // `h.xudp` 置 nil（UDP 退回走 `h.mux`）；`> 0` 用原值（不像 mux 的
-        // concurrency 那样归一成 128）。本仓用 0 表示“没开”，> 0 即独立池上限。
-        let xudp_concurrency = ob
-            .mux
-            .as_ref()
-            .and_then(|m| m.xudp_concurrency)
-            .map(|v| if v > 0 { v as usize } else { 0 })
+        // `xudpMaxInnerConns` 为 0 表示不开 UDP 池（UDP 退回走 TCP 池）。
+        let xudp_concurrency = mp
+            .and_then(|m| m.udp_inner_conns())
+            .map(|v| v as usize)
             .unwrap_or(0);
         proxies.push(std::sync::Arc::new(ProxyOut {
             tag,

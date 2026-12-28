@@ -114,9 +114,9 @@ def main():
                     "address": "127.0.0.1",
                     "port": SRV,
                     "id": "11111111-1111-1111-1111-111111111111",
-                    "encryption": "none"
+                    "encryption": "none",
+                    "multiplex": {"maxInnerConns": 8}
                 },
-                "mux": {"enabled": True, "concurrency": 8},
             }
         ],
     }

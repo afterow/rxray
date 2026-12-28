@@ -986,9 +986,7 @@ fn build_vless_account(
             );
         }
         if encryption.is_empty() {
-            return Err(
-                "VLESS users: please add/set \"encryption\":\"none\" for every user".into(),
-            );
+            return Err("VLESS users: please add/set \"encryption\":\"none\"".into());
         }
         if let Some(parts) = parse_mlkem(&encryption, false) {
             encryption = parts.tail.clone();
@@ -9004,51 +9002,6 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
     Ok(typed("xray.app.dns.Config", out))
 }
 
-fn build_mux(cfg: &Value) -> Result<Value, String> {
-    let obj = cfg.as_object().ok_or("mux 必须是对象")?;
-    strict_keys(
-        obj,
-        &[
-            "enabled",
-            "concurrency",
-            "xudpConcurrency",
-            "xudpProxyUDP443",
-        ],
-        "mux",
-    )?;
-    let mut relay = obj
-        .get_ci("xudpProxyUDP443")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if relay.is_empty() {
-        relay = "reject".to_string();
-    }
-    if !matches!(relay.as_str(), "reject" | "allow" | "skip") {
-        return Err(format!("unknown \"xudpProxyUDP443\": {relay}"));
-    }
-    let mut out = Map::new();
-    if obj
-        .get_ci("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        out.insert("enabled".into(), json!(true));
-    }
-    if let Some(n) = obj.get_ci("concurrency").and_then(|v| v.as_i64()) {
-        if n != 0 {
-            out.insert("concurrency".into(), json!(n));
-        }
-    }
-    if let Some(n) = obj.get_ci("xudpConcurrency").and_then(|v| v.as_i64()) {
-        if n != 0 {
-            out.insert("xudpConcurrency".into(), json!(n));
-        }
-    }
-    out.insert("xudpProxyUDP443".into(), json!(relay));
-    Ok(typed("xray.app.proxyman.MultiplexingConfig", out))
-}
-
 fn build_sockopt(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("sockopt 必须是对象")?;
     // tcpKeepAlive 在 26.11.9 的 SocketConfig 里已不存在，官方静默忽略。
@@ -9626,11 +9579,7 @@ fn validate_xdrive_inbound(
     Ok(())
 }
 
-fn validate_xdrive_outbound(
-    protocol: &str,
-    settings: &Value,
-    mux: Option<&Value>,
-) -> Result<(), String> {
+fn validate_xdrive_outbound(protocol: &str, settings: &Value) -> Result<(), String> {
     if protocol != "vless" {
         return Err("the xdrive transport can only be used by VLESS".to_string());
     }
@@ -9645,29 +9594,20 @@ fn validate_xdrive_outbound(
                 .to_string(),
         );
     }
-    let mux_ok = match mux.and_then(|m| m.as_object()) {
-        Some(m) => {
-            let enabled = m.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-            let concurrency = m.get("concurrency").and_then(|v| v.as_i64()).unwrap_or(0);
-            let xudp = m
-                .get("xudpConcurrency")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let udp443 = m
-                .get("xudpProxyUDP443")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let skip = udp443 == "skip";
-            enabled && concurrency >= 0 && xudp >= 0 && !skip
+    // v26.12.22：mux 不再是 xdrive 的前置要求——没有 `settings.multiplex` 时官方
+    // 直接补一条 `MaxInnerConns=128` 的池，只拒绝 `xudpProxyUDP443:"skip"`。
+    if !reverse {
+        let skip = settings
+            .get("multiplex")
+            .and_then(|m| m.as_object())
+            .and_then(|m| m.get("xudpProxyUDP443"))
+            .and_then(|v| v.as_str())
+            == Some("skip");
+        if skip {
+            return Err(
+                "the xdrive transport does not support \"xudpProxyUDP443\":\"skip\"".to_string(),
+            );
         }
-        None => false,
-    };
-    if !reverse && !mux_ok {
-        return Err(
-            "the xdrive transport needs \"mux\" enabled, with no negative \"concurrency\" or \"xudpConcurrency\" and no \"xudpProxyUDP443\":\"skip\""
-                .to_string(),
-        );
     }
     if testpre != 0 {
         return Err("the xdrive transport doesn't support VLESS \"testpre\"".to_string());
@@ -9964,9 +9904,6 @@ infra/conf: {e}"
         })?;
         sender.insert("streamSettings".into(), stream);
     }
-    if let Some(mux) = obj.get_ci("mux").filter(|v| !v.is_null()) {
-        sender.insert("multiplexSettings".into(), build_mux(mux)?);
-    }
     let empty = Value::Object(Map::new());
     let settings = obj.get_ci("settings").unwrap_or(&empty);
     let tag = obj.get_ci("tag").and_then(|v| v.as_str()).unwrap_or("");
@@ -9988,11 +9925,7 @@ infra/conf: failed to build outbound handler for protocol {protocol} > {inner}"
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if proto_name == "xdrive" {
-        validate_xdrive_outbound(
-            &protocol,
-            settings,
-            obj.get_ci("mux").filter(|v| !v.is_null()),
-        )?;
+        validate_xdrive_outbound(&protocol, settings)?;
     }
     let has_security = sender
         .get("streamSettings")
@@ -18463,112 +18396,6 @@ mod domain_rules_build_gap_tests {
 }
 
 #[cfg(test)]
-mod mux_build_gap_tests {
-    use super::*;
-
-    #[test]
-    fn bmx_non_object_errors() {
-        for v in [json!([]), json!("x"), json!(123), Value::Null] {
-            let err = build_mux(&v).unwrap_err();
-            assert!(err.contains("mux 必须是对象"), "{err}");
-        }
-    }
-
-    #[test]
-    fn bmx_unknown_key_rejected() {
-        let _ = build_mux(&json!({"bogus": 1})).unwrap();
-    }
-
-    #[test]
-    fn bmx_empty_object_defaults_reject() {
-        let out = build_mux(&json!({})).unwrap();
-        let o = out.as_object().unwrap();
-        assert_eq!(
-            o["_TypedMessage_"].as_str(),
-            Some("xray.app.proxyman.MultiplexingConfig")
-        );
-        assert!(!o.contains_key("enabled"));
-        assert!(!o.contains_key("concurrency"));
-        assert!(!o.contains_key("xudpConcurrency"));
-        // xudpProxyUDP443 无条件写出，缺省为 reject。
-        assert_eq!(o["xudpProxyUDP443"].as_str(), Some("reject"));
-    }
-
-    #[test]
-    fn bmx_enabled_bool_only_true_inserts() {
-        let yes = build_mux(&json!({"enabled": true})).unwrap();
-        assert_eq!(yes["enabled"].as_bool(), Some(true));
-
-        for v in [json!(false), json!("true"), json!(1), Value::Null] {
-            let out = build_mux(&json!({"enabled": v})).unwrap();
-            assert!(
-                !out.as_object().unwrap().contains_key("enabled"),
-                "enabled={v}"
-            );
-        }
-    }
-
-    #[test]
-    fn bmx_concurrency_nonzero_integer() {
-        let out = build_mux(&json!({"concurrency": 8})).unwrap();
-        assert_eq!(out["concurrency"].as_i64(), Some(8));
-
-        let zero = build_mux(&json!({"concurrency": 0})).unwrap();
-        assert!(!zero.as_object().unwrap().contains_key("concurrency"));
-
-        // 非整数（字符串/浮点小数）不被 as_i64 接受，静默忽略。
-        let bad = build_mux(&json!({"concurrency": "8"})).unwrap();
-        assert!(!bad.as_object().unwrap().contains_key("concurrency"));
-    }
-
-    #[test]
-    fn bmx_xudp_concurrency() {
-        let out = build_mux(&json!({"xudpConcurrency": 4})).unwrap();
-        assert_eq!(out["xudpConcurrency"].as_i64(), Some(4));
-
-        let zero = build_mux(&json!({"xudpConcurrency": 0})).unwrap();
-        assert!(!zero.as_object().unwrap().contains_key("xudpConcurrency"));
-    }
-
-    #[test]
-    fn bmx_xudp_proxy_udp443_whitelist() {
-        for mode in ["reject", "allow", "skip"] {
-            let out = build_mux(&json!({"xudpProxyUDP443": mode})).unwrap();
-            assert_eq!(out["xudpProxyUDP443"].as_str(), Some(mode));
-        }
-    }
-
-    #[test]
-    fn bmx_xudp_proxy_udp443_unknown_and_empty() {
-        let err = build_mux(&json!({"xudpProxyUDP443": "bogus"})).unwrap_err();
-        assert!(err.contains("unknown \"xudpProxyUDP443\""), "{err}");
-
-        // 大小写敏感：Reject 不在白名单。
-        let err2 = build_mux(&json!({"xudpProxyUDP443": "Reject"})).unwrap_err();
-        assert!(err2.contains("unknown \"xudpProxyUDP443\""), "{err2}");
-
-        // 空串回落默认 reject。
-        let empty = build_mux(&json!({"xudpProxyUDP443": ""})).unwrap();
-        assert_eq!(empty["xudpProxyUDP443"].as_str(), Some("reject"));
-    }
-
-    #[test]
-    fn bmx_full_config() {
-        let out = build_mux(&json!({
-            "enabled": true,
-            "concurrency": 16,
-            "xudpConcurrency": 8,
-            "xudpProxyUDP443": "allow"
-        }))
-        .unwrap();
-        assert_eq!(out["enabled"].as_bool(), Some(true));
-        assert_eq!(out["concurrency"].as_i64(), Some(16));
-        assert_eq!(out["xudpConcurrency"].as_i64(), Some(8));
-        assert_eq!(out["xudpProxyUDP443"].as_str(), Some("allow"));
-    }
-}
-
-#[cfg(test)]
 mod blackhole_build_gap_tests {
     use super::*;
 
@@ -25966,29 +25793,16 @@ mod outbound_build_gap_tests {
         assert!(err.contains("unknown transport protocol"), "{err}");
     }
 
+    /// v26.12.22：官方把 pb 里的 `multiplex_settings` 字段 reserved 掉，顶层 `mux`
+    /// 不再进入 senderSettings（只剩 Build 期一条「已失效」提示）。
     #[test]
-    fn outbound_mux_mounted() {
-        let out = build_outbound(&json!({"protocol": "freedom", "mux": {}})).unwrap();
-        assert!(out["senderSettings"]["multiplexSettings"].is_object());
-    }
-
-    #[test]
-    fn outbound_mux_null_skipped() {
-        let out = build_outbound(&json!({"protocol": "freedom", "mux": null})).unwrap();
+    fn outbound_legacy_mux_not_mounted() {
+        let out =
+            build_outbound(&json!({"protocol": "freedom", "mux": {"enabled": true}})).unwrap();
         assert!(!out["senderSettings"]
             .as_object()
             .unwrap()
             .contains_key("multiplexSettings"));
-    }
-
-    #[test]
-    fn outbound_mux_error_passthrough() {
-        let err = build_outbound(&json!({
-            "protocol": "freedom",
-            "mux": {"xudpProxyUDP443": "bad"}
-        }))
-        .unwrap_err();
-        assert!(err.contains("unknown \"xudpProxyUDP443\": bad"), "{err}");
     }
 
     #[test]
@@ -31787,82 +31601,72 @@ mod xdrive_outbound_validation_gap_tests {
         base
     }
 
-    fn good_mux() -> Value {
-        json!({"enabled": true, "concurrency": 8, "xudpConcurrency": 16})
-    }
-
     #[test]
     fn xd_non_vless_errors() {
-        let err = validate_xdrive_outbound("vmess", &json!({}), Some(&good_mux())).unwrap_err();
+        let err = validate_xdrive_outbound("vmess", &json!({})).unwrap_err();
         assert!(err.contains("only be used by VLESS"), "{err}");
     }
 
     #[test]
     fn xd_non_object_settings_errors() {
-        let err = validate_xdrive_outbound("vless", &json!("x"), Some(&good_mux())).unwrap_err();
+        let err = validate_xdrive_outbound("vless", &json!("x")).unwrap_err();
         assert!(err.contains("VLESS settings 必须是对象"), "{err}");
     }
 
     #[test]
     fn xd_flow_not_supported_errors() {
         let settings = vless(json!({"flow": "xtls-rprx-vision"}));
-        let err = validate_xdrive_outbound("vless", &settings, Some(&good_mux())).unwrap_err();
+        let err = validate_xdrive_outbound("vless", &settings).unwrap_err();
         assert!(err.contains("doesn't support VLESS"), "{err}");
     }
 
     #[test]
     fn xd_none_encryption_errors() {
         let settings = vless(json!({"encryption": "none"}));
-        let err = validate_xdrive_outbound("vless", &settings, Some(&good_mux())).unwrap_err();
+        let err = validate_xdrive_outbound("vless", &settings).unwrap_err();
         assert!(err.contains("needs VLESS"), "{err}");
     }
 
     #[test]
     fn xd_empty_encryption_errors() {
         let settings = vless(json!({"encryption": ""}));
-        let err = validate_xdrive_outbound("vless", &settings, Some(&good_mux())).unwrap_err();
+        let err = validate_xdrive_outbound("vless", &settings).unwrap_err();
         assert!(err.contains("needs VLESS"), "{err}");
     }
 
+    /// v26.12.22：没有 `settings.multiplex` 也能过（官方在 validateXDrive 里补 128 池）。
     #[test]
-    fn xd_missing_mux_errors() {
+    fn xd_without_multiplex_passes() {
         let settings = vless(json!({}));
-        let err = validate_xdrive_outbound("vless", &settings, None).unwrap_err();
-        assert!(err.contains("\"mux\" enabled"), "{err}");
+        assert!(validate_xdrive_outbound("vless", &settings).is_ok());
     }
 
     #[test]
-    fn xd_disabled_mux_errors() {
-        let settings = vless(json!({}));
-        let mux = json!({"enabled": false});
-        let err = validate_xdrive_outbound("vless", &settings, Some(&mux)).unwrap_err();
-        assert!(err.contains("\"mux\" enabled"), "{err}");
+    fn xd_multiplex_udp443_skip_errors() {
+        let settings = vless(json!({"multiplex": {"maxInnerConns": 8, "xudpProxyUDP443": "skip"}}));
+        let err = validate_xdrive_outbound("vless", &settings).unwrap_err();
+        assert!(err.contains("xudpProxyUDP443"), "{err}");
     }
 
     #[test]
-    fn xd_mux_skip_udp443_errors() {
-        let settings = vless(json!({}));
-        let mux = json!({"enabled": true, "xudpProxyUDP443": "skip"});
-        let err = validate_xdrive_outbound("vless", &settings, Some(&mux)).unwrap_err();
-        assert!(err.contains("\"mux\" enabled"), "{err}");
+    fn xd_multiplex_good_passes() {
+        let settings =
+            vless(json!({"multiplex": {"maxInnerConns": 8, "xudpProxyUDP443": "reject"}}));
+        assert!(validate_xdrive_outbound("vless", &settings).is_ok());
     }
 
+    /// reverse 走自己的 mux 连接，所以 `xudpProxyUDP443:"skip"` 不再拦。
     #[test]
-    fn xd_good_mux_passes() {
-        let settings = vless(json!({}));
-        assert!(validate_xdrive_outbound("vless", &settings, Some(&good_mux())).is_ok());
-    }
-
-    #[test]
-    fn xd_reverse_bypasses_mux_requirement() {
-        let settings = vless(json!({"reverse": {"tag": "t"}}));
-        assert!(validate_xdrive_outbound("vless", &settings, None).is_ok());
+    fn xd_reverse_bypasses_udp443_check() {
+        let settings =
+            vless(json!({"reverse": {"tag": "t"}, "multiplex": {"xudpProxyUDP443": "skip"}}));
+        assert!(validate_xdrive_outbound("vless", &settings).is_ok());
     }
 
     #[test]
     fn xd_testpre_not_supported_errors() {
         let settings = vless(json!({"testpre": 5}));
-        let err = validate_xdrive_outbound("vless", &settings, Some(&good_mux())).unwrap_err();
+        let err = validate_xdrive_outbound("vless", &settings).unwrap_err();
         assert!(err.contains("testpre"), "{err}");
     }
 }
