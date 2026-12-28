@@ -1737,8 +1737,8 @@ socksout / mux / trojan_server / `socks_connect_line`）统一改走它，源地
 - **vmess / trojan 载波断开时缺一行收尾日志**：官方在四个协议上都会打
   `common/mux: failed to handler mux client connection > <pkg>: connection ends > [...] write tcp
   <local>-><peer>: write: broken pipe`（vless、trojan 带 `failed to transfer request payload`
-  段，vmess、ss 不带；trojan 打的是 TLS **底层** socket 的地址）。本仓 vless 与经典 ss 已逐字
-  对齐；vmess 与 trojan 的载波各自带一层内部写任务（VMess body 分块、TLS 记录），帧写进队列
+  段，vmess / ss / ss2022 不带；ss2022 的包名是 `proxy/shadowsocks_2022`；trojan 打的是 TLS
+  **底层** socket 的地址）。本仓 vless / 经典 ss / ss2022 已逐字对齐；vmess 与 trojan 的载波各自带一层内部写任务（VMess body 分块、TLS 记录），帧写进队列
   就返回，载波断开那一刻没有「一次失败的写」可以上报，于是没有这一行。已给两条流的写任务加
   失败标志（失败后 `poll_write` 报 `BrokenPipe`，不再静默丢数据），但只在「断开后还有写」时
   才会打到。见 `testenv/tools/mux_carrier_drop_diff.py`。
