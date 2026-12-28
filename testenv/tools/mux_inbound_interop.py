@@ -27,11 +27,18 @@ import ss_tcp_interop as ST  # noqa: E402
 import trojan_tcp_interop as TT  # noqa: E402
 
 MUX = {"enabled": True, "concurrency": 8}
-CASES = ["vless", "vmess", "ss", "trojan"]
+CASES = ["vless", "vmess", "ss", "trojan", "vless-udp"]
 
 
 def configs(case, tmp, sp, cp):
     """返回 (服务端配置, 官方客户端配置)。客户端一律官方二进制 + mux 开启。"""
+    if case == "vless-udp":
+        srv = XU.server_config(sp)
+        cli = XU.client_config(cp, sp, dict(MUX))
+        cli["inbounds"][0]["settings"]["udp"] = True
+        srv["log"]["loglevel"] = "info"
+        cli["log"]["loglevel"] = "info"
+        return srv, cli
     if case == "vless":
         srv = XU.server_config(sp)
         cli = XU.client_config(cp, sp, dict(MUX))
@@ -62,6 +69,49 @@ def s5(port, host, dport):
     c.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(host) + struct.pack("!H", dport))
     c.recv(10)
     return c
+
+
+def run_udp(case, server_bin, tmp):
+    """socks UDP ASSOCIATE → 官方客户端 xudp 载波 → 被测入站 → UdpEcho。"""
+    import udp_data_diff as DD
+    sp, cp = V.free_port(), V.free_port()
+    while cp == sp:
+        cp = V.free_port()
+    srv_cfg, cli_cfg = configs(case, tmp, sp, cp)
+    echo = DD.UdpEcho()
+    srv = V.Instance(server_bin, srv_cfg, tempfile.mkdtemp(dir=tmp), "srv")
+    cli = V.Instance(V.OFFICIAL, cli_cfg, tempfile.mkdtemp(dir=tmp), "cli")
+    try:
+        end = time.time() + 10
+        while time.time() < end:
+            try:
+                socket.create_connection(("127.0.0.1", cp), 1).close()
+                break
+            except OSError:
+                time.sleep(0.2)
+        c = socket.create_connection(("127.0.0.1", cp), 4)
+        c.sendall(b"\x05\x01\x00")
+        c.recv(2)
+        c.sendall(b"\x05\x03\x00\x01" + socket.inet_aton("0.0.0.0") + struct.pack("!H", 0))
+        rep = c.recv(10)
+        relay = (socket.inet_ntoa(rep[4:8]), struct.unpack("!H", rep[8:10])[0])
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        p = b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", echo.port)
+        u.sendto(p + b"z1", relay)
+        u.settimeout(4)
+        ok = False
+        try:
+            d, _ = u.recvfrom(2048)
+            ok = d[10:] == b"echo:z1"
+        except OSError:
+            pass
+        c.close()
+        udp_new = sum(1 for l in open(srv.log_path, errors="replace").read().splitlines()
+                      if "XUDP new" in l)
+        return [ok], udp_new
+    finally:
+        cli.stop()
+        srv.stop()
 
 
 def run(case, server_bin, tmp):
@@ -114,6 +164,15 @@ def main():
     ok = 0
     want = [b"echo:in0", b"echo:in1", b"echo:in2"]
     for case in CASES:
+        if case.endswith("-udp"):
+            base = run_udp(case, V.OFFICIAL, tmp)
+            got = run_udp(case, mine, tmp)
+            if got[0] == [True] and base == got:
+                print(f"OK   {case} 入站接官方 xudp：回显正确，服务端 XUDP new {got[1]} 条")
+                ok += 1
+            else:
+                print(f"DIFF {case} 入站接官方 xudp：本仓={got} 官方={base}")
+            continue
         base = run(case, V.OFFICIAL, tmp)
         got = run(case, mine, tmp)
         if got[0] == want and base[0] == want and base[1] == got[1]:
