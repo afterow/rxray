@@ -213,7 +213,7 @@ impl ProxyOut {
 }
 
 /// 一次拨号的结果（含 10s 超时）折成官方错误文本：
-/// `transport/internet/tcp: failed to dial to dest > dial tcp <dest>: connect: ...`。
+/// `transport/internet/raw: failed to dial to dest > dial tcp <dest>: connect: ...`。
 pub(crate) fn dial_retry_once(
     r: Result<io::Result<TcpStream>, tokio::time::error::Elapsed>,
     dest: &str,
@@ -227,7 +227,7 @@ pub(crate) fn dial_retry_once(
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!(
-                "transport/internet/tcp: failed to dial to dest > dial tcp {dest}: i/o timeout"
+                "transport/internet/raw: failed to dial to dest > dial tcp {dest}: i/o timeout"
             ),
         )),
     }
@@ -529,7 +529,7 @@ pub(crate) fn tunnel_proxies_from_misc(
 }
 
 /// 官方 dispatcher 对直连 TCP 目标打的三行（`app/dispatcher: default route` /
-/// `transport/internet/tcp: dialing TCP to` / `transport/internet: dialing to`），
+/// `transport/internet/raw: dialing TCP to` / `transport/internet: dialing to`），
 /// 命中路由规则时没有第一行。
 pub(crate) fn direct_dial_lines(sid: u32, dest: &str, hit: bool) -> Vec<(LogLevel, String)> {
     let mut out = Vec::new();
@@ -541,7 +541,7 @@ pub(crate) fn direct_dial_lines(sid: u32, dest: &str, hit: bool) -> Vec<(LogLeve
     }
     out.push((
         LogLevel::Info,
-        format!("[{sid}] transport/internet/tcp: dialing TCP to {dest}"),
+        format!("[{sid}] transport/internet/raw: dialing TCP to {dest}"),
     ));
     // D8：域名目标的 Debug `dialing to` 延后到 handle_direct 完成 dns.hosts 改写后输出，
     // 以对齐官方顺序：dialing TCP(域名) → app/dns returning → replace destination
@@ -560,7 +560,7 @@ pub(crate) fn direct_dial_lines(sid: u32, dest: &str, hit: bool) -> Vec<(LogLeve
     out
 }
 
-/// 官方每次拨号尝试都打两行：`transport/internet/tcp/dialer.go` 的
+/// 官方每次拨号尝试都打两行：`transport/internet/raw/dialer.go` 的
 /// `dialing TCP to <dest>`（Info）与 `transport/internet/system_dialer.go` 的
 /// `dialing to <dest>`（Debug）。官方 freedom 的拨号包在
 /// `retry.ExponentialBackoff(5, 100)` 里，所以重试的每一次都会重复这两行。
@@ -571,7 +571,7 @@ fn log_retry_dial_attempt(sid: u32, dest: &str, dial_addr: &str, attempt: u32) {
     }
     crate::session::log_info(
         sid,
-        &format!("transport/internet/tcp: dialing TCP to {dest}"),
+        &format!("transport/internet/raw: dialing TCP to {dest}"),
     );
     crate::log_line(
         crate::LogLevel::Debug,
@@ -690,7 +690,7 @@ mod tests {
         );
         assert_eq!(
             lines[1].1,
-            "[7] transport/internet/tcp: dialing TCP to tcp:1.2.3.4:80"
+            "[7] transport/internet/raw: dialing TCP to tcp:1.2.3.4:80"
         );
         assert_eq!(lines[2].0, LogLevel::Debug);
         assert!(lines[2].1.contains("dialing to tcp:1.2.3.4:80"));

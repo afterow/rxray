@@ -224,11 +224,11 @@ fn system_nameserver() -> String {
     "127.0.0.1".to_string()
 }
 
-/// 官方出站拨号错误的完整内层文本：`transport/internet/tcp: failed to dial to dest > dial tcp ...`
-/// （`transport/internet/tcp/dialer.go` 的包装，出站层见 `proxy/*/client.go`）。
+/// 官方出站拨号错误的完整内层文本：`transport/internet/raw: failed to dial to dest > dial tcp ...`
+/// （`transport/internet/raw/dialer.go` 的包装，出站层见 `proxy/*/client.go`）。
 pub fn go_dial_err_wrapped(dest: &str, e: &std::io::Error) -> String {
     format!(
-        "transport/internet/tcp: failed to dial to dest > {}",
+        "transport/internet/raw: failed to dial to dest > {}",
         go_dial_err(dest, e)
     )
 }
@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn batch390_go_dial_err_wrapped_text() {
-        // 官方出站拨号错误链的内层文本（`transport/internet/tcp` + Go net.OpError）。
+        // 官方出站拨号错误链的内层文本（`transport/internet/raw` + Go net.OpError）。
         let cases = [
             (111, "connect: connection refused"),
             (113, "connect: no route to host"),
@@ -423,7 +423,7 @@ mod tests {
             assert_eq!(
                 go_dial_err_wrapped("127.0.0.1:1", &e),
                 format!(
-                    "transport/internet/tcp: failed to dial to dest > dial tcp 127.0.0.1:1: {want}"
+                    "transport/internet/raw: failed to dial to dest > dial tcp 127.0.0.1:1: {want}"
                 )
             );
         }
@@ -431,7 +431,7 @@ mod tests {
         let e = std::io::Error::new(std::io::ErrorKind::NotFound, "no address for x");
         assert_eq!(
             go_dial_err_wrapped("x:1", &e),
-            "transport/internet/tcp: failed to dial to dest > dial tcp x:1: no address for x"
+            "transport/internet/raw: failed to dial to dest > dial tcp x:1: no address for x"
         );
     }
 

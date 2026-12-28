@@ -319,14 +319,14 @@ pub(crate) async fn socks_udp_associate_endpoint(
     user: Option<&str>,
     pass: Option<&str>,
     // 关联的 conn id：官方在 socks 出站 UDP ASSOCIATE 前会打一行
-    // `transport/internet/tcp: dialing TCP to tcp:<server>`，用关联自己的 logger。
+    // `transport/internet/raw: dialing TCP to tcp:<server>`，用关联自己的 logger。
     // 内部旁路（DNS 代发、freedom hop）没有会话日志上下文，传 None 不打。
     sid: Option<u32>,
 ) -> io::Result<(TcpStream, std::net::SocketAddr)> {
     if let Some(sid) = sid {
         crate::session::log_info(
             sid,
-            &format!("transport/internet/tcp: dialing TCP to tcp:{server}"),
+            &format!("transport/internet/raw: dialing TCP to tcp:{server}"),
         );
     }
     let mut tcp = tokio::time::timeout(

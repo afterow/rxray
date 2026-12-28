@@ -600,7 +600,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
     // 官方 freedom 出站把 `streamSettings.sockopt` 交给 `DialSystem`，因此
     // `mark` / `interface` / `tcp*` / `domainStrategy` / `happyEyeballs` / `customSockopt`
     // 在 freedom 上都真的生效；按 tag 取出来供 `handle_direct` 使用。
-    // 官方 freedom 的 `tcpSettings.header.type=http` 走 `transport/internet/tcp` 的
+    // 官方 freedom 的 `tcpSettings.header.type=http` 走 `transport/internet/raw` 的
     // Dialer，和 vless 出站同一层包装；这里按 tag 记下 request 原值。
     let freedom_obfs: std::collections::HashMap<String, Option<serde_json::Value>> = cfg
         .outbounds
@@ -941,14 +941,14 @@ pub(crate) fn go_bind_reason(e: &std::io::Error) -> String {
 }
 
 /// 官方入站 TCP 监听失败时的错误链：`app/proxyman/inbound` → `transport/internet` →
-/// `transport/internet/tcp` → 系统 `net.Listen`。启动期由 `main` 用 `fmt.Println`
+/// `transport/internet/raw` → 系统 `net.Listen`。启动期由 `main` 用 `fmt.Println`
 /// 打到 stdout 前缀 `Failed to start: `，退出码 255（`os.Exit(-1)`）；动态添加
 /// （`xray api adi`）时作为错误返回给 API。
 pub(crate) fn tcp_listen_fail_chain(listen: &str, port: u16, e: &std::io::Error) -> String {
     format!(
         "app/proxyman/inbound: failed to listen TCP on {port} > \
 transport/internet: failed to listen on address: {listen} > \
-transport/internet/tcp: failed to listen tcp on {listen} > \
+transport/internet/raw: failed to listen tcp on {listen} > \
 listen tcp {listen}: {}",
         go_bind_reason(e)
     )
@@ -1040,7 +1040,7 @@ pub(crate) async fn spawn_inbound_listeners(
             let l = bind_inbound_tcp(&listen, inb.port.unwrap_or(0), dynamic).await?;
             log_line(
                 LogLevel::Info,
-                &format!("transport/internet/tcp: listening tcp on {listen}"),
+                &format!("transport/internet/raw: listening tcp on {listen}"),
             );
             let accounts = inb
                 .settings
@@ -2210,7 +2210,7 @@ health check connection"
                 let mask = maskfilter::from_inbound(inb, true)?;
                 // 批次 472 取证（官方 transport/internet/masque/hub.go:86）：h2 监听打
                 // `transport/internet/masque: listening TCP for MASQUE over HTTP/2 on <addr>`，
-                // 不再用泛化的 `transport/internet/tcp: listening tcp on`。
+                // 不再用泛化的 `transport/internet/raw: listening tcp on`。
                 crate::log_line(
                         crate::LogLevel::Info,
                         &format!("transport/internet/masque: listening TCP for MASQUE over HTTP/2 on {listen}"),

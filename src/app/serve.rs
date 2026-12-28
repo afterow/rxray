@@ -4,13 +4,13 @@
 
 use crate::*;
 
-/// 官方 `transport/internet/tcp` 只在 `network` 是 tcp/raw（或未填）时生效。
+/// 官方 `transport/internet/raw` 只在 `network` 是 tcp/raw（或未填）时生效。
 pub(crate) fn net_is_plain_tcp(network: &str, _ss: &StreamSettings) -> bool {
     matches!(network, "" | "tcp" | "raw")
 }
 
-/// 出站拨到服务端的两行（官方 `transport/internet/tcp` 的 Dialer 只在 `network` 为 tcp/raw
-/// 时打）：`[Info] transport/internet/tcp: dialing TCP to tcp:<server>` 与
+/// 出站拨到服务端的两行（官方 `transport/internet/raw` 的 Dialer 只在 `network` 为 tcp/raw
+/// 时打）：`[Info] transport/internet/raw: dialing TCP to tcp:<server>` 与
 /// `[Debug] transport/internet: dialing to tcp:<server>`，与入站同一个 ctx id。
 pub(crate) fn log_outbound_tcp_dial(sid: u32, server: &str, ss: &StreamSettings) {
     if !net_is_plain_tcp(ss.network.as_deref().unwrap_or(""), ss) {
@@ -18,7 +18,7 @@ pub(crate) fn log_outbound_tcp_dial(sid: u32, server: &str, ss: &StreamSettings)
     }
     crate::session::log_info(
         sid,
-        &format!("transport/internet/tcp: dialing TCP to tcp:{server}"),
+        &format!("transport/internet/raw: dialing TCP to tcp:{server}"),
     );
     crate::log_line(
         crate::LogLevel::Debug,
@@ -110,7 +110,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         crate::session::log_info(
             mux_id,
             &format!(
-                "common/mux: dispatching request to tcp:{}",
+                "proxy/vless/multiplex: dispatching request to tcp:{}",
                 crate::logsink::fmt_host(&req.host, req.port)
             ),
         );
@@ -166,7 +166,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                     crate::session::log_info(
                         mux_id,
                         &format!(
-                            "common/mux: failed to fetch all input > read tcp {}->{}: use of closed network connection",
+                            "proxy/vless/multiplex: failed to fetch all input > read tcp {}->{}: use of closed network connection",
                             local, remote
                         ),
                     );
@@ -184,7 +184,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         // 官方 `proxy/vmess/outbound/outbound.go:71`：`ExponentialBackoff(5, 200)`。
         let dest = server.to_string();
         let ss2 = ss.clone();
-        // 官方 `transport/internet/tcp/dialer.go:21` 的 `dialing TCP to` 在 `Dial` 内部，
+        // 官方 `transport/internet/raw/dialer.go:21` 的 `dialing TCP to` 在 `Dial` 内部，
         // 退避重试的每一次尝试都会再打一遍，所以日志要放在闭包里。
         let tcp = send_through::retry_with(5, 200, || {
             let dest = dest.clone();
@@ -205,7 +205,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                     Ok(Err(e)) => Err(e),
                     Err(_) => Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        format!("transport/internet/tcp: failed to dial to dest > dial tcp {dest}: i/o timeout"),
+                        format!("transport/internet/raw: failed to dial to dest > dial tcp {dest}: i/o timeout"),
                     )),
                 }
             }
@@ -312,7 +312,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         let (ss_host, ss_port) = split_host_port(addr)?;
         // 官方 `proxy/shadowsocks/client.go:64`：出站拨号 5 次指数退避（批次 390）。
         let dest = addr.clone();
-        // ss 出站总是裸 TCP，官方 `transport/internet/tcp` 的两行照样打；重试的每次尝试都打。
+        // ss 出站总是裸 TCP，官方 `transport/internet/raw` 的两行照样打；重试的每次尝试都打。
         let tcp = send_through::retry(|| {
             let dest = dest.clone();
             let host = ss_host.to_string();
@@ -598,7 +598,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
 }
 
 /// 客户端 ↔ mux 子流的对接：先按 `reply` 写应答，再双向搬运，按官方
-/// `common/mux: failed to fetch all input > …` 文案补失败日志。
+/// `proxy/vless/multiplex: failed to fetch all input > …` 文案补失败日志。
 /// 入站 mux 分流（`hand_off_mux`）与 socks/http 出站的 mux 复用共用这一段。
 pub(crate) async fn mux_relay<C, S>(
     client: &mut C,
@@ -631,7 +631,7 @@ where
     }
     // 批次 473 A 项：拆分双向拷贝以识别 client→session（官方 fetchInput）方向的失败。
     // 官方 common/mux/client.go:283-287：fetchInput 的 buf.Copy 遇到非干净 EOF 错误时打
-    // `common/mux: failed to fetch all input > <内层错误>`（Info、带 ctx 的 [sid]，与同次
+    // `proxy/vless/multiplex: failed to fetch all input > <内层错误>`（Info、带 ctx 的 [sid]，与同次
     // dispatching request 同 id）；干净 EOF 由 common/buf/copy.go:104-113 吞掉返回 nil，不打。
     // session→client 下行失败对应官方 `failed to write to downstream`，不套本文案。
     let (mut client_r, mut client_w) = tokio::io::split(client);
@@ -651,7 +651,7 @@ where
                 Err(e) => {
                     crate::session::log_info(
                         mux_id,
-                        &format!("common/mux: failed to fetch all input > {e}"),
+                        &format!("proxy/vless/multiplex: failed to fetch all input > {e}"),
                     );
                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut session_w).await;
                     let _ = down.await;
@@ -674,7 +674,7 @@ where
                         crate::session::log_info(
                             mux_id,
                             &format!(
-                                "common/mux: failed to fetch all input > read tcp {}->{}: use of closed network connection",
+                                "proxy/vless/multiplex: failed to fetch all input > read tcp {}->{}: use of closed network connection",
                                 local, remote
                             ),
                         );

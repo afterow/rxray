@@ -412,12 +412,12 @@ pub(crate) fn network_has_stream(net: Option<&str>) -> bool {
     !parts.iter().all(|n| matches!(*n, "udp"))
 }
 
-/// 官方 `transport/internet/tcp` 绑定成功后的一行（Info）。
+/// 官方 `transport/internet/raw` 绑定成功后的一行（Info）。
 pub(crate) fn log_tcp_listening(listen: &str) {
     crate::app::startup::note_listen_line();
     log_line(
         LogLevel::Info,
-        &format!("transport/internet/tcp: listening tcp on {listen}"),
+        &format!("transport/internet/raw: listening tcp on {listen}"),
     );
 }
 
@@ -444,7 +444,7 @@ pub(crate) fn transport_listening_line(net: Option<&str>, listen: &str) -> Optio
             format!("transport/internet/splithttp: listening tcp for XHTTP on {listen}")
         }
         "grpc" | "gun" => return None,
-        _ => format!("transport/internet/tcp: listening tcp on {listen}"),
+        _ => format!("transport/internet/raw: listening tcp on {listen}"),
     };
     Some(line)
 }
@@ -739,12 +739,12 @@ mod tests {
     fn transport_listening_line_default_tcp() {
         // None 与未知传输（含 kcp）都走默认 tcp 监听行。
         let line = transport_listening_line(None, ":8080").unwrap();
-        assert!(line.contains("transport/internet/tcp"));
+        assert!(line.contains("transport/internet/raw"));
         assert!(line.contains(":8080"));
         let line2 = transport_listening_line(Some("tcp"), ":8080").unwrap();
-        assert!(line2.contains("transport/internet/tcp"));
+        assert!(line2.contains("transport/internet/raw"));
         let line3 = transport_listening_line(Some("kcp"), ":8080").unwrap();
-        assert!(line3.contains("transport/internet/tcp"));
+        assert!(line3.contains("transport/internet/raw"));
     }
 
     #[test]

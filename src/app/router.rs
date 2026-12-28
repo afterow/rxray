@@ -907,7 +907,7 @@ impl Ctx {
                 .await;
             // 官方 dispatcher 对直连 TCP 目标固定三行，且在 access 之前：
             // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）→
-            // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）→
+            // `transport/internet/raw: dialing TCP to tcp:<dest>`（Info）→
             // `transport/internet: dialing to tcp:<dest>`（Debug）。
             let mut dispatcher_out: Option<String> = None;
             if req.cmd != 3 {
@@ -1563,7 +1563,7 @@ where
     use tokio::io::AsyncWriteExt as _;
     let mux_id = sid.unwrap_or_else(crate::session::new_id);
     let dispatch_line = format!(
-        "common/mux: dispatching request to tcp:{}",
+        "proxy/vless/multiplex: dispatching request to tcp:{}",
         crate::logsink::fmt_host(&req.host, req.port)
     );
     // 官方两条出站建载波的时机不同：`proxy/socks` 在 dispatcher 的 Dial 里先拨再开子流
@@ -1785,13 +1785,13 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 )
                 .await;
             }
-            // 官方这条路径也过 `transport/internet/tcp` 的 Dialer：info 打
+            // 官方这条路径也过 `transport/internet/raw` 的 Dialer：info 打
             // `dialing TCP to tcp:<server>`（带 session id）。
             if let Some(sid) = sid {
                 crate::session::log_info(
                     sid,
                     &format!(
-                        "transport/internet/tcp: dialing TCP to tcp:{}",
+                        "transport/internet/raw: dialing TCP to tcp:{}",
                         crate::logsink::fmt_hp(&addr)
                     ),
                 );
@@ -1860,13 +1860,13 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 )
                 .await;
             }
-            // 官方这条路径也过 `transport/internet/tcp` 的 Dialer：info 打
+            // 官方这条路径也过 `transport/internet/raw` 的 Dialer：info 打
             // `dialing TCP to tcp:<server>`（带 session id）。
             if let Some(sid) = sid {
                 crate::session::log_info(
                     sid,
                     &format!(
-                        "transport/internet/tcp: dialing TCP to tcp:{}",
+                        "transport/internet/raw: dialing TCP to tcp:{}",
                         crate::logsink::fmt_hp(&addr)
                     ),
                 );

@@ -953,7 +953,7 @@ pub(crate) async fn open_transport_inner(
         // `finalmask.tcp.fragment` 作用在 TCP 连接本身（TLS/ws 都在它上层），
         // 与官方 `transport/internet/finalmask` 的 wrap 位置一致。
         let addrs = (tcp.local_addr().ok(), tcp.peer_addr().ok());
-        // `tcpSettings.header.type=http`：官方由 `transport/internet/tcp` 的 Dialer 在
+        // `tcpSettings.header.type=http`：官方由 `transport/internet/raw` 的 Dialer 在
         // 建连后、finalmask 之下包一层（首个 payload 时写出伪装请求头）。
         let base: Transport = if http_obfs_enabled(ss) {
             let req = ss
@@ -1210,7 +1210,7 @@ fn log_mux_carrier_dial(server: &str, ss: &StreamSettings) {
     }
     crate::log_line(
         crate::LogLevel::Info,
-        &format!("transport/internet/tcp: dialing TCP to tcp:{server}"),
+        &format!("transport/internet/raw: dialing TCP to tcp:{server}"),
     );
 }
 
@@ -1523,12 +1523,12 @@ pub(crate) async fn mux_acquire_hop(
             }
         }
     }
-    // 官方这条路径同样过 `transport/internet/tcp` 的 Dialer：真正拨号那一行在 info 打，
+    // 官方这条路径同样过 `transport/internet/raw` 的 Dialer：真正拨号那一行在 info 打，
     // 且不带 session id（dialer 的 ctx 没有会话）。池命中复用时不重复打。
     crate::log_line(
         crate::LogLevel::Info,
         &format!(
-            "transport/internet/tcp: dialing TCP to tcp:{}",
+            "transport/internet/raw: dialing TCP to tcp:{}",
             crate::logsink::fmt_hp(&hop.addr)
         ),
     );

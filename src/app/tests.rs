@@ -2247,7 +2247,7 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
     fn batch435_transport_listening_lines() {
         assert_eq!(
             transport_listening_line(None, "127.0.0.1:1").unwrap(),
-            "transport/internet/tcp: listening tcp on 127.0.0.1:1"
+            "transport/internet/raw: listening tcp on 127.0.0.1:1"
         );
         assert_eq!(
             transport_listening_line(Some("ws"), "127.0.0.1:2").unwrap(),
@@ -2339,7 +2339,7 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         );
         assert_eq!(
             got[1].1,
-            "[42] transport/internet/tcp: dialing TCP to tcp:1.2.3.4:443"
+            "[42] transport/internet/raw: dialing TCP to tcp:1.2.3.4:443"
         );
         assert_eq!(
             got[2].1,

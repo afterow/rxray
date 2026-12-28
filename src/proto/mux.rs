@@ -509,11 +509,11 @@ where
                         None => continue,
                     };
                     // 官方 mux server 的每个 New（含 UDP）都过 dispatcher，先落一行
-                    // `common/mux: received request for <network>:<host>:<port>`，与入站同 id。
+                    // `proxy/vless/multiplex: received request for <network>:<host>:<port>`，与入站同 id。
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "common/mux: received request for udp:{}",
+                            "proxy/vless/multiplex: received request for udp:{}",
                             crate::logsink::fmt_host(&target.host, target.port)
                         ),
                     );
@@ -525,7 +525,7 @@ where
                         crate::session::log_info(
                             sid,
                             &format!(
-                                "common/mux: XUDP {} [{}]",
+                                "proxy/vless/multiplex: XUDP {} [{}]",
                                 if hit { "hit" } else { "new" },
                                 gid.iter()
                                     .map(|b| b.to_string())
@@ -874,7 +874,7 @@ where
                         crate::session::log_info(
                             sid,
                             &format!(
-                                "common/mux: received request for tcp:{}",
+                                "proxy/vless/multiplex: received request for tcp:{}",
                                 crate::logsink::fmt_host(&target.host, target.port)
                             ),
                         );
@@ -975,11 +975,11 @@ where
                         None => continue,
                     };
                     // 官方 mux server 的每个 New 都过 dispatcher，先落一行 `received request`
-                    // （`common/mux: received request for tcp:<host>:<port>`，与入站同 id）。
+                    // （`proxy/vless/multiplex: received request for tcp:<host>:<port>`，与入站同 id）。
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "common/mux: received request for tcp:{}",
+                            "proxy/vless/multiplex: received request for tcp:{}",
                             crate::logsink::fmt_host(&target.host, target.port)
                         ),
                     );
@@ -1016,7 +1016,7 @@ where
                         continue;
                     }
                     // 官方这条子流的拨号走 freedom 出站：`retry.ExponentialBackoff(5, 100)`
-                    // 五次、每次 `transport/internet/tcp: failed to dial to dest > dial tcp ...`；
+                    // 五次、每次 `transport/internet/raw: failed to dial to dest > dial tcp ...`；
                     // 全失败后 dispatcher 落 `app/proxyman/outbound: failed to process outbound traffic`
                     // 行（批次 405 实测），随后子流回 END。
                     let dest = format!("{}:{}", target.host, target.port);
@@ -1043,11 +1043,11 @@ where
                                 sid,
                                 &crate::outbound_failure_line("proxy/freedom", &wrapped),
                             );
-                            // 官方紧接着打 `common/mux: session <n> ends. > io: read/write on closed pipe`。
+                            // 官方紧接着打 `proxy/vless/multiplex: session <n> ends. > io: read/write on closed pipe`。
                             crate::session::log_info(
                                 sid,
                                 &format!(
-                                    "common/mux: session {} ends. > io: read/write on closed pipe",
+                                    "proxy/vless/multiplex: session {} ends. > io: read/write on closed pipe",
                                     frame.session
                                 ),
                             );
@@ -1149,7 +1149,7 @@ where
                         crate::session::log_info(
                             sid,
                             &format!(
-                                "common/mux: session {} ends. > io: read/write on closed pipe",
+                                "proxy/vless/multiplex: session {} ends. > io: read/write on closed pipe",
                                 frame.session
                             ),
                         );
@@ -1172,7 +1172,7 @@ where
     for id in live {
         crate::session::log_info(
             sid,
-            &format!("common/mux: session {id} ends. > io: read/write on closed pipe"),
+            &format!("proxy/vless/multiplex: session {id} ends. > io: read/write on closed pipe"),
         );
     }
     Ok(())
@@ -1261,7 +1261,7 @@ impl Worker {
                         crate::log_line(
                             crate::LogLevel::Info,
                             &format!(
-                                "common/mux: failed to handler mux client connection > {tail} > \
+                                "proxy/vless/multiplex: failed to handler mux client connection > {tail} > \
 write tcp {}->{}: write: broken pipe",
                                 c.local, c.peer
                             ),
@@ -1446,7 +1446,7 @@ impl UdpSessionCore {
         // closed pipe，落这一行；每条子流一次，用关联自己的 logger。
         crate::session::log_info(
             self.sid,
-            "common/mux: failed to fetch all input > io: read/write on closed pipe",
+            "proxy/vless/multiplex: failed to fetch all input > io: read/write on closed pipe",
         );
         let frame = encode_frame(self.id, STATUS_END, 0, None, None);
         let _ = self.worker.out.send(frame);
@@ -1527,7 +1527,7 @@ impl AsyncWrite for MuxSession {
         // 官方 `common/mux/client.go` 的子流读到 EOF 后调 `Close()`，给对端发一帧
         // END（不带数据）；服务端据此关掉整条子流并打 `session N ends.`。
         // 本仓原先 shutdown 是空实现，上行半关时对端收不到 END，服务端就少了这一行
-        // （2026-12-28 逐行对拍：仅本仓缺 `common/mux: session 1 ends. > io: read/write
+        // （2026-12-28 逐行对拍：仅本仓缺 `proxy/vless/multiplex: session 1 ends. > io: read/write
         // on closed pipe`，数据面双方一致都不回包）。
         let me = self.get_mut();
         if !me.ended {

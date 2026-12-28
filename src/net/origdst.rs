@@ -1,6 +1,6 @@
 //! `SO_ORIGINAL_DST`：拿 `iptables -t nat ... -j REDIRECT` 之前的原始目的地址。
 //!
-//! 官方把这件事放在传输层（`transport/internet/tcp/redirect.go`）：监听 socket 上装
+//! 官方把这件事放在传输层（`transport/internet/raw/redirect.go`）：监听 socket 上装
 //! `tcpRedirect`，accept 后 `getsockopt(SO_ORIGINAL_DST)`，把结果塞进
 //! `session.ContextWithOutbound(ctx, &outbound)`，`dokodemo-door` 的 `followRedirect`
 //! 再从 context 里把它取出来当目标。

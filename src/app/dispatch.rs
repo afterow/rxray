@@ -461,7 +461,7 @@ pub(crate) async fn dispatch_stream_resolved<C>(
     };
     // 官方 dispatcher 对直连目标的固定三行（顺序：default route → `dialing TCP to` → `dialing to`）：
     // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）、
-    // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）、
+    // `transport/internet/raw: dialing TCP to tcp:<dest>`（Info）、
     // `transport/internet: dialing to tcp:<dest>`（Debug）。都在 access 行之前。
     let mut dispatcher_out: Option<String> = None;
     if let Some(sid) = access_sid {
@@ -676,7 +676,7 @@ pub(crate) fn net_is(ss: &StreamSettings, name: &str) -> bool {
     n == name || (name == "xhttp" && n == "splithttp")
 }
 
-/// 官方把这一层挂在 `transport/internet/tcp` 的 Dialer 上，所以只有 `network` 为
+/// 官方把这一层挂在 `transport/internet/raw` 的 Dialer 上，所以只有 `network` 为
 /// `tcp` / `raw`（或未填）时才生效；`ws` / `httpupgrade` / `grpc` / `xhttp` /
 /// `splithttp` 等走各自的 HTTP 传输层，**不会**再叠一层伪装头（批次 265 实测）。
 pub(crate) fn http_obfs_enabled(ss: &StreamSettings) -> bool {
@@ -909,7 +909,7 @@ pub(crate) async fn dial_through_dispatcher(
         Target::Direct | Target::DirectTag(_) => {
             crate::log_line(
                 crate::LogLevel::Info,
-                &format!("transport/internet/tcp: dialing TCP to {dest}"),
+                &format!("transport/internet/raw: dialing TCP to {dest}"),
             );
         }
         Target::Proxy(p) => {
@@ -917,7 +917,7 @@ pub(crate) async fn dial_through_dispatcher(
                 crate::log_line(
                     crate::LogLevel::Info,
                     &format!(
-                        "transport/internet/tcp: dialing TCP to tcp:{}",
+                        "transport/internet/raw: dialing TCP to tcp:{}",
                         crate::logsink::fmt_hp(&server)
                     ),
                 );
@@ -925,7 +925,7 @@ pub(crate) async fn dial_through_dispatcher(
                 crate::log_line(
                     crate::LogLevel::Info,
                     &format!(
-                        "transport/internet/tcp: dialing TCP to tcp:{}",
+                        "transport/internet/raw: dialing TCP to tcp:{}",
                         crate::logsink::fmt_hp(addr)
                     ),
                 );
@@ -936,7 +936,7 @@ pub(crate) async fn dial_through_dispatcher(
             crate::log_line(
                 crate::LogLevel::Info,
                 &format!(
-                    "transport/internet/tcp: dialing TCP to tcp:{}",
+                    "transport/internet/raw: dialing TCP to tcp:{}",
                     crate::logsink::fmt_hp(addr)
                 ),
             );

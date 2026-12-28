@@ -376,7 +376,7 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             crate::stats::add_inbound(tag, hdr_len, 0);
         }
         // 官方 mux 载波不打 access 行（`proxy/trojan: received request` 之后直接就是
-        // `common/mux: received request`），2026-12-28 对拍确认。
+        // `proxy/vless/multiplex: received request`），2026-12-28 对拍确认。
         let mux_access = peer.map(|p| crate::mux::MuxAccess {
             from: format!("tcp:{p}"),
             in_tag: tcp

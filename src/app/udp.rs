@@ -908,7 +908,7 @@ pub(crate) async fn handle_udp_mux(
                                 crate::session::log_info(
                                     sid,
                                     &format!(
-                                        "common/mux: failed to fetch all input > read tcp {}: use of closed network connection",
+                                        "proxy/vless/multiplex: failed to fetch all input > read tcp {}: use of closed network connection",
                                         local
                                     ),
                                 );
@@ -918,7 +918,7 @@ pub(crate) async fn handle_udp_mux(
                         crate::session::log_info(
                             sid,
                             &format!(
-                                "common/mux: dispatching request to udp:{}",
+                                "proxy/vless/multiplex: dispatching request to udp:{}",
                                 crate::logsink::fmt_host(&host, port)
                             ),
                         );
@@ -986,7 +986,7 @@ pub(crate) async fn handle_udp_mux(
                             crate::session::log_info(
                                 sid,
                                 &format!(
-                                    "common/mux: failed to fetch all input > read tcp {}: use of closed network connection",
+                                    "proxy/vless/multiplex: failed to fetch all input > read tcp {}: use of closed network connection",
                                     local
                                 ),
                             );
@@ -997,7 +997,7 @@ pub(crate) async fn handle_udp_mux(
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "common/mux: dispatching request to udp:{}",
+                            "proxy/vless/multiplex: dispatching request to udp:{}",
                             crate::logsink::fmt_host(&host, port)
                         ),
                     );
@@ -1447,7 +1447,7 @@ pub(crate) fn spawn_dokodemo_udp(
                     // 批次 472 取证（官方 dokodemo UDP direct，Debug 级）：`default route` 之后、
                     // `freedom: connection opened` 之前有一行
                     // `[<sid>] transport/internet: dialing to udp:<dest>`；UDP 包转发没有 TCP 的
-                    // `transport/internet/tcp: dialing TCP to` 与 `proxy: CopyRawConn splice`。
+                    // `transport/internet/raw: dialing TCP to` 与 `proxy: CopyRawConn splice`。
                     crate::log_line(
                         crate::LogLevel::Debug,
                         &format!(
