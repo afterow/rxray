@@ -239,6 +239,7 @@ pub(crate) async fn observatory_proxy_probe(
             port,
             cmd: 1,
             socks4: false,
+            user: None,
         };
         let r = handle(
             &mut a,
@@ -373,6 +374,7 @@ pub(crate) async fn observatory_misc_probe(
             port,
             cmd: 1,
             socks4: false,
+            user: None,
         };
         let r = handle_misc(
             &mut a,

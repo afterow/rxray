@@ -56,7 +56,9 @@ pub(crate) fn mixed_sniff_access(
         from,
         to,
         detour: true,
-        email: None,
+        // 官方 `proxy/socks` / `proxy/http` 的 AccessMessage 在 26.12.22 起带 email：
+        // socks 是账密认证的用户名，http 是 Basic 认证的用户名（noauth 为空）。
+        email: req.user.clone(),
         sid,
     })
 }
@@ -884,6 +886,7 @@ pub(crate) async fn dial_through_dispatcher(
         port,
         cmd: 1,
         socks4: false,
+        user: None,
     };
     // 两种官方语义：
     // - `internet.Dial`（DNS over TCP 的 `tcp://`）：直接走 dispatcher 的**默认出站**，
@@ -990,6 +993,7 @@ pub(crate) async fn dial_through_dispatcher(
                         port,
                         cmd: 1,
                         socks4: false,
+                        user: None,
                     },
                     ss,
                     mux_enabled,
@@ -1072,6 +1076,7 @@ pub(crate) async fn udp_roundtrip_through_dispatcher(
         port,
         cmd: 1,
         socks4: false,
+        user: None,
     };
     let target = ctx.resolve(&mut req, "", "udp").await;
     match target {
@@ -1216,6 +1221,7 @@ mod tests {
             port,
             cmd: 1,
             socks4: false,
+            user: None,
         }
     }
 

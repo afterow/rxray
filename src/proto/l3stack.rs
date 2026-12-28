@@ -474,6 +474,7 @@ async fn run_udp_flow(
         port: dst_port,
         cmd: 3,
         socks4: false,
+        user: None,
     };
     let outbound = match ctx.resolve(&mut req, &tag, "udp").await {
         Target::Proxy(p) => {
@@ -749,6 +750,7 @@ async fn pump_tcp_flow(
         port: dst.port(),
         cmd: 1,
         socks4: false,
+        user: None,
     };
 
     let (l3_end, dispatch_end) = tokio::io::duplex(BUFSZ);

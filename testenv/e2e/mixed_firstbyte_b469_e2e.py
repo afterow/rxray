@@ -463,7 +463,9 @@ def norm(line):
 ACCEPTED_SOCKS_MIN = "from tcp:127.0.0.1:PORT accepted tcp:127.0.0.1:PORT [mixed-in-min >> direct]"
 ACCEPTED_HTTP_CONNECT_MIN = "from 127.0.0.1:PORT accepted //127.0.0.1:PORT [mixed-in-min >> direct]"
 ACCEPTED_HTTP_ABS_MIN = "from 127.0.0.1:PORT accepted http://127.0.0.1:PORT/ [mixed-in-min >> direct]"
-ACCEPTED_HTTP_CONNECT_FULL = "from 127.0.0.1:PORT accepted //127.0.0.1:PORT [mixed-in-full >> direct]"
+# full 实例带 accounts（账密认证），26.12.22 起官方 accepted 行尾追加 `email: <user>`。
+ACCEPTED_HTTP_CONNECT_FULL = ("from 127.0.0.1:PORT accepted //127.0.0.1:PORT "
+                              "[mixed-in-full >> direct] email: " + AUTH_USER)
 
 
 def accepted_norm(sl):

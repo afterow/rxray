@@ -1332,11 +1332,17 @@ health check connection"
             let mask = maskfilter::from_inbound(inb, true)?;
             // mixed 的 socks 部分按本入站的 `settings.udp` 决定 UDP ASSOCIATE。
             let udp_ok = inb.settings.as_ref().and_then(|s| s.udp).unwrap_or(false);
+            // 官方 mask 在 listener 层：mixed 的 socks 与 http 两条路径都先剥 PROXY 头。
+            let mixed_pp = inb
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.finalmask.as_ref())
+                .is_some_and(|f| f.tcp.iter().any(|e| e.kind == "proxy-protocol"));
             let ctx = ctx.clone();
             out.push(tokio::spawn(async move {
                     loop {
                         match maskfilter::accept_checked(&l, mask.as_ref()).await {
-                            Ok((s, _)) => {
+                            Ok((mut s, _)) => {
                                 let ctx = ctx.clone();
                                 let tag = tag.clone();
                                 let accounts = accounts.clone();
@@ -1346,6 +1352,33 @@ health check connection"
                                     // 零字节探活的 health-check Info 与进入 HTTP 回退后的
                                     // Not Socks Debug / method 行都复用它。
                                     let conn_sid = crate::session::new_id();
+                                    // `finalmask.tcp.proxy-protocol`（服务端）：官方 listener
+                                    // 在首次读之前把 PROXY 头剥掉，来源地址改成头里的。
+                                    let mut pp_src = None;
+                                    if mixed_pp {
+                                        match crate::app::proxyprotocol::server_accept(&mut s)
+                                            .await
+                                        {
+                                            Ok(src) => pp_src = src,
+                                            Err(e) => {
+                                                // 官方 mixed 无头时与 standalone socks 同一文案。
+                                                let mut sink = [0u8; 4096];
+                                                for _ in 0..8 {
+                                                    match s.try_read(&mut sink) {
+                                                        Ok(0) | Err(_) => break,
+                                                        Ok(_) => {}
+                                                    }
+                                                }
+                                                crate::log_inbound_connection_end(
+                                                    Some("proxy/socks"),
+                                                    &format!(
+                                                        "failed to read from connection > {e}"
+                                                    ),
+                                                );
+                                                return;
+                                            }
+                                        }
+                                    }
                                     let mut first = [0u8; 1];
                                     match s.peek(&mut first).await {
                                         // 对端建连后立即关闭（零字节 EOF）：官方记
@@ -1363,7 +1396,7 @@ health check connection"
                                         Ok(_) => {}
                                     }
                                     if first[0] == 0x05 || first[0] == 0x04 {
-                                        let peer = s.peer_addr().ok();
+                                        let peer = pp_src.or_else(|| s.peer_addr().ok());
                                         match socks::handshake_ex(s, &accounts, auth_required, udp_ok).await {
                                             // D2：mixed 的 socks 部分与 standalone socks 同形态
                                             // （官方 O-min:13 `from tcp:<peer> accepted tcp:<dest>`）：
@@ -1629,7 +1662,7 @@ health check connection"
                                     let Some((host, port)) = target else {
                                         continue;
                                     };
-                                    let req = socks::Request { host, port, cmd: 1, socks4: false };
+                                    let req = socks::Request { host, port, cmd: 1, socks4: false, user: None };
                                     ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None, false, Some(sid), false);
                                 }
                                 Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),
@@ -2052,7 +2085,7 @@ health check connection"
                                             let _end = dispatch_stream(
                                                 ctx,
                                                 crate::stats::meter(io, email.clone(), level),
-                                                socks::Request { host, port, cmd: 1, socks4: false },
+                                                socks::Request { host, port, cmd: 1, socks4: false, user: None },
                                                 tag,
                                                 (ss_local_ip, Some(ss_peer.ip())),
                                                 ss_local_port,
@@ -2396,6 +2429,7 @@ health check connection"
                                         port,
                                         cmd: 1,
                                         socks4: false,
+                                        user: None,
                                     },
                                     tag,
                                     // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
@@ -2444,6 +2478,7 @@ health check connection"
                         port,
                         cmd: 3,
                         socks4: false,
+                        user: None,
                     };
                     match ctx.resolve(&mut req, &tag, "udp").await {
                         Target::Block => hysteria_proxy::UdpVerdict::Deny,
@@ -2481,6 +2516,7 @@ health check connection"
                             port,
                             cmd: 3,
                             socks4: false,
+                            user: None,
                         };
                         let Target::Proxy(p) = ctx.resolve(&mut req, &tag, "udp").await else {
                             return None;

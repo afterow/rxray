@@ -57,6 +57,7 @@ pub(crate) async fn dial_via_dialer_hop(
                 port,
                 cmd: 1,
                 socks4: false,
+                user: None,
             };
             socks_out_handshake(&mut tcp, &req, hop.user.as_deref(), hop.pass.as_deref()).await?;
         }

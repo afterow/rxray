@@ -441,6 +441,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 port: header.port,
                 cmd: 1,
                 socks4: false,
+                // 官方 vmess 入站的 access 行带请求头 email。
+                user: (!email.is_empty()).then(|| email.clone()),
             },
             tag,
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),

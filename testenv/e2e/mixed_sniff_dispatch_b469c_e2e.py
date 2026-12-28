@@ -60,7 +60,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BIN = str(ROOT / "target" / "debug" / "rxray")
+# 默认跟随 e2e 统一的 `RXRAY_BIN`（run_e2e.py 会注入 devthin 产物），
+# 否则本脚本会一直拿陈旧的 target/debug/rxray 去测。
+DEFAULT_BIN = os.environ.get("RXRAY_BIN") or str(ROOT / "target" / "debug" / "rxray")
 OFFICIAL_BIN = str(ROOT / "testenv" / "bin" / "xray")
 ASSET_DIR = str(ROOT / "testenv" / "bin")
 DEFAULT_OUTDIR = str(ROOT / "artifacts" / "logs")
@@ -608,7 +610,8 @@ def assert_b3(which, sl, mixed_port, target_port, steps, body):
     # 同步 dispatcher/dialing 链的行序由上面的事件严格保证。
     chain.event("accepted access（socks 分支 tcp: 双端形态）",
                 f"accepted tcp:127.0.0.1:{target_port} [mixed-in-full >> direct]",
-                expect=r"^from tcp:IP:PORT accepted tcp:IP:PORT \[mixed-in-full >> direct\]$",
+                # 26.12.22 起 mixed 带 accounts 时 accepted 行尾带 `email: <user>`。
+                expect=r"^from tcp:IP:PORT accepted tcp:IP:PORT \[mixed-in-full >> direct\] email: b469user$",
                 sid="if_present", order=False)
 
 
@@ -647,7 +650,7 @@ def assert_b5(which, sl, mixed_port, target_port, head, tunnel_body):
     # accepted 跨路径异步，不做行序断言（同 B3 说明）；只校验存在、逐字文案与 sid（若有）。
     chain.event("accepted access（HTTP CONNECT 分支 // 形态）",
                 f"accepted //127.0.0.1:{target_port} [mixed-in-full >> direct]",
-                expect=r"^from IP:PORT accepted //IP:PORT \[mixed-in-full >> direct\]$",
+                expect=r"^from IP:PORT accepted //IP:PORT \[mixed-in-full >> direct\] email: b469user$",
                 sid="if_present", order=False)
 
 
@@ -698,7 +701,7 @@ def assert_b6(which, sl, mixed_port, target_port, resp):
     chain.event("accepted access（URL 保留域名，非 IP）",
                 f"accepted http://sniff-example.test:{target_port}/ [mixed-in-full >> direct]",
                 expect=r"^from IP:PORT accepted http://sniff-example\.test:PORT/ "
-                       r"\[mixed-in-full >> direct\]$",
+                       r"\[mixed-in-full >> direct\] email: b469user$",
                 sid="if_present", order=False)
     # 反向守卫：B6 官方路径不产生 sniffed domain（域名改写走 dns.hosts + replace，见 b469 取证文档第 53 行）
     sniffed = [ln for ln in sl if "app/dispatcher: sniffed domain" in ln]

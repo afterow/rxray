@@ -181,10 +181,12 @@ impl Handler {
                     return Ok(None);
                 }
             };
+            let mut auth_user: Option<String> = None;
             if !self.users.is_empty() {
-                let ok = first_headers(&head)
-                    .and_then(|h| basic_user(&h))
-                    .is_some_and(|(u, p)| self.users.iter().any(|(eu, ep)| *eu == u && *ep == p));
+                let cred = first_headers(&head).and_then(|h| basic_user(&h));
+                let ok = cred
+                    .as_ref()
+                    .is_some_and(|(u, p)| self.users.iter().any(|(eu, ep)| eu == u && ep == p));
                 if !ok {
                     // 官方 `proxy/http/server.go` 的 407：realm 固定 `proxy`、无 Content-Length。
                     let _ = s
@@ -192,6 +194,8 @@ impl Handler {
                         .await;
                     return Ok(None);
                 }
+                // 26.12.22 起 access 行尾部写 `email: <user>`（Basic 认证的用户名）。
+                auth_user = cred.map(|(u, _)| u);
             }
             // 官方 `proxy/http` 是代理入口：origin-form（`GET /x`）时 `request.URL.Host` 为空，
             // 仍先打 `request to Method [...] Host [...] with URL [/x]`，然后回 400 四件套，
@@ -223,6 +227,7 @@ impl Handler {
                 port,
                 cmd: 1,
                 socks4: false,
+                user: auth_user,
             };
             // 官方 `AccessMessage.To = request.URL`：CONNECT 是 authority form
             // （`//host:port`），plain-http 是客户端发来的绝对 URI。

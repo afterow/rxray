@@ -428,6 +428,7 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 port: u16::from_be_bytes(port),
                 cmd: 1,
                 socks4: false,
+                user: None,
             },
             tag,
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),

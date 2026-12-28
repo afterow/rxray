@@ -3132,6 +3132,7 @@ end
             port: 443,
             cmd: 1,
             socks4: false,
+            user: None,
         };
         let (target, (hit, rule_tag, out_tag)) = ctx
             .resolve_meta_summary(&mut req, "socks-in", "tcp", &Default::default())
@@ -3155,6 +3156,7 @@ end
             port: 443,
             cmd: 1,
             socks4: false,
+            user: None,
         };
         let (target2, (hit2, rule_tag2, out_tag2)) = ctx
             .resolve_meta_summary(&mut req2, "socks-in", "tcp", &Default::default())

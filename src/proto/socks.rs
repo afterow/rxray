@@ -75,6 +75,9 @@ pub struct Request {
     /// SOCKS4 请求：成功应答在 `handshake_ex` 里已按 v4 格式写过，dispatch 阶段不能再写
     /// socks5 应答（官方 `handshake4` 写 `[0,90,...]` 后 dispatcher 直接接管）。
     pub socks4: bool,
+    /// socks5 账密认证通过的用户名（26.12.22 起 access 行尾部写 `email: <user>`；
+    /// noauth / socks4 为 `None`）。
+    pub user: Option<String>,
 }
 
 /// 官方 `proxy/socks` 的握手失败都会打一条 `connection ends`
@@ -236,6 +239,7 @@ pub async fn handshake_ex(
                 port,
                 cmd: 1,
                 socks4: true,
+                user: None,
             },
             read,
             written,
@@ -252,6 +256,7 @@ pub async fn handshake_ex(
     // 官方 `auth5`：`expectedAuth` 只由 `settings.auth`（`AuthType`）决定，不是由
     // `accounts` 是否存在决定；只接受配置的那一种方法，否则回 0xFF 并报
     // no matching auth method。
+    let mut authed_user: Option<String> = None;
     let expected: u8 = if auth_required { 2 } else { 0 };
     if !methods.contains(&expected) {
         let _ = s.write_all(&[5, 0xff]).await;
@@ -297,6 +302,7 @@ pub async fn handshake_ex(
             return Err(err("invalid username or password"));
         }
         let _ = s.write_all(&[1, 0]).await;
+        authed_user = Some(u);
     }
     // 官方 `handshake5`：再读 3 字节（VER + CMD + RSV）
     let mut req3 = [0u8; 3];
@@ -378,6 +384,7 @@ pub async fn handshake_ex(
             port,
             cmd,
             socks4: false,
+            user: authed_user,
         },
         read,
         written,

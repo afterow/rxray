@@ -903,6 +903,7 @@ where
                                 port: target.port,
                                 cmd: 1,
                                 socks4: false,
+                                user: None,
                             };
                             let meta = crate::route::RouteMeta::default();
                             let (tg, summary) = ctx

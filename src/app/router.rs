@@ -1027,12 +1027,14 @@ impl Ctx {
                     // 之外的成员（本轮 e2e 就是这样发现 rxray 三次连接全走同一个出站）。
                     let hit = route_summary.0;
                     let detour = udp_access_detour(&inbound_tag, tag, hit);
+                    // 26.12.22 起 socks 的账密用户名 / http 的 Basic 用户名进 access 行尾
+                    // （`email: <user>`）；dokodemo-door 没有用户概念，恒为空。
                     crate::logsink::write_access_detour(
                         &log_timestamp(),
                         &from,
                         &to,
                         Some(&detour),
-                        None,
+                        req.user.as_deref(),
                     );
                 }
             }

@@ -1175,6 +1175,8 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 port: req.port,
                 cmd: 1,
                 socks4: false,
+                // 官方 vless 入站把请求头的 email 带进 access 行；空则不带尾巴。
+                user: (!req.email.is_empty()).then(|| req.email.clone()),
             },
             tag,
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),

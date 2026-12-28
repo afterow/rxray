@@ -149,8 +149,11 @@ def main():
     check("accepted-line", has_line(l, "accepted tcp:127.0.0.1:18832 [socks-in >> direct]"), l)
 
     l = scenario("authok", 18833, 18834)
-    check("auth-ok-line", has_line(l, "accepted tcp:127.0.0.1:18834 [socks-in >> direct]"
-                                    ) and not any("email:" in x for x in l), l)
+    # 26.12.22 起账密认证成功的 access 行尾追加 `email: <user>`（noauth 场景不带）。
+    check("auth-ok-line", has_line(l, "accepted tcp:127.0.0.1:18834 [socks-in >> direct] "
+                                      "email: u1"
+                                    ) and not any("email:" in x for x in l
+                                                  if "accepted tcp:127.0.0.1:18834" not in x), l)
 
     l = scenario("authbad", 18835, 18836)
     check("auth-bad-line", any("rejected  proxy/socks: invalid username or password" in x for x in l), l)

@@ -207,7 +207,7 @@ pub(crate) async fn handle_udp(
                 if !sessions.contains_key(&key) {
                     // UDP 路由：建中继会话前按目标应用
                     // `network: udp` 规则（xray 按数据报路径判定）。
-                    let mut probe = socks::Request { host: host.clone(), port, cmd: 3, socks4: false };
+                    let mut probe = socks::Request { host: host.clone(), port, cmd: 3, socks4: false, user: None };
                     match ctx.resolve(&mut probe, inbound_tag, "udp").await {
                         // 批次 467：`MissingTag` 按 block 兜底（该路径不置位 defer）。
                         Target::Block | Target::BlockDelay(_) | Target::MissingTag(_) => {
@@ -1487,6 +1487,7 @@ pub(crate) fn spawn_dokodemo_udp(
                     port,
                     cmd: 3,
                     socks4: false,
+                    user: None,
                 };
                 // 官方 dokodemo 的 UDP 与 TCP 共用同一个 `session.Context`：路由 Warning 的
                 // `[<id>]` 与 processing/received 两行同 id（批次 445）。
