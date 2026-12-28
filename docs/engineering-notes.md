@@ -1802,6 +1802,16 @@ rxray 的严格 span 解析路径（`jsonspan`）早就有这段文案，但宽�
 「null 当空对象、其余按 `go_json_kind` 报 unmarshal 文案」，14 种形态（vless/vmess ×
 入站/出站 × string/number/bool/array/null/{}/合法用户）与官方逐字一致。
 
+## balancer 的 roundRobin 数据面（2026-12-28）
+
+`routing.balancers` 的 `roundRobin` 在命中规则时按成员轮转选一个出站，日志上体现为
+`app/dispatcher: taking detour [mX]` 严格交替（m1、m2、m1、m2）。成员里有一个死端口时，
+失败那次请求会走完 5 次退避、打 `common/retry: [..] > all retry attempts failed`，
+而 socks 连接本身已经回了 success（所以客户端拿到空响应）。
+
+`testenv/tools/balancer_strategy_diff.py` 用「m1 真服务端 + m2 死端口、4 次请求」对齐这几点：
+选路序列、成败模式、失败错误链、以及整轮 12 次 `dialing TCP to`，官方与本仓逐项一致。
+
 ## mux / xudp 侧的已知差异（2026-12-28）
 
 这一轮把 mux 的收尾路径、大流量、非裸传输、入站方向都补成了对拍工具，逐条实测下来还剩
