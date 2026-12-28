@@ -8,7 +8,7 @@
 服务端 `handle` 的读管道关闭，`buf.Copy` 报 closed pipe 并打 `session N ends.`。
 
 本仓原先 shutdown 是空实现，上行半关时对端收不到 END，服务端少了这一行。
-用例固定为 vless 出站，比较回包、服务端日志多重集、客户端日志多重集。
+用例固定为 vless / vmess 两种出站，比较回包、服务端日志多重集、客户端日志多重集。
 
 用法：python3 testenv/tools/mux_halfclose_log_diff.py --rxray /abs/path/rxray
 """
@@ -23,9 +23,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xudp_diff as XU  # noqa: E402
+import vmess_tcp_interop as VT  # noqa: E402
 import vmess_tcp_interop as V  # noqa: E402
 
-CASES = ["vless"]
+CASES = ["vless", "vmess"]
 MUX = {"enabled": True, "concurrency": 8}
 
 
@@ -100,8 +101,19 @@ def run(case, server_bin, client_bin):
     sp, cp = V.free_port(), V.free_port()
     while cp == sp:
         cp = V.free_port()
-    srv = V.Instance(server_bin, XU.server_config(sp), tmp, "srv")
-    cli = V.Instance(client_bin, XU.client_config(cp, sp, dict(MUX)), tmp, "cli")
+    if case == "vless":
+        srv_cfg = XU.server_config(sp)
+        cli_cfg = XU.client_config(cp, sp, dict(MUX))
+    else:
+        crt, key = V.make_cert(tmp)
+        c = {"final_rules": V.ALLOW_LOCAL, "mux": dict(MUX)}
+        srv_cfg = VT.server_config(c, sp, crt, key)
+        cli_cfg = VT.client_config(c, cp, sp, crt)
+        # 这两个构造函数默认 warning，这里要 info 才能逐行比对。
+        srv_cfg["log"]["loglevel"] = "info"
+        cli_cfg["log"]["loglevel"] = "info"
+    srv = V.Instance(server_bin, srv_cfg, tmp, "srv")
+    cli = V.Instance(client_bin, cli_cfg, tmp, "cli")
     try:
         end = time.time() + 8
         while time.time() < end:
