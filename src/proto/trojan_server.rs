@@ -368,6 +368,41 @@ async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         // 服务端按目标各开一条 UDP socket，回包再用 PacketWriter 封帧写回。
         return serve_udp(stream, peer, local, email, level, router, inbound_tag, sid).await;
     }
+    // 官方入站把 dispatcher 包在 `common/mux.Server` 里：目标地址是 `v1.mux.cool` 的请求
+    // 一律按 mux 载波处理（trojan 的 mux 客户端就是这样，首包 trojan 头指向
+    // `v1.mux.cool:9527`，随后是 smux 帧）。日志仍是普通 access 行。
+    if target == crate::mux::MUX_COOL_HOST {
+        if let Some((_, tag)) = tcp.as_ref() {
+            crate::stats::add_inbound(tag, hdr_len, 0);
+        }
+        if let Some(p) = peer {
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!(
+                    "from {} accepted tcp:{}:{}",
+                    crate::logsink::fmt_addr(p.ip(), p.port()),
+                    crate::mux::MUX_COOL_HOST,
+                    crate::mux::MUX_COOL_PORT
+                ),
+            );
+        }
+        let mux_access = peer.map(|p| crate::mux::MuxAccess {
+            from: format!("tcp:{p}"),
+            in_tag: tcp
+                .as_ref()
+                .map(|(_, t)| t.clone())
+                .unwrap_or_else(|| inbound_tag.to_string()),
+            email: if email.is_empty() {
+                None
+            } else {
+                Some(email.clone())
+            },
+            out_tag: crate::logsink::default_out_tag().unwrap_or_else(|| "direct".to_string()),
+            sid,
+        });
+        let stream = crate::stats::meter(stream, email.clone(), level);
+        return crate::mux::serve(stream, None, mux_access, None).await;
+    }
     // 官方 trojan 入站 TCP 走 `dispatcher.DispatchLink`：整条流交给统一分发
     // （`routing.Context` 的 source/user、嗅探与出站转发都在那里，批次 293）。
     if let Some((ctx, tag)) = tcp {

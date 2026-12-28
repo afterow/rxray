@@ -151,7 +151,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | VLESS 入站 TCP 互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：回环/域名目标/200KB/mux 回环/1MB 双向/客户端半关/uuid 未授权/默认私网阻断，8 条） | `python3 testenv/tools/vless_tcp_interop.py --rxray target/debug/rxray` |
 | shadowsocks-2022 入站 TCP 互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：aes-128/256-gcm 与 chacha20 回环/域名目标/200KB/客户端半关/1MB 双向/chacha20 1MB/多用户表（EIH，客户端口令 serverPSK:userPSK）/多用户表 + 表外用户/口令不匹配/默认私网阻断，12 条） | `python3 testenv/tools/ss2022_tcp_interop.py --rxray target/debug/rxray` |
 | VMess 入站 TCP 互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：回环/域名目标/200KB/uuid 未授权/默认私网阻断/aes-128-gcm 加密/客户端半关/1MB 双向/mux 回环，9 条） | `python3 testenv/tools/vmess_tcp_interop.py --rxray target/debug/rxray` |
-| trojan 入站 TCP 互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：回环/域名目标/200KB/1MB/客户端半关/口令不匹配/默认私网阻断，7 条） | `python3 testenv/tools/trojan_tcp_interop.py --rxray target/debug/rxray` |
+| trojan 入站 TCP 互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：回环/域名目标/200KB/1MB/客户端半关/mux 回环/口令不匹配/默认私网阻断，8 条） | `python3 testenv/tools/trojan_tcp_interop.py --rxray target/debug/rxray` |
 | VMess 入站 UDP 数据面互操作对拍（`command=0x02`；官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：udp 回环/域名目标/连续多包/4KB 大包/默认私网阻断，5 条） | `python3 testenv/tools/vmess_udp_interop.py --rxray target/debug/rxray` |
 | trojan 入站 UDP 数据面互操作对拍（官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：udp 回环/域名目标/连续多包/4KB 大包/默认私网阻断，5 条） | `python3 testenv/tools/trojan_udp_interop.py --rxray target/debug/rxray` |
 | VLESS 入站 UDP 数据面互操作对拍（`command=0x02`；官方服务端+本仓客户端 与 本仓服务端+官方客户端 双向对称：udp 回环/域名目标/连续多包/4KB 大包/uuid 未授权/默认私网阻断，6 条） | `python3 testenv/tools/vless_udp_interop.py --rxray target/debug/rxray` |

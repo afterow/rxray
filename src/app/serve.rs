@@ -114,8 +114,20 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 crate::logsink::fmt_host(&req.host, req.port)
             ),
         );
-        let acquired = match vmess_security {
-            Some(security) => {
+        // 官方 mux 客户端对 trojan 出站也生效：载波先写 trojan 头到 `v1.mux.cool:9527`。
+        // trojan 与 vmess 的配置不会同时出现，但这里按「trojan 优先」兜底。
+        let acquired = match (trojan_password.as_deref(), vmess_security) {
+            (Some(password), _) => {
+                mux_acquire_trojan(
+                    server,
+                    password,
+                    &ss,
+                    mux_concurrency,
+                    via,
+                )
+                .await
+            }
+            (None, Some(security)) => {
                 mux_acquire_vmess(
                     server,
                     uuid,
@@ -127,7 +139,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 )
                 .await
             }
-            None => {
+            (None, None) => {
                 mux_acquire(
                     server,
                     uuid,

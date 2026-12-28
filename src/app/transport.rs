@@ -1291,6 +1291,58 @@ pub(crate) async fn mux_acquire_vmess(
     Ok(worker)
 }
 
+/// 与 `mux_acquire` 相同，但 worker 连接是 trojan 的：官方 mux 客户端一律把
+/// 首个请求写成「到 `v1.mux.cool:9527` 的普通 CONNECT」，之后才是 smux 帧，
+/// 所以载波连接要先写一份 trojan 请求头（目标即 mux 分发器）。
+pub(crate) async fn mux_acquire_trojan(
+    server: &str,
+    password: &str,
+    ss: &StreamSettings,
+    concurrency: usize,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<std::sync::Arc<mux::Worker>> {
+    const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(password, &mut hasher);
+    let key = format!(
+        "trojan|{}|{}",
+        mux_pool_key(server, &[0u8; 16], None, ss, via),
+        std::hash::Hasher::finish(&hasher)
+    );
+    {
+        let pool = mux_pool().lock().await;
+        if let Some(list) = pool.get(&key) {
+            for entry in list {
+                if entry.worker.is_alive()
+                    && entry.worker.active() < concurrency
+                    && entry.created.elapsed() < WORKER_LIFETIME
+                {
+                    return Ok(std::sync::Arc::clone(&entry.worker));
+                }
+            }
+        }
+    }
+
+    let mut stream = open_transport(server, ss, via).await?;
+    crate::trojan::write_request(
+        &mut stream,
+        password,
+        mux::MUX_COOL_HOST,
+        mux::MUX_COOL_PORT,
+    )
+    .await?;
+    // trojan 载波没有 vless 那种 2 字节响应头，skip = 0。
+    let worker = mux::Worker::new(stream, 0).await?;
+    let mut pool = mux_pool().lock().await;
+    let list = pool.entry(key).or_default();
+    list.retain(|e| e.worker.is_alive());
+    list.push(std::sync::Arc::new(MuxPoolEntry {
+        worker: std::sync::Arc::clone(&worker),
+        created: std::time::Instant::now(),
+    }));
+    Ok(worker)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

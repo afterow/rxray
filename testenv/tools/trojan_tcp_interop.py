@@ -52,7 +52,7 @@ def server_config(case, port, crt, key):
 
 
 def client_config(case, socks_port, server_port, crt):
-    return {
+    cfg = {
         "log": {"loglevel": "warning"},
         "inbounds": [
             {
@@ -85,6 +85,16 @@ def client_config(case, socks_port, server_port, crt):
             }
         ],
     }
+    if case.get("mux"):
+        out = dict(cfg["outbounds"][0])
+        out["mux"] = {"enabled": True, "concurrency": 8, "xudpConcurrency": 8}
+        cfg["outbounds"] = [out]
+    return cfg
+
+
+def _probe_mux(port, backend):
+    up, data, err = V.probe_socks(port, "127.0.0.1", backend.port, delay_ok=6.0)
+    return {"up": up, "data": data} if up else {"up": up, "err": err}
 
 
 def probe_roundtrip(port, backend, silent, case):
@@ -190,6 +200,13 @@ def build_cases():
         {"name": "200KB 双向", "final_rules": allow, "probe": probe_200k},
         {"name": "1MB 双向", "final_rules": allow, "probe": probe_1m},
         {"name": "客户端半关", "final_rules": allow, "probe": probe_half_close},
+        {
+            "name": "mux 回环",
+            "final_rules": allow,
+            "mux": True,
+            # mux 要先建 smux 会话再开子流，回显比裸连慢，放宽等待。
+            "probe": lambda port, backend, silent, case: _probe_mux(port, backend),
+        },
         {
             "name": "口令不匹配",
             "final_rules": allow,
