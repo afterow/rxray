@@ -138,8 +138,9 @@ pub(crate) async fn target_of_misc(
 
 pub(crate) enum Target {
     Block,
-    /// 被 freedom `finalRules` 拒绝；与 xray 一样保持连接 `blockDelay` 时长。
-    BlockDelay(std::time::Duration),
+    /// 被 freedom `firewall`/`finalRules` 拒绝；与 xray 一样先回 `reply`（可能为空）、
+    /// 再保持连接 `blockDelay` 时长后关闭。
+    BlockDelay(finalrule::Gate),
     /// 批次 467：路由命中了不存在的出站 tag。官方在 dispatcher 层打
     /// `app/dispatcher: non existing outTag: <tag>`（Warning）后关掉 link；本仓在
     /// `resolve_inner` 里一般也按这个时点打。唯独 socks UDP ASSOCIATE 需要把这条 Warning
@@ -659,19 +660,45 @@ impl Ctx {
             Some(t) => Target::DirectTag(t.to_string()),
             None => Target::Direct,
         };
+        // 官方 `Firewall.matchIP` 在规则没有 `ip` 条件时直接成立，不需要解析域名：
+        // 先用空 IP 表判定一遍，命中就不用为了匹配去解析（`AsIs` 策略下尤其重要）。
+        if let Some(d) = self.final_rules.decide(network, port, &[]) {
+            return match d.action {
+                finalrule::Action::Allow => direct(outbound_tag),
+                finalrule::Action::Block => Target::BlockDelay(finalrule::Gate {
+                    delay: finalrule::block_delay_and_log_host(
+                        network,
+                        host,
+                        port,
+                        d.delay_min,
+                        d.delay_max,
+                        d.log,
+                    ),
+                    reply: d.reply,
+                    dest: finalrule::dest_display(network, host, port),
+                    log: d.log,
+                }),
+            };
+        }
         let Some(ips) = self.screen_ips(host).await else {
             return direct(outbound_tag);
         };
         if let Some(d) = self.final_rules.decide(network, port, &ips) {
             return match d.action {
                 finalrule::Action::Allow => direct(outbound_tag),
-                finalrule::Action::Block => Target::BlockDelay(finalrule::block_delay_and_log(
-                    network,
-                    ips[0],
-                    port,
-                    d.delay_min,
-                    d.delay_max,
-                )),
+                finalrule::Action::Block => Target::BlockDelay(finalrule::Gate {
+                    delay: finalrule::block_delay_and_log(
+                        network,
+                        ips[0],
+                        port,
+                        d.delay_min,
+                        d.delay_max,
+                        d.log,
+                    ),
+                    reply: d.reply,
+                    dest: finalrule::dest_display(network, &ips[0].to_string(), port),
+                    log: d.log,
+                }),
             };
         }
         if self.proxy_inbound_tags.iter().any(|t| t == inbound_tag)
@@ -681,7 +708,19 @@ impl Ctx {
                 .iter()
                 .find(|ip| finalrule::default_blocked(**ip))
                 .unwrap_or(&ips[0]);
-            return Target::BlockDelay(finalrule::block_delay_and_log(network, ip, port, 30, 90));
+            return Target::BlockDelay(finalrule::Gate {
+                delay: finalrule::block_delay_and_log(
+                    network,
+                    ip,
+                    port,
+                    30,
+                    90,
+                    finalrule::RuleLog::Info,
+                ),
+                reply: Vec::new(),
+                dest: finalrule::dest_display(network, &ip.to_string(), port),
+                log: finalrule::RuleLog::Info,
+            });
         }
         direct(outbound_tag)
     }
@@ -1101,10 +1140,16 @@ impl Ctx {
                     );
                     return;
                 }
-                Target::BlockDelay(d) => {
-                    // 对应 xray 的 `blockDelay`：保持连接打开，
-                    // 不发送任何数据，延迟到点后关闭。
-                    tokio::time::sleep(d).await;
+                Target::BlockDelay(gate) => {
+                    // 对应 xray 的 `blackhole`：先写 `firewall[].reply`（HTTP 403 或自定义
+                    // 字节），再保持连接打开、延迟到点后关闭。
+                    if !gate.reply.is_empty() {
+                        use tokio::io::AsyncWriteExt as _;
+                        let _ = client.write_all(&gate.reply).await;
+                        let _ = client.flush().await;
+                    }
+                    tokio::time::sleep(gate.delay).await;
+                    finalrule::log_closed(&gate.dest, gate.log);
                     return;
                 }
                 Target::Direct if udp => {
@@ -2087,7 +2132,12 @@ mod tests {
             ("block", Target::Block),
             (
                 "block-delay",
-                Target::BlockDelay(std::time::Duration::from_secs(1)),
+                Target::BlockDelay(finalrule::Gate {
+                    delay: std::time::Duration::from_secs(1),
+                    reply: Vec::new(),
+                    dest: "tcp:example.com:80".to_string(),
+                    log: finalrule::RuleLog::Silent,
+                }),
             ),
             ("missing", Target::MissingTag("gone".to_string())),
         ] {

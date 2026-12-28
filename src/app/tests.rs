@@ -2633,10 +2633,24 @@ http2: frame too large, note that the frame header looked like an HTTP/1.1 heade
         assert_eq!(crate::finalrule::go_duration(120), "2m0s");
         // 默认私网规则命中时落 Warning 行（dest 带 network 前缀，body 是 Go duration）。
         let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        let d = crate::finalrule::block_delay_and_log("tcp", ip, 80, 30, 90);
+        let d = crate::finalrule::block_delay_and_log(
+            "tcp",
+            ip,
+            80,
+            30,
+            90,
+            crate::finalrule::RuleLog::Info,
+        );
         assert!((30..=90).contains(&d.as_secs()));
         let v6: std::net::IpAddr = "::1".parse().unwrap();
-        let d6 = crate::finalrule::block_delay_and_log("tcp", v6, 80, 7, 7);
+        let d6 = crate::finalrule::block_delay_and_log(
+            "tcp",
+            v6,
+            80,
+            7,
+            7,
+            crate::finalrule::RuleLog::Info,
+        );
         assert_eq!(d6.as_secs(), 7);
     }
 

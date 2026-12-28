@@ -1599,6 +1599,14 @@ pub struct OutSettings {
         deserialize_with = "de_lenient_final_rules"
     )]
     pub final_rules: Option<Vec<FinalRule>>,
+    /// freedom 出站：26.12.22 起 `finalRules` 的新名字（`finalRules` 仍可用但弃用）。
+    /// 两者同时出现时官方用 `firewall`。
+    #[serde(
+        default,
+        rename = "firewall",
+        deserialize_with = "de_lenient_final_rules"
+    )]
+    pub firewall: Option<Vec<FinalRule>>,
     /// freedom outbound: 已移除的 `ipsBlocked`（Build 期打迁移 warning）。
     #[serde(default, rename = "ipsBlocked")]
     pub ips_blocked: Option<serde_json::Value>,
@@ -1806,6 +1814,36 @@ pub struct FinalRule {
     /// 官方 `string`：同样只在 block 规则里合法。
     #[serde(default, rename = "logLevel")]
     pub log_level: Option<String>,
+    /// 官方 `*FreedomReplyConfig`：同样只在 block 规则里合法。
+    /// 非对象值宽容落 `None`，类型错由 `jsonspan` 按官方文案补报。
+    #[serde(default, deserialize_with = "de_lenient_reply")]
+    pub reply: Option<FreedomReply>,
+}
+
+/// 官方 `infra/conf.FreedomReplyConfig`：块规则命中后回给客户端的内容。
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FreedomReply {
+    /// `none` / `http` / `custom`（大小写不敏感），缺省按 `none`。
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    /// `type: "custom"` 时必须是标准 base64（`StdEncoding`）。
+    #[serde(default, rename = "customResponseData")]
+    pub custom_response_data: Option<String>,
+}
+
+/// `reply` 只在对象时解析；其它形态留给 `jsonspan` 报
+/// `json: cannot unmarshal <x> into Go struct field FreedomConfig.<key>.<i>.reply of type conf.FreedomReplyConfig`。
+fn de_lenient_reply<'de, D>(d: D) -> Result<Option<FreedomReply>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    match v {
+        Some(serde_json::Value::Object(_)) => serde_json::from_value::<FreedomReply>(v.unwrap())
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        _ => Ok(None),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

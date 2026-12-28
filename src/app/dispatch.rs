@@ -550,10 +550,17 @@ pub(crate) async fn dispatch_stream_resolved<C>(
             }
             Ok(())
         }
-        // freedom `finalRules` 拒了这个目标：让隧道空转（xray 的
-        // 黑洞）后关闭，不给客户端任何应答。
-        Target::BlockDelay(d) => {
-            tokio::time::sleep(d).await;
+        // freedom `firewall`/`finalRules` 拒了这个目标：官方 `freedom.blackhole`
+        // 会先把 `reply`（HTTP 403 或自定义字节）写给客户端，再让隧道空转
+        // `blockDelay` 后关闭；没有 `reply` 时就是纯黑洞。
+        Target::BlockDelay(gate) => {
+            if !gate.reply.is_empty() {
+                use tokio::io::AsyncWriteExt as _;
+                let _ = client.write_all(&gate.reply).await;
+                let _ = client.flush().await;
+            }
+            tokio::time::sleep(gate.delay).await;
+            crate::finalrule::log_closed(&gate.dest, gate.log);
             Ok(())
         }
         Target::Direct => {

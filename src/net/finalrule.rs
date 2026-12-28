@@ -18,12 +18,61 @@ pub enum Action {
     Block,
 }
 
+/// 官方 `firewall[].logLevel` 落成的日志级别（`none` 表示不打）；
+/// 缺省是 `info`（官方 `buildRule` 里 `""`/`info` 都映射到 `Severity_Info`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RuleLog {
+    #[default]
+    Info,
+    Debug,
+    Warning,
+    Error,
+    Silent,
+}
+
+impl RuleLog {
+    pub fn parse(v: Option<&str>) -> Self {
+        match v.unwrap_or_default().to_ascii_lowercase().as_str() {
+            "debug" => RuleLog::Debug,
+            "warning" => RuleLog::Warning,
+            "error" => RuleLog::Error,
+            "none" => RuleLog::Silent,
+            _ => RuleLog::Info,
+        }
+    }
+
+    fn level(self) -> Option<crate::LogLevel> {
+        Some(match self {
+            RuleLog::Info => crate::LogLevel::Info,
+            RuleLog::Debug => crate::LogLevel::Debug,
+            RuleLog::Warning => crate::LogLevel::Warning,
+            RuleLog::Error => crate::LogLevel::Error,
+            RuleLog::Silent => return None,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Decision {
     pub action: Action,
     /// `blockDelay` 解析出的区间（官方 `[min,max]` 每次随机取）；实际延迟看 `delay_min/delay_max`。
     pub delay_min: u64,
     pub delay_max: u64,
+    /// 26.12.22 `firewall[].reply` 编译出的字节：命中 block 后先回给客户端。
+    pub reply: Vec<u8>,
+    /// 该规则要求的日志级别（`logLevel`）。
+    pub log: RuleLog,
+}
+
+/// 命中 block 时需要做的两件事：先写 `reply`（可能为空），再黑洞 `delay` 时长。
+#[derive(Clone, Debug)]
+pub struct Gate {
+    pub delay: Duration,
+    pub reply: Vec<u8>,
+    /// 日志里的目标形态（`tcp:example.com:80`），到点关闭时复用。
+    pub dest: String,
+    /// 该规则要求的日志级别。
+    pub log: RuleLog,
 }
 
 /// 进程级服务端策略：配置里的 freedom `finalRules`，加上
@@ -67,37 +116,102 @@ pub fn install(rules: RuleSet, block_private: bool) {
 /// `Some(delay)` 表示服务端必须把该目标黑洞 `delay` 时长
 /// 后再关闭。vless/vmess/trojan 的中继路径直接拨号，会用到它。
 pub fn server_gate(network: &str, port: u16, ip: IpAddr) -> Option<Duration> {
+    server_gate_full(network, port, ip).map(|g| g.delay)
+}
+
+/// 同 [`server_gate`]，但同时给出该规则要回给客户端的 `reply`（官方
+/// `freedom.blackhole` 先写 reply、睡 1 s，再丢读、到点中断）。
+pub fn server_gate_full(network: &str, port: u16, ip: IpAddr) -> Option<Gate> {
     let policy = POLICY.get()?;
     if let Some(d) = policy.rules.decide(network, port, &[ip]) {
         return match d.action {
             Action::Allow => None,
-            Action::Block => Some(block_delay_and_log(
-                network,
-                ip,
-                port,
-                d.delay_min,
-                d.delay_max,
-            )),
+            Action::Block => Some(Gate {
+                delay: block_delay_and_log(network, ip, port, d.delay_min, d.delay_max, d.log),
+                reply: d.reply,
+                dest: dest_display(network, &ip.to_string(), port),
+                log: d.log,
+            }),
         };
     }
     if policy.block_private && default_blocked(ip) {
         // 官方 `defaultBlockPrivateRule` 的 `blockDuration()`：30–90s 随机。
-        return Some(block_delay_and_log(network, ip, port, 30, 90));
+        return Some(Gate {
+            delay: block_delay_and_log(network, ip, port, 30, 90, RuleLog::Info),
+            reply: Vec::new(),
+            dest: dest_display(network, &ip.to_string(), port),
+            log: RuleLog::Info,
+        });
     }
     None
 }
 
+/// 官方 `proxy/freedom/freedom.go` 的 `http403response` 经 `http.Response.Write`
+/// 序列化后的字节（实测抓包：状态行 → 按 key 排序的头 → `Content-Length: 0`）。
+pub const HTTP_403_REPLY: &[u8] = b"HTTP/1.1 403 Forbidden\r\nCache-Control: max-age=3600, public\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+/// 编译 `firewall[].reply`：`none`/`""` 无内容，`http` 是固定 403，`custom` 是
+/// base64 解出的原始字节（非 base64 已在 `validate` 阶段报错，这里只做容错）。
+fn compile_reply(r: &FinalRule) -> Vec<u8> {
+    let Some(rep) = r.reply.as_ref() else {
+        return Vec::new();
+    };
+    match rep
+        .kind
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "http" => HTTP_403_REPLY.to_vec(),
+        "custom" => {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(rep.custom_response_data.as_deref().unwrap_or_default())
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// 官方 `FinalRule.log(ctx, "target blocked by a finalrule: ", dest, ", blackholing connection for ", delay)`：
 /// `[Warning] [<id>] proxy/freedom: target blocked by a finalrule: tcp:1.2.3.4:80, blackholing connection for 1m8s`。
-fn log_blocked(network: &str, ip: IpAddr, port: u16, delay: Duration) {
-    let dest = match ip {
-        IpAddr::V6(v6) => format!("{network}:[{v6}]:{port}"),
-        IpAddr::V4(v4) => format!("{network}:{v4}:{port}"),
+fn log_blocked(network: &str, ip: IpAddr, port: u16, delay: Duration, log: RuleLog) {
+    log_blocked_dest(&dest_display(network, &ip.to_string(), port), delay, log);
+}
+
+/// 官方 `freedom.blackhole` 在 `delay` 到点中断时补的那行
+/// `closed blackholed connection to blocked target: <dest>`。
+pub fn log_closed(dest: &str, log: RuleLog) {
+    let Some(level) = log.level() else {
+        return;
     };
     crate::log_line(
-        crate::LogLevel::Warning,
+        level,
         &format!(
-            "[{}] proxy/freedom: target blocked by a finalrule: {dest}, blackholing connection for {}",
+            "[{}] proxy/freedom: closed blackholed connection to blocked target: {dest}",
+            crate::session::new_id()
+        ),
+    );
+}
+
+/// 官方日志里的目标形态：`tcp:1.2.3.4:80` / `tcp:[::1]:80` / `tcp:example.com:80`。
+pub fn dest_display(network: &str, host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("{network}:[{host}]:{port}")
+    } else {
+        format!("{network}:{host}:{port}")
+    }
+}
+
+fn log_blocked_dest(dest: &str, delay: Duration, log: RuleLog) {
+    let Some(level) = log.level() else {
+        return;
+    };
+    crate::log_line(
+        level,
+        &format!(
+            "[{}] proxy/freedom: target blocked by a firewall rule: {dest}, blackholing connection for {}",
             crate::session::new_id(),
             go_duration(delay.as_secs())
         ),
@@ -113,10 +227,31 @@ pub fn go_duration(secs: u64) -> String {
     }
 }
 
-/// 命中 block 时取随机延迟并落官方 Warning 行，返回给调用方做黑洞。
-pub fn block_delay_and_log(network: &str, ip: IpAddr, port: u16, min: u64, max: u64) -> Duration {
+/// 命中 block 但还没解析出 IP（纯域名规则）时的版本：`dest` 用域名回显。
+pub fn block_delay_and_log_host(
+    network: &str,
+    host: &str,
+    port: u16,
+    min: u64,
+    max: u64,
+    log: RuleLog,
+) -> Duration {
     let delay = random_between(min, max);
-    log_blocked(network, ip, port, delay);
+    log_blocked_dest(&dest_display(network, host, port), delay, log);
+    delay
+}
+
+/// 命中 block 时取随机延迟并落官方日志行，返回给调用方做黑洞。
+pub fn block_delay_and_log(
+    network: &str,
+    ip: IpAddr,
+    port: u16,
+    min: u64,
+    max: u64,
+    log: RuleLog,
+) -> Duration {
+    let delay = random_between(min, max);
+    log_blocked(network, ip, port, delay, log);
     delay
 }
 
@@ -144,6 +279,10 @@ struct CompiledRule {
     ips: Option<Vec<Cidr>>,
     delay_min: u64,
     delay_max: u64,
+    /// `reply` 编译结果（`http` 是固定 403 响应，`custom` 是 base64 解出的字节）。
+    reply: Vec<u8>,
+    /// 规则自身的 `logLevel`。
+    log: RuleLog,
     /// `ip` 写了但其中没有可编译的内容（比如全是 `geoip:*`）。
     never_matches: bool,
 }
@@ -195,7 +334,17 @@ impl RuleSet {
                     Some(out)
                 }
             });
-            let (delay_min, delay_max) = parse_delay(r.block_delay.as_deref());
+            // 官方 `FreedomFirewallConfig.Build` 里 `blockDelay` 是旧键，会先告警再
+            // `c.Delay = c.BlockDelay` 覆盖新键，所以两者共存时旧键胜。
+            let delay_text = r.block_delay.as_deref().map(str::to_string).or_else(|| {
+                r.delay
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
+            let (delay_min, delay_max) = parse_delay(delay_text.as_deref());
+            let reply = compile_reply(r);
+            let log = RuleLog::parse(r.log_level.as_deref());
             out.push(CompiledRule {
                 action,
                 networks,
@@ -203,6 +352,8 @@ impl RuleSet {
                 ips,
                 delay_min,
                 delay_max,
+                reply,
+                log,
                 never_matches,
             });
         }
@@ -239,6 +390,8 @@ impl RuleSet {
                 action: rule.action,
                 delay_min: rule.delay_min,
                 delay_max: rule.delay_max,
+                reply: rule.reply.clone(),
+                log: rule.log,
             });
         }
         None
@@ -581,6 +734,37 @@ mod tests {
         assert_eq!(parse_ports("abc"), None);
         assert_eq!(parse_ports("80,xyz"), None); // 任一段非法整体失败
         assert_eq!(parse_ports("70000"), None); // 超 u16
+    }
+
+    #[test]
+    fn firewall_delay_key_and_legacy_override() {
+        // 26.12.22 新键 `delay` 生效。
+        let set = RuleSet::from_config(&rule(r#"[{"action":"block","delay":"1-2"}]"#));
+        let d = set.decide("tcp", 80, &[ip("1.1.1.1")]).unwrap();
+        assert_eq!((d.delay_min, d.delay_max), (1, 2));
+        // 两者共存时官方 `c.Delay = c.BlockDelay`，旧键胜。
+        let set = RuleSet::from_config(&rule(
+            r#"[{"action":"block","delay":"5-5","blockDelay":"9-9"}]"#,
+        ));
+        let d = set.decide("tcp", 80, &[ip("1.1.1.1")]).unwrap();
+        assert_eq!((d.delay_min, d.delay_max), (9, 9));
+        // 都缺省时回落 30–90。
+        let set = RuleSet::from_config(&rule(r#"[{"action":"block"}]"#));
+        let d = set.decide("tcp", 80, &[ip("1.1.1.1")]).unwrap();
+        assert_eq!((d.delay_min, d.delay_max), (30, 90));
+    }
+
+    #[test]
+    fn reply_kinds_compile() {
+        let set = RuleSet::from_config(&rule(
+            r#"[{"action":"block","reply":{"type":"http"}},{"action":"block","reply":{"type":"custom","customResponseData":"aGk="}},{"action":"block","reply":{"type":"none"}}]"#,
+        ));
+        let http = set.decide("tcp", 80, &[ip("1.1.1.1")]).unwrap();
+        assert_eq!(http.reply, HTTP_403_REPLY);
+        let custom = set.decide("tcp", 81, &[ip("1.1.1.1")]).unwrap();
+        assert_eq!(custom.reply, b"hi");
+        let none = set.decide("tcp", 82, &[ip("1.1.1.1")]).unwrap();
+        assert!(none.reply.is_empty());
     }
 
     #[test]

@@ -1602,7 +1602,7 @@ ordinary outbound connections."
         "freedom" => {
             if st.ips_blocked.is_some() {
                 warn_pending(
-                    "infra/conf: The feature \"ipsBlocked\" has been removed and migrated to \"finalRules\". Please update your config(s) according to release note and documentation."
+                    "infra/conf: The feature \"ipsBlocked\" has been removed and migrated to \"firewall\". Please update your config(s) according to release note and documentation."
                         .to_string(),
                 );
             }
@@ -1697,7 +1697,9 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
             // 官方先 `SplitHostPort` 再解析端口，两层错误都用 `.Base(err)` 二次拼接。
             // 官方 `freedom.FinalRuleConfig.Build`：action 先判（`strings.ToLower` 比较，
             // 报错回显**原文**），再 `ip` 逐条解析，最后才是 delay/logLevel 的 block 限定。
-            if let Some(rules) = st.final_rules.as_ref() {
+            // 26.12.22：`firewall` 是 `finalRules` 的新名字；两者都给时官方只用 `firewall`。
+            let fw_rules = st.firewall.as_ref().or(st.final_rules.as_ref());
+            if let Some(rules) = fw_rules {
                 for r in rules {
                     let raw_action = r.action.clone().unwrap_or_default();
                     let block = match raw_action.to_lowercase().as_str() {
@@ -1711,10 +1713,33 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                     // `blockDelay` 先迁移成 `delay`（官方同时打弃用告警），再看 block 限定。
                     let delay = r.delay.is_some() || r.block_delay.is_some();
                     let has_level = r.log_level.as_deref().is_some_and(|s| !s.is_empty());
-                    if !block && (delay || has_level) {
+                    if !block && (delay || has_level || r.reply.is_some()) {
                         return Err(wrap(
                             "delay, logLevel and reply are only supported for firewall action block".into(),
                         ));
+                    }
+                    // block 规则的 `reply`：`none`/`http` 直接通过，`custom` 要校验 base64，
+                    // 其余取值报 `unknown firewall reply: <原文小写>`。
+                    if block {
+                        if let Some(rep) = r.reply.as_ref() {
+                            let kind = rep.kind.clone().unwrap_or_default().to_lowercase();
+                            match kind.as_str() {
+                                "" | "none" | "http" => {}
+                                "custom" => {
+                                    let data = rep.custom_response_data.clone().unwrap_or_default();
+                                    if let Some(pos) =
+                                        go_b64_corrupt_index(data.as_bytes(), false, true)
+                                    {
+                                        return Err(wrap(format!(
+                                            "failed to decode custom reply data: illegal base64 data at input byte {pos}"
+                                        )));
+                                    }
+                                }
+                                other => {
+                                    return Err(wrap(format!("unknown firewall reply: {other}")))
+                                }
+                            }
+                        }
                     }
                     if block && has_level {
                         let level = r.log_level.clone().unwrap_or_default().to_lowercase();
@@ -3082,7 +3107,7 @@ documentation before removal."
             let has_block_delay = o
                 .settings
                 .as_ref()
-                .and_then(|s| s.final_rules.as_ref())
+                .and_then(|s| s.firewall.as_ref().or(s.final_rules.as_ref()))
                 .map(|rules| rules.iter().any(|r| r.block_delay.is_some()))
                 .unwrap_or(false);
             if has_block_delay {

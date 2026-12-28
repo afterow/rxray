@@ -134,7 +134,7 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
             .flat_map(|o| {
                 o.settings
                     .as_ref()
-                    .and_then(|s| s.final_rules.clone())
+                    .and_then(|s| s.firewall.clone().or_else(|| s.final_rules.clone()))
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
@@ -323,11 +323,11 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         }
         if o.settings
             .as_ref()
-            .and_then(|s| s.final_rules.as_ref())
+            .and_then(|s| s.firewall.as_ref().or(s.final_rules.as_ref()))
             .is_some_and(|r| !r.is_empty())
         {
             eprintln!(
-                "rxray: The \"finalRules\" setting is ignored when \"sockopt.dialerProxy\" is set, since freedom is not the final outbound."
+                "rxray: The \"firewall\" setting is ignored when \"sockopt.dialerProxy\" is set, since freedom is not the final outbound."
             );
         }
         freedom_dialers.insert(tag.clone(), hop);
@@ -344,7 +344,7 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
             .flat_map(|o| {
                 o.settings
                     .as_ref()
-                    .and_then(|s| s.final_rules.clone())
+                    .and_then(|s| s.firewall.clone().or_else(|| s.final_rules.clone()))
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>(),
@@ -1953,8 +1953,16 @@ health check connection"
                                                 .ok()
                                                 .and_then(|mut it| it.next())
                                             {
-                                                if let Some(delay) = finalrule::server_gate("tcp", peer.port(), peer.ip()) {
-                                                    tokio::time::sleep(delay).await;
+                                                if let Some(gate) = finalrule::server_gate_full("tcp", peer.port(), peer.ip()) {
+                                                    // 官方 freedom `firewall[].reply` 是把字节写回
+                                                    // 这条入站连接（ss 加密流）再看 `delay` 后关闭。
+                                                    if !gate.reply.is_empty() {
+                                                        use tokio::io::AsyncWriteExt as _;
+                                                        let _ = io.write_all(&gate.reply).await;
+                                                        let _ = io.flush().await;
+                                                    }
+                                                    tokio::time::sleep(gate.delay).await;
+                                                    finalrule::log_closed(&gate.dest, gate.log);
                                                     return;
                                                 }
                                             }
@@ -2387,7 +2395,9 @@ health check connection"
                     };
                     match ctx.resolve(&mut req, &tag, "udp").await {
                         Target::Block => hysteria_proxy::UdpVerdict::Deny,
-                        Target::BlockDelay(d) => hysteria_proxy::UdpVerdict::DenyDelay(d),
+                        Target::BlockDelay(gate) => {
+                            hysteria_proxy::UdpVerdict::DenyDelay(gate.delay)
+                        }
                         // 批次 467：缺 handler 与 block 同义（该路径不置位 defer，仅防御）。
                         Target::MissingTag(_) => hysteria_proxy::UdpVerdict::Deny,
                         // `outboundTag` 指向 blackhole 出站时也是阻断（官方同义）。

@@ -5,7 +5,7 @@
 
 | 场景 | 官方输出 |
 | --- | --- |
-| vless 入站 → freedom → `127.0.0.1` | `[Warning] [<id>] proxy/freedom: target blocked by a finalrule: tcp:127.0.0.1:20121, blackholing connection for 1m8s`（无回包） |
+| vless 入站 → freedom → `127.0.0.1` | `[Warning] [<id>] proxy/freedom: target blocked by a firewall rule: tcp:127.0.0.1:20121, blackholing connection for 1m8s`（无回包；26.12.22 起 `finalRules` 改名 `firewall`） |
 | 同上但 `finalRules: [{action:"allow", ip:["127.0.0.0/8"]}]` | `[Info] [<id>] proxy/freedom: connection opened to tcp:127.0.0.1:20121, local endpoint 127.0.0.1:41842, remote endpoint 127.0.0.1:20121` + 正常回声 |
 
 rxray 原来两行都是 `eprintln!("rxray: freedom … (default private-ip policy)")`（stderr、无级别、无
@@ -96,7 +96,7 @@ def cli_cfg(sport, cport):
 
 TS = re.compile(r"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+")
 SID = re.compile(r"\[\d{6,}\]")
-BLOCK = re.compile(r"^\[Notification\]?|^proxy/freedom: target blocked by a finalrule: "
+BLOCK = re.compile(r"^\[Notification\]?|^proxy/freedom: target blocked by a firewall rule: "
                    r"tcp:127\.0\.0\.1:20121, blackholing connection for (\d+s|\d+m\d+s)$")
 OPENED = re.compile(r"^proxy/freedom: connection opened to tcp:127\.0\.0\.1:20121, "
                     r"local endpoint 127\.0\.0\.1:\d+, remote endpoint 127\.0\.0\.1:20121$")
@@ -153,6 +153,58 @@ def run_case(which, allow_private):
     return lines, echo, out
 
 
+HTTP_403 = (b"HTTP/1.1 403 Forbidden\r\nCache-Control: max-age=3600, public\r\n"
+            b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+REPLY_SOCKS = {"official": 20103, "rxray": 20113}
+CLOSED = re.compile(r"^proxy/freedom: closed blackholed connection to blocked target: "
+                    r"tcp:127\.0\.0\.1:20121$")
+
+
+def reply_cfg(port, rule):
+    return {"log": {"loglevel": "info", "access": "none", "error": ""},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": port,
+                          "protocol": "socks", "settings": {"udp": False}}],
+            "outbounds": [{"tag": "f", "protocol": "freedom", "settings": {"firewall": [rule]}}]}
+
+
+def run_reply(which, rule):
+    """26.12.22 `firewall[].reply`：socks 入站 + freedom 直接回包（无代理对端）。"""
+    port = REPLY_SOCKS[which]
+    d = tempfile.mkdtemp()
+    json.dump(reply_cfg(port, rule), open(f"{d}/s.json", "w"))
+    env = {**os.environ, "XRAY_LOCATION_ASSET": os.path.join(ROOT, "bin")}
+    proc = subprocess.Popen([OFFICIAL if which == "official" else RXRAY, "run", "-c", f"{d}/s.json"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    time.sleep(1.6)
+    data = b""
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s.sendall(b"\x05\x01\x00")
+        s.recv(2)
+        s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + ECHO.to_bytes(2, "big"))
+        s.recv(10)
+        s.settimeout(3)
+        try:
+            while True:
+                b = s.recv(4096)
+                if not b:
+                    break
+                data += b
+        except OSError:
+            pass
+        s.close()
+    except OSError:
+        pass
+    time.sleep(1.2)
+    proc.terminate()
+    try:
+        out = proc.communicate(timeout=8)[0]
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out = proc.communicate()[0]
+    return data, [l for l in out.splitlines() if "proxy/freedom" in l]
+
+
 def main():
     stop = threading.Event()
     threading.Thread(target=echo_srv, args=(ECHO, stop), daemon=True).start()
@@ -174,6 +226,29 @@ def main():
                 # 旧的 stderr 形式（`rxray: freedom finalRules block …` / `(default private-ip policy)`）必须消失。
                 check(f"rxray: {tag} 无旧 stderr 文案",
                       "rxray: freedom" not in raw and "private-ip policy" not in raw, f"raw={raw[-200:]}")
+    cases = [
+        ("http reply",
+         {"action": "block", "ip": ["127.0.0.1/32"], "reply": {"type": "http"}, "delay": "1-1"},
+         HTTP_403),
+        ("custom reply",
+         {"action": "block", "ip": ["127.0.0.1/32"],
+          "reply": {"type": "custom", "customResponseData": "aGVsbG8="}, "delay": "1-1"},
+         b"hello"),
+        ("logLevel none", {"action": "block", "ip": ["127.0.0.1/32"], "logLevel": "none"}, b""),
+    ]
+    for name, rule, want in cases:
+        got = {}
+        for which in ("official", "rxray"):
+            data, lines = run_reply(which, rule)
+            got[which] = data
+            if name == "logLevel none":
+                check(f"{which}: {name} 无日志", lines == [], f"got={lines}")
+            else:
+                check(f"{which}: {name} reply 字节", data == want, f"got={data!r}")
+                check(f"{which}: {name} closed 行",
+                      any(CLOSED.match(norm(l)) for l in lines), f"got={lines}")
+        check(f"{name} 两侧字节一致", got["official"] == got["rxray"], f"got={got}")
+
     stop.set()
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1

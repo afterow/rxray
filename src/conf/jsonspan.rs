@@ -752,6 +752,7 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
         "proxyProtocol",
         "ipsBlocked",
         "finalRules",
+        "firewall",
         "response",
         "inboundTag",
         "sniffing",
@@ -784,6 +785,7 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
         "delay",
         "logLevel",
         "blockDelay",
+        "reply",
     ];
     const PEER_CFG: &[&str] = &[
         "publicKey",
@@ -960,6 +962,7 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
                 for (sub, table) in [
                     ("noises", NOISE_CFG),
                     ("finalRules", FINAL_RULE_CFG),
+                    ("firewall", FINAL_RULE_CFG),
                     ("peers", PEER_CFG),
                     ("fallbacks", FALLBACK_CFG),
                     ("vnext", REMOTE_CFG),
@@ -8288,13 +8291,15 @@ infra/conf: failed to load outbound detour config for protocol freedom > {inner}
                     }
                 }
             }
-            "finalRules" => {
+            // 26.12.22：`finalRules` 改名 `firewall`，两者结构相同，类型错文案里的键名跟着变。
+            "finalRules" | "firewall" => {
+                let key = f.key.clone();
                 if is_null(&f.value) {
                     continue;
                 }
                 let Kind::Array(items) = &f.value.kind else {
                     return Some(load(&format!(
-                        "json: cannot unmarshal {} into Go struct field FreedomConfig.finalRules of type []*conf.FreedomFirewallConfig",
+                        "json: cannot unmarshal {} into Go struct field FreedomConfig.{key} of type []*conf.FreedomFirewallConfig",
                         kind_name(&f.value.kind)
                     )));
                 };
@@ -8302,13 +8307,13 @@ infra/conf: failed to load outbound detour config for protocol freedom > {inner}
                     // 元素不是对象：官方 `encoding/json` 直接报结构体名（不带 `Go struct field`）。
                     if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
                         return Some(load(&format!(
-                            "json: cannot unmarshal {} into FreedomConfig.finalRules.{i} of type conf.FreedomFirewallConfig",
+                            "json: cannot unmarshal {} into FreedomConfig.{key}.{i} of type conf.FreedomFirewallConfig",
                             kind_name(&it.kind)
                         )));
                     }
                     let Kind::Object(ef) = &it.kind else { continue };
                     for g in ef {
-                        let path = format!("finalRules.{i}.{}", g.key);
+                        let path = format!("{key}.{i}.{}", g.key);
                         match g.key.as_str() {
                             "action" | "logLevel" => {
                                 if let Some(e) = scalar(g, &path, "string") {
@@ -8331,6 +8336,27 @@ infra/conf: failed to load outbound detour config for protocol freedom > {inner}
                             "port" => {
                                 if let Some(e) = port_check(&g.value) {
                                     return Some(e);
+                                }
+                            }
+                            "reply" => {
+                                if is_null(&g.value) {
+                                    continue;
+                                }
+                                let Kind::Object(rf) = &g.value.kind else {
+                                    return Some(load(&format!(
+                                        "json: cannot unmarshal {} into Go struct field FreedomConfig.{key}.{i}.reply of type conf.FreedomReplyConfig",
+                                        kind_name(&g.value.kind)
+                                    )));
+                                };
+                                for h in rf {
+                                    if !matches!(h.key.as_str(), "type" | "customResponseData") {
+                                        continue;
+                                    }
+                                    if let Some(e) =
+                                        scalar(h, &format!("{key}.{i}.reply.{}", h.key), "string")
+                                    {
+                                        return Some(e);
+                                    }
                                 }
                             }
                             _ => {}
