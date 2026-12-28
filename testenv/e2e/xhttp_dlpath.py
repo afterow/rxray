@@ -43,8 +43,11 @@ def _local_ip(iface="eth0"):
     return "127.0.0.1"
 
 
-# vless 入站按官方 `getDefaultFinalRule` 兜底阻断私有地址，回声服务绑非私网地址。
-TARGET_IP = os.environ.get("XHTTP_TEST_TARGET_IP") or _local_ip()
+# vless 入站按官方 `getDefaultFinalRule` 兜底阻断私有地址，回声服务绑回环，
+# 并在 freedom 上用 finalRules 显式放行 127.0.0.0/8。
+# 旧写法挑 eth0 上的「非私网地址」，本机没有可路由地址时会落到 169.254.0.0/16
+# （链路本地，官方同样默认黑洞），用例就会随环境网卡变化而假失败。
+TARGET_IP = os.environ.get("XHTTP_TEST_TARGET_IP") or "127.0.0.1"
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 
@@ -158,7 +161,16 @@ def server_cfg(dl):
                 "streamSettings": {"network": "xhttp", "xhttpSettings": xs},
             }
         ],
-        "outbounds": [{"protocol": "freedom"}],
+        "outbounds": [
+            {
+                "protocol": "freedom",
+                "settings": {
+                    "finalRules": [
+                        {"action": "allow", "networks": "tcp,udp", "ip": ["127.0.0.0/8"]}
+                    ]
+                },
+            }
+        ],
     }
 
 

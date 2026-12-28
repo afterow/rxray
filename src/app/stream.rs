@@ -301,8 +301,16 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for LazyHeader<S> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // 只冲刷底层：前缀不单独 flush（官方 `SetFlushNext` 之后也没有额外 flush）。
+        // 官方响应头是 `buf.Writer` 里的缓冲字节，`Flush()` 会把它们一并写出；
+        // 所以这里必须先补前缀再冲刷底层（xhttp 的 stream-up 下行就靠传输层 flush 推头）。
         let me = self.get_mut();
+        while me.sent < me.header.len() {
+            let rest = &me.header[me.sent..];
+            match Pin::new(&mut me.inner).poll_write(cx, rest)? {
+                Poll::Ready(n) => me.sent += n,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
         Pin::new(&mut me.inner).poll_flush(cx)
     }
 
@@ -317,14 +325,15 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for LazyHeader<S> {
 mod tests {
     use super::*;
 
+    /// 前缀只在「有载荷」或「显式 flush」时才出去：既不在写入前抢跑，也不被空写提前抖出。
     #[tokio::test]
-    async fn lazy_header_goes_out_with_first_write_only() {
+    async fn lazy_header_waits_for_first_write() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (a, b) = tokio::io::duplex(64);
         let mut a = LazyHeader::new(a, vec![0u8, 0u8]);
         let mut b = b;
-        // 前缀没有随 flush 提前出去。
-        a.flush().await.unwrap();
+        // 空写不发前缀。
+        assert_eq!(a.write(&[]).await.unwrap(), 0);
         let mut probe = [0u8; 8];
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), b.read(&mut probe))
@@ -337,6 +346,19 @@ mod tests {
         let mut buf = [0u8; 8];
         let n = b.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"\x00\x00ping");
+    }
+
+    /// 官方 `Flush()` 会把缓冲的响应头一起写出，所以 flush 也要补前缀。
+    #[tokio::test]
+    async fn lazy_header_flushed_by_flush() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, b) = tokio::io::duplex(64);
+        let mut a = LazyHeader::new(a, vec![0u8, 0u8]);
+        let mut b = b;
+        a.flush().await.unwrap();
+        let mut buf = [0u8; 4];
+        let n = b.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"\x00\x00");
     }
 
     #[tokio::test]

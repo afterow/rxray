@@ -52,7 +52,7 @@ def _local_ip(iface="eth0"):
 TARGET_IP = os.environ.get("SS_UDP_TARGET_IP") or _local_ip()
 # CI / 容器的 eth0 往往也是私网，freedom 默认阻断私网目标，显式放行后再测 routing。
 ECHO_ALLOW = {"finalRules": [{"action": "allow", "ip": [
-    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]}]}
+    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fd00::/8", "fe80::/10"]}]}
 
 ok = 0
 fail = 0

@@ -62,7 +62,7 @@ TARGET_IP = os.environ.get("XHTTP_TEST_TARGET_IP") or _local_ip()
 # CI / 容器的 eth0 往往也是私网（10/8、172.16/12、192.168/16），官方 freedom 会一并
 # 阻断，回声就全挂。显式 finalRules 放行 loopback 与私网段，让用例只测 xhttp 本身。
 ECHO_ALLOW = {"finalRules": [{"action": "allow", "ip": [
-    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]}]}
+    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fd00::/8", "fe80::/10"]}]}
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 
