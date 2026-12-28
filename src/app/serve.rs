@@ -107,13 +107,6 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         // 首 payload 写失败再打 `failed to write first payload`（内层 EOF，因为会话已关）。
         // 两行共用一个 id，且不打 `failed to process outbound traffic`。
         let mux_id = crate::session::new_id();
-        crate::session::log_info(
-            mux_id,
-            &format!(
-                "proxy/vless/multiplex: dispatching request to tcp:{}",
-                crate::logsink::fmt_host(&req.host, req.port)
-            ),
-        );
         // 官方 mux 客户端对 trojan 出站也生效：载波先写 trojan 头到 `v1.mux.cool:9527`。
         // trojan 与 vmess 的配置不会同时出现，但这里按「trojan 优先」兜底。
         let acquired = match (trojan_password.as_deref(), vmess_security) {
@@ -153,27 +146,18 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 .await
             }
         };
-        let worker = match acquired {
-            Ok(w) => w,
-            Err(_) => {
-                // 批次 473 F2/F3（处置 5/6）：官方载波拨号失败路径**不**打
-                // `failed to write first payload`——writeFirstPayload 写的是 mux 帧管道，
-                // 管道接受即无可打错误（官方 common/mux/client.go:250-262）；载波 goroutine
-                // 失败后 `c.Close()` 关闭 worker，挂起的 fetchInput 读报 closed-conn 才补出
-                // fetch 行（client.go:139-166、283-287）。此处复用 mux_id（与 dispatching 同
-                // sid），地址取客户端 socket 真实 local/peer，禁止硬编码。
-                if let Some((local, remote)) = client_addrs {
-                    crate::session::log_info(
-                        mux_id,
-                        &format!(
-                            "proxy/vless/multiplex: failed to fetch all input > read tcp {}->{}: use of closed network connection",
-                            local, remote
-                        ),
-                    );
-                }
-                return Err(io::Error::other("mux: silent dial failure"));
-            }
-        };
+        // 官方 26.12.22：`dispatching request to <target>` 由 `fetchInput` 在子流 admission
+        // 成功之后才打；载波建不起来时没有任何 `proxy/vless/multiplex:` 行，错误只由出站层
+        // 包成 `failed to process outbound traffic > proxy/vless/outbound: failed to find an
+        // available destination > common/retry: [...] > common/retry: all retry attempts failed`。
+        let worker = acquired?;
+        crate::session::log_info(
+            mux_id,
+            &format!(
+                "proxy/vless/multiplex: dispatching request to tcp:{}",
+                crate::logsink::fmt_host(&req.host, req.port)
+            ),
+        );
         let session = worker.open_session(mux::Target::new(&req.host, req.port))?;
         mux_relay(client, session, mux_id, client_addrs, reply).await?;
         return Ok(());

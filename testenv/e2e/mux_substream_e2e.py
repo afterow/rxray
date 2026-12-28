@@ -8,9 +8,13 @@
 | 收到子流 New | `[Info] [<id>] proxy/vless/multiplex: received request for tcp:<host>:<port>` |
 | 拨通 | `[Info] [<id>] proxy/freedom: connection opened to tcp:<host>:<port>, local endpoint …, remote endpoint …` |
 | 目标拒绝 | `[Info] [<id>] app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/freedom: failed to open connection to tcp:<host>:<port> > common/retry: [transport/internet/raw: failed to dial to dest > dial tcp <host>:<port>: connect: connection refused] > common/retry: all retry attempts failed` |
-| 同上之后 | `[Info] [<id>] proxy/vless/multiplex: session 2 ends. > io: read/write on closed pipe` |
+| 同上之后 | （无） |
 
-以上行全部复用同一 session id。客户端在子流失败时必须立刻收到 EOF（官方 `data: b''`），
+26.12.22 重写 multiplex 后，旧客户端那条 `session 2 ends. > io: read/write on closed pipe`
+日志点被删掉了：子流因拨号失败收尾时，官方只有「出站失败」一行，不再有会话级结束日志
+（26.12.22 实测逐行确认）。上面这些行全部复用同一 session id。
+
+客户端在子流失败时必须立刻收到 EOF（官方 `data: b''`），
 rxray 原来既没有这些行，也会把客户端连接挂住（mux session 的 tx 被自己持有，END 帧关不掉）。
 """
 import json
@@ -186,12 +190,13 @@ def main():
                "dial tcp 127.0.0.1:20303: connect: connection refused] > common/retry: all retry attempts failed" in l]
         check(f"{which}: 出站失败行", len(bad) == 1, f"got={[body(x) for x in lines]}")
 
-        ends = [l for l in lines if "proxy/vless/multiplex: session 2 ends. > io: read/write on closed pipe" in l]
-        check(f"{which}: session 2 ends 行", len(ends) == 1, f"got={ends}")
+        # 26.12.22 删掉了会话级结束日志（`session N ends. > io: read/write on closed pipe`）。
+        ends = [l for l in lines if "session " in l and " ends." in l]
+        check(f"{which}: 无 session ends 行", ends == [], f"got={[body(x) for x in ends]}")
 
-        if req and ends:
-            check(f"{which}: 同一 session id", id_of(req[0]) == id_of(ends[0]),
-                  f"{id_of(req[0])} vs {id_of(ends[0])}")
+        if req2 and bad:
+            check(f"{which}: 同一 session id", id_of(req2[0]) == id_of(bad[0]),
+                  f"{id_of(req2[0])} vs {id_of(bad[0])}")
         else:
             check(f"{which}: 同一 session id", False, "缺少行")
     stop.set()

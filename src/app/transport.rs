@@ -1212,6 +1212,34 @@ fn log_mux_carrier_dial(server: &str, ss: &StreamSettings) {
         crate::LogLevel::Info,
         &format!("transport/internet/raw: dialing TCP to tcp:{server}"),
     );
+    // 官方 `transport/internet/system_dialer.go` 的 `dialing to`（Debug，同样不带 id）。
+    crate::log_line(
+        crate::LogLevel::Debug,
+        &format!("transport/internet: dialing to tcp:{server}"),
+    );
+}
+
+/// mux 载波的拨号失败行为：官方载波建立走的是出站自己的 `process`（`proxy/vless/outbound`），
+/// 里面套着 `retry.ExponentialBackoff(5, 200)`，所以载波连不上同样重试 5 次，
+/// 每次尝试重打两行 dial 日志，5 次都失败后错误链是
+/// `failed to find an available destination > common/retry: [...] > common/retry: all retry attempts failed`
+/// （再由出站层包 `failed to process outbound traffic`）。
+///
+/// 26.12.22 实测：这条路径上**没有**任何 `proxy/vless/multiplex:` 行——`dispatching request to`
+/// 只在子流 admission 成功后由 `fetchInput` 打，载波都没建起来时不会出现。
+async fn mux_carrier_retry<T, F, Fut>(attempt: F) -> io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    crate::proto::send_through::retry_with(5, 200, attempt)
+        .await
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to find an available destination > {e}"),
+            )
+        })
 }
 
 fn log_mux_carrier_tunnel(pkg: &str, via_text: &str) {
@@ -1219,6 +1247,34 @@ fn log_mux_carrier_tunnel(pkg: &str, via_text: &str) {
         crate::LogLevel::Info,
         &format!("{pkg}: tunneling request to tcp:v1.mux.cool:9527 via {via_text}"),
     );
+}
+
+/// mux 载波按「官方出站 process」的方式拨号：重试 + 每次尝试打两行 dial 日志 + 官方错误链。
+async fn retry_mux_carrier(
+    server: &str,
+    ss: &StreamSettings,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<Transport> {
+    let dest = server.to_string();
+    let ss2 = ss.clone();
+    mux_carrier_retry(|| {
+        let dest = dest.clone();
+        let ss2 = ss2.clone();
+        log_mux_carrier_dial(&dest, &ss2);
+        async move {
+            match open_transport(&dest, &ss2, via).await {
+                Ok(t) => Ok(t),
+                // 官方 `transport/internet/raw` 的 Dial 对系统拨号错误再包一层
+                // `transport/internet/raw: failed to dial to dest > dial tcp ...`。
+                Err(e) if e.raw_os_error().is_some() => Err(io::Error::new(
+                    e.kind(),
+                    crate::proto::send_through::go_dial_err_wrapped(&dest, &e),
+                )),
+                Err(e) => Err(e),
+            }
+        }
+    })
+    .await
 }
 
 pub(crate) async fn mux_acquire(
@@ -1254,8 +1310,7 @@ pub(crate) async fn mux_acquire(
         }
     }
 
-    log_mux_carrier_dial(server, ss);
-    let mut stream = open_transport(server, ss, via).await?;
+    let mut stream = retry_mux_carrier(server, ss, via).await?;
     if let Some(spec) = enc {
         let inst = enc_client_for(spec)?;
         let conn = {
@@ -1345,8 +1400,7 @@ pub(crate) async fn mux_acquire_vmess(
         }
     }
 
-    log_mux_carrier_dial(server, ss);
-    let mut stream = open_transport(server, ss, via).await?;
+    let mut stream = retry_mux_carrier(server, ss, via).await?;
     let cmd_key = crate::vmess::cmd_key(uuid);
     let option = crate::vmess::body_option(security, experiments.as_deref());
     let keys = crate::vmess::client_handshake(
@@ -1468,8 +1522,7 @@ pub(crate) async fn mux_acquire_trojan(
         }
     }
 
-    log_mux_carrier_dial(server, ss);
-    let mut stream = open_transport(server, ss, via).await?;
+    let mut stream = retry_mux_carrier(server, ss, via).await?;
     crate::trojan::write_request(
         &mut stream,
         password,

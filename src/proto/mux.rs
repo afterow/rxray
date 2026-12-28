@@ -1043,14 +1043,6 @@ where
                                 sid,
                                 &crate::outbound_failure_line("proxy/freedom", &wrapped),
                             );
-                            // 官方紧接着打 `proxy/vless/multiplex: session <n> ends. > io: read/write on closed pipe`。
-                            crate::session::log_info(
-                                sid,
-                                &format!(
-                                    "proxy/vless/multiplex: session {} ends. > io: read/write on closed pipe",
-                                    frame.session
-                                ),
-                            );
                             let w = writer.clone();
                             let sess = frame.session;
                             tokio::spawn(async move {
@@ -1137,44 +1129,17 @@ where
                     }
                 }
                 STATUS_END => {
-                    // 客户端关子流（END 帧）时，官方服务端的会话读管道随之关闭，
-                    // `handle` 里的 `buf.Copy` 报 closed pipe 并打 `session N ends.`。
-                    // 2026-12-28 逐行对拍（socks/ss/vless/vmess 四种入站）确认：
-                    // 每条子流恰好一行，文案就是 closed pipe。
-                    // 只有仍在表里的流式子流才补这一行：拨号失败分支已经打过
-                    // `session N ends.` 并把会话摘掉了，客户端随后回的 END 帧不能重复打。
-                    let live = sessions.remove(&frame.session);
-                    if let Some(s) = live.filter(|s| !s.packet) {
-                        let _ = s.up;
-                        crate::session::log_info(
-                            sid,
-                            &format!(
-                                "proxy/vless/multiplex: session {} ends. > io: read/write on closed pipe",
-                                frame.session
-                            ),
-                        );
-                    }
+                    // 客户端关子流（END 帧）：官方 26.12.22 重写后这条路径**不打任何日志**
+                    // （旧 mux 客户端的 `session N ends. > io: read/write on closed pipe` 日志点已删掉），
+                    // 只要把会话从表里摘掉、丢掉写端即可。
+                    sessions.remove(&frame.session);
                 }
                 STATUS_KEEPALIVE => {}
                 _ => {}
             }
         }
     }
-    // 载波先断、仍有会话存活时：官方每个会话 `handle` 的读管道随之关闭，
-    // `buf.Copy` 报 closed pipe，逐条打 `session N ends.`；本仓在这里补同一批行
-    // （2026-12-28 socks/ss/trojan/vless/vmess 五种入站逐行对拍确认）。
-    let mut live: Vec<u16> = sessions
-        .iter()
-        .filter(|(_, s)| !s.packet)
-        .map(|(id, _)| *id)
-        .collect();
-    live.sort_unstable();
-    for id in live {
-        crate::session::log_info(
-            sid,
-            &format!("proxy/vless/multiplex: session {id} ends. > io: read/write on closed pipe"),
-        );
-    }
+    // 载波先断、仍有会话存活时：官方 26.12.22 不打会话级日志，随载波关闭静默收尾。
     Ok(())
 }
 
