@@ -1381,11 +1381,12 @@ pub(crate) async fn mux_acquire_ss(
     let tcp = crate::sockopt::dial_tcp(host, port, &ss, via).await?;
     tcp.set_nodelay(true).ok();
     // ss 的 salt / AEAD tag 只有 socket 层看得到，和前台的 ss 出站一致地套计数。
-    let tcp = crate::stats::outbound_meter(tcp, &crate::logsink::default_out_tag().unwrap_or_default());
+    let tcp =
+        crate::stats::outbound_meter(tcp, &crate::logsink::default_out_tag().unwrap_or_default());
     let mut stream: crate::app::stream::SsStream<_> = match method {
-        SsMethod::Legacy(m) => {
-            crate::app::stream::SsStream::Legacy(crate::shadowsocks::client(tcp, *m, password).await?)
-        }
+        SsMethod::Legacy(m) => crate::app::stream::SsStream::Legacy(
+            crate::shadowsocks::client(tcp, *m, password).await?,
+        ),
         SsMethod::V2022(m) => {
             crate::app::stream::SsStream::V2022(crate::ss2022::client_chain(tcp, *m, password)?)
         }

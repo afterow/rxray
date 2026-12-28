@@ -124,14 +124,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 mux_acquire_ss(addr, method, password, mux_concurrency, via).await
             }
             (Some(password), _) => {
-                mux_acquire_trojan(
-                    server,
-                    password,
-                    &ss,
-                    mux_concurrency,
-                    via,
-                )
-                .await
+                mux_acquire_trojan(server, password, &ss, mux_concurrency, via).await
             }
             (None, Some(security)) => {
                 mux_acquire_vmess(
