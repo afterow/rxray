@@ -326,8 +326,11 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
             .and_then(|s| s.firewall.as_ref().or(s.final_rules.as_ref()))
             .is_some_and(|r| !r.is_empty())
         {
-            eprintln!(
-                "rxray: The \"firewall\" setting is ignored when \"sockopt.dialerProxy\" is set, since freedom is not the final outbound."
+            // 官方 `proxy/freedom/freedom.go` Init：`errors.LogWarning` 走日志系统，
+            // 受 log 级别过滤，且无任何前缀。
+            crate::log_line(
+                crate::LogLevel::Warning,
+                "The \"firewall\" setting is ignored when \"sockopt.dialerProxy\" is set, since freedom is not the final outbound.",
             );
         }
         freedom_dialers.insert(tag.clone(), hop);

@@ -175,8 +175,10 @@ def main():
         check("[dp-hop] 经 hop 拿到 200", b"200 OK" in data, f"data={data[:120]!r}")
         text = open(log).read()
         check("[dp-hop] 日志有 redirecting request", "redirecting request" in text, text[-300:])
-        check("[dp-hop] 日志有 finalRules 被忽略的 warning",
-              'The "finalRules" setting is ignored when "sockopt.dialerProxy" is set' in text)
+        # 26.12.22 起该 setting 改名为 firewall，官方文案随之变化（freedom.go Init）。
+        check("[dp-hop] 日志有 firewall 被忽略的 warning",
+              'The "firewall" setting is ignored when "sockopt.dialerProxy" is set, '
+              'since freedom is not the final outbound.' in text, text[-300:])
 
         # 反向证明：hop 不在时同一条配置必须拨不通。
         data2, log2 = run_case("hop", SOCKS, start_hop=False)
