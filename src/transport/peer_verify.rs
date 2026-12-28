@@ -589,7 +589,9 @@ mod tests {
             resolve_curve_names(&["CURVEP256".into(), "curvep256".into()]).unwrap(),
             vec![0x0017]
         );
-        assert!(resolve_curve_names(&[" curvep256 ".into()]).unwrap().is_empty());
+        assert!(resolve_curve_names(&[" curvep256 ".into()])
+            .unwrap()
+            .is_empty());
         assert!(
             resolve_curve_names(&["p-256".into(), "secp256r1".into(), "p-384".into()])
                 .unwrap()

@@ -3590,7 +3590,10 @@ fn acc_value(m: &Map<String, Value>) -> Value {
 fn from_vless_out(obj: &Map<String, Value>) -> Result<Value, String> {
     // v26.12.22 的出站 conf 是扁平结构：address/port/level/email/id/... 全在 settings 顶层。
     let empty = Map::new();
-    let vnext = obj.get("vnext").and_then(|v| v.as_object()).unwrap_or(&empty);
+    let vnext = obj
+        .get("vnext")
+        .and_then(|v| v.as_object())
+        .unwrap_or(&empty);
     let mut out = Map::new();
     if let Some(addr) = ip_or_domain(vnext.get("address"), "vless.address")? {
         out.insert("address".into(), json!(addr));

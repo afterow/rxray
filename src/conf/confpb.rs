@@ -18938,17 +18938,26 @@ mod freedom_final_rule_gap_tests {
     #[test]
     fn bffr_allow_rejects_delay_and_block_delay() {
         let err = build_freedom_final_rule(&json!({"action": "allow", "delay": 100})).unwrap_err();
-        assert!(err.contains("only supported for firewall action block"), "{err}");
+        assert!(
+            err.contains("only supported for firewall action block"),
+            "{err}"
+        );
         let err =
             build_freedom_final_rule(&json!({"action": "allow", "blockDelay": 100})).unwrap_err();
-        assert!(err.contains("only supported for firewall action block"), "{err}");
+        assert!(
+            err.contains("only supported for firewall action block"),
+            "{err}"
+        );
     }
 
     #[test]
     fn bffr_allow_rejects_nonempty_loglevel() {
         let err =
             build_freedom_final_rule(&json!({"action": "allow", "logLevel": "info"})).unwrap_err();
-        assert!(err.contains("only supported for firewall action block"), "{err}");
+        assert!(
+            err.contains("only supported for firewall action block"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -26799,7 +26808,6 @@ mod vmess_outbound_build_gap_tests {
         assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
         assert!(!err.contains(OUTBOUND_MARKER));
     }
-
 }
 
 #[cfg(test)]
@@ -30897,8 +30905,8 @@ mod client_endpoint_build_gap_tests {
     #[test]
     fn ce_simplified_empty_address_tolerated() {
         // 26.12.22 的扁平写法不校验 address（官方空串直接进 `Address.Build()`）。
-        let out = build_client_endpoint(&obj(json!({"address": ""})), "acc", "http settings")
-            .unwrap();
+        let out =
+            build_client_endpoint(&obj(json!({"address": ""})), "acc", "http settings").unwrap();
         assert_eq!(out["server"]["address"].as_str(), Some(""));
     }
 

@@ -9736,7 +9736,8 @@ Config.routing.balancers.0.strategy.type of type string"
     #[test]
     fn flat_outbound_without_id_reports_empty_uuid() {
         // 扁平写法下 `id` 缺席即空串，出站 handler 先做 uuid 解析。
-        let cfg = r#"{"outbounds":[{"protocol":"vmess","settings":{"address":"1.2.3.4","port":443}}]}"#;
+        let cfg =
+            r#"{"outbounds":[{"protocol":"vmess","settings":{"address":"1.2.3.4","port":443}}]}"#;
         let e = outbound_settings_error(cfg).unwrap();
         assert!(e.contains("common/uuid: invalid UUID: "), "{e}");
         let cfg = r#"{"outbounds":[{"protocol":"vless","settings":{"address":"10.0.0.1","port":443,"encryption":"none"}}]}"#;
@@ -9872,7 +9873,10 @@ Config.routing.balancers.0.strategy.type of type string"
             r#"{"outbounds":[{"protocol":"socks","settings":{"servers":["x"]}}]}"#,
         ] {
             let e = outbound_settings_error(cfg).unwrap();
-            assert!(e.contains("has been removed and migrated to flat"), "{cfg}: {e}");
+            assert!(
+                e.contains("has been removed and migrated to flat"),
+                "{cfg}: {e}"
+            );
         }
         // 扁平写法的顶层 users 被忽略。
         let ok = r#"{"outbounds":[{"protocol":"socks","settings":{"address":"a.com","port":1080,"users":[{"level":"x"}]}}]}"#;
@@ -9882,16 +9886,32 @@ Config.routing.balancers.0.strategy.type of type string"
     #[test]
     fn batch358_socks_http_legacy_servers_removed() {
         for (cfg, proto) in [
-            (r#"{"outbounds":[{"protocol":"socks","settings":{"SERVERS":1}}]}"#, "socks"),
-            (r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":"1"}]}}]}"#, "socks"),
-            (r#"{"outbounds":[{"protocol":"http","settings":{"servers":1}}]}"#, "http"),
-            (r#"{"outbounds":[{"protocol":"http","settings":{"servers":[{"address":"a.com","port":80,"users":1}]}}]}"#, "http"),
+            (
+                r#"{"outbounds":[{"protocol":"socks","settings":{"SERVERS":1}}]}"#,
+                "socks",
+            ),
+            (
+                r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":"1"}]}}]}"#,
+                "socks",
+            ),
+            (
+                r#"{"outbounds":[{"protocol":"http","settings":{"servers":1}}]}"#,
+                "http",
+            ),
+            (
+                r#"{"outbounds":[{"protocol":"http","settings":{"servers":[{"address":"a.com","port":80,"users":1}]}}]}"#,
+                "http",
+            ),
         ] {
             let e = outbound_settings_error(cfg).unwrap();
-            assert!(e.contains("has been removed and migrated to flat"), "{proto} {cfg}: {e}");
+            assert!(
+                e.contains("has been removed and migrated to flat"),
+                "{proto} {cfg}: {e}"
+            );
         }
         // 扁平写法放行。
-        let ok = r#"{"outbounds":[{"protocol":"socks","settings":{"address":"a.com","port":1080}}]}"#;
+        let ok =
+            r#"{"outbounds":[{"protocol":"socks","settings":{"address":"a.com","port":1080}}]}"#;
         assert!(outbound_settings_error(ok).is_none());
     }
 
@@ -12231,7 +12251,9 @@ mod batch322_tests {
             r#"{"outbounds":[{"protocol":"vmess","settings":{"address":"1.2.3.4","port":443}}]}"#
         )
         .unwrap()
-        .ends_with("failed to build outbound handler for protocol vmess > common/uuid: invalid UUID: "));
+        .ends_with(
+            "failed to build outbound handler for protocol vmess > common/uuid: invalid UUID: "
+        ));
         // 合法扁平配置。
         assert!(outbound_settings_error(&format!(
             r#"{{"outbounds":[{{"protocol":"vmess","settings":{{"address":"1.2.3.4","port":443,"id":"{u}"}}}}]}}"#
@@ -12692,7 +12714,10 @@ mod settings_type_tests {
             r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"users":[null]}]}}]}"#,
         ] {
             let msg = outbound_settings_error(cfg).unwrap();
-            assert!(msg.contains("has been removed and migrated to flat"), "{cfg}: {msg}");
+            assert!(
+                msg.contains("has been removed and migrated to flat"),
+                "{cfg}: {msg}"
+            );
         }
     }
 
@@ -13868,7 +13893,10 @@ mod proto_settings_tests {
             (r#"{"servers":true}"#, "trojan"),
         ] {
             let e = err(cfg, proto, "t");
-            assert!(e.contains("has been removed and migrated to flat"), "{proto} {cfg}: {e}");
+            assert!(
+                e.contains("has been removed and migrated to flat"),
+                "{proto} {cfg}: {e}"
+            );
         }
     }
 
@@ -13880,12 +13908,24 @@ mod proto_settings_tests {
             (r#"{"vnext":[{"address":123,"port":443}]}"#, "vmess"),
             (r#"{"vnext":[{"address":"a","port":70000}]}"#, "vmess"),
             (r#"{"servers":[{"address":"a","port":-1}]}"#, "shadowsocks"),
-            (r#"{"servers":[{"address":"a","port":8388,"method":1}]}"#, "shadowsocks"),
-            (r#"{"servers":[{"address":"a","port":443,"password":1}]}"#, "trojan"),
-            (r#"{"servers":[{"address":"a","port":443,"level":-1}]}"#, "trojan"),
+            (
+                r#"{"servers":[{"address":"a","port":8388,"method":1}]}"#,
+                "shadowsocks",
+            ),
+            (
+                r#"{"servers":[{"address":"a","port":443,"password":1}]}"#,
+                "trojan",
+            ),
+            (
+                r#"{"servers":[{"address":"a","port":443,"level":-1}]}"#,
+                "trojan",
+            ),
         ] {
             let e = err(cfg, proto, "t");
-            assert!(e.contains("has been removed and migrated to flat"), "{proto} {cfg}: {e}");
+            assert!(
+                e.contains("has been removed and migrated to flat"),
+                "{proto} {cfg}: {e}"
+            );
         }
     }
 
@@ -13898,14 +13938,21 @@ mod proto_settings_tests {
             (r#"{"servers":[{}]}"#, "trojan"),
         ] {
             let e = err(cfg, proto, "t");
-            assert!(e.contains("has been removed and migrated to flat"), "{proto} {cfg}: {e}");
+            assert!(
+                e.contains("has been removed and migrated to flat"),
+                "{proto} {cfg}: {e}"
+            );
         }
     }
 
     #[test]
     fn proto_build_ss_trojan_port() {
         // 扁平写法下 ss/trojan 缺端口或端口为 0 均报 Build 期错误。
-        let e = err(r#"{"method":"aes-128-gcm","password":"pw"}"#, "shadowsocks", "t");
+        let e = err(
+            r#"{"method":"aes-128-gcm","password":"pw"}"#,
+            "shadowsocks",
+            "t",
+        );
         assert!(e.contains("Invalid Shadowsocks port."), "{}", e);
         let e = err(
             r#"{"method":"aes-128-gcm","password":"pw","port":0}"#,
@@ -13920,22 +13967,39 @@ mod proto_settings_tests {
     #[test]
     fn proto_legacy_users_report_removed_feature() {
         for (cfg, proto) in [
-            (r#"{"vnext":[{"address":"a","port":443,"users":"x"}]}"#, "vmess"),
-            (r#"{"vnext":[{"address":"a","port":443,"users":[null]}]}"#, "vmess"),
-            (r#"{"vnext":[{"address":"a","port":443,"users":[123]}]}"#, "vless"),
-            (r#"{"vnext":[{"address":"a","port":443,"users":[{"id":123}]}]}"#, "vless"),
+            (
+                r#"{"vnext":[{"address":"a","port":443,"users":"x"}]}"#,
+                "vmess",
+            ),
+            (
+                r#"{"vnext":[{"address":"a","port":443,"users":[null]}]}"#,
+                "vmess",
+            ),
+            (
+                r#"{"vnext":[{"address":"a","port":443,"users":[123]}]}"#,
+                "vless",
+            ),
+            (
+                r#"{"vnext":[{"address":"a","port":443,"users":[{"id":123}]}]}"#,
+                "vless",
+            ),
         ] {
             let e = err(cfg, proto, "t");
-            assert!(e.contains("has been removed and migrated to flat"), "{proto} {cfg}: {e}");
+            assert!(
+                e.contains("has been removed and migrated to flat"),
+                "{proto} {cfg}: {e}"
+            );
         }
         // 扁平写法才有真实校验：id 非法报 UUID 错。
-        let e = err(r#"{"address":"a","port":443,"id":"zzz-not-a-uuid"}"#, "vless", "t");
+        let e = err(
+            r#"{"address":"a","port":443,"id":"zzz-not-a-uuid"}"#,
+            "vless",
+            "t",
+        );
         assert!(e.contains("common/uuid: invalid UUID: "), "{e}");
         // 合法扁平配置放行。
         let vless = r#"{"address":"a","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}"#;
-        assert!(
-            proto_settings_error(vless, &settings(vless), "vless", "t").is_none()
-        );
+        assert!(proto_settings_error(vless, &settings(vless), "vless", "t").is_none());
     }
 
     #[test]
@@ -13956,7 +14020,9 @@ mod proto_settings_tests {
         // reverse 为 null 本身不报错：扁平写法不再要求 vnext。
         assert!(proto_settings_error(
             r#"{"reverse":null,"address":"10.0.0.1","port":443,"id":"u","encryption":"none"}"#,
-            &settings(r#"{"reverse":null,"address":"10.0.0.1","port":443,"id":"u","encryption":"none"}"#),
+            &settings(
+                r#"{"reverse":null,"address":"10.0.0.1","port":443,"id":"u","encryption":"none"}"#
+            ),
             "vless",
             "t"
         )

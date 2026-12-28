@@ -758,8 +758,7 @@ infra/conf: failed to build outbound handler for protocol trojan > infra/conf: {
             err.ends_with("VLESS users: please add/set \"encryption\":\"none\""),
             "{err}"
         );
-        let cfg: Config =
-            serde_json::from_str(&user(r#", "encryption": "aes-128-gcm""#)).unwrap();
+        let cfg: Config = serde_json::from_str(&user(r#", "encryption": "aes-128-gcm""#)).unwrap();
         let err = validate_config(&cfg).unwrap_err();
         assert!(
             err.ends_with("VLESS users: unsupported \"encryption\": aes-128-gcm"),
