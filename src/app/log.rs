@@ -421,12 +421,12 @@ pub(crate) fn log_tcp_listening(listen: &str) {
     );
 }
 
-/// 官方 `transport/internet/udp` 绑定成功后的一行（Info）。
+/// 官方 `app/proxyman/inbound/udp.go:34` 的 `listening UDP on`（Info）。
 pub(crate) fn log_udp_listening(listen: &str) {
     crate::app::startup::note_listen_line();
     log_line(
         LogLevel::Info,
-        &format!("transport/internet/udp: listening UDP on {listen}"),
+        &format!("app/proxyman/inbound: listening UDP on {listen}"),
     );
 }
 

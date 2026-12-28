@@ -26,7 +26,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BIN = os.path.join(ROOT, "target", "debug", "rxray")
+BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "target", "debug", "rxray")
 OFFICIAL = os.path.join(ROOT, "testenv", "bin", "xray")
 
 BASE = int(os.environ.get("E2E_PORT_BASE", "27000"))

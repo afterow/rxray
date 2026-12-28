@@ -1650,6 +1650,12 @@ health check connection"
                 .as_deref()
                 .map(|n| n.split(',').any(|x| x.trim() == "udp"))
                 .unwrap_or(false);
+            // 官方 tcp 与 udp 是两个独立的 inbound worker，manager 先起 tcp worker
+            // 再起 udp worker：所以 `listening tcp on` 一定早于 `listening UDP on`。
+            let l = bind_inbound_tcp(&listen, inb.port.unwrap_or(0), dynamic).await?;
+            // 官方 `filter` 在 tcp 链上包 `Listener`：shadowsocks 走 tcp 传输，同样适用。
+            let mask = maskfilter::from_inbound(inb, true)?;
+            log_tcp_listening(&listen);
             let udp_before_lines = crate::app::startup::listen_line_count();
             if wants_udp {
                 // 入站 UDP 的 routing 上下文（与 vless/vmess/trojan 共用同一个判定器）。
@@ -1723,10 +1729,6 @@ health check connection"
                 // 官方是在 Start 里同步打完再返回，所以这里等这一行落盘再继续。
                 crate::app::startup::wait_listen_line_after(udp_before_lines).await;
             }
-            let l = bind_inbound_tcp(&listen, inb.port.unwrap_or(0), dynamic).await?;
-            // 官方 `filter` 在 tcp 链上包 `Listener`：shadowsocks 走 tcp 传输，同样适用。
-            let mask = maskfilter::from_inbound(inb, true)?;
-            log_tcp_listening(&listen);
             let ctx = ctx.clone();
             // 官方 `Inbound.saltFilter = antireplay.NewMapFilter(60)`：进程内所有 ss-2022 连接共享。
             let salt_filter = std::sync::Arc::new(ss2022::SaltFilter::new(60));

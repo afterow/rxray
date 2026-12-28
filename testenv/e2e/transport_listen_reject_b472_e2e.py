@@ -6,7 +6,7 @@
 端口段固定 26200-26399（UDP/TCP 分开，官方与 rxray 各一端）。**不登记进 artifacts/e2e-all.sh 主表**。
 
 取证结论（26.11.9 实测，原始日志 artifacts/logs/b472-official-*.log / b472-rxray-*.log）：
-  1. hysteria 入站启动**只有** `app/proxyman/inbound: creating stream worker on <addr>`，
+  1. hysteria 入站启动**没有** `app/proxyman/inbound: creating stream worker on <addr>`（26.12.22 已移除），
      **没有任何 listen 行**（官方 transport/internet/hysteria/hub.go 的 Listen 不打日志）；
      错误口令握手在**服务端不写 access rejected**（认证在 HTTP/3 POST /auth 层失败，仅客户端
      `auth failed code 404`）。故 hysteria 侧只断言「无 listen / 无 rejected」，不造行。
@@ -210,8 +210,8 @@ def scenario_hysteria(label, binpath, hy_port, socks_port, logdir):
     wrong_text = read_log(wrong_srv_log)
 
     # ---- 断言（每侧 5 项）----
-    check(f"[{label}] hysteria 启动有 creating stream worker",
-          f"app/proxyman/inbound: creating stream worker on 127.0.0.1:{hy_port}" in start_text,
+    check(f"[{label}] hysteria 启动无 creating stream worker",
+          "creating stream worker" not in start_text,
           start_text[-400:])
     check(f"[{label}] hysteria 启动无 listening UDP 行",
           f"listening UDP on 127.0.0.1:{hy_port}" not in start_text)
@@ -267,9 +267,8 @@ def scenario_masque_listen(label, binpath, ports, logdir):
     check(f"[{label}] masque both 双行齐备（h2+h3）",
           f"listening TCP for MASQUE over HTTP/2 on 127.0.0.1:{pb}" in both
           and f"listening UDP for MASQUE over HTTP/3 on 127.0.0.1:{pb}" in both, both[-500:])
-    check(f"[{label}] masque 启动有 creating stream worker",
-          f"app/proxyman/inbound: creating stream worker on 127.0.0.1:{p2}" in h2
-          and f"app/proxyman/inbound: creating stream worker on 127.0.0.1:{p3}" in h3)
+    check(f"[{label}] masque 启动无 creating stream worker",
+          "creating stream worker" not in h2 and "creating stream worker" not in h3)
 
 
 # ---------------------------------------------------------------------------

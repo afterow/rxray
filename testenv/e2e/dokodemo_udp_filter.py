@@ -20,7 +20,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
-BIN = os.path.join(ROOT, "..", "target", "debug", "rxray")
+BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 ok = 0

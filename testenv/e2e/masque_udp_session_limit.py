@@ -21,7 +21,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
-BIN = os.path.join(ROOT, "..", "target", "debug", "rxray")
+BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 MPORT = 12622

@@ -132,7 +132,7 @@ pub(crate) async fn handle_udp(
                 }
                 let key = (host.clone(), port);
                 // 官方 `proxy/socks/server.go:246/266`：首次包打一次 `client UDP connection from`，
-                // 之后每包一条 `send packet to …`，再一条 `transport/internet/udp: dispatch request to`。
+                // 之后每包一条 `send packet to …`，再一条 `app/routing: dispatch request to`。
                 if client_peer.is_none() {
                     client_peer = Some(peer);
                     crate::session::log_info(
@@ -907,7 +907,7 @@ pub(crate) async fn handle_udp_mux(
                     crate::session::log_info(
                         sid,
                         &format!(
-                            "transport/internet/udp: establishing new connection for udp:{}",
+                            "app/routing: establishing new connection for udp:{}",
                             crate::logsink::fmt_host(&host, port)
                         ),
                     );

@@ -25,7 +25,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 仓库根
 TESTENV = os.path.join(ROOT, "testenv")
 OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(TESTENV, "bin", "xray")
-RXRAY = os.path.join(ROOT, "target", "debug", "rxray")
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "target", "debug", "rxray")
 CERT = os.path.join(TESTENV, "certs", "h3.crt")
 KEY = os.path.join(TESTENV, "certs", "h3.key")
 PIN = "0e36d0801f367733eb36c072c43e81c645e1ac8b273d253162766e7038d2b58a"

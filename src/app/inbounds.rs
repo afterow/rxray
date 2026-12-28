@@ -451,7 +451,8 @@ pub(crate) async fn run_trojan_server(
         let addr: std::net::SocketAddr = listen
             .parse()
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
-        crate::app::log::log_udp_listening(&listen);
+        // kcp 是 transport 层的 UDP listener，官方只有 `transport/internet/kcp:
+        // listening on` 一行，没有 proxyman UDP worker 的 `listening UDP on`。
         log_line(
             LogLevel::Info,
             &format!("transport/internet/kcp: listening on {listen}"),

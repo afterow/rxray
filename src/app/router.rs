@@ -1048,14 +1048,14 @@ impl Ctx {
                             crate::log_line(
                                 crate::LogLevel::Debug,
                                 &format!(
-                                    "[{conn_sid}] transport/internet/udp: dispatch request to: udp:{}",
+                                    "[{conn_sid}] app/routing: dispatch request to: udp:{}",
                                     crate::logsink::fmt_host(&host, port)
                                 ),
                             );
                             crate::session::log_info(
                                 conn_sid,
                                 &format!(
-                                    "transport/internet/udp: establishing new connection for udp:{}",
+                                    "app/routing: establishing new connection for udp:{}",
                                     crate::logsink::fmt_host(&host, port)
                                 ),
                             );

@@ -6,8 +6,8 @@
 
   [Info]    [sid] proxy/socks: client UDP connection from udp:<client_ip>:<client_port>
   [Debug]   [sid] proxy/socks: send packet to udp:<dest_host>:<dest_port> with <N> bytes
-  [Debug]   [sid] transport/internet/udp: dispatch request to: udp:<dest_host>:<dest_port>
-  [Info]    [sid] transport/internet/udp: establishing new connection for udp:<dest_host>:<dest_port>
+  [Debug]   [sid] app/routing: dispatch request to: udp:<dest_host>:<dest_port>
+  [Info]    [sid] app/routing: establishing new connection for udp:<dest_host>:<dest_port>
   [Warning] [sid] app/dispatcher: non existing outTag: nope
   [Info]    [sid] app/proxyman/inbound: connection ends > read udp <relay_ip>:<relay_port>: use of
             closed network connection
@@ -31,7 +31,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OFFICIAL = os.path.join(os.path.dirname(HERE), "bin", "xray")  # testenv/bin/xray
-RXRAY = os.environ.get("XRAY_BIN_RXRAY") or os.path.join(ROOT, "..", "target", "debug", "rxray")
+RXRAY = (os.environ.get("RXRAY_BIN") or os.environ.get("XRAY_BIN_RXRAY")
+         or os.path.join(ROOT, "..", "target", "debug", "rxray"))
 LOGDIR = os.path.join(os.path.dirname(HERE), "artifacts", "logs")
 os.makedirs(LOGDIR, exist_ok=True)
 
@@ -148,8 +149,8 @@ def interesting(text):
     keys = (
         "proxy/socks: client UDP connection from",
         "proxy/socks: send packet to",
-        "transport/internet/udp: dispatch request to",
-        "transport/internet/udp: establishing new connection",
+        "app/routing: dispatch request to",
+        "app/routing: establishing new connection",
         "app/dispatcher: non existing outTag",
         "app/proxyman/inbound: connection ends > read udp",
     )

@@ -27,7 +27,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TESTENV = os.path.join(ROOT, "testenv")
-BIN = os.path.join(ROOT, "target", "debug", "rxray")
+BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "target", "debug", "rxray")
 OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(TESTENV, "bin", "xray")
 CERT = os.path.join(TESTENV, "certs", "h3.crt")
 KEY = os.path.join(TESTENV, "certs", "h3.key")

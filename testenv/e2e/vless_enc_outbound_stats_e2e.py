@@ -25,7 +25,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TESTENV = os.path.join(ROOT, "testenv")
 OFFICIAL = os.path.join(TESTENV, "bin", "xray")
-RXRAY = os.path.join(ROOT, "target", "debug", "rxray")
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "target", "debug", "rxray")
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 PAYLOAD = b"hello"
 

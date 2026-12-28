@@ -96,7 +96,7 @@ CASES = {
 NOISE = re.compile(
     r"^.*(?:"
     r"infra/conf/serial: Reading config"
-    r"|Xray 26\.11\.9"
+    r"|Xray 26\."
     r"|Xray, Penetrates Everything"
     r"|A unified platform"
     r"|proxy: CopyRawConn splice"

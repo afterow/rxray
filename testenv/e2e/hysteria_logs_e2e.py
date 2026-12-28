@@ -33,7 +33,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 XRAY = os.path.join(ROOT, "bin", "xray")
-BIN = os.path.join(ROOT, "..", "target", "debug", "rxray")
+BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "0e36d0801f367733eb36c072c43e81c645e1ac8b273d253162766e7038d2b58a"
@@ -213,11 +213,9 @@ def wait_udp(port, timeout=4.0):
 
 
 def verify_server(label, text, acc, hy_port, echo_port):
-    check(f"[{label}] 服务端有 stream worker 行",
-          f"app/proxyman/inbound: creating stream worker on 127.0.0.1:{hy_port}" in text,
-          text[-500:])
+    # 26.12.22 起官方不再打 `creating stream worker on`，这条断言随之删除。
     check("[%s] 服务端无 UDP listening 行" % label,
-          "transport/internet/udp: listening UDP" not in text)
+          "listening UDP on" not in text)
     for absent in ("hysteria: cc plan", "hysteria: incoming quic connection",
                    "hysteria: auth ok", "hysteria: tcp stream from"):
         check(f"[{label}] 服务端无 `{absent}`", absent not in text, text[-600:])

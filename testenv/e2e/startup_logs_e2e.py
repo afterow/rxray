@@ -112,8 +112,8 @@ def main():
         dns = one(lines, "app/dns: DNS:")
         counters = one(lines, "app/stats: create new counter")
         listen_tcp = one(lines, "transport/internet/raw: listening tcp on")
-        listen_udp = one(lines, "transport/internet/udp: listening UDP on")
-        started = one(lines, "core: Xray 26.11.9 started")
+        listen_udp = one(lines, "listening UDP on")
+        started = one(lines, "core: Xray 26.12.22 started")
         closing = one(lines, "app/log: Logger closing")
         check(f"{which} Reading config", len(one(lines, "infra/conf/serial: Reading config:")) == 1, "")
         check(f"{which} Logger started", len(one(lines, "app/log: Logger started")) == 1, "")
@@ -128,9 +128,8 @@ def main():
         check(f"{which} 出站 counter 两个", len(one(lines, "create new counter outbound>>>direct>>>traffic>>>")) == 2,
               str(one(lines, "outbound>>>")))
         check(f"{which} 计数器共 8 条", len(counters) == 8, str(counters))
-        check(f"{which} 两个 TCP 入站的 stream worker（dokodemo udp 不打）",
-              len(one(lines, "creating stream worker on")) == 2,
-              str(one(lines, "creating stream worker")))
+        # 26.12.22 起官方不再打 `app/proxyman/inbound: creating stream worker on`。
+        check(f"{which} 无 stream worker 行", len(one(lines, "creating stream worker")) == 0, "")
         check(f"{which} socks 的 tcp listen", len(one(lines, f"listening tcp on {s_port}")) == 1, str(listen_tcp))
         check(f"{which} socks 不打 UDP listen",
               len(one(lines, f"listening UDP on {s_port}")) == 0, "")
@@ -145,7 +144,8 @@ def main():
         if started and listens:
             check(f"{which} started 在全部 listen 之后", lines.index(started[0]) > max(listens),
                   f"started@{lines.index(started[0])} listens@{listens}")
-        check(f"{which} Logger closing", len(closing) == 1, str(one(lines, "Logger")))
+        # 26.12.22 的 SIGTERM 路径实测不打 `app/log: Logger closing`。
+        check(f"{which} 无 Logger closing", len(closing) == 0, str(closing))
         check(f"{which} 不再有 rxray: 自有文案", len(one(lines, "rxray: ")) == 0, str(one(lines, "rxray: ")))
     print(f"RESULT ok={ok} fail={fail}")
     raise SystemExit(1 if fail else 0)

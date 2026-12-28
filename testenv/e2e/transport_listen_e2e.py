@@ -7,7 +7,8 @@
 - `transport/internet/httpupgrade: listening tcp(for HttpUpgrade) on <addr>`
 - `transport/internet/splithttp: listening tcp for XHTTP on <addr>`
 - `transport/internet/splithttp: listening QUIC for XHTTP/3 on <addr>`（QUIC 不打 `listening UDP`）
-- kcp：`transport/internet/udp: listening UDP on <addr>` + `transport/internet/kcp: listening on <addr>`
+- kcp：只有 `transport/internet/kcp: listening on <addr>`（kcp 是 transport 层 UDP listener，
+  官方不打 proxyman 的 `listening UDP on`）
 - grpc：**不打任何 listen 行**（复用共享 listener）
 
 rxray 原来一律打 `transport/internet/raw: listening tcp on`（grpc 也打，kcp 缺 kcp 行，
@@ -123,15 +124,16 @@ def main():
         check(f"{which} grpc 不打 listen 行",
               len(one(lines, f"listening tcp on {a[3]}")) + len(one(lines, f"listening UDP on {a[3]}")) == 0,
               str(one(lines, a[3])))
-        check(f"{which} kcp 的 UDP 行", len(one(lines, f"transport/internet/udp: listening UDP on {a[4]}")) == 1, "")
+        check(f"{which} kcp 无 UDP 监听行", len(one(lines, f"listening UDP on {a[4]}")) == 0, "")
         check(f"{which} kcp 的 kcp 行", len(one(lines, f"transport/internet/kcp: listening on {a[4]}")) == 1, "")
         check(f"{which} h3 不打 listening UDP", len(one(lines, f"transport/internet/udp: listening UDP on {a[5]}")) == 0,
               str(one(lines, f"listening UDP on {a[5]}")))
         check(f"{which} 不再有裸 tcp 行冒充非 tcp 传输",
               sum(len(one(lines, f"transport/internet/raw: listening tcp on {x}")) for x in (a[0], a[1], a[2], a[5])) == 0,
               str(one(lines, "listening tcp on")))
+        # 26.12.22 起官方不再打 stream worker 行。
         workers = one(lines, "creating stream worker on")
-        check(f"{which} stream worker 条数", len(workers) == 6, str(workers))
+        check(f"{which} 无 stream worker 行", len(workers) == 0, str(workers))
     print(f"RESULT ok={ok} fail={fail}")
     raise SystemExit(1 if fail else 0)
 

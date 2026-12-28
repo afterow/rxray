@@ -356,7 +356,8 @@ pub(crate) async fn start(
     let bound = sock
         .local_addr()
         .map_err(|e| format!("wireguard inbound local_addr: {e}"))?;
-    log_udp_listening(&bound.to_string());
+    // 官方 wireguard 入站不走 `app/proxyman/inbound` 的 UDP worker，也就没有
+    // `listening UDP on` 这一行（实测 26.12.22 只有 wireguard-go 内部的 Debug 行）。
     let sock = Arc::new(sock);
     let cfg = Arc::new(cfg);
     let tag = tag.to_string();

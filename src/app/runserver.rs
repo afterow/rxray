@@ -529,7 +529,8 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                 std::process::exit(255);
             }
         };
-        log_udp_listening(&listen);
+        // hysteria 自己建 quic.Transport，不走 proxyman 的 UDP worker，
+        // 官方也没有 `listening UDP on` 这一行。
         crate::app::startup::mark_listening();
         let hy_obfs = http_obfs_enabled(ss);
         let on_tcp = {
@@ -587,7 +588,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         let addr: std::net::SocketAddr = listen
             .parse()
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
-        log_udp_listening(&listen);
+        // 同上：kcp 只有 transport 层的那一行。
         log_line(
             LogLevel::Info,
             &format!("transport/internet/kcp: listening on {listen}"),

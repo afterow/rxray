@@ -507,12 +507,12 @@ pub(crate) async fn handle_socks_udp_outbound(
                 );
                 crate::log_line(
                     crate::LogLevel::Debug,
-                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{}", crate::logsink::fmt_host(&host, port)),
+                    &format!("[{sid}] app/routing: dispatch request to: udp:{}", crate::logsink::fmt_host(&host, port)),
                 );
                 if !sessions.contains_key(&key) {
                     crate::session::log_info(
                         sid,
-                        &format!("transport/internet/udp: establishing new connection for udp:{}", crate::logsink::fmt_host(&host, port)),
+                        &format!("app/routing: establishing new connection for udp:{}", crate::logsink::fmt_host(&host, port)),
                     );
                     let rule_tag = ctx.route_hit_rule(
                         &host,

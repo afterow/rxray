@@ -47,12 +47,11 @@ TS = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d+\s*")
 
 # 只比对这条链上的行，其余（启动、access 等）由既有套件覆盖。
 KEYS = (
-    "creating stream worker",
     "listening tcp on",
     "proxy/socks: client UDP connection from",
     "proxy/socks: send packet to",
-    "transport/internet/udp: dispatch request to:",
-    "transport/internet/udp: establishing new connection for",
+    "app/routing: dispatch request to:",
+    "app/routing: establishing new connection for",
     "app/dispatcher: default route for",
     "transport/internet: dialing to",
     "proxy/freedom: connection opened to",
@@ -62,7 +61,7 @@ KEYS = (
 # 收尾两行官方自身顺序不固定、且偶发重复（b426 已记录），不参与严格序列比较，
 # 只单独断言"每侧至少各 1 条"，否则会随机出现 14 vs 15 行的假失败。
 TAIL_KEYS = (
-    "transport/internet/udp: failed to handle UDP input",
+    "app/routing: failed to handle UDP input",
     "app/proxyman/inbound: connection ends > read udp",
 )
 
