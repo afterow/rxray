@@ -1293,6 +1293,7 @@ impl Ctx {
                             chosen.enc.as_ref(),
                             p.mux_enabled,
                             p.mux_concurrency,
+                            p.xudp_concurrency,
                             &p.udp443,
                         )
                         .await
@@ -1383,12 +1384,12 @@ where
     // （日志顺序 = 拨号行 → dispatching），`proxy/http` 在 Process 里先 dispatch 再拨。
     // 实测逐行比对得出，按协议复刻。
     let worker = if matches!(hop.kind, crate::sockopt::DialerHopKind::Socks) {
-        let w = crate::app::transport::mux_acquire_hop(hop, concurrency).await?;
+        let w = crate::app::transport::mux_acquire_hop(hop, concurrency, "mux").await?;
         crate::session::log_info(mux_id, &dispatch_line);
         w
     } else {
         crate::session::log_info(mux_id, &dispatch_line);
-        crate::app::transport::mux_acquire_hop(hop, concurrency).await?
+        crate::app::transport::mux_acquire_hop(hop, concurrency, "mux").await?
     };
     let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;
     match reply {

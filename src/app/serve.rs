@@ -121,10 +121,10 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             (None, None) if ss_server.is_some() => {
                 // ss 的服务端地址在 `settings.servers[0]` 里，不在通用的 `server` 参数上。
                 let (addr, method, password) = ss_server.as_ref().expect("ss_server");
-                mux_acquire_ss(addr, method, password, mux_concurrency, via).await
+                mux_acquire_ss(addr, method, password, mux_concurrency, via, "mux").await
             }
             (Some(password), _) => {
-                mux_acquire_trojan(server, password, &ss, mux_concurrency, via).await
+                mux_acquire_trojan(server, password, &ss, mux_concurrency, via, "mux").await
             }
             (None, Some(security)) => {
                 mux_acquire_vmess(
@@ -135,6 +135,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                     vmess_experiments.clone(),
                     mux_concurrency,
                     via,
+                    "mux",
                 )
                 .await
             }
@@ -147,6 +148,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                     mux_concurrency,
                     via,
                     enc.as_ref(),
+                    "mux",
                 )
                 .await
             }

@@ -30,6 +30,7 @@ mod client_tests {
             mux_enabled: false,
             mux_concurrency: 128,
             udp443: "reject".to_string(),
+            xudp_concurrency: 0,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),

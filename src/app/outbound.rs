@@ -114,6 +114,10 @@ pub(crate) struct ProxyOut {
     /// mux 的 `xudpProxyUDP443`（官方字段 `udp443`）：`reject`（默认）/`allow`/`skip`。
     /// 只影响 mux 打开时 UDP/443 目标的去向。
     pub(crate) udp443: String,
+    /// mux 的 `xudpConcurrency`（官方字段 `xudpConcurrency`）：>0 时 UDP 走
+    /// **独立的** xudp 管理器（自己的载波池，上限就是这个值），与 mux 的载波池
+    /// 互不相干；0 表示没开（UDP 跟 TCP 一样落在 mux 池）。
+    pub(crate) xudp_concurrency: usize,
     pub(crate) next: std::sync::atomic::AtomicUsize,
     /// 在途隧道数，供 `balancerTag` 的 `leastLoad` 使用。
     pub(crate) inflight: std::sync::atomic::AtomicUsize,
@@ -161,6 +165,7 @@ impl ProxyOut {
             mux_enabled: false,
             mux_concurrency: 128,
             udp443: "reject".to_string(),
+            xudp_concurrency: 0,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),

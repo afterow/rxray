@@ -205,6 +205,15 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
             .and_then(|m| m.xudp_proxy_udp_443.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "reject".to_string());
+        // 官方 `handler.go`：`xudpConcurrency < 0` 完全关掉 xudp；`== 0` 把
+        // `h.xudp` 置 nil（UDP 退回走 `h.mux`）；`> 0` 用原值（不像 mux 的
+        // concurrency 那样归一成 128）。本仓用 0 表示“没开”，> 0 即独立池上限。
+        let xudp_concurrency = ob
+            .mux
+            .as_ref()
+            .and_then(|m| m.xudp_concurrency)
+            .map(|v| if v > 0 { v as usize } else { 0 })
+            .unwrap_or(0);
         proxies.push(std::sync::Arc::new(ProxyOut {
             tag,
             vnexts,
@@ -212,6 +221,7 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
             mux_enabled,
             mux_concurrency,
             udp443,
+            xudp_concurrency,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),

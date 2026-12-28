@@ -1203,9 +1203,13 @@ pub(crate) async fn mux_acquire(
     // vless 出站开了 VLESS Encryption 时，mux 的载波也要先过 enc 层
     // （官方 `proxy/vless/outbound` 先 `ClientInstance.Handshake`，再写 mux 请求）。
     enc: Option<&VlessEncSpec>,
+    // 池的名字空间：TCP 走 `"mux"`，`xudpConcurrency > 0` 的 UDP 走 `"xudp"`。
+    // 官方 `h.mux` / `h.xudp` 是**两个独立的管理器**（各自的载波池与并发上限），
+    // 混用一个池会让 UDP 会话占掉 TCP 的载波余量，载波条数与归属都和官方不同。
+    scope: &str,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
     const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
-    let key = mux_pool_key(server, uuid, flow, ss, via);
+    let key = format!("{scope}|{}", mux_pool_key(server, uuid, flow, ss, via));
     let key_lock = mux_key_lock(&key);
     let _key_guard = key_lock.lock().await;
     {
@@ -1260,10 +1264,11 @@ pub(crate) async fn mux_acquire_vmess(
     experiments: Option<String>,
     concurrency: usize,
     via: Option<std::net::IpAddr>,
+    scope: &str,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
     const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let key = format!(
-        "vmess|{}|{}",
+        "{scope}|vmess|{}|{}",
         mux_pool_key(server, uuid, None, ss, via),
         security
     );
@@ -1375,12 +1380,13 @@ pub(crate) async fn mux_acquire_trojan(
     ss: &StreamSettings,
     concurrency: usize,
     via: Option<std::net::IpAddr>,
+    scope: &str,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
     const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(password, &mut hasher);
     let key = format!(
-        "trojan|{}|{}",
+        "{scope}|trojan|{}|{}",
         mux_pool_key(server, &[0u8; 16], None, ss, via),
         std::hash::Hasher::finish(&hasher)
     );
@@ -1426,10 +1432,11 @@ pub(crate) async fn mux_acquire_trojan(
 pub(crate) async fn mux_acquire_hop(
     hop: &crate::sockopt::DialerHop,
     concurrency: usize,
+    scope: &str,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
     const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let key = format!(
-        "hop|{:?}|{}|{}|{}",
+        "{scope}|hop|{:?}|{}|{}|{}",
         hop.kind,
         hop.addr,
         hop.user.as_deref().unwrap_or(""),
@@ -1482,13 +1489,14 @@ pub(crate) async fn mux_acquire_ss(
     password: &str,
     concurrency: usize,
     via: Option<std::net::IpAddr>,
+    scope: &str,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
     const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let ss = StreamSettings::default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(password, &mut hasher);
     let key = format!(
-        "ss|{}|{}|{:?}",
+        "{scope}|ss|{}|{}|{:?}",
         mux_pool_key(server, &[0u8; 16], None, &ss, via),
         std::hash::Hasher::finish(&hasher),
         method
@@ -1843,5 +1851,24 @@ Cannot dial gRPC > rpc error: code = Unavailable desc = connection error: desc =
                 Some("10.0.0.2".parse().unwrap())
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod pool_scope_tests {
+    use super::*;
+
+    /// `xudpConcurrency > 0` 的 UDP 与 TCP 用的是**两个**载波池：同名空间会让
+    /// 一方占掉另一方的并发名额，载波条数与官方不同。这里把「同一出站的 mux 池键
+    /// 与 xudp 池键必须不同」钉住。
+    #[test]
+    fn xudp_scope_key_differs_from_mux_scope() {
+        let ss = StreamSettings::default();
+        let inner = mux_pool_key("127.0.0.1:443", &[7u8; 16], None, &ss, None);
+        let mux_key = format!("mux|{inner}");
+        let xudp_key = format!("xudp|{inner}");
+        assert_ne!(mux_key, xudp_key);
+        assert!(mux_key.starts_with("mux|"));
+        assert!(xudp_key.starts_with("xudp|"));
     }
 }

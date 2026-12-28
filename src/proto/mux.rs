@@ -1299,6 +1299,7 @@ impl Worker {
                 target,
                 global_id,
                 started: std::sync::atomic::AtomicBool::new(false),
+                closed: std::sync::atomic::AtomicBool::new(false),
                 worker: Arc::clone(self),
             }),
             rx,
@@ -1340,6 +1341,8 @@ pub struct UdpSessionCore {
     target: Target,
     global_id: [u8; 8],
     started: std::sync::atomic::AtomicBool,
+    /// 收尾只做一次：`close()` 与 `Drop` 都可能走到收尾路径。
+    closed: std::sync::atomic::AtomicBool,
     worker: Arc<Worker>,
 }
 
@@ -1363,12 +1366,29 @@ impl UdpSessionCore {
     }
 }
 
-impl Drop for UdpSessionCore {
-    fn drop(&mut self) {
+impl UdpSessionCore {
+    /// 结束这条子流：从 worker 的会话表里摘掉（顺带关闭下行通道，收包任务
+    /// 读到 `None` 自行退出）、减活跃计数并补发 `END` 帧。
+    ///
+    /// 官方 `common/mux/client.go` 的载波里，socks UDP 关联结束时对应 xudp 会话
+    /// 立刻消失、并发名额随之归还，所以后续关联能复用同一条载波。rxray 原来只在
+    /// `Drop` 时收尾，而下行泵任务持有会话句柄、没有新包就永久挂着 → 计数不归还
+    /// 名额，每换一个 UDP 目标就多拨一条载波（实测 `xudpConcurrency: 1` + 3 个
+    /// 目标 = 4 条载波，官方 2 条）。接收方（`handle_udp_mux`）显式调用它即可。
+    pub fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.worker.sessions.lock_ok().remove(&self.id);
         self.worker.active.fetch_sub(1, Ordering::SeqCst);
         let frame = encode_frame(self.id, STATUS_END, 0, None, None);
         let _ = self.worker.out.send(frame);
+    }
+}
+
+impl Drop for UdpSessionCore {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

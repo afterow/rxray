@@ -20,6 +20,7 @@ pub(crate) async fn handle_udp(
     enc: Option<&VlessEncSpec>,
     mux_enabled: bool,
     mux_concurrency: usize,
+    xudp_concurrency: usize,
     udp443: &str,
 ) -> io::Result<()> {
     if !flow.is_empty() {
@@ -70,6 +71,7 @@ pub(crate) async fn handle_udp(
             outbound_tag,
             enc,
             mux_concurrency,
+            xudp_concurrency,
             udp443,
         )
         .await;
@@ -773,9 +775,18 @@ async fn handle_udp_mux(
     _inbound_tag: &str,
     outbound_tag: &str,
     enc: Option<&VlessEncSpec>,
-    concurrency: usize,
+    mux_concurrency: usize,
+    xudp_concurrency: usize,
     udp443: &str,
 ) -> io::Result<()> {
+    // 官方 `handler.go`：`xudpConcurrency > 0` 时 UDP 走 `h.xudp`——**独立**的
+    // 管理器，有自己的载波池和自己的并发上限（原值，不归一成 128）；否则
+    // `h.xudp` 是 nil，UDP 与 TCP 一样落在 `h.mux` 的池里。
+    let (pool_scope, concurrency) = if xudp_concurrency > 0 {
+        ("xudp", xudp_concurrency)
+    } else {
+        ("mux", mux_concurrency)
+    };
     let via = ctx.via_for_conn(
         outbound_tag,
         client.local_addr().ok().map(|a| a.ip()),
@@ -795,10 +806,10 @@ async fn handle_udp_mux(
         tokio::select! {
             r = client.read(&mut tcpbuf) => {
                 let _ = r;
-                return Ok(());
+                break;
             }
             r = socket.recv_from(&mut buf) => {
-                let (n, peer) = r?;
+                let Ok((n, peer)) = r else { break };
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 if payload.is_empty() {
                     continue;
@@ -829,10 +840,10 @@ async fn handle_udp_mux(
                     let acquired = match (trojan_password.as_deref(), vmess_security) {
                         (None, None) if ss_server.is_some() => {
                             let (addr, method, password) = ss_server.as_ref().expect("ss_server");
-                            crate::mux_acquire_ss(addr, method, password, concurrency, via).await
+                            crate::mux_acquire_ss(addr, method, password, concurrency, via, pool_scope).await
                         }
                         (Some(password), _) => {
-                            crate::mux_acquire_trojan(server, password, &ss, concurrency, via)
+                            crate::mux_acquire_trojan(server, password, &ss, concurrency, via, pool_scope)
                                 .await
                         }
                         (None, Some(security)) => {
@@ -844,6 +855,7 @@ async fn handle_udp_mux(
                                 vmess_experiments.clone(),
                                 concurrency,
                                 via,
+                                pool_scope,
                             )
                             .await
                         }
@@ -856,6 +868,7 @@ async fn handle_udp_mux(
                                 concurrency,
                                 via,
                                 enc,
+                                pool_scope,
                             )
                             .await
                         }
@@ -903,6 +916,12 @@ async fn handle_udp_mux(
             }
         }
     }
+    // 控制连接结束即整个 UDP 关联结束：显式收尾每条子流，让载波上的并发名额
+    // 立刻归还（否则下行泵任务一直持有会话句柄，每换一个目标就多拨一条载波）。
+    for h in targets.values() {
+        h.close();
+    }
+    Ok(())
 }
 
 /// 整个会话结束。三处调用方共用：`open_udp_outbound`（代理出站承载 UDP）、
