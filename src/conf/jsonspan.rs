@@ -7585,10 +7585,16 @@ fn outbound_settings_error_inner(raw: &str) -> Option<String> {
 infra/conf: failed to build stream settings for outbound detour"
                         );
                         let res = crate::app::log::with_quiet(|| {
-                            crate::app::validate::check_stream("out", &prefix, &ss).and_then(|_| {
-                                crate::app::checks::check_xdrive_build(&ss)
-                                    .map_err(|e| format!("{prefix} > {e}"))
-                            })
+                            crate::app::validate::check_stream("out", &prefix, &ss)
+                                .map_err(|e| e.to_string())
+                                .and_then(|_| {
+                                    crate::app::checks::check_xhttp_download_settings(&ss)
+                                        .map_err(|e| format!("{prefix} > {e}"))
+                                })
+                                .and_then(|_| {
+                                    crate::app::checks::check_xdrive_build(&ss)
+                                        .map_err(|e| format!("{prefix} > {e}"))
+                                })
                         });
                         if let Err(msg) = res {
                             return Some(msg);
@@ -12743,6 +12749,33 @@ mod settings_type_tests {
         let nul = r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"users":[null]}]}}]}"#;
         let msg = outbound_settings_error(nul).unwrap();
         assert!(msg.ends_with("common/uuid: invalid UUID: "), "{msg}");
+    }
+
+    /// 官方 `OutboundDetourConfig.Build` 先 `StreamSetting.Build()` 再进 handler：同一份
+    /// 配置里既有已移除的 `settings.vnext`、`downloadSettings.security` 又非法时，报的是
+    /// stream 层那条（实测 26.12.22，嵌套一层同样）。
+    #[test]
+    fn legacy_vnext_yields_to_stream_download_settings() {
+        let one = r#"{"outbounds":[{"protocol":"vless","streamSettings":{"network":"xhttp","xhttpSettings":{"downloadSettings":{"security":"bogus"}}},"settings":{"vnext":[{"address":"a.com","port":443}]}}]}"#;
+        let msg = outbound_settings_error(one).unwrap();
+        assert!(
+            msg.ends_with(
+                "failed to build stream settings for outbound detour > infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Unknown security \"bogus\"."
+            ),
+            "{msg}"
+        );
+        let two = r#"{"outbounds":[{"protocol":"vless","streamSettings":{"network":"xhttp","xhttpSettings":{"downloadSettings":{"xhttpSettings":{"downloadSettings":{"network":"bogus"}}}}},"settings":{"vnext":[{"address":"a.com","port":443}]}}]}"#;
+        let msg = outbound_settings_error(two).unwrap();
+        assert!(
+            msg.ends_with(
+                "Failed to build \"downloadSettings\". > infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Config: unknown transport protocol: bogus"
+            ),
+            "{msg}"
+        );
+        // stream 层合法时仍回到迁移错误。
+        let ok = r#"{"outbounds":[{"protocol":"vless","streamSettings":{"network":"xhttp","xhttpSettings":{"downloadSettings":{"security":"tls"}}},"settings":{"vnext":[{"address":"a.com","port":443}]}}]}"#;
+        let msg = outbound_settings_error(ok).unwrap();
+        assert!(msg.contains("has been removed and migrated"), "{msg}");
     }
 
     /// 结构体路径里的字段名回显**输入键原文**（Go `UnmarshalTypeError.Field` 用

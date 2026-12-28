@@ -6,7 +6,7 @@
 
 ![Rust](https://img.shields.io/badge/Rust-2021-ed6b3a?logo=rust&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-4a90d9)
-![Upstream](https://img.shields.io/badge/upstream-v26.11.9-6f42c1)
+![Upstream](https://img.shields.io/badge/upstream-v26.12.22-6f42c1)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
 </div>
@@ -15,7 +15,7 @@
 
 rxray 把 Xray-core 的可观察行为用 Rust 重新实现了一遍：同一份 JSON 解出同样的结构，报同样的错，打同样的日志，线上发出同样的字节。官方 Go 二进制只当对照用的 oracle，不参与运行。
 
-对齐基线是官方 v26.11.9。判断「做完了」的标准是和官方逐字对齐，不是「看起来能跑」——每次改动都拿官方二进制做双侧对拍。
+对齐基线是官方 v26.12.22。判断「做完了」的标准是和官方逐字对齐，不是「看起来能跑」——每次改动都拿官方二进制做双侧对拍。
 
 现在还是 alpha：协议、传输、路由这些主干已经和官方对齐，剩下的缺口集中在必须真机或缺凭据才能验收的几项（见「已知限制」）。适合塞进自己的 Rust 应用，或者在没有 Go 运行时的环境里跑代理；不建议直接替掉生产环境的官方内核。
 
@@ -208,7 +208,7 @@ e2e 要用的官方二进制可以走 GitHub 代理下载，失败重试一次�
 
 ```bash
 curl -fsSL -o /tmp/xray.zip \
-  "https://gh-proxy.com/https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
+  "https://gh-proxy.com/https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip"
 ```
 
 实测 `gh-proxy.com` 0.92 s、直连 GitHub 1.08 s；`ghfast.top` 当前连不通。
@@ -268,10 +268,10 @@ vendor/     锁住的依赖，支持离线构建
 - [x] `policy.levels` 的 `connIdle` 与 `handshake` 落到数据面
 - [x] 同 UUID / 同口令多用户的覆盖与删除语义（后写覆盖认证、删一个连带整个键失效）
 - [ ] 真机验收：xicmp 两端 Windows、dokodemo 的 UDP `followRedirect`、tun DNS 接 `systemd-resolved`、WireGuard 的 `warp` 端点（跑法与判定见 `docs/真机验收清单.md`；tun 数据面已由 `tun-smoke.yml` 在 runner 上验过，只剩 DNS 那一半）
-- [x] 盘点官方 master 相对 `v26.11.9` 的增量（`docs/官方增量-26.11.9之后.md`）：`#7545` 已跟、`#7511` 已修、`#7579` 已等效、`#7535` 不适用；基线仍钉在 `v26.11.9`，不迁（`#7456` XMC 与 `#7505` 配置格式都标了 breaking，迁上去要连配置解析一起动）
+- [x] 基线已迁到官方 `v26.12.22`（含出站扁平化 schema、`settings.multiplex`、新版 multiplex 帧协议与 `xudpProxyUDP443` 决策）；此前对 `v26.11.9` 的增量盘点留在 `docs/官方增量-26.11.9之后.md` 作历史记录
 
 ## 上游与许可
 
-对齐基线是官方 v26.11.9。官方 master 已经领先这个 tag 几十个提交，其中有些是破坏性改动，要不要迁基线还在评估。
+对齐基线是官方 v26.12.22（commit `cb0b20e`）。基线升级时同步迁了配置 schema、日志文案与数据面行为；后续上游再发新版仍按同样方式逐项对拍。
 
 MIT OR Apache-2.0，见 `Cargo.toml` 的 `license` 字段。

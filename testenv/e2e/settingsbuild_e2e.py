@@ -124,8 +124,13 @@ WARN_EXPECT = {
     "sb-no-warn-self-error": "The feature Shadowsocks (with no Forward Secrecy",
     # 同上的竞态：合法 SS 配置的成功路径，官方也可能丢弃用提示。
     "sb-ss-network-arr": "The feature Shadowsocks (with no Forward Secrecy",
+    # 顶层 `mux` 弃用提示（26.12.22 起只剩 `settings.multiplex`）。
+    "sb-mux-enabled-null": 'The legacy "mux" setting is ignored',
+    "sb-mux-xudp-concurrency-bool": 'The legacy "mux" setting is ignored',
+    "sb-mux-concurrency-overflow": 'The legacy "mux" setting is ignored',
     # 同一竞态：vmess 出站成功路径的弃用提示，官方也可能丢行。
-    "sb-out-vmess-user-level-num": "VMess (with no Forward Secrecy",
+    # `sb-out-vmess-user-level-num` 两侧都已报到 vnext 迁移文案（26.12.22 扁平化），
+    # 旧期望「VMess (with no Forward Secrecy」不再出现，按逐字比对即可。
 }
 
 
@@ -162,7 +167,11 @@ def main():
                             "sb-out-freedom-ok",
                             # 合法 trojan/vless 配置也打弃用 warning，官方异步 logger 在
                             # 成功快速 `-test` 退出时偶发未 flush，剥 warning 后比其余行。
-                            "sb-ok-vless", "sb-ok-trojan") or name in WARN_EXPECT
+                            "sb-ok-vless", "sb-ok-trojan",
+                            # 26.12.22：顶层 `mux` 只剩「存在即提示已失效」，官方在
+                            # `-test` 里这条同样走异步 logger（实测 6 次丢 1 次），只比其余行。
+                            "sb-mux-enabled-null", "sb-mux-xudp-concurrency-bool",
+                            "sb-mux-concurrency-overflow") or name in WARN_EXPECT
         raw_all = rx[1] + rx[2]
         if stripped:
             strip = lambda t: "\n".join(l for l in t.splitlines() if "[Warning]" not in l)

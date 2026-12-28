@@ -1945,9 +1945,13 @@ mod pb_config_tests {
                 None,
             ),
         );
+        // 26.12.22 实测：未注册的入站 proxy 类型落到 `core.New` 的 unsupported 文案。
         match pbconfig::check(&bad_in) {
-            Err(PbError::Create(msg)) => assert_eq!(msg, NOT_FOUND),
-            _ => panic!("应报创建期 not found"),
+            Err(PbError::Create(msg)) => assert_eq!(
+                msg,
+                "core: unsupported inbound proxy configuration: xray.proxy.bogus.ServerConfig"
+            ),
+            _ => panic!("应报未支持的入站 proxy"),
         }
 
         // 出站传输的 settings 类型名查不到 → 出站 stream settings 链。

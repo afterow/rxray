@@ -343,7 +343,12 @@ pub fn check(bytes: &[u8]) -> Result<(), PbError> {
     }
     for h in &cfg.inbounds {
         if !h.proxy.id.is_empty() && !crate::pbjson::schema_has(&h.proxy.id) {
-            return Err(PbError::Create(NOT_FOUND.to_string()));
+            // 26.12.22 实测：未注册的入站 proxy 类型不再落到 `proto:` 文案，而是
+            // `core.New` 建 feature 时按类型名报 unsupported。
+            return Err(PbError::Create(format!(
+                "core: unsupported inbound proxy configuration: {}",
+                h.proxy.id
+            )));
         }
         check_stream(h, "app/proxyman/inbound: failed to parse stream config")?;
     }
@@ -727,13 +732,17 @@ mod tests {
     }
 
     #[test]
-    fn check_inbound_unknown_proxy_not_found() {
+    fn check_inbound_unknown_proxy_reports_unsupported() {
+        // 26.12.22：官方 `core.New` 建 proxyman 时按类型名报 unsupported（不再是 `proto:` 文案）。
         let inbound = field_bytes(3, &typed("xray.proxy.fake.Config", &[]));
         let mut cfg = Vec::new();
         cfg.extend_from_slice(&field_bytes(1, &inbound));
         let err = check(&cfg).unwrap_err();
         match err {
-            PbError::Create(msg) => assert_eq!(msg, NOT_FOUND),
+            PbError::Create(msg) => assert_eq!(
+                msg,
+                "core: unsupported inbound proxy configuration: xray.proxy.fake.Config"
+            ),
             PbError::Decode => panic!("应为 Create 错误"),
         }
     }

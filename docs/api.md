@@ -6,7 +6,7 @@ rxray 是二进制 crate（`[[bin]] name = "rxray"`），没有对外库 API。�
 
 ## 1. 命令行
 
-入口在 `src/app/cli.rs` 的 `Command` 枚举，帮助文本逐字对齐官方 26.11.9，存在 `src/conf/cmdhelp.rs` 与 `src/conf/cmdhelp_api.rs`。
+入口在 `src/app/cli.rs` 的 `Command` 枚举，帮助文本逐字对齐官方 26.12.22，存在 `src/conf/cmdhelp.rs` 与 `src/conf/cmdhelp_api.rs`。
 
 | 命令 | 参数 | 作用 |
 | --- | --- | --- |

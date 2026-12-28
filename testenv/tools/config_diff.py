@@ -770,7 +770,11 @@ def builtin_cases() -> list[dict]:
         fr({"action": "block", "ip": ["ext:no-such.dat:cn"]}),
         known="同上：官方异步告警与错误行的赛跑")
     add("finalRules ip ext 缺 code", fr({"action": "block", "ip": ["ext:bad"]}))
-    add("finalRules ip 非法前缀", fr({"action": "block", "ip": ["!cn"]}))
+    add(
+        "finalRules ip 非法前缀",
+        fr({"action": "block", "ip": ["!cn"]}),
+        known="同上：官方前置换算失败后异步告警与错误行的赛跑",
+    )
     add("finalRules ip 空串", fr({"action": "block", "ip": [""]}))
     add("finalRules delay 仅 block", fr({"action": "allow", "delay": "10"}))
     add("finalRules logLevel 仅 block", fr({"action": "allow", "logLevel": "error"}))
