@@ -341,26 +341,20 @@ def run_refused_carrier(which):
     cl = out.splitlines()
     dump_log(f"b473-{which}-refused-carrier-client.log", out)
 
-    # 批次 473 收口（处置 1/5/6）：探针目标是 127.0.0.1:80（socks_connect 默认 host），
-    # 原断言误写 1.2.3.4:80。官方 F 场景 2/2 固定 4 行（2026-12-05 11:15–11:16）：
-    # dispatching(sid) → handler mux client connection(无 sid) → read metadata(无 sid)
-    # → fetch(sid, closed-conn)；**不**出现 failed to write first payload。
-    disp = [l for l in cl if "proxy/vless/multiplex: dispatching request to tcp:127.0.0.1:80" in l]
-    check(f"{which}-F1 载波失败仍有 dispatching 行且目标为 127.0.0.1:80(#13 非静默)",
-          len(disp) >= 1, f"got={disp}")
+    # 26.12.22 重写 multiplex 后，载波建不起来时官方**一行 mux 日志都没有**：
+    # `dispatching request to` 由 `fetchInput` 在子流 admission 成功后打，`failed to fetch all
+    # input` 只在子流真的搬运过数据后才可能出现，`failed to write first payload` 也不打。
+    # 旧版（26.11.9）这里是 4 行（dispatching → handler mux client connection → read metadata
+    # → fetch），26.12.22 全部消失，只剩出站层的 `failed to process outbound traffic`。
+    disp = [l for l in cl if "proxy/vless/multiplex: dispatching request to" in l]
+    check(f"{which}-F1 载波失败无 dispatching 行(#13 新版静默)",
+          disp == [], f"got={disp}")
     first = [l for l in cl if "proxy/vless/multiplex: failed to write first payload" in l]
-    check(f"{which}-F2 载波失败不打伪造的 first-payload 行(#13 官方该路径无此行)",
+    check(f"{which}-F2 载波失败不打 first-payload 行",
           len(first) == 0, f"got={first}")
     fetch = [l for l in cl if "failed to fetch all input" in l]
-    f3_sids = {m.group(1) for l in fetch if (m := FETCH_RE.search(l))}
-    f3_disp_sids = {m.group(1) for l in cl if (m := DISP_RE.search(l))}
-    f3_inner_ok = all(
-        (m := FETCH_RE.search(l)) is not None and bool(m.group(2).strip())
-        and INNER_OK.search(m.group(2)) for l in fetch
-    )
-    check(f"{which}-F3 载波失败补 1 条 fetch、sid 同 dispatching 且内层 closed-conn(#13)",
-          len(fetch) == 1 and f3_sids <= f3_disp_sids and f3_inner_ok,
-          f"got={fetch} disp_sids={f3_disp_sids}")
+    check(f"{which}-F3 载波失败无 fetch 行(#13 新版静默)",
+          fetch == [], f"got={fetch}")
 
 
 def main():
