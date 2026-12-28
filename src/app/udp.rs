@@ -22,6 +22,9 @@ pub(crate) async fn handle_udp(
     mux_concurrency: usize,
     xudp_concurrency: usize,
     udp443: &str,
+    // `udp443: skip` 的包要回落成「普通出站 UDP」（官方 `goto out` 后走
+    // `h.proxy.Process`），需要整条出站对象来按协议开 UDP 通道。
+    out: &std::sync::Arc<crate::app::outbound::ProxyOut>,
 ) -> io::Result<()> {
     if !flow.is_empty() {
         return Err(io::Error::new(
@@ -51,11 +54,9 @@ pub(crate) async fn handle_udp(
     });
     // 官方 `app/proxyman/outbound/handler.go:207-236`：mux 打开时 UDP 目标先过
     // `h.xudp` / `h.mux`（都是同一条 mux.cool 载波上的 xudp 子流），数据报各自成帧；
-    // 只有 `udp443` 策略为 `skip` 时才回落成直连 UDP。
-    // `xudpProxyUDP443: skip` 表示 443 目标回落成直连 UDP；官方是逐请求判定，
-    // 本仓按整条关联统一走非 mux 路径（同一关联里同时打 443 与非 443 时与官方有差，
-    // 属已知差异）。
-    if mux_enabled && udp443 != "skip" {
+    // `udp443` 策略在**每个数据报**上判定：`reject` 丢弃、`skip` 回落直连、`allow`
+    // 照常走载波。所以判定下沉到 `handle_udp_mux` 的包循环里，入口只看 mux 开关。
+    if mux_enabled {
         return handle_udp_mux(
             ctx,
             client,
@@ -73,6 +74,7 @@ pub(crate) async fn handle_udp(
             mux_concurrency,
             xudp_concurrency,
             udp443,
+            out,
         )
         .await;
     }
@@ -778,6 +780,7 @@ async fn handle_udp_mux(
     mux_concurrency: usize,
     xudp_concurrency: usize,
     udp443: &str,
+    out: &std::sync::Arc<crate::app::outbound::ProxyOut>,
 ) -> io::Result<()> {
     // 官方 `handler.go`：`xudpConcurrency > 0` 时 UDP 走 `h.xudp`——**独立**的
     // 管理器，有自己的载波池和自己的并发上限（原值，不归一成 128）；否则
@@ -799,6 +802,13 @@ async fn handle_udp_mux(
     // 每个目标一条 xudp 子流：目标集合由客户端决定，会话句柄按 (host, port) 复用。
     let mut targets: std::collections::HashMap<(String, u16), std::sync::Arc<mux::UdpSessionCore>> =
         std::collections::HashMap::new();
+    // `udp443: skip` 的 443 目标回落成普通出站 UDP（官方 `goto out` 后走
+    // `h.proxy.Process`）：按目标保留一条通道，源端口稳定，回程照样封 socks 头写回。
+    let mut direct: std::collections::HashMap<
+        (String, u16),
+        tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    > = std::collections::HashMap::new();
+    let mut pumps: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut client_peer: Option<std::net::SocketAddr> = None;
     let mut buf = vec![0u8; 65536];
     let mut tcpbuf = [0u8; 256];
@@ -833,6 +843,39 @@ async fn handle_udp_mux(
                 // 默认 `reject`（打一条 info 后丢弃），`allow` 继续走 mux，`skip` 回落直连。
                 if port == 443 && udp443 == "reject" {
                     crate::session::log_info(sid, "XUDP rejected UDP/443 traffic");
+                    continue;
+                }
+                // 官方 `handler.go`：`skip` 走 `goto out`，即这一条请求回落成普通出站
+                // UDP（不经 mux 载波）。同一 socks 关联里非 443 的包仍照常走载波。
+                if port == 443 && udp443 == "skip" {
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "transport/internet/udp: establishing new connection for udp:{}",
+                            crate::logsink::fmt_host(&host, port)
+                        ),
+                    );
+                    let key = (host.clone(), port);
+                    if !direct.contains_key(&key) {
+                        let conn = open_udp_outbound(out, &host, port, _inbound_tag, via).await?;
+                        let (tx, mut rx, _) = conn.into_parts();
+                        let up = socket.clone();
+                        let hdr = socks::udp_header(&host, port);
+                        pumps.push(tokio::spawn(async move {
+                            while let Some(data) = rx.recv().await {
+                                let mut o = Vec::with_capacity(hdr.len() + data.len());
+                                o.extend_from_slice(&hdr);
+                                o.extend_from_slice(&data);
+                                if up.send_to(&o, peer).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                        direct.insert(key.clone(), tx);
+                    }
+                    if let Some(tx) = direct.get(&key) {
+                        let _ = tx.send(payload.clone());
+                    }
                     continue;
                 }
                 let key = (host.clone(), port);
@@ -920,6 +963,9 @@ async fn handle_udp_mux(
     // 立刻归还（否则下行泵任务一直持有会话句柄，每换一个目标就多拨一条载波）。
     for h in targets.values() {
         h.close();
+    }
+    for p in pumps {
+        p.abort();
     }
     Ok(())
 }

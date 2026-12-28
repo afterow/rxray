@@ -1295,6 +1295,7 @@ impl Ctx {
                             p.mux_concurrency,
                             p.xudp_concurrency,
                             &p.udp443,
+                            &p,
                         )
                         .await
                     } else {
