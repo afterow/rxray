@@ -3779,3 +3779,53 @@ mod xhttp_server_h2_policy_tests {
         assert!(!server_xhttp_h2(false, "reality", None));
     }
 }
+
+#[cfg(test)]
+mod proxy_inbound_tag_tests {
+    use crate::*;
+
+    fn cfg_of(json: &str) -> Config {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn no_tag_inbound_uses_runtime_default_tag() {
+        // 官方 `getDefaultFinalRule` 按 `session.Inbound.Name`（协议名）判定，与 tag 无关。
+        // 本仓按运行期 tag 反查，所以缺省 tag 必须和各服务端实际使用的一致。
+        let cfg = cfg_of(
+            r#"{"inbounds":[{"port":1,"protocol":"trojan"},
+                            {"port":2,"protocol":"vless"},
+                            {"port":3,"protocol":"vmess"},
+                            {"port":4,"protocol":"shadowsocks","settings":{"method":"aes-128-gcm","password":"p"}},
+                            {"port":5,"protocol":"masque"},
+                            {"port":6,"protocol":"socks"}],
+                "outbounds":[{"protocol":"freedom"}]}"#,
+        );
+        let tags = proxy_inbound_tags(&cfg);
+        assert_eq!(tags, vec!["trojan", "", "", "in", "trojan"]);
+    }
+
+    #[test]
+    fn explicit_tag_is_used_verbatim_and_non_proxy_is_skipped() {
+        let cfg = cfg_of(
+            r#"{"inbounds":[{"tag":"my-trojan","port":1,"protocol":"trojan"},
+                            {"tag":"ss-2022","port":2,"protocol":"shadowsocks","settings":{"method":"2022-blake3-aes-128-gcm","password":"p"}},
+                            {"tag":"in","port":3,"protocol":"socks"},
+                            {"tag":"vless-reverse","port":4,"protocol":"vless"}],
+                "outbounds":[{"protocol":"freedom"}]}"#,
+        );
+        let tags = proxy_inbound_tags(&cfg);
+        assert_eq!(tags, vec!["my-trojan", "ss-2022", "vless-reverse"]);
+    }
+
+    #[test]
+    fn default_tag_matches_each_server() {
+        assert_eq!(inbound_default_tag("trojan"), "trojan");
+        assert_eq!(inbound_default_tag("hysteria"), "trojan");
+        assert_eq!(inbound_default_tag("masque"), "trojan");
+        assert_eq!(inbound_default_tag("shadowsocks"), "in");
+        assert_eq!(inbound_default_tag("vless"), "");
+        assert_eq!(inbound_default_tag("vmess"), "");
+        assert_eq!(inbound_default_tag("socks"), "");
+    }
+}

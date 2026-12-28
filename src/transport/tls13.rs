@@ -215,7 +215,26 @@ pub(crate) async fn read_record<R: AsyncRead + Unpin>(
     }
 }
 
+/// TLS 1.3 单个记录的明文上限（含 1 字节内层内容类型要占掉 1 字节）。
+///
+/// 官方（Go `crypto/tls`）写记录时按 `maxPayloadSize` 分片，单个记录明文不超过
+/// 16384 字节；超了就会被对端当 `record overflow` 直接断链。直连 relay 一次能写到
+/// 32 KiB，所以这里必须自己切片，否则超过 16 KiB 的响应整条发不出去。
+const MAX_RECORD_PLAINTEXT: usize = 16 * 1024 - 1;
+
 pub(crate) async fn write_record<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    keys: &mut TrafficKeys,
+    inner: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    for chunk in payload.chunks(MAX_RECORD_PLAINTEXT) {
+        write_one_record(w, keys, inner, chunk).await?;
+    }
+    w.flush().await
+}
+
+async fn write_one_record<W: AsyncWrite + Unpin>(
     w: &mut W,
     keys: &mut TrafficKeys,
     inner: u8,
@@ -234,8 +253,7 @@ pub(crate) async fn write_record<W: AsyncWrite + Unpin>(
     let mut framed = Vec::with_capacity(5 + body.len());
     framed.extend_from_slice(&hdr);
     framed.extend_from_slice(&body);
-    w.write_all(&framed).await?;
-    w.flush().await
+    w.write_all(&framed).await
 }
 
 /// TLS 1.3 流：记录层 IO 由两个后台任务负责，对外

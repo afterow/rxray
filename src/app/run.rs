@@ -4,6 +4,39 @@
 
 use crate::*;
 
+/// `freedom` 内置默认规则（封禁私网）作用的入站，按**运行期 tag** 收集。
+/// 官方判定依据是 `session.Inbound.Name`（协议名）；本仓路由侧只有入站 tag，
+/// 因此这里把「协议属于代理类」翻译成「该入站实际会用的 tag」。
+pub(crate) fn proxy_inbound_tags(cfg: &Config) -> Vec<String> {
+    cfg.inbounds
+        .iter()
+        .filter(|i| {
+            !matches!(
+                finalrule::default_rule_for_tag(&i.protocol),
+                finalrule::DefaultRule::None
+            )
+        })
+        .map(|i| {
+            i.tag
+                .clone()
+                .unwrap_or_else(|| inbound_default_tag(&i.protocol).to_string())
+        })
+        .collect()
+}
+
+/// 各代理入站服务端在用户没写 `tag` 时实际使用的运行期 tag。
+/// 官方没有这个 tag，把它对齐成服务端真实取值，`proxy_inbound_tags` 才能反查到入站。
+pub(crate) fn inbound_default_tag(protocol: &str) -> &'static str {
+    match protocol {
+        // `inbounds.rs::run_trojan_server`（trojan / hysteria / masque 共用）
+        "trojan" | "hysteria" | "masque" => "trojan",
+        // `run()` 里 shadowsocks 分支
+        "shadowsocks" => "in",
+        // vless / vmess（`runserver.rs`）缺省为空 tag
+        _ => "",
+    }
+}
+
 pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), String> {
     if let Some(e) = vless_encryption_startup_check(&cfg) {
         return Err(e);
@@ -316,22 +349,13 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
             })
             .collect::<Vec<_>>(),
     );
-    // 默认的「封禁私有 / 保留地址」策略只作用于代理类入站。
-    let proxy_inbound_tags: Vec<String> = cfg
-        .inbounds
-        .iter()
-        .filter(|i| {
-            matches!(
-                i.protocol.as_str(),
-                "vless" | "vmess" | "trojan" | "shadowsocks" | "wireguard" | "hysteria"
-            )
-        })
-        .map(|i| {
-            i.tag
-                .clone()
-                .unwrap_or_else(|| format!("{}-in", i.protocol))
-        })
-        .collect();
+    // 默认的「封禁私有 / 保留地址」策略只作用于代理类入站（官方
+    // `getDefaultFinalRule(inbound)` 按 `session.Inbound.Name` 即**协议名**判定，
+    // 与用户写的 tag 无关）。这里按协议筛出入站，再收它们各自的**运行期 tag**：
+    // `direct_target` / `udpdirect` 只能用 tag 反查，所以缺省 tag 必须和各服务端
+    // 实际使用的一致 —— trojan 系（含 hysteria/masque）缺省是 `trojan`，
+    // shadowsocks 缺省是 `in`，vless/vmess 缺省是空串。
+    let proxy_inbound_tags = proxy_inbound_tags(&cfg);
     let domain_strategy = cfg
         .routing
         .as_ref()
