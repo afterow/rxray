@@ -288,16 +288,16 @@ pub(crate) async fn handle_udp_direct(
                 // 官方 access 是 dispatcher 派发成功后由 `currentPacketCtx` 落盘的，
                 // 也就是排在出站 `connection opened` / `tunneling request` 之后（每包一条）。
                 let mut access_pending: Option<(String, String, String)> = None;
-                // 官方 `transport/internet/udp/dispatcher.go:110`：每个包一条 Debug；
-                // 首次为该 dest 建 conn ray 时才有 `establishing new connection`（Info）。
+                // 官方 `app/routing/udp.go:87`：每个包一条 Debug `dispatch request to`；
+                // 首次为该 dest 建 conn 时才有 `establishing new connection`（Info）。
                 crate::log_line(
                     crate::LogLevel::Debug,
-                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{host}:{port}"),
+                    &format!("[{sid}] app/routing: dispatch request to: udp:{host}:{port}"),
                 );
                 if !sessions.contains_key(&key) {
                     crate::session::log_info(
                         sid,
-                        &format!("transport/internet/udp: establishing new connection for udp:{host}:{port}"),
+                        &format!("app/routing: establishing new connection for udp:{host}:{port}"),
                     );
                     // 官方 UDP 侧嗅探（QUIC）：首个报文就能拿到 SNI，之后按
                     // `destOverride: ["quic"]` + `routeOnly` 决定是只改路由还是连目标一起改。
@@ -584,17 +584,17 @@ pub(crate) async fn handle_udp_direct(
             }
         }
     }
-    // 官方 `udp.handleInput` 在 conn 关闭后 Info `failed to handle UDP input`，随后
-    // `app/proxyman/inbound: connection ends` 带上 socks UDP socket 的本地地址。
-    crate::session::log_info(
-        sid,
-        "transport/internet/udp: failed to handle UDP input > io: read/write on closed pipe",
-    );
+    // 官方实测顺序：`app/proxyman/inbound` 先打 `connection ends`（Info，读 UDP 套接字报错），
+    // 随后 dispatcher 侧才打 `app/routing: UDP input closed locally`（**Debug**）。
     crate::session::log_info(
         sid,
         &format!(
             "app/proxyman/inbound: connection ends > read udp {local}: use of closed network connection"
         ),
+    );
+    crate::log_line(
+        crate::LogLevel::Debug,
+        &format!("[{sid}] app/routing: UDP input closed locally > io: read/write on closed pipe"),
     );
     Ok(())
 }

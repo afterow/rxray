@@ -112,6 +112,11 @@ def run(bin_path, cfg, cases, needle):
         os.unlink(f.name)
     for l in out.decode(errors="replace").splitlines():
         if needle in l and "listening" not in l and "listen for service name" not in l:
+            # 26.12.22 起官方在 SIGTERM 关监听时会多打几行 `failed to serve HTTP for XHTTP >
+            # http: Server closed`；条数随 worker 数与时序浮动，本仓退出路径不经过
+            # http.Serve 返回，不逐字复刻这类退出噪声。
+            if "Server closed" in l:
+                continue
             lines.append(norm(l))
     return sorted(lines), err.decode(errors="replace")
 

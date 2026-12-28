@@ -1300,7 +1300,7 @@ impl Ctx {
                     // http 出站没有 mux 时就真没有 UDP 数据面了：官方 `proxy/http` 的
                     // UDP 分支在 outbound handler 里报 `UDP is not supported by HTTP
                     // outbound`，而 socks 层已经回过 ASSOCIATE 成功。
-                    udp_unsupported_http(&mut client, conn_sid, &inbound_tag, &tag).await;
+                    udp_unsupported_http(&ctx, &mut client, conn_sid, &inbound_tag, &tag).await;
                     return;
                 }
                 Target::Misc(m, tag) => {
@@ -1420,6 +1420,7 @@ impl Ctx {
 /// 路由行照打，随后 outbound handler 报 `UDP is not supported by HTTP outbound`，
 /// udp 层收尾 `failed to handle UDP input`，最后 inbound 在 2s 上报 `connection ends`。
 async fn udp_unsupported_http(
+    ctx: &Ctx,
     client: &mut TcpStream,
     conn_sid: u32,
     inbound_tag: &str,
@@ -1455,7 +1456,7 @@ async fn udp_unsupported_http(
         );
         crate::log_line(
             crate::LogLevel::Debug,
-            &format!("[{conn_sid}] transport/internet/udp: dispatch request to: {dest}"),
+            &format!("[{conn_sid}] app/routing: dispatch request to: {dest}"),
         );
         crate::logsink::write_access_detour(
             &log_timestamp(),
@@ -1470,11 +1471,20 @@ async fn udp_unsupported_http(
         );
         crate::session::log_info(
             conn_sid,
-            &format!("transport/internet/udp: establishing new connection for {dest}"),
+            &format!("app/routing: establishing new connection for {dest}"),
+        );
+        // dispatcher 行按路由命中情况区分：命中规则是 `taking detour [<out>] for [<dest>]`
+        // （带 rule tag 时还会前置 `Hit route rule`），未命中才是 `default route for <dest>`。
+        let rule_tag = ctx.route_hit_rule(
+            &host,
+            port,
+            "udp",
+            inbound_tag,
+            &crate::route::RouteMeta::default(),
         );
         crate::session::log_info(
             conn_sid,
-            &format!("app/dispatcher: default route for {dest}"),
+            &udp_dispatcher_line(&dest, outbound_tag, rule_tag.as_deref()),
         );
     }
     crate::session::log_info(
@@ -1483,7 +1493,7 @@ async fn udp_unsupported_http(
     );
     crate::session::log_info(
         conn_sid,
-        "transport/internet/udp: failed to handle UDP input > io: read/write on closed pipe",
+        "app/routing: failed to handle UDP input > io: read/write on closed pipe",
     );
     // 官方 socks 入站 udp 处理在给 link 写完错误后还有 2s 的收尾等待。
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;

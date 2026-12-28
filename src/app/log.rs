@@ -10,7 +10,7 @@ use crate::*;
 pub(crate) const VERSION: &str = "0.1.0";
 
 /// 与官方 `core/version.go` 对齐的兼容版本号：v2rayN 与官方 CLI 都以
-/// `Xray <版本>` 作为核心版本行，这里沿用官方 26.11.9 的兼容标识，
+/// `Xray <版本>` 作为核心版本行，这里沿用对齐基线 v26.12.22 的版本标识，
 /// 但括号内如实标注 rxray 与自身版本，不冒充官方构建。
 pub(crate) fn go_arch(arch: &str) -> &str {
     match arch {
@@ -20,7 +20,7 @@ pub(crate) fn go_arch(arch: &str) -> &str {
     }
 }
 
-pub(crate) const XRAY_COMPAT_VERSION: &str = "26.11.9";
+pub(crate) const XRAY_COMPAT_VERSION: &str = "26.12.22";
 
 pub(crate) fn version_statement() -> String {
     format!(
@@ -459,7 +459,10 @@ pub(crate) fn log_transport_listening(net: Option<&str>, listen: &str) {
     }
 }
 
-/// 官方收到 SIGTERM/SIGINT 时先打 `app/log: Logger closing` 再退出（Debug）。
+/// 收到 SIGTERM/SIGINT 时的收尾：官方 `log.Instance.Close()` 里虽有
+/// `errors.LogDebug("Logger closing")`，但 SIGTERM 处理路径上这行**几乎打不出来**
+/// （26.11.9 与 26.12.22 实测：Console/file 目标连续多次都不出现，只偶发），
+/// 所以这里只刷盘、不补这行——多打一行比少打一行更容易被对拍抓到。
 pub(crate) fn install_shutdown_logger() {
     // 没开 tokio 的 `signal` feature：用 libc 的 handler 置位，再由任务轮询。
     static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -477,10 +480,6 @@ pub(crate) fn install_shutdown_logger() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        // 官方 `log.Instance.Close()` 先 `errors.LogDebug("Logger closing")` 再关句柄；
-        // 日志是异步的，这条落不落盘/落不落屏本身是随机的（实测官方 file 目标 1/6、
-        // Console 3/6 出现），rxray 固定打一次（对拍工具里按「可选行」处理）。
-        log_line(LogLevel::Debug, "app/log: Logger closing");
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         {
             use std::io::Write;
@@ -528,14 +527,10 @@ pub(crate) fn emit_inbound_debug(cfg: &Config) {
         if stats {
             crate::stats::announce_inbound(inbound.tag.as_deref().unwrap_or("in"));
         }
-        // 官方只有 TCP 方向的入站建 `stream worker`；纯 UDP 入站（dokodemo udp、hysteria、
-        // 只开 udp 的 ss、xhttp/h3 等）由 packet worker 处理，不打这一行。
-        if inbound_has_stream(inbound) {
-            log_line(
-                LogLevel::Debug,
-                &format!("app/proxyman/inbound: creating stream worker on {listen}:{port}"),
-            );
-        }
+        // 26.12.22 实测：官方启动期只打 `app/log: Logger started`，**不再**打
+        // `app/proxyman/inbound: creating stream worker on <addr>`（26.11.9 时代还有）；
+        // 这里保持静默，但保留 tag 推导逻辑给 stats 计数用。
+        let _ = (inbound_has_stream(inbound), &listen, port);
     }
     if stats {
         for ob in &cfg.outbounds {
@@ -597,7 +592,7 @@ mod tests {
     #[test]
     fn version_statement_shape() {
         let out = version_statement();
-        assert!(out.starts_with("Xray 26.11.9 (rxray, Rust core) rxray-0.1.0 ("));
+        assert!(out.starts_with("Xray 26.12.22 (rxray, Rust core) rxray-0.1.0 ("));
         assert!(out.contains(&format!(
             "{}/{}",
             std::env::consts::OS,

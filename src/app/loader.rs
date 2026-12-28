@@ -6,7 +6,7 @@ use crate::util::lockok::LockOk;
 use crate::*;
 
 /// 本仓宣称兼容的核心版本（官方 `core.Version_x/y/z`）。
-pub const CORE_VERSION: &str = "26.11.9";
+pub const CORE_VERSION: &str = "26.12.22";
 
 /// 官方 `app/version.compareVersions`：按 `.` 切段、短的一侧补 0、逐段比整数。
 pub(crate) fn compare_versions(v1: &str, v2: &str) -> Result<i32, String> {

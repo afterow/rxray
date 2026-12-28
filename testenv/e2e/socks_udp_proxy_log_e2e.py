@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """批次 432：socks UDP associate → proxy 出站（vless/vmess/trojan/ss）的整条 UDP 日志链。
 
-官方（`proxy/socks/server.go:246/266` + `transport/internet/udp` + dispatcher + 各出站）：
+官方（`proxy/socks/server.go:246/266` + `app/routing` + dispatcher + 各出站）：
 - `[Info] [<id>] proxy/socks: client UDP connection from udp:<peer>`（首次包一次）
 - `[Debug] [<id>] proxy/socks: send packet to udp:<dest> with <n> bytes`（每包）
-- `[Debug] [<id>] transport/internet/udp: dispatch request to: udp:<dest>`
-- `[Info] [<id>] transport/internet/udp: establishing new connection for udp:<dest>`
+- `[Debug] [<id>] app/routing: dispatch request to: udp:<dest>`
+- `[Info] [<id>] app/routing: establishing new connection for udp:<dest>`
 - access `from udp:<peer> accepted udp:<dest> [socks-in -> <tag>]`（命中规则是 `->`）
 - `[Info] [<id>] app/dispatcher: taking detour [<tag>] for [udp:<dest>]`
 - vless/vmess/trojan：`transport/internet/raw: dialing TCP to tcp:<server>` +
@@ -210,9 +210,9 @@ def main():
             send = one(lines, "proxy/socks: send packet to")
             check(f"{which} {proto} send packet", len(send) == 1
                   and send[0].endswith(f"to {dest} with 2 bytes"), str(send))
-            disp = one(lines, "transport/internet/udp: dispatch request to:")
+            disp = one(lines, "app/routing: dispatch request to:")
             check(f"{which} {proto} dispatch request", len(disp) == 1 and disp[0].endswith(f"to: {dest}"), str(disp))
-            est = one(lines, "transport/internet/udp: establishing new connection for")
+            est = one(lines, "app/routing: establishing new connection for")
             check(f"{which} {proto} establishing", len(est) == 1 and est[0].endswith(f"for {dest}"), str(est))
             acc = one(lines, f"from udp:127.0.0.1:{peer_port} accepted {dest}")
             check(f"{which} {proto} access 行", len(acc) == 1
