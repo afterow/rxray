@@ -847,31 +847,60 @@ fn build_http_client(settings: &Value) -> Result<Value, String> {
     Ok(typed("xray.proxy.http.ClientConfig", cfg))
 }
 
-/// Go `uuid.ParseString` 的规范化：接受标准/无连字符/urn:uuid:/大括号形式，输出小写 8-4-4-4-12。
+/// 官方 `common/uuid.ParseString` 的等价实现（vless/vmess 账号 id 走这条）：
+///
+/// - 长度 1..=30 **字节**视为短 id，用 UUIDv5（SHA-1、nil 命名空间）派生，输出小写
+///   8-4-4-4-12；中文/emoji 这类多字节输入按字节数判定，与 Go 的 `len(str)` 一致。
+/// - 长度 32..=36 按 8-4-4-4-12 逐字节读：`-` 只允许落在第 4/6/8/10 个字节之后，
+///   其余位置出现 `-` 或非十六进制字节时报 `encoding/hex: invalid byte: U+00XX 'c'`；
+///   读完 16 字节就返回（33..35 这种多出来的字符官方直接忽略），中途不足报 `invalid UUID`。
+/// - 其余长度（0、31、37 及以上）一律 `invalid UUID`：`urn:uuid:` 前缀、大括号/中括号
+///   包裹、首尾空白这些写法官方都不接受，长度对不上就直接报错。
+///
+/// 错误文案自带 `common/uuid: ` 包名，外层拼错误链时据此判断是否再叠 `infra/conf: `。
 fn normalize_uuid(text: &str) -> Result<String, String> {
-    let mut s = text.trim().to_string();
-    for prefix in ["urn:uuid:", "URN:UUID:"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.to_string();
-            break;
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    if !(32..=36).contains(&n) {
+        if (1..=30).contains(&n) {
+            return Ok(super::gencmd::fmt_uuid(&super::gencmd::uuid_v5_nil(text)));
         }
+        return Err(format!("common/uuid: invalid UUID: {text}"));
     }
-    if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
-        s = s[1..s.len() - 1].to_string();
+    let mut out = [0u8; 16];
+    let mut i = 0usize;
+    for (j, slot) in out.iter_mut().enumerate() {
+        if matches!(j, 4 | 6 | 8 | 10) && i < n && bytes[i] == b'-' {
+            i += 1;
+        }
+        if i + 1 >= n {
+            return Err(format!("common/uuid: invalid UUID: {text}"));
+        }
+        let bad = if hex_nibble(bytes[i]).is_none() {
+            bytes[i]
+        } else if hex_nibble(bytes[i + 1]).is_none() {
+            bytes[i + 1]
+        } else {
+            *slot = (hex_nibble(bytes[i]).unwrap() << 4) | hex_nibble(bytes[i + 1]).unwrap();
+            i += 2;
+            continue;
+        };
+        return Err(format!(
+            "encoding/hex: invalid byte: U+{:04X} '{}'",
+            bad,
+            char::from(bad)
+        ));
     }
-    let hex: String = s.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!("invalid UUID: {text}"));
+    Ok(super::gencmd::fmt_uuid(&out))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    let lower = hex.to_lowercase();
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        &lower[0..8],
-        &lower[8..12],
-        &lower[12..16],
-        &lower[16..20],
-        &lower[20..32]
-    ))
 }
 
 /// `protocol.User`：level/email 来自原始 JSON，account 是 TypedMessage。
@@ -986,10 +1015,8 @@ fn build_vless_account(
     testseed: &[u64],
     outbound: bool,
 ) -> Result<Value, String> {
+    // 缺 id / 空 id 官方都交给 `uuid.ParseString` 报 `common/uuid: invalid UUID: `。
     let id = obj.get_ci("id").and_then(|v| v.as_str()).unwrap_or("");
-    if id.is_empty() {
-        return Err("VLESS users: invalid user (missing id)".into());
-    }
     let id = normalize_uuid(id)?;
     let mut flow = obj
         .get_ci("flow")
@@ -1402,10 +1429,8 @@ fn vmess_security(text: &str) -> &'static str {
 fn build_vmess_account(obj: &Map<String, Value>, outbound: bool) -> Result<Value, String> {
     // 官方 `encoding/json` 的字段匹配先精确后忽略大小写（`get_ci`），`ID`/`SECURITY`
     // 这类大写写法与官方一样能认出来。
+    // 缺 id / 空 id 同样交给 `uuid.ParseString`，与 vless 一致。
     let id = obj.get_ci("id").and_then(|v| v.as_str()).unwrap_or("");
-    if id.is_empty() {
-        return Err("invalid VMess user (missing id)".into());
-    }
     let id = normalize_uuid(id)?;
     let security = obj
         .get_ci("security")
@@ -8314,6 +8339,21 @@ fn build_mask(raw: &Value, tcp: bool) -> Result<Value, String> {
     }
 }
 
+/// 单条 finalmask 的 Build 错误包装：官方是 `infra/conf: failed to build mask with type <t> > <inner>`，
+/// 内层错误自带包名（`json:`、`common/`、`encoding/`、`infra/conf:`）时不再叠前缀。
+fn final_mask_build_error(kind: &str, err: &str) -> String {
+    let inner = if err.starts_with("json: cannot unmarshal")
+        || err.starts_with("infra/conf:")
+        || err.starts_with("common/")
+        || err.starts_with("encoding/")
+    {
+        err.to_string()
+    } else {
+        format!("infra/conf: {err}")
+    };
+    format!("infra/conf: failed to build mask with type {kind} > {inner}")
+}
+
 fn build_final_mask(raw: &Value) -> Result<(Vec<Value>, Vec<Value>, Option<Value>), String> {
     let obj = raw
         .as_object()
@@ -8321,18 +8361,16 @@ fn build_final_mask(raw: &Value) -> Result<(Vec<Value>, Vec<Value>, Option<Value
     let mut tcps = Vec::new();
     if let Some(arr) = obj.get_ci("tcp").and_then(|v| v.as_array()) {
         for mask in arr {
-            let m = build_mask(mask, true).map_err(|e| {
-                format!("failed to build mask with type {}: {e}", mask_type_of(mask))
-            })?;
+            let m = build_mask(mask, true)
+                .map_err(|e| final_mask_build_error(&mask_type_of(mask), &e))?;
             tcps.push(m);
         }
     }
     let mut udps = Vec::new();
     if let Some(arr) = obj.get_ci("udp").and_then(|v| v.as_array()) {
         for mask in arr {
-            let m = build_mask(mask, false).map_err(|e| {
-                format!("failed to build mask with type {}: {e}", mask_type_of(mask))
-            })?;
+            let m = build_mask(mask, false)
+                .map_err(|e| final_mask_build_error(&mask_type_of(mask), &e))?;
             udps.push(m);
         }
     }
@@ -9816,9 +9854,14 @@ pub fn build_inbound_for_api(raw: &Value) -> Result<Value, String> {
 /// for protocol <p> > <inner>`；handler 构建阶段（`VLESS settings: ...` 这类）报
 /// `infra/conf: failed to build inbound handler for protocol <p> > <inner>`。
 pub fn inbound_build_error(protocol: &str, err: &str) -> String {
-    // `encoding/json` 的报错是解码器原文，官方不加 `infra/conf:` 前缀。
+    // `encoding/json` 的报错是解码器原文，官方不加 `infra/conf:` 前缀；
+    // `common/uuid:`、`encoding/hex:` 这类自带包名的错误同样不叠。
     let json_err = err.starts_with("json: cannot unmarshal");
-    let inner = if json_err || err.starts_with("infra/conf:") {
+    let inner = if json_err
+        || err.starts_with("infra/conf:")
+        || err.starts_with("common/")
+        || err.starts_with("encoding/")
+    {
         err.to_string()
     } else {
         format!("infra/conf: {err}")
@@ -9922,7 +9965,10 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
     }
     let empty = Value::Object(Map::new());
     let settings = obj.get_ci("settings").unwrap_or(&empty);
-    let proxy = build_protocol_settings(&protocol, true, settings)?;
+    // handler 阶段（`VLESS settings:`、账号 UUID 解析等）官方在 tag 层内再叠一层
+    // `failed to build inbound handler for protocol <p>`。
+    let proxy = build_protocol_settings(&protocol, true, settings)
+        .map_err(|e| inbound_build_error(&protocol, &e))?;
     let proto_name = receiver
         .get("streamSettings")
         .and_then(|s| s.get("protocolName"))
@@ -10055,7 +10101,7 @@ infra/conf: {e}"
     let tag = obj.get_ci("tag").and_then(|v| v.as_str()).unwrap_or("");
     let proxy = build_protocol_settings(&protocol, false, settings).map_err(|e| {
         // 官方 handler 层再包一层；`common/geodata:` 这类自带包名的错误不再叠 `infra/conf:`。
-        let inner = if e.starts_with("common/") {
+        let inner = if e.starts_with("common/") || e.starts_with("encoding/") {
             e
         } else {
             format!("infra/conf: {e}")
@@ -10800,7 +10846,25 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
     if let Some(inbounds) = obj.get_ci("inbounds").and_then(|v| v.as_array()) {
         let mut list = Vec::new();
         for raw in inbounds {
-            list.push(build_inbound(raw)?);
+            let tag = raw.get_ci("tag").and_then(|v| v.as_str()).unwrap_or("");
+            list.push(build_inbound(raw).map_err(|e| {
+                if e.starts_with("infra/conf: failed to build inbound config with tag ") {
+                    e
+                } else {
+                    // `InboundDetourConfig.Build()` 的外层包装；内层若已是
+                    // `infra/conf: failed to build inbound handler ...` 就直接拼。
+                    let inner = if e.starts_with("infra/conf:")
+                        || e.starts_with("common/")
+                        || e.starts_with("encoding/")
+                        || e.starts_with("json: cannot unmarshal")
+                    {
+                        e
+                    } else {
+                        format!("infra/conf: {e}")
+                    };
+                    format!("infra/conf: failed to build inbound config with tag {tag} > {inner}")
+                }
+            })?);
         }
         core.insert("inbound".into(), Value::Array(list));
     }
@@ -11624,48 +11688,71 @@ mod normalize_uuid_gap_tests {
     }
 
     #[test]
-    fn nu_urn_whitespace_and_brackets() {
+    fn nu_short_ids_derive_v5() {
+        // 官方实测：`id: "1-2"` 在 convert pb 里落成这个 UUIDv5（SHA-1、nil 命名空间）。
         assert_eq!(
-            normalize_uuid("urn:uuid:123e4567-e89b-12d3-a456-426614174000").as_deref(),
-            Ok(UUID_LOWER)
+            normalize_uuid("1-2").as_deref(),
+            Ok("7ad4ba3d-6ff4-542c-b4cf-75c5e3579908")
         );
         assert_eq!(
-            normalize_uuid("URN:UUID:123E4567-E89B-12D3-A456-426614174000").as_deref(),
-            Ok(UUID_LOWER)
+            normalize_uuid("bad-uuid").as_deref(),
+            Ok("6bd3bc0d-0608-54d2-b030-b73cc849e69f")
+        );
+        // 多字节输入按字节数判定（"中文" 6 字节、emoji 4 字节，都在 30 字节内）。
+        assert_eq!(
+            normalize_uuid("中文").as_deref(),
+            Ok("12241e55-a0ad-5e44-9702-3740569b15ca")
         );
         assert_eq!(
-            normalize_uuid("{123e4567-e89b-12d3-a456-426614174000}").as_deref(),
-            Ok(UUID_LOWER)
+            normalize_uuid("😀").as_deref(),
+            Ok("ed9395b9-a2ae-56ca-9445-71a0432a2aba")
         );
+        // 30 字节是派生上限，31 字节官方直接报 invalid UUID。
+        assert!(normalize_uuid(&"a".repeat(30)).is_ok());
         assert_eq!(
-            normalize_uuid("[123e4567e89b12d3a456426614174000]").as_deref(),
-            Ok(UUID_LOWER)
-        );
-        assert_eq!(
-            normalize_uuid("  123e4567-e89b-12d3-a456-426614174000  ").as_deref(),
-            Ok(UUID_LOWER)
-        );
-        // URN 前缀与花括号包裹可叠加。
-        assert_eq!(
-            normalize_uuid("urn:uuid:{123e4567-e89b-12d3-a456-426614174000}").as_deref(),
-            Ok(UUID_LOWER)
+            normalize_uuid(&"a".repeat(31)).unwrap_err(),
+            format!("common/uuid: invalid UUID: {}", "a".repeat(31))
         );
     }
 
     #[test]
-    fn nu_rejects_malformed() {
-        assert!(normalize_uuid("123e4567-e89b-12d3-a456-42661417400").is_err()); // 少一位
-        assert!(normalize_uuid("123e4567-e89b-12d3-a456-42661417400g").is_err()); // 非 hex
-        assert!(normalize_uuid("").is_err());
-        assert!(normalize_uuid("not-a-uuid").is_err());
-        assert!(normalize_uuid("{123e4567-e89b-12d3-a456-426614174000").is_err()); // 括号不配对
-                                                                                   // 错误信息含固定前缀并回显原始输入。
-        let err = normalize_uuid("bad-uuid").unwrap_err();
-        assert!(
-            err.contains("invalid UUID"),
-            "错误文案应含 invalid UUID: {err}"
+    fn nu_official_rejects_wrapper_forms() {
+        // urn:uuid: 前缀、大括号/中括号包裹、首尾空白：官方 ParseString 不认，全部 invalid UUID。
+        for text in [
+            "urn:uuid:123e4567-e89b-12d3-a456-426614174000",
+            "URN:UUID:123E4567-E89B-12D3-A456-426614174000",
+            "{123e4567-e89b-12d3-a456-426614174000}",
+            "[123e4567e89b12d3a456426614174000]",
+            "  123e4567-e89b-12d3-a456-426614174000  ",
+            "urn:uuid:{123e4567-e89b-12d3-a456-426614174000}",
+            "",
+            &"c".repeat(37),
+        ] {
+            assert_eq!(
+                normalize_uuid(text).unwrap_err(),
+                format!("common/uuid: invalid UUID: {text}"),
+                "输入 {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nu_reports_hex_errors_like_go() {
+        // 官方逐字节 hex 解码，非法字节回 Go 的 `%#U` 形式。
+        assert_eq!(
+            normalize_uuid("zzze4567-e89b-12d3-a456-426614174000").unwrap_err(),
+            "encoding/hex: invalid byte: U+007A 'z'"
         );
-        assert!(err.contains("bad-uuid"), "错误文案应回显原始输入: {err}");
+        // 连字符出现内容位置（不在 4/6/8/10 字节之后）时，`-` 本身按非法字节报。
+        assert_eq!(
+            normalize_uuid("123e4567-e89b12-d3-a456-426614174000").unwrap_err(),
+            "encoding/hex: invalid byte: U+002D '-'"
+        );
+        // 长度 32..=36 但十六进制位不足 16 字节。
+        assert_eq!(
+            normalize_uuid("123e4567-e89b-12d3-a456-4266141740").unwrap_err(),
+            "common/uuid: invalid UUID: 123e4567-e89b-12d3-a456-4266141740"
+        );
     }
 }
 
@@ -26582,7 +26669,7 @@ mod vless_inbound_build_gap_tests {
     #[test]
     fn vi_user_missing_id_error() {
         let err = build_vless_inbound(&json!({"decryption": "none", "users": [{}]})).unwrap_err();
-        assert!(err.contains("missing id"), "{err}");
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
     }
 
     #[test]
@@ -26818,7 +26905,7 @@ mod vless_outbound_build_gap_tests {
             "encryption": "none"
         }))
         .unwrap_err();
-        assert!(err.contains("missing id"), "{err}");
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
     }
 
     #[test]
@@ -26940,7 +27027,7 @@ mod vless_outbound_build_gap_tests {
             "vnext": [{"address": "5.6.7.8", "users": [null]}]
         }))
         .unwrap_err();
-        assert!(err.contains("missing id"), "{err}");
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
     }
 
     #[test]
@@ -27293,7 +27380,7 @@ mod vmess_outbound_build_gap_tests {
     #[test]
     fn vmo_missing_id_errors() {
         let err = build_vmess_outbound(&json!({"address": "1.2.3.4"})).unwrap_err();
-        assert!(err.contains("missing id"), "{err}");
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
     }
 
     #[test]
@@ -27351,7 +27438,10 @@ mod vmess_outbound_build_gap_tests {
             "vnext": [{"address": "5.6.7.8", "users": ["x"]}]
         }))
         .unwrap_err();
-        assert!(err.contains("missing id"), "{err}");
+        assert!(
+            err.contains("cannot unmarshal string into Go value of type protocol.User"),
+            "{err}"
+        );
     }
 }
 
@@ -27458,7 +27548,7 @@ mod vmess_inbound_build_gap_tests {
     #[test]
     fn vmi_user_missing_id_error() {
         let err = build_vmess_inbound(&json!({"users": [{}]})).unwrap_err();
-        assert!(err.contains("missing id"), "{err}");
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
     }
 
     #[test]
@@ -31229,7 +31319,7 @@ mod vless_account_build_gap_tests {
     #[test]
     fn va_missing_id_errors() {
         let err = build_vless_account(&obj(json!({})), "", &[], true).unwrap_err();
-        assert!(err.contains("missing id"), "{err}");
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
     }
 
     #[test]
@@ -31456,7 +31546,7 @@ mod vmess_account_build_gap_tests {
     #[test]
     fn vm_missing_id_errors() {
         let err = build_vmess_account(&obj(json!({})), false).unwrap_err();
-        assert!(err.contains("missing id"), "{err}");
+        assert!(err.contains("common/uuid: invalid UUID: "), "{err}");
     }
 
     #[test]

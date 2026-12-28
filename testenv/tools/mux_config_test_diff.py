@@ -116,8 +116,13 @@ def main():
         for mode in (["-test", "-c", path], ["-dump", "-c", path]):
             tag = "test" if mode[0] == "-test" else "dump"
             total += 1
-            base = run(OFFICIAL, mode, tmp)
-            got = run(mine, mode, tmp)
+            # 官方 `-test` 成功退出时异步 logger 偶发丢 Info/Warning 行（同一配置连跑 5 次
+            # 会有 1 次只剩 3 行），比对失败就重试，最多 4 次；任一次逐字相同即算一致。
+            for _ in range(4):
+                base = run(OFFICIAL, mode, tmp)
+                got = run(mine, mode, tmp)
+                if base == got:
+                    break
             if base == got:
                 ok += 1
                 print(f"OK   [{tag}] {name}")

@@ -47,6 +47,19 @@ pub(crate) fn fmt_uuid(bytes: &[u8; 16]) -> String {
     )
 }
 
+/// UUIDv5（SHA-1，nil 命名空间）：SHA1(16 字节零 || 名字) 取前 16 字节并置版本/variant 位。
+pub(crate) fn uuid_v5_nil(name: &str) -> [u8; 16] {
+    let mut h = sha1::Sha1::new();
+    h.update(NIL_UUID);
+    h.update(name.as_bytes());
+    let d = h.finalize();
+    let mut u = [0u8; 16];
+    u.copy_from_slice(&d[..16]);
+    u[6] = (u[6] & 0x0f) | 0x50;
+    u[8] = (u[8] & 0x3f) | 0x80;
+    u
+}
+
 /// 官方 ASCII 大小写不敏感地解析 UUID 文本：8-4-4-4-12 十六进制分组。
 fn parse_uuid_text(text: &str) -> Option<[u8; 16]> {
     const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
@@ -93,17 +106,7 @@ pub fn cmd_uuid(input: &str) -> String {
             return fmt_uuid(&u);
         }
     }
-    let mut h = sha1::Sha1::new();
-    {
-        h.update(NIL_UUID);
-        h.update(input.as_bytes());
-        let d = h.finalize();
-        let mut u = [0u8; 16];
-        u.copy_from_slice(&d[..16]);
-        u[6] = (u[6] & 0x0f) | 0x50;
-        u[8] = (u[8] & 0x3f) | 0x80;
-        fmt_uuid(&u)
-    }
+    fmt_uuid(&uuid_v5_nil(input))
 }
 
 /// 官方 `genCurve25519`：先按 cr.yp.to/ecdh.html 规则做钳位，再由私钥求公钥，

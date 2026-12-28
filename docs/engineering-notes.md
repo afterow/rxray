@@ -1721,6 +1721,34 @@ socksout / mux / trojan_server / `socks_connect_line`）统一改走它，源地
   已经在输出里；出站失败时全部入站的 transport / REALITY / 协议告警都已在输出里。
   jsonspan 的失败快速路径因此要按入站顺序补打，而不是等到实体校验末尾统一入队。
 
+## 账号 id 的 UUID 规范化（2026-12-28）
+
+`convert pb` 抓到的两条 fuzz 差异都出在 id 校验上，实测官方 `common/uuid.ParseString` 后
+按三条分支重写了 `confpb::normalize_uuid`：
+
+- **1..=30 字节 → UUIDv5 派生**。官方把短名（含 `"1-2"`、`"中文"`、emoji、甚至 `"a-b"`）
+  用 SHA-1、**零命名空间**派生：`SHA1(16 字节零 || name)` 取前 16 字节，再置 version 5 与
+  variant 位。实测 `"1-2"` → `7ad4ba3d-6ff4-542c-b4cf-75c5e3579908`、`"中文"` →
+  `12241e55-a0ad-5e44-9702-3740569b15ca`，与 Python `uuid.uuid5(uuid.UUID(int=0), s)` 完全一致；
+  长度按**字节数**算。31 字节与 0 字节直接 `invalid UUID`。
+- **32..=36 字节 → 逐字节 hex 解码**。`-` 只允许出现在第 4/6/8/10 个字节之后；读完 16 字节
+  就返回，**多余的字符官方忽略**（所以 33/34/35 字节的纯 hex 也能成功）。内容位置出现 `-`
+  或非十六进制字节时报 `encoding/hex: invalid byte: U+00XX 'c'`（`%#U` 形式）。
+- **其余长度 → `common/uuid: invalid UUID: <原文>`**。`urn:uuid:` 前缀、`{}`/`[]` 包裹、
+  首尾空白这些写法官方**都不接受**（长度对不上，直接报错），早先按宽松 `uuid.Parse` 语义
+  接受它们是错的。
+
+错误文案的包名也补齐了：`common/uuid:` 与 `encoding/hex:` 自带包名，外层不再叠
+`infra/conf:`；入站错误链是两层 `infra/conf: failed to build inbound config with tag <tag> >
+infra/conf: failed to build inbound handler for protocol <p> > <inner>`（出站同形），
+finalmask 的是 `infra/conf: failed to build mask with type <t> > <inner>`（内层 `json:`
+不叠前缀）。缺 id / 空 id 不再有单独的 `missing id` 文案，官方一律走 uuid 报
+`common/uuid: invalid UUID: `（注意末尾空格）。
+
+工具 `testenv/tools/uuid_normalize_diff.py` 把 21 种 id 形态 × 4 个位置（vless/vmess 的
+入站与出站）共 84 项逐字对拍，当前 84/84 一致；`convert_fuzz_diff.py --seed 20261228
+--rounds 60` 也回到 0 差异。
+
 ## mux / xudp 侧的已知差异（2026-12-28）
 
 这一轮把 mux 的收尾路径、大流量、非裸传输、入站方向都补成了对拍工具，逐条实测下来还剩
