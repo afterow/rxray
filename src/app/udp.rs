@@ -24,7 +24,7 @@ pub(crate) async fn handle_udp(
     udp443: &str,
     // `udp443: skip` 的包要回落成「普通出站 UDP」（官方 `goto out` 后走
     // `h.proxy.Process`），需要整条出站对象来按协议开 UDP 通道。
-    out: &std::sync::Arc<crate::app::outbound::ProxyOut>,
+    out: Option<&std::sync::Arc<crate::app::outbound::ProxyOut>>,
 ) -> io::Result<()> {
     if !flow.is_empty() {
         return Err(io::Error::new(
@@ -75,6 +75,7 @@ pub(crate) async fn handle_udp(
             xudp_concurrency,
             udp443,
             out,
+            None,
         )
         .await;
     }
@@ -168,7 +169,7 @@ pub(crate) async fn handle_udp(
                             .await?
                         };
                         let gid = xudp_global_id(&format!("udp:{peer}"));
-                        let mut sess = worker.open_udp_session(mux::Target::new(&host, port), gid)?;
+                        let mut sess = worker.open_udp_session(mux::Target::new(&host, port), gid, sid)?;
                         let handle = sess.handle();
                         xudp.insert(key.clone(), handle);
                         let up = socket.clone();
@@ -763,7 +764,7 @@ pub(crate) fn xudp_global_id(source: &str) -> [u8; 8] {
 /// 官方 `common/mux/client.go:272` 的 UDP 分支：mux 打开时 UDP 目标不走直连 UDP，
 /// 而是在 mux.cool 载波上开 xudp 子流，每个数据报一帧。
 #[allow(clippy::too_many_arguments)]
-async fn handle_udp_mux(
+pub(crate) async fn handle_udp_mux(
     ctx: &Ctx,
     client: &mut TcpStream,
     server: &str,
@@ -780,7 +781,10 @@ async fn handle_udp_mux(
     mux_concurrency: usize,
     xudp_concurrency: usize,
     udp443: &str,
-    out: &std::sync::Arc<crate::app::outbound::ProxyOut>,
+    out: Option<&std::sync::Arc<crate::app::outbound::ProxyOut>>,
+    // socks / http 出站的 mux 载波：走 `mux_acquire_hop`（官方对任何开了 mux 的
+    // 出站都用 `mux.Dispatch` 承载 UDP，载体同样是 `v1.mux.cool:9527`）。
+    hop: Option<&crate::sockopt::DialerHop>,
 ) -> io::Result<()> {
     // 官方 `handler.go`：`xudpConcurrency > 0` 时 UDP 走 `h.xudp`——**独立**的
     // 管理器，有自己的载波池和自己的并发上限（原值，不归一成 128）；否则
@@ -856,6 +860,11 @@ async fn handle_udp_mux(
                         ),
                     );
                     let key = (host.clone(), port);
+                    let Some(out) = out else {
+                        // socks / http 出站的 `udp443: skip` 暂无回落协议（官方走
+                        // `h.proxy.Process`，socks 出站的 UDP 是独立 ASSOCIATE），丢弃这一包。
+                        continue;
+                    };
                     if !direct.contains_key(&key) {
                         let conn = open_udp_outbound(out, &host, port, _inbound_tag, via).await?;
                         let (tx, mut rx, _) = conn.into_parts();
@@ -880,6 +889,54 @@ async fn handle_udp_mux(
                 }
                 let key = (host.clone(), port);
                 if !targets.contains_key(&key) {
+                    // socks / http 出站：载波走 hop 那套拨号（先 socks/http 握手到
+                    // `v1.mux.cool:9527`，再在其上开 xudp 子流）。
+                    if let Some(h) = hop {
+                        let acquired =
+                            crate::app::transport::mux_acquire_hop(h, concurrency, pool_scope)
+                                .await;
+                        let worker = match acquired {
+                            Ok(w) => w,
+                            Err(_) => {
+                                crate::session::log_info(
+                                    sid,
+                                    &format!(
+                                        "common/mux: failed to fetch all input > read tcp {}: use of closed network connection",
+                                        local
+                                    ),
+                                );
+                                continue;
+                            }
+                        };
+                        crate::session::log_info(
+                            sid,
+                            &format!(
+                                "common/mux: dispatching request to udp:{}",
+                                crate::logsink::fmt_host(&host, port)
+                            ),
+                        );
+                        let gid = xudp_global_id(&format!("udp:{peer}"));
+                        let mut sess =
+                            worker.open_udp_session(mux::Target::new(&host, port), gid, sid)?;
+                        let handle = sess.handle();
+                        targets.insert(key.clone(), handle);
+                        let up = socket.clone();
+                        let hdr = socks::udp_header(&host, port);
+                        pumps.push(tokio::spawn(async move {
+                            while let Some(data) = sess.recv_packet().await {
+                                let mut o = Vec::with_capacity(hdr.len() + data.len());
+                                o.extend_from_slice(&hdr);
+                                o.extend_from_slice(&data);
+                                if up.send_to(&o, peer).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                        if let Some(h) = targets.get(&key) {
+                            let _ = h.send_packet(&payload);
+                        }
+                        continue;
+                    }
                     let acquired = match (trojan_password.as_deref(), vmess_security) {
                         (None, None) if ss_server.is_some() => {
                             let (addr, method, password) = ss_server.as_ref().expect("ss_server");
@@ -939,7 +996,7 @@ async fn handle_udp_mux(
                     );
                     let gid = xudp_global_id(&format!("udp:{peer}"));
                     let mut sess =
-                        worker.open_udp_session(mux::Target::new(&host, port), gid)?;
+                        worker.open_udp_session(mux::Target::new(&host, port), gid, sid)?;
                     let handle = sess.handle();
                     targets.insert(key.clone(), handle);
                     let up = socket.clone();
@@ -981,7 +1038,7 @@ pub(crate) async fn open_socks_udp_stream(
     port: u16,
 ) -> io::Result<OutUdp> {
     let (mut tcp, bnd) =
-        crate::app::socksout::socks_udp_associate_endpoint(server, user, pass).await?;
+        crate::app::socksout::socks_udp_associate_endpoint(server, user, pass, None).await?;
     // BND 可能是 IPv6：本地 socket 的族要跟它一致，否则 connect 必失败。
     let bind_addr = if bnd.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let udp = tokio::net::UdpSocket::bind(bind_addr).await?;

@@ -1083,6 +1083,7 @@ pub(crate) async fn udp_roundtrip_through_dispatcher(
                 &addr,
                 user.as_deref(),
                 pass.as_deref(),
+                None,
             )
             .await?;
             let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;

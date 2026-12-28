@@ -1288,6 +1288,9 @@ impl Worker {
         self: &Arc<Self>,
         target: Target,
         global_id: [u8; 8],
+        // 子流日志的 session id：官方这层用关联自己的 logger（`dispatching request`
+        // 与收尾的 `failed to fetch all input` 同 id）。
+        sid: u32,
     ) -> io::Result<MuxUdpSession> {
         let id = self.next_session.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -1300,6 +1303,7 @@ impl Worker {
                 global_id,
                 started: std::sync::atomic::AtomicBool::new(false),
                 closed: std::sync::atomic::AtomicBool::new(false),
+                sid,
                 worker: Arc::clone(self),
             }),
             rx,
@@ -1343,6 +1347,8 @@ pub struct UdpSessionCore {
     started: std::sync::atomic::AtomicBool,
     /// 收尾只做一次：`close()` 与 `Drop` 都可能走到收尾路径。
     closed: std::sync::atomic::AtomicBool,
+    /// 子流日志的 session id（关联级）。
+    sid: u32,
     worker: Arc<Worker>,
 }
 
@@ -1381,6 +1387,12 @@ impl UdpSessionCore {
         }
         self.worker.sessions.lock_ok().remove(&self.id);
         self.worker.active.fetch_sub(1, Ordering::SeqCst);
+        // 官方 `common/mux/client.go` 的 `fetchInput` 在 link 关闭后 `buf.Copy` 报
+        // closed pipe，落这一行；每条子流一次，用关联自己的 logger。
+        crate::session::log_info(
+            self.sid,
+            "common/mux: failed to fetch all input > io: read/write on closed pipe",
+        );
         let frame = encode_frame(self.id, STATUS_END, 0, None, None);
         let _ = self.worker.out.send(frame);
     }

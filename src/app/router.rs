@@ -1233,10 +1233,31 @@ impl Ctx {
                 // 走专用原生会话泵（入站 relay + 出站 ASSOCIATE + 双向泵 + 控制连接生命周期）。
                 Target::Misc(
                     MiscOutbound::Socks {
-                        addr, user, pass, ..
+                        addr,
+                        user,
+                        pass,
+                        mux,
                     },
                     tag,
                 ) if udp => {
+                    // 官方 `handler.go`：出站开了 mux 时 UDP 同样交给 `mux.Dispatch`
+                    // ——载波是到 `v1.mux.cool:9527` 的 socks 隧道，xudp 子流跑在上面；
+                    // 只有没开 mux 的 socks 出站才用独立 UDP ASSOCIATE。
+                    if let Some(concurrency) = mux {
+                        udp_via_mux_hop(
+                            &ctx,
+                            &mut client,
+                            crate::sockopt::DialerHopKind::Socks,
+                            &addr,
+                            user.as_deref(),
+                            pass.as_deref(),
+                            concurrency,
+                            &inbound_tag,
+                            &tag,
+                        )
+                        .await;
+                        return;
+                    }
                     handle_socks_udp_outbound(
                         &ctx,
                         &mut client,
@@ -1249,11 +1270,44 @@ impl Ctx {
                     )
                     .await
                 }
+                // http 出站自己也没有 UDP 数据面（官方 `proxy/http` 只有 TCP），但它开了
+                // mux 时 UDP 同样先落到 `mux.Dispatch`：载波是 `CONNECT
+                // v1.mux.cool:9527` 的 http 隧道，xudp 子流跑在上面。
+                Target::Misc(
+                    MiscOutbound::Http {
+                        addr,
+                        user,
+                        pass,
+                        mux,
+                    },
+                    tag,
+                ) if udp => {
+                    if let Some(concurrency) = mux {
+                        udp_via_mux_hop(
+                            &ctx,
+                            &mut client,
+                            crate::sockopt::DialerHopKind::Http,
+                            &addr,
+                            user.as_deref(),
+                            pass.as_deref(),
+                            concurrency,
+                            &inbound_tag,
+                            &tag,
+                        )
+                        .await;
+                        return;
+                    }
+                    // http 出站没有 mux 时就真没有 UDP 数据面了：官方 `proxy/http` 的
+                    // UDP 分支在 outbound handler 里报 `UDP is not supported by HTTP
+                    // outbound`，而 socks 层已经回过 ASSOCIATE 成功。
+                    udp_unsupported_http(&mut client, conn_sid, &inbound_tag, &tag).await;
+                    return;
+                }
                 Target::Misc(m, tag) => {
                     if udp {
                         // 仅 http 出站不支持 UDP（官方 proxy/http 无 UDP 数据面）；
-                        // socks UDP 已由上方专用臂处理。客户端侧已经回过成功响应，
-                        // 这里只能把连接关掉。
+                        // socks/http 开了 mux 的情况已由上方专用臂处理。客户端侧已经回过
+                        // 成功响应，这里只能把连接关掉。
                         eprintln!("rxray: udp via {tag}: UDP is not supported");
                         return;
                     }
@@ -1295,7 +1349,7 @@ impl Ctx {
                             p.mux_concurrency,
                             p.xudp_concurrency,
                             &p.udp443,
-                            &p,
+                            Some(&p),
                         )
                         .await
                     } else {
@@ -1357,6 +1411,133 @@ impl Ctx {
                 }
             }
         });
+    }
+}
+
+/// http 出站 + UDP + 没开 mux：官方先回 socks ASSOCIATE 成功，首个数据报进 dispatcher，
+/// 路由行照打，随后 outbound handler 报 `UDP is not supported by HTTP outbound`，
+/// udp 层收尾 `failed to handle UDP input`，最后 inbound 在 2s 上报 `connection ends`。
+async fn udp_unsupported_http(
+    client: &mut TcpStream,
+    conn_sid: u32,
+    inbound_tag: &str,
+    outbound_tag: &str,
+) {
+    let Ok(s) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+        return;
+    };
+    let Ok(local) = s.local_addr() else { return };
+    if socks::reply_udp_bind(client, local).await.is_err() {
+        return;
+    }
+    let mut buf = vec![0u8; 65536];
+    let recv = tokio::time::timeout(std::time::Duration::from_secs(3), s.recv_from(&mut buf)).await;
+    let Ok(Ok((n, peer))) = recv else { return };
+    crate::session::log_info(
+        conn_sid,
+        &format!(
+            "proxy/socks: client UDP connection from udp:{}",
+            crate::logsink::fmt_addr(peer.ip(), peer.port())
+        ),
+    );
+    if let Some((host, port, payload)) =
+        socks::parse_udp(&buf[..n]).filter(|(_, _, p)| !p.is_empty())
+    {
+        let dest = format!("udp:{}", crate::logsink::fmt_host(&host, port));
+        crate::log_line(
+            crate::LogLevel::Debug,
+            &format!(
+                "[{conn_sid}] proxy/socks: send packet to {dest} with {} bytes",
+                payload.len()
+            ),
+        );
+        crate::log_line(
+            crate::LogLevel::Debug,
+            &format!("[{conn_sid}] transport/internet/udp: dispatch request to: {dest}"),
+        );
+        crate::logsink::write_access_detour(
+            &log_timestamp(),
+            &format!("udp:{}", crate::logsink::fmt_addr(peer.ip(), peer.port())),
+            &dest,
+            Some(&crate::app::outbound::udp_access_detour(
+                inbound_tag,
+                outbound_tag,
+                true,
+            )),
+            None,
+        );
+        crate::session::log_info(
+            conn_sid,
+            &format!("transport/internet/udp: establishing new connection for {dest}"),
+        );
+        crate::session::log_info(
+            conn_sid,
+            &format!("app/dispatcher: default route for {dest}"),
+        );
+    }
+    crate::session::log_info(
+        conn_sid,
+        "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/http: UDP is not supported by HTTP outbound",
+    );
+    crate::session::log_info(
+        conn_sid,
+        "transport/internet/udp: failed to handle UDP input > io: read/write on closed pipe",
+    );
+    // 官方 socks 入站 udp 处理在给 link 写完错误后还有 2s 的收尾等待。
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    crate::session::log_info(
+        conn_sid,
+        &format!(
+            "app/proxyman/inbound: connection ends > read udp {}: use of closed network connection",
+            crate::logsink::fmt_addr(local.ip(), local.port())
+        ),
+    );
+}
+
+/// socks / http 出站开了 mux 时的 UDP：官方把 UDP 也交给 `mux.Dispatch`，载波是到
+/// `v1.mux.cool:9527` 的 socks CONNECT / http CONNECT 隧道，xudp 子流跑在上面。
+/// 这里把「载荷波句柄 → 跑 UDP 子流」的公共部分收在一处。
+#[allow(clippy::too_many_arguments)]
+async fn udp_via_mux_hop(
+    ctx: &Ctx,
+    client: &mut TcpStream,
+    kind: crate::sockopt::DialerHopKind,
+    addr: &str,
+    user: Option<&str>,
+    pass: Option<&str>,
+    concurrency: usize,
+    inbound_tag: &str,
+    outbound_tag: &str,
+) {
+    let hop = crate::sockopt::DialerHop {
+        kind,
+        addr: addr.to_string(),
+        user: user.map(|s| s.to_string()),
+        pass: pass.map(|s| s.to_string()),
+    };
+    let r = crate::app::udp::handle_udp_mux(
+        ctx,
+        client,
+        "",
+        &[0u8; 16],
+        "",
+        Default::default(),
+        None,
+        None,
+        None,
+        None,
+        inbound_tag,
+        outbound_tag,
+        None,
+        concurrency,
+        0,
+        "reject",
+        None,
+        Some(&hop),
+    )
+    .await;
+    if let Err(e) = r {
+        eprintln!("rxray: udp via {outbound_tag}: mux 载波失败: {e}");
     }
 }
 

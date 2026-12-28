@@ -1427,7 +1427,7 @@ mod dialer_proxy_tests {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         });
         let server = format!("127.0.0.1:{}", addr.port());
-        let (_tcp, bnd) = socks_udp_associate_endpoint(&server, None, None)
+        let (_tcp, bnd) = socks_udp_associate_endpoint(&server, None, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1463,7 +1463,7 @@ mod dialer_proxy_tests {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         });
         let server = format!("127.0.0.1:{}", addr.port());
-        let e = socks_udp_associate_endpoint(&server, Some("u1"), Some("p1"))
+        let e = socks_udp_associate_endpoint(&server, Some("u1"), Some("p1"), None)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("server rejects account: 1"), "{e}");
@@ -1489,7 +1489,7 @@ mod dialer_proxy_tests {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         });
         let server = format!("127.0.0.1:{}", addr.port());
-        let e = socks_udp_associate_endpoint(&server, None, None)
+        let e = socks_udp_associate_endpoint(&server, None, None, None)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("server rejects request: 7"), "{e}");

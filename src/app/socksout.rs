@@ -225,7 +225,7 @@ pub(crate) async fn socks_out_read_reply_addr(
 pub(crate) async fn socks_udp_associate(
     hop: &crate::sockopt::DialerHop,
 ) -> io::Result<(TcpStream, std::net::SocketAddr)> {
-    socks_udp_associate_endpoint(&hop.addr, hop.user.as_deref(), hop.pass.as_deref()).await
+    socks_udp_associate_endpoint(&hop.addr, hop.user.as_deref(), hop.pass.as_deref(), None).await
 }
 
 /// 读 UDP ASSOCIATE 应答：`VER REP RSV ATYP ADDR PORT`，返回 `(REP, BND)`。
@@ -318,7 +318,17 @@ pub(crate) async fn socks_udp_associate_endpoint(
     server: &str,
     user: Option<&str>,
     pass: Option<&str>,
+    // 关联的 conn id：官方在 socks 出站 UDP ASSOCIATE 前会打一行
+    // `transport/internet/tcp: dialing TCP to tcp:<server>`，用关联自己的 logger。
+    // 内部旁路（DNS 代发、freedom hop）没有会话日志上下文，传 None 不打。
+    sid: Option<u32>,
 ) -> io::Result<(TcpStream, std::net::SocketAddr)> {
+    if let Some(sid) = sid {
+        crate::session::log_info(
+            sid,
+            &format!("transport/internet/tcp: dialing TCP to tcp:{server}"),
+        );
+    }
     let mut tcp = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         TcpStream::connect(server),
@@ -528,7 +538,7 @@ pub(crate) async fn handle_socks_udp_outbound(
                         ),
                     );
                     // 首包懒触发出站 socks UDP ASSOCIATE（官方 client.go:93-95）。
-                    match socks_udp_associate_endpoint(server, user, pass).await {
+                    match socks_udp_associate_endpoint(server, user, pass, Some(sid)).await {
                         Ok((assoc_tcp, bnd)) => {
                             let Ok(up_udp) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
                                 crate::session::log_info(
