@@ -1343,6 +1343,57 @@ pub(crate) async fn mux_acquire_trojan(
     Ok(worker)
 }
 
+/// socks/http 出站开启 `mux` 时的载波：拨到服务端、按该出站自己的握手方式建一条到
+/// `v1.mux.cool:9527` 的隧道（两者都没有响应头，skip = 0），再在其上建 worker。
+/// 官方把这件事放在 `mux.DialingWorkerFactory` 里，对任何 `MuxEnabled` 出站一视同仁。
+pub(crate) async fn mux_acquire_hop(
+    hop: &crate::sockopt::DialerHop,
+    concurrency: usize,
+) -> io::Result<std::sync::Arc<mux::Worker>> {
+    const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
+    let key = format!(
+        "hop|{:?}|{}|{}|{}",
+        hop.kind,
+        hop.addr,
+        hop.user.as_deref().unwrap_or(""),
+        hop.pass.as_deref().unwrap_or("")
+    );
+    {
+        let pool = mux_pool().lock().await;
+        if let Some(list) = pool.get(&key) {
+            for entry in list {
+                if entry.worker.is_alive()
+                    && entry.worker.active() < concurrency
+                    && entry.created.elapsed() < WORKER_LIFETIME
+                {
+                    return Ok(std::sync::Arc::clone(&entry.worker));
+                }
+            }
+        }
+    }
+    // 官方这条路径同样过 `transport/internet/tcp` 的 Dialer：真正拨号那一行在 info 打，
+    // 且不带 session id（dialer 的 ctx 没有会话）。池命中复用时不重复打。
+    crate::log_line(
+        crate::LogLevel::Info,
+        &format!(
+            "transport/internet/tcp: dialing TCP to tcp:{}",
+            crate::logsink::fmt_hp(&hop.addr)
+        ),
+    );
+    let stream =
+        crate::app::socksout::dial_via_dialer_hop(hop, mux::MUX_COOL_HOST, mux::MUX_COOL_PORT)
+            .await?;
+    let worker = mux::Worker::new(stream, 0).await?;
+    let mut pool = mux_pool().lock().await;
+    let list = pool.entry(key).or_default();
+    list.retain(|e| e.worker.is_alive());
+    list.push(std::sync::Arc::new(MuxPoolEntry {
+        worker: std::sync::Arc::clone(&worker),
+        created: std::time::Instant::now(),
+    }));
+    Ok(worker)
+}
+
 /// 与 `mux_acquire` 相同，但 worker 连接是 shadowsocks 的（经典 AEAD 与 2022 都支持）。
 /// 官方 mux 客户端对 shadowsocks 出站同样生效：首个请求就是一条到
 /// `v1.mux.cool:9527` 的普通隧道（ss 没有响应头），之后才是 smux 帧。

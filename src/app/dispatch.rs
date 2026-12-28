@@ -999,7 +999,12 @@ pub(crate) async fn dial_through_dispatcher(
             });
             Ok(Box::new(near))
         }
-        Target::Misc(crate::app::router::MiscOutbound::Socks { addr, user, pass }, _) => {
+        Target::Misc(
+            crate::app::router::MiscOutbound::Socks {
+                addr, user, pass, ..
+            },
+            _,
+        ) => {
             let hop = crate::sockopt::DialerHop {
                 kind: crate::sockopt::DialerHopKind::Socks,
                 addr,
@@ -1009,7 +1014,12 @@ pub(crate) async fn dial_through_dispatcher(
             let s = crate::app::socksout::dial_via_dialer_hop(&hop, host, port).await?;
             Ok(Box::new(s))
         }
-        Target::Misc(crate::app::router::MiscOutbound::Http { addr, user, pass }, _) => {
+        Target::Misc(
+            crate::app::router::MiscOutbound::Http {
+                addr, user, pass, ..
+            },
+            _,
+        ) => {
             let hop = crate::sockopt::DialerHop {
                 kind: crate::sockopt::DialerHopKind::Http,
                 addr,
@@ -1063,7 +1073,12 @@ pub(crate) async fn udp_roundtrip_through_dispatcher(
         }
         // socks 出站：官方同样支持 UDP（`proxy/socks/client.go` 目标为 UDP 时自动切
         // `cmd=3`），这里做一次 ASSOCIATE + 单包往返。
-        Target::Misc(crate::app::router::MiscOutbound::Socks { addr, user, pass }, _) => {
+        Target::Misc(
+            crate::app::router::MiscOutbound::Socks {
+                addr, user, pass, ..
+            },
+            _,
+        ) => {
             let (tcp, bnd) = crate::app::socksout::socks_udp_associate_endpoint(
                 &addr,
                 user.as_deref(),
@@ -1297,7 +1312,8 @@ mod tests {
                 MiscOutbound::Socks {
                     addr: "127.0.0.1:1080".into(),
                     user: None,
-                    pass: None
+                    pass: None,
+                    mux: None,
                 },
                 "s".into()
             )),
@@ -1308,7 +1324,8 @@ mod tests {
                 MiscOutbound::Http {
                     addr: "127.0.0.1:8080".into(),
                     user: None,
-                    pass: None
+                    pass: None,
+                    mux: None,
                 },
                 "h".into()
             )),

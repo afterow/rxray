@@ -373,6 +373,21 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         });
     // 不经过代理握手就接入路由的出站。
     //
+    /// 官方 `MuxConfig.Build`：`enabled && concurrency > 0` 才开 mux（负数关闭、0 用默认 8）。
+    /// 与 `proxies.rs` 对 vless/vmess/trojan/ss 出站的判定保持一致。
+    fn outbound_mux(ob: &config::Outbound) -> Option<usize> {
+        let m = ob.mux.as_ref()?;
+        if !m.enabled {
+            return None;
+        }
+        let raw = m.concurrency.unwrap_or(8);
+        if raw > 0 {
+            Some(raw as usize)
+        } else {
+            None
+        }
+    }
+
     // socks/http 出站端点：官方两种 JSON 写法二选一，`servers` 必须单成员。
     fn misc_proxy_endpoint(
         st: &config::OutSettings,
@@ -429,11 +444,27 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
             // 的出站会被静默丢掉（`non existing outTag`），批次 389 修复。
             "socks" => {
                 let (addr, user, pass) = misc_proxy_endpoint(&st, "SOCKS")?;
-                misc.push((tag, MiscOutbound::Socks { addr, user, pass }));
+                misc.push((
+                    tag,
+                    MiscOutbound::Socks {
+                        addr,
+                        user,
+                        pass,
+                        mux: outbound_mux(ob),
+                    },
+                ));
             }
             "http" => {
                 let (addr, user, pass) = misc_proxy_endpoint(&st, "HTTP")?;
-                misc.push((tag, MiscOutbound::Http { addr, user, pass }));
+                misc.push((
+                    tag,
+                    MiscOutbound::Http {
+                        addr,
+                        user,
+                        pass,
+                        mux: outbound_mux(ob),
+                    },
+                ));
             }
             "hysteria" => {
                 let c = hysteria::HysteriaSettings::from_out(&st, ob.stream_settings.as_ref())?;

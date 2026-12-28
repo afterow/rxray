@@ -2117,11 +2117,13 @@ mod batch392_outbound_log_tests {
             addr: "1.1.1.1:1".into(),
             user: None,
             pass: None,
+            mux: None,
         };
         let ht = MiscOutbound::Http {
             addr: "1.1.1.1:1".into(),
             user: None,
             pass: None,
+            mux: None,
         };
         assert_eq!(
             outbound_pkg(&Target::Misc(sk, "k".into())).unwrap(),

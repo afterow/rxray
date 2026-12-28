@@ -167,12 +167,17 @@ pub(crate) enum MiscOutbound {
         addr: String,
         user: Option<String>,
         pass: Option<String>,
+        /// 官方 `MuxConfig.Build`：`mux.enabled && concurrency > 0` 时开 mux 复用，
+        /// `Some(n)` 是每 worker 允许的并发子流数。
+        mux: Option<usize>,
     },
     /// `http`：HTTP CONNECT 出站，可选 Basic 凭据。
     Http {
         addr: String,
         user: Option<String>,
         pass: Option<String>,
+        /// 同 `Socks::mux`。
+        mux: Option<usize>,
     },
     /// `dns`: DNS 出站（A/AAAA 本地作答、其它按 `nonIPQuery` 处理）。
     Dns(std::sync::Arc<dns_out::DnsOutbound>),
@@ -1226,7 +1231,12 @@ impl Ctx {
                 // 批次 b474：socks 出站自身承载 UDP 目标——官方 proxy/socks/client.go:93-95
                 // 对 UDP 目标自动切 UDP ASSOCIATE，数据面走独立 UDP socket（:146-163）。
                 // 走专用原生会话泵（入站 relay + 出站 ASSOCIATE + 双向泵 + 控制连接生命周期）。
-                Target::Misc(MiscOutbound::Socks { addr, user, pass }, tag) if udp => {
+                Target::Misc(
+                    MiscOutbound::Socks {
+                        addr, user, pass, ..
+                    },
+                    tag,
+                ) if udp => {
                     handle_socks_udp_outbound(
                         &ctx,
                         &mut client,
@@ -1346,6 +1356,55 @@ impl Ctx {
 }
 
 /// blackhole / socks / http 出站共用同一个入口。
+/// socks/http 出站开启 `mux` 时：先建一条到 `v1.mux.cool:9527` 的载波（握手按该出站
+/// 自己的方式），再在其上开一条子流承载本次请求；载波由 `mux_acquire_hop` 按并发度复用。
+async fn handle_mux_hop<C>(
+    client: &mut C,
+    hop: &crate::sockopt::DialerHop,
+    req: &socks::Request,
+    reply: Reply,
+    prelude: &[u8],
+    concurrency: usize,
+    sid: Option<u32>,
+) -> io::Result<()>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+    let mux_id = sid.unwrap_or_else(crate::session::new_id);
+    let dispatch_line = format!(
+        "common/mux: dispatching request to tcp:{}",
+        crate::logsink::fmt_host(&req.host, req.port)
+    );
+    // 官方两条出站建载波的时机不同：`proxy/socks` 在 dispatcher 的 Dial 里先拨再开子流
+    // （日志顺序 = 拨号行 → dispatching），`proxy/http` 在 Process 里先 dispatch 再拨。
+    // 实测逐行比对得出，按协议复刻。
+    let worker = if matches!(hop.kind, crate::sockopt::DialerHopKind::Socks) {
+        let w = crate::app::transport::mux_acquire_hop(hop, concurrency).await?;
+        crate::session::log_info(mux_id, &dispatch_line);
+        w
+    } else {
+        crate::session::log_info(mux_id, &dispatch_line);
+        crate::app::transport::mux_acquire_hop(hop, concurrency).await?
+    };
+    let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;
+    match reply {
+        Reply::Socks { .. } => socks::reply_ok(client).await?,
+        Reply::Http200 => {
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await?
+        }
+        Reply::Silent => {}
+    }
+    if !prelude.is_empty() {
+        session.write_all(prelude).await?;
+        session.flush().await?;
+    }
+    // 应答与 prelude 已写过，这里只要双向搬运 + 官方失败文案。
+    crate::app::serve::mux_relay(client, session, mux_id, None, Reply::Silent).await
+}
+
 pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     client: &mut C,
     m: MiscOutbound,
@@ -1510,7 +1569,40 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             )
             .await
         }
-        MiscOutbound::Socks { addr, user, pass } => {
+        MiscOutbound::Socks {
+            addr,
+            user,
+            pass,
+            mux,
+        } => {
+            if let Some(concurrency) = mux {
+                return handle_mux_hop(
+                    client,
+                    &crate::sockopt::DialerHop {
+                        kind: crate::sockopt::DialerHopKind::Socks,
+                        addr: addr.clone(),
+                        user: user.clone(),
+                        pass: pass.clone(),
+                    },
+                    &req,
+                    reply,
+                    prelude,
+                    concurrency,
+                    sid,
+                )
+                .await;
+            }
+            // 官方这条路径也过 `transport/internet/tcp` 的 Dialer：info 打
+            // `dialing TCP to tcp:<server>`（带 session id）。
+            if let Some(sid) = sid {
+                crate::session::log_info(
+                    sid,
+                    &format!(
+                        "transport/internet/tcp: dialing TCP to tcp:{}",
+                        crate::logsink::fmt_hp(&addr)
+                    ),
+                );
+            }
             // 官方 `proxy/socks/client.go:66`：5 次指数退避，外层 `failed to find an available destination`。
             let addr2 = addr.clone();
             let mut tcp = send_through::retry(|| {
@@ -1551,7 +1643,40 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             let _ = crate::app::stream::copy_both(client, &mut tcp).await;
             Ok(())
         }
-        MiscOutbound::Http { addr, user, pass } => {
+        MiscOutbound::Http {
+            addr,
+            user,
+            pass,
+            mux,
+        } => {
+            if let Some(concurrency) = mux {
+                return handle_mux_hop(
+                    client,
+                    &crate::sockopt::DialerHop {
+                        kind: crate::sockopt::DialerHopKind::Http,
+                        addr: addr.clone(),
+                        user: user.clone(),
+                        pass: pass.clone(),
+                    },
+                    &req,
+                    reply,
+                    prelude,
+                    concurrency,
+                    sid,
+                )
+                .await;
+            }
+            // 官方这条路径也过 `transport/internet/tcp` 的 Dialer：info 打
+            // `dialing TCP to tcp:<server>`（带 session id）。
+            if let Some(sid) = sid {
+                crate::session::log_info(
+                    sid,
+                    &format!(
+                        "transport/internet/tcp: dialing TCP to tcp:{}",
+                        crate::logsink::fmt_hp(&addr)
+                    ),
+                );
+            }
             // 官方 `proxy/http/client.go:110`：5 次指数退避，外层 `failed to find an available destination`。
             let addr2 = addr.clone();
             let mut tcp = send_through::retry(|| {

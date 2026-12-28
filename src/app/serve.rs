@@ -172,85 +172,8 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 return Err(io::Error::other("mux: silent dial failure"));
             }
         };
-        let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;
-        // 入站在握手阶段已经回过带 Gateway 地址的应答，这里不能再补一次裸 `reply_ok`
-        // （批次 402 实测：原来会多写 10 字节 `05 00 00 01 00 00 00 00 00 00`，
-        //  客户端把首个 socks 应答读成两次，后续请求字节全错位）。
-        match reply {
-            Reply::Socks { .. } => socks::reply_ok(client).await?,
-            Reply::Http200 => {
-                use tokio::io::AsyncWriteExt as _;
-                client
-                    .write_all(
-                        b"HTTP/1.1 200 Connection established
-
-",
-                    )
-                    .await?;
-            }
-            Reply::Silent => {}
-        }
-        // 批次 473 A 项：拆分双向拷贝以识别 client→session（官方 fetchInput）方向的失败。
-        // 官方 common/mux/client.go:283-287：fetchInput 的 buf.Copy 遇到非干净 EOF 错误时打
-        // `common/mux: failed to fetch all input > <内层错误>`（Info、带 ctx 的 [sid]，与同次
-        // dispatching request 同 id）；干净 EOF 由 common/buf/copy.go:104-113 吞掉返回 nil，不打。
-        // session→client 下行失败对应官方 `failed to write to downstream`，不套本文案。
-        let (mut client_r, mut client_w) = tokio::io::split(client);
-        let (mut session_r, mut session_w) = tokio::io::split(&mut session);
-        let mut up = Box::pin(tokio::io::copy(&mut client_r, &mut session_w));
-        let mut down = Box::pin(tokio::io::copy(&mut session_r, &mut client_w));
-        tokio::select! {
-            r = &mut up => {
-                let up_res = r;
-                drop(up);
-                match up_res {
-                    Ok(_) => {
-                        // 上行干净 EOF：半关闭会话写侧并排空下行，不打 fetch 日志。
-                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut session_w).await;
-                        let _ = down.await;
-                    }
-                    Err(e) => {
-                        crate::session::log_info(
-                            mux_id,
-                            &format!("common/mux: failed to fetch all input > {e}"),
-                        );
-                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut session_w).await;
-                        let _ = down.await;
-                    }
-                }
-            }
-            r = &mut down => {
-                let down_res = r;
-                drop(down);
-                match down_res {
-                    Ok(_) => {
-                        // 批次 473 N2（处置 4）：下行（session→client）先干净结束（如 echo
-                        // 服务端回完即关、mux 子流 END）时，官方入站处理器关闭客户端读侧，
-                        // 挂起的上行读报 `use of closed network connection` 并打 fetch
-                        // （官方 common/mux/client.go:283-287；2026-12-05 11:15–11:16 N 场景
-                        // 6/6 每次恰好 1 条）。这里不再等待上行 EOF：直接终止上行拷贝，
-                        // 按客户端 socket 真实 local/peer 补同形行（sid 用 mux_id）。
-                        drop(up);
-                        if let Some((local, remote)) = client_addrs {
-                            crate::session::log_info(
-                                mux_id,
-                                &format!(
-                                    "common/mux: failed to fetch all input > read tcp {}->{}: use of closed network connection",
-                                    local, remote
-                                ),
-                            );
-                        }
-                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut client_w).await;
-                    }
-                    Err(_) => {
-                        // 下行错误不套 fetch 文案（对应官方 failed to write to downstream）；
-                        // 终止上行拷贝避免悬挂，不等待其 EOF。
-                        drop(up);
-                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut client_w).await;
-                    }
-                }
-            }
-        }
+        let session = worker.open_session(mux::Target::new(&req.host, req.port))?;
+        mux_relay(client, session, mux_id, client_addrs, reply).await?;
         return Ok(());
     }
     if let Some(security) = vmess_security {
@@ -666,6 +589,102 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     up?;
     down?;
     let _ = client.flush().await;
+    Ok(())
+}
+
+/// 客户端 ↔ mux 子流的对接：先按 `reply` 写应答，再双向搬运，按官方
+/// `common/mux: failed to fetch all input > …` 文案补失败日志。
+/// 入站 mux 分流（`hand_off_mux`）与 socks/http 出站的 mux 复用共用这一段。
+pub(crate) async fn mux_relay<C, S>(
+    client: &mut C,
+    session: S,
+    mux_id: u32,
+    client_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+    reply: Reply,
+) -> io::Result<()>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut session = session;
+    // 入站在握手阶段已经回过带 Gateway 地址的应答，这里不能再补一次裸 `reply_ok`
+    // （批次 402 实测：原来会多写 10 字节 `05 00 00 01 00 00 00 00 00 00`，
+    //  客户端把首个 socks 应答读成两次，后续请求字节全错位）。
+    match reply {
+        Reply::Socks { .. } => socks::reply_ok(client).await?,
+        Reply::Http200 => {
+            use tokio::io::AsyncWriteExt as _;
+            client
+                .write_all(
+                    b"HTTP/1.1 200 Connection established
+
+",
+                )
+                .await?;
+        }
+        Reply::Silent => {}
+    }
+    // 批次 473 A 项：拆分双向拷贝以识别 client→session（官方 fetchInput）方向的失败。
+    // 官方 common/mux/client.go:283-287：fetchInput 的 buf.Copy 遇到非干净 EOF 错误时打
+    // `common/mux: failed to fetch all input > <内层错误>`（Info、带 ctx 的 [sid]，与同次
+    // dispatching request 同 id）；干净 EOF 由 common/buf/copy.go:104-113 吞掉返回 nil，不打。
+    // session→client 下行失败对应官方 `failed to write to downstream`，不套本文案。
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+    let (mut session_r, mut session_w) = tokio::io::split(&mut session);
+    let mut up = Box::pin(tokio::io::copy(&mut client_r, &mut session_w));
+    let mut down = Box::pin(tokio::io::copy(&mut session_r, &mut client_w));
+    tokio::select! {
+        r = &mut up => {
+            let up_res = r;
+            drop(up);
+            match up_res {
+                Ok(_) => {
+                    // 上行干净 EOF：半关闭会话写侧并排空下行，不打 fetch 日志。
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut session_w).await;
+                    let _ = down.await;
+                }
+                Err(e) => {
+                    crate::session::log_info(
+                        mux_id,
+                        &format!("common/mux: failed to fetch all input > {e}"),
+                    );
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut session_w).await;
+                    let _ = down.await;
+                }
+            }
+        }
+        r = &mut down => {
+            let down_res = r;
+            drop(down);
+            match down_res {
+                Ok(_) => {
+                    // 批次 473 N2（处置 4）：下行（session→client）先干净结束（如 echo
+                    // 服务端回完即关、mux 子流 END）时，官方入站处理器关闭客户端读侧，
+                    // 挂起的上行读报 `use of closed network connection` 并打 fetch
+                    // （官方 common/mux/client.go:283-287；2026-12-05 11:15–11:16 N 场景
+                    // 6/6 每次恰好 1 条）。这里不再等待上行 EOF：直接终止上行拷贝，
+                    // 按客户端 socket 真实 local/peer 补同形行（sid 用 mux_id）。
+                    drop(up);
+                    if let Some((local, remote)) = client_addrs {
+                        crate::session::log_info(
+                            mux_id,
+                            &format!(
+                                "common/mux: failed to fetch all input > read tcp {}->{}: use of closed network connection",
+                                local, remote
+                            ),
+                        );
+                    }
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut client_w).await;
+                }
+                Err(_) => {
+                    // 下行错误不套 fetch 文案（对应官方 failed to write to downstream）；
+                    // 终止上行拷贝避免悬挂，不等待其 EOF。
+                    drop(up);
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut client_w).await;
+                }
+            }
+        }
+    }
     Ok(())
 }
 

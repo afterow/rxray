@@ -498,7 +498,7 @@ async fn run_udp_flow(
         // `cmd=3`（UDP ASSOCIATE）。走与代理出站同一条 `open_socks_udp_stream`，
         // 避免以前落到下面的「直连」兜底：那会把内层报文直接 UDP 发往目标地址，
         // 等于绕过出站（wireguard 入站打公网目标时表现为无回包、无任何日志）。
-        Target::Misc(MiscOutbound::Socks { addr, user, pass }, _) => {
+        Target::Misc(MiscOutbound::Socks { addr, user, pass, .. }, _) => {
             match tokio::time::timeout(
                 Duration::from_secs(10),
                 crate::app::udp::open_socks_udp_stream(
