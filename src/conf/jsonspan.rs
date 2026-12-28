@@ -13990,13 +13990,17 @@ mod proto_settings_tests {
                 "{proto} {cfg}: {e}"
             );
         }
-        // 扁平写法才有真实校验：id 非法报 UUID 错。
+        // 扁平写法才有真实校验：长度 31 以上或空串才报 UUID 错
+        // （≤30 的任意字符串按官方 `uuid.ParseString` 走 v5 派生，不报错）。
         let e = err(
-            r#"{"address":"a","port":443,"id":"zzz-not-a-uuid"}"#,
+            r#"{"address":"a","port":443,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
             "vless",
             "t",
         );
         assert!(e.contains("common/uuid: invalid UUID: "), "{e}");
+        // v5 派生的短名字是合法 id。
+        let short = r#"{"address":"a","port":443,"id":"zzz-not-a-uuid","encryption":"none"}"#;
+        assert!(proto_settings_error(short, &settings(short), "vless", "t").is_none());
         // 合法扁平配置放行。
         let vless = r#"{"address":"a","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}"#;
         assert!(proto_settings_error(vless, &settings(vless), "vless", "t").is_none());

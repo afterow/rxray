@@ -7582,6 +7582,15 @@
      "repeated": false,
      "type": "xray.common.protocol.ServerEndpoint",
      "goName": "Vnext"
+    },
+    {
+     "num": 2,
+     "name": "multiplex",
+     "json": "multiplex",
+     "kind": "message",
+     "repeated": false,
+     "type": "xray.proxy.vless.Multiplex",
+     "goName": "Multiplex"
     }
    ]
   },
@@ -10971,6 +10980,50 @@
      "kind": "bool",
      "repeated": false,
      "goName": "PathStyle"
+    }
+   ]
+  },
+  "xray.proxy.vless.Multiplex": {
+   "fields": [
+    {
+     "num": 1,
+     "name": "maxInnerConns",
+     "json": "maxInnerConns",
+     "kind": "int32",
+     "repeated": false,
+     "goName": "MaxInnerConns"
+    },
+    {
+     "num": 2,
+     "name": "xudpMaxInnerConns",
+     "json": "xudpMaxInnerConns",
+     "kind": "int32",
+     "repeated": false,
+     "goName": "XudpMaxInnerConns"
+    },
+    {
+     "num": 3,
+     "name": "xudpProxyUDP443",
+     "json": "xudpProxyUDP443",
+     "kind": "string",
+     "repeated": false,
+     "goName": "XudpProxyUDP443"
+    },
+    {
+     "num": 4,
+     "name": "maxReuseTimes",
+     "json": "maxReuseTimes",
+     "kind": "int32",
+     "repeated": false,
+     "goName": "MaxReuseTimes"
+    },
+    {
+     "num": 5,
+     "name": "xudpMaxReuseTimes",
+     "json": "xudpMaxReuseTimes",
+     "kind": "int32",
+     "repeated": false,
+     "goName": "XudpMaxReuseTimes"
     }
    ]
   }

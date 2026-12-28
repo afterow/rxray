@@ -1013,26 +1013,28 @@ pub(crate) fn validate_out_detour(o: &config::Outbound) -> Result<(), String> {
 /// 官方 ss/trojan 出站的扁平写法兼容：`address` 非 nil 时覆盖 `servers`（`Build` 里
 /// 就是先做这一步再数长度）。
 pub(crate) fn out_servers(st: &config::OutSettings) -> Vec<config::TrojanServer> {
-    if st.address.is_some() {
-        return vec![config::TrojanServer {
-            address: st.address.as_ref().map(|a| a.text_or_empty()),
-            port: st.port,
-            password: st.password.clone().or_else(|| st.pass.clone()),
-            method: st.method.clone(),
-            // socks/http 扁平的 `user` 非空时官方会在 servers[0] 里塞一个 users 元素
-            // （只影响「users 至多一个」这条校验）。
-            users: if st.user.is_some() {
-                vec![config::User {
-                    pass: st.pass.clone(),
-                    ..Default::default()
-                }]
-            } else {
-                Vec::new()
-            },
-            flow: st.flow.clone(),
-        }];
+    // `settings.servers` 在 26.12.22 已删除（构建时直接报迁移错），旧形态进来的路径只
+    // 用于报错前的告警顺序；扁平写法永远只有一个端点，address 缺省也给零值继续。
+    if let Some(servers) = st.servers.as_ref() {
+        return servers.clone();
     }
-    st.servers.clone().unwrap_or_default()
+    vec![config::TrojanServer {
+        address: st.address.as_ref().map(|a| a.text_or_empty()),
+        port: st.port,
+        password: st.password.clone().or_else(|| st.pass.clone()),
+        method: st.method.clone(),
+        // socks/http 扁平的 `user` 非空时官方会在 servers[0] 里塞一个 users 元素
+        // （只影响「users 至多一个」这条校验）。
+        users: if st.user.is_some() {
+            vec![config::User {
+                pass: st.pass.clone(),
+                ..Default::default()
+            }]
+        } else {
+            Vec::new()
+        },
+        flow: st.flow.clone(),
+    }]
 }
 
 /// 官方 vless/vmess 出站的扁平写法兼容：`address` 非 nil 时覆盖 `vnext`。

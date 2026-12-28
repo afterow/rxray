@@ -1257,6 +1257,75 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
     Ok(typed("xray.proxy.vless.inbound.Config", out))
 }
 
+/// 官方 `infra/conf.MultiplexConfig.Build()` + `vless.Multiplex.NormalizeConfig()`。
+/// 负数与 `xudpProxyUDP443` 白名单先报（两者都在 vless 的 uuid 校验之前）；两个池都为 0
+/// 时整体关闭（`nil`），复用次数缺省补 1024。
+fn build_vless_multiplex(raw: &Value) -> Result<Option<Value>, String> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let obj = raw.as_object().ok_or_else(|| {
+        format!(
+            "json: cannot unmarshal {} into Go value of type conf.MultiplexConfig",
+            crate::app::validate::go_json_kind(raw)
+        )
+    })?;
+    let num = |key: &str| -> Result<i64, String> {
+        match obj.get_ci(key) {
+            None | Some(Value::Null) => Ok(0),
+            Some(v) => v.as_i64().ok_or_else(|| {
+                format!(
+                    "json: cannot unmarshal {} into Go struct field MultiplexConfig.{key} of type int32",
+                    crate::app::validate::go_json_kind(v)
+                )
+            }),
+        }
+    };
+    let max_inner = num("maxInnerConns")?;
+    let xudp_max_inner = num("xudpMaxInnerConns")?;
+    let max_reuse = num("maxReuseTimes")?;
+    let xudp_max_reuse = num("xudpMaxReuseTimes")?;
+    let mut udp443 = obj
+        .get_ci("xudpProxyUDP443")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if udp443.is_empty() {
+        udp443 = "reject".to_string();
+    }
+    if max_inner < 0 || xudp_max_inner < 0 || max_reuse < 0 || xudp_max_reuse < 0 {
+        return Err(
+            "multiplex \"maxInnerConns\", \"xudpMaxInnerConns\", \"maxReuseTimes\" and \
+\"xudpMaxReuseTimes\" must be non-negative"
+                .into(),
+        );
+    }
+    match udp443.as_str() {
+        "reject" | "allow" | "skip" => {}
+        other => return Err(format!("unknown \"xudpProxyUDP443\": {other}")),
+    }
+    if max_inner == 0 && xudp_max_inner == 0 {
+        return Ok(None);
+    }
+    let mut out = Map::new();
+    out.insert("maxInnerConns".into(), json!(max_inner));
+    out.insert("xudpMaxInnerConns".into(), json!(xudp_max_inner));
+    out.insert("xudpProxyUDP443".into(), json!(udp443));
+    out.insert(
+        "maxReuseTimes".into(),
+        json!(if max_reuse == 0 { 1024 } else { max_reuse }),
+    );
+    out.insert(
+        "xudpMaxReuseTimes".into(),
+        json!(if xudp_max_reuse == 0 {
+            1024
+        } else {
+            xudp_max_reuse
+        }),
+    );
+    Ok(Some(typed("xray.proxy.vless.Multiplex", out)))
+}
+
 fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
     strict_keys(
@@ -1273,6 +1342,7 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
             "reverse",
             "testpre",
             "testseed",
+            "multiplex",
             "vnext",
         ],
         "vless settings",
@@ -1282,6 +1352,8 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
     if let Some(e) = removed_nested_settings(&obj, "VLESS", "vnext") {
         return Err(e);
     }
+    // 官方 `Build()` 的顺序：迁移检查 → `Multiplex.Build()` → `uuid.ParseString`。
+    let multiplex = build_vless_multiplex(obj.get_ci("multiplex").unwrap_or(&Value::Null))?;
     // 扁平写法下 address 缺失/空串都不报地址错：官方用零值 Address 继续走，由
     // 「vless without TLS …」这条前置校验兜底。
     let address = obj
@@ -1336,6 +1408,9 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
     server.insert("user".into(), build_user_message(&user_obj, account));
     Ok(typed("xray.proxy.vless.outbound.Config", {
         let mut m = Map::new();
+        if let Some(mx) = multiplex {
+            m.insert("multiplex".into(), mx);
+        }
         m.insert("vnext".into(), Value::Object(server));
         m
     }))
@@ -8289,10 +8364,13 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     if let Some(m) = obj.get_ci("method").and_then(|v| v.as_str()) {
         network = Some(m.to_string());
     }
+    // v26.12.22 起裸 TCP 传输改名为 `raw`：`StreamConfig.Build` 的默认 ProtocolName 是
+    // `raw`，`TransportProtocol.Build` 把 `tcp` 也归一到 `raw`，`tcpSettings` 仍是同一份
+    // RAW 配置的兼容键。
     let proto = match network.as_deref() {
-        None => "tcp".to_string(),
+        None => "raw".to_string(),
         Some(x) => match x.to_lowercase().as_str() {
-            "raw" | "tcp" => "tcp".to_string(),
+            "raw" | "tcp" => "raw".to_string(),
             "xhttp" | "splithttp" => "splithttp".to_string(),
             "kcp" | "mkcp" => "mkcp".to_string(),
             "grpc" => "grpc".to_string(),
@@ -8327,7 +8405,7 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
             security_type = Some("xray.transport.internet.tls.Config");
         }
         "reality" => {
-            if proto != "tcp" && proto != "splithttp" && proto != "grpc" {
+            if proto != "raw" && proto != "splithttp" && proto != "grpc" {
                 return Err("REALITY only supports RAW, XHTTP and gRPC for now.".into());
             }
             let settings = obj
@@ -8348,7 +8426,8 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
         .filter(|v| !v.is_null())
         .or(obj.get_ci("tcpSettings").filter(|v| !v.is_null()))
     {
-        transports.push(transport_config("tcp", build_tcp_settings(t)?));
+        // `rawSettings` / `tcpSettings` 都归到 `raw` 传输（v26.12.22 的命名）。
+        transports.push(transport_config("raw", build_tcp_settings(t)?));
     }
     let mut xhttp = obj.get_ci("xhttpSettings").filter(|v| !v.is_null());
     if let Some(t) = obj.get_ci("splithttpSettings").filter(|v| !v.is_null()) {
@@ -9907,7 +9986,7 @@ infra/conf: {e}"
     let empty = Value::Object(Map::new());
     let settings = obj.get_ci("settings").unwrap_or(&empty);
     let tag = obj.get_ci("tag").and_then(|v| v.as_str()).unwrap_or("");
-    let proxy = build_protocol_settings(&protocol, false, settings).map_err(|e| {
+    let mut proxy = build_protocol_settings(&protocol, false, settings).map_err(|e| {
         // 官方 handler 层再包一层；`common/geodata:` 这类自带包名的错误不再叠 `infra/conf:`。
         let inner = if e.starts_with("common/") || e.starts_with("encoding/") {
             e
@@ -9926,6 +10005,24 @@ infra/conf: failed to build outbound handler for protocol {protocol} > {inner}"
         .unwrap_or("");
     if proto_name == "xdrive" {
         validate_xdrive_outbound(&protocol, settings)?;
+        // 官方 `validateXDrive` 对出站侧的处理：VLESS 且没有 `reverse` 时，缺 `multiplex`
+        // 就直接补一条 `MaxInnerConns=128` 的池（注意不走 `NormalizeConfig`，所以没有
+        // 复用次数的缺省值），`xdrive` 的每条客户端连接都跑原生 multiplex。
+        let has_reverse = settings
+            .get("reverse")
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        let has_mux = settings
+            .get("multiplex")
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        if !has_reverse && !has_mux {
+            if let Some(p) = proxy.as_object_mut() {
+                let mut m = Map::new();
+                m.insert("maxInnerConns".into(), json!(128));
+                p.insert("multiplex".into(), typed("xray.proxy.vless.Multiplex", m));
+            }
+        }
     }
     let has_security = sender
         .get("streamSettings")
@@ -25015,7 +25112,7 @@ mod stream_settings_build_gap_tests {
     #[test]
     fn ss_default_proto_tcp() {
         let out = ss_build(json!({})).unwrap();
-        assert_eq!(out["protocolName"].as_str(), Some("tcp"));
+        assert_eq!(out["protocolName"].as_str(), Some("raw"));
         assert!(!out.as_object().unwrap().contains_key("transportSettings"));
         assert!(!out.as_object().unwrap().contains_key("securityType"));
     }
@@ -25116,7 +25213,7 @@ mod stream_settings_build_gap_tests {
         // 但不应再报协议限制。
         let r = ss_build(json!({"security": "reality", "network": "tcp", "realitySettings": {}}));
         match r {
-            Ok(out) => assert_eq!(out["protocolName"].as_str(), Some("tcp")),
+            Ok(out) => assert_eq!(out["protocolName"].as_str(), Some("raw")),
             Err(e) => assert!(!e.contains("only supports"), "{e}"),
         }
     }
@@ -25126,7 +25223,7 @@ mod stream_settings_build_gap_tests {
         let out = ss_build(json!({"tcpSettings": {}})).unwrap();
         let ts = out["transportSettings"].as_array().unwrap();
         assert_eq!(ts.len(), 1);
-        assert_eq!(ts[0]["protocolName"].as_str(), Some("tcp"));
+        assert_eq!(ts[0]["protocolName"].as_str(), Some("raw"));
     }
 
     #[test]
@@ -25135,7 +25232,7 @@ mod stream_settings_build_gap_tests {
         let out = ss_build(json!({"rawSettings": {}, "tcpSettings": {}})).unwrap();
         let ts = out["transportSettings"].as_array().unwrap();
         assert_eq!(ts.len(), 1);
-        assert_eq!(ts[0]["protocolName"].as_str(), Some("tcp"));
+        assert_eq!(ts[0]["protocolName"].as_str(), Some("raw"));
     }
 
     #[test]
@@ -25491,7 +25588,7 @@ mod inbound_build_gap_tests {
         .unwrap();
         assert_eq!(
             out["receiverSettings"]["streamSettings"]["protocolName"].as_str(),
-            Some("tcp")
+            Some("raw")
         );
     }
 
@@ -25772,7 +25869,7 @@ mod outbound_build_gap_tests {
         .unwrap();
         assert_eq!(
             out["senderSettings"]["streamSettings"]["protocolName"].as_str(),
-            Some("tcp")
+            Some("raw")
         );
     }
 
@@ -26361,10 +26458,11 @@ mod vless_outbound_build_gap_tests {
     }
 
     #[test]
-    fn vo_non_object_tolerated_missing_address() {
-        // 扁平写法下 settings 非对象容错为空，address 用零值继续（不报地址错）。
-        let out = build_vless_outbound(&json!([])).unwrap();
-        assert_eq!(out["vnext"]["address"].as_str(), Some(""));
+    fn vo_non_object_tolerated_then_empty_uuid() {
+        // 扁平写法下 settings 非对象容错为空：地址用零值继续，但空 id 会落到
+        // `uuid.ParseString` 的 `common/uuid: invalid UUID: `。
+        let err = build_vless_outbound(&json!([])).unwrap_err();
+        assert_eq!(err, "common/uuid: invalid UUID: ");
     }
 
     #[test]
@@ -26389,14 +26487,80 @@ mod vless_outbound_build_gap_tests {
     }
 
     #[test]
-    fn vo_missing_address_errors() {
-        let err = build_vless_outbound(&json!({
+    fn vo_missing_address_tolerated() {
+        // 26.12.22 的扁平 vless 出站不校验 address：缺省就是零值地址。
+        let out = build_vless_outbound(&json!({
             "port": 443,
             "id": UUID_A,
             "encryption": "none"
         }))
+        .unwrap();
+        assert_eq!(out["vnext"]["address"].as_str(), Some(""));
+    }
+
+    #[test]
+    fn vo_multiplex_normalized() {
+        // 官方 `MultiplexConfig.Build` + `NormalizeConfig`：白名单、负数、复用次数缺省。
+        let out = build_vless_outbound(&json!({
+            "address": "1.2.3.4",
+            "id": UUID_A,
+            "encryption": "none",
+            "multiplex": {"maxInnerConns": 8}
+        }))
+        .unwrap();
+        let m = out["multiplex"].as_object().unwrap();
+        assert_eq!(m["maxInnerConns"].as_i64(), Some(8));
+        assert_eq!(m["xudpProxyUDP443"].as_str(), Some("reject"));
+        assert_eq!(m["maxReuseTimes"].as_i64(), Some(1024));
+        assert_eq!(m["xudpMaxReuseTimes"].as_i64(), Some(1024));
+        // 两个池都为 0 → 整体关闭，不写键。
+        let none = build_vless_outbound(&json!({
+            "address": "1.2.3.4", "id": UUID_A, "encryption": "none",
+            "multiplex": {"maxInnerConns": 0}
+        }))
+        .unwrap();
+        assert!(!none.as_object().unwrap().contains_key("multiplex"));
+        // 负数与未知 udp443 都在 uuid 校验之前报。
+        let e = build_vless_outbound(&json!({
+            "address": "1.2.3.4", "id": UUID_A, "multiplex": {"maxInnerConns": -1}
+        }))
         .unwrap_err();
-        assert!(err.contains("\"address\" is not set"), "{err}");
+        assert!(e.contains("must be non-negative"), "{e}");
+        let e = build_vless_outbound(&json!({
+            "address": "1.2.3.4", "id": UUID_A,
+            "multiplex": {"maxInnerConns": 8, "xudpProxyUDP443": "bogus"}
+        }))
+        .unwrap_err();
+        assert!(e.contains("unknown \"xudpProxyUDP443\": bogus"), "{e}");
+    }
+
+    #[test]
+    fn vo_xdrive_injects_default_multiplex() {
+        // 官方 `validateXDrive`：xdrive 出站（VLESS、无 reverse）缺 multiplex 时补 128。
+        let enc = "mlkem768x25519plus.native.0rtt.kNbxNRkunqomX8baiYg2hHO0RInogiqrNuiP_ynbQTQ";
+        let out = build_outbound(&json!({
+            "tag": "xd",
+            "protocol": "vless",
+            "settings": {"address": "x.example.com", "port": 443, "id": UUID_A, "encryption": enc},
+            "streamSettings": {"network": "xdrive", "xdriveSettings": {"service": "local", "remoteFolder": "rx"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            out["proxySettings"]["multiplex"]["maxInnerConns"].as_i64(),
+            Some(128)
+        );
+        // 已给的 pooling 配置不会被覆盖。
+        let out = build_outbound(&json!({
+            "tag": "xd",
+            "protocol": "vless",
+            "settings": {"address": "x.example.com", "port": 443, "id": UUID_A, "encryption": enc,
+                         "multiplex": {"maxInnerConns": 8, "xudpProxyUDP443": "allow"}},
+            "streamSettings": {"network": "xdrive", "xdriveSettings": {"service": "local", "remoteFolder": "rx"}}
+        }))
+        .unwrap();
+        let m = &out["proxySettings"]["multiplex"];
+        assert_eq!(m["maxInnerConns"].as_i64(), Some(8));
+        assert_eq!(m["xudpProxyUDP443"].as_str(), Some("allow"));
     }
 
     #[test]
@@ -26650,10 +26814,10 @@ mod vmess_outbound_build_gap_tests {
     }
 
     #[test]
-    fn vmo_non_object_tolerated_missing_address() {
-        // 扁平写法下 settings 非对象容错为空，address 用零值继续（不报地址错）。
-        let out = build_vmess_outbound(&json!([])).unwrap();
-        assert_eq!(out["vnext"]["address"].as_str(), Some(""));
+    fn vmo_non_object_tolerated_then_empty_uuid() {
+        // 扁平写法下 settings 非对象容错为空：空 id 落到 uuid 校验。
+        let err = build_vmess_outbound(&json!([])).unwrap_err();
+        assert_eq!(err, "common/uuid: invalid UUID: ");
     }
 
     #[test]
@@ -26677,10 +26841,10 @@ mod vmess_outbound_build_gap_tests {
     }
 
     #[test]
-    fn vmo_missing_address_errors() {
-        // 顶层没有 `address` 时不走简化形态，`vnext` 缺省为空 → 报成员数文案。
-        let err = build_vmess_outbound(&json!({"port": 443, "id": UUID_A})).unwrap_err();
-        assert!(err.contains("should have one and only one member"), "{err}");
+    fn vmo_missing_address_tolerated() {
+        // 扁平 vmess 出站不校验 address：缺省就是零值地址。
+        let out = build_vmess_outbound(&json!({"port": 443, "id": UUID_A})).unwrap();
+        assert_eq!(out["vnext"]["address"].as_str(), Some(""));
     }
 
     #[test]
@@ -32006,7 +32170,7 @@ mod xhttp_settings_branch_gap_tests {
         }))
         .unwrap();
         let ds = out["downloadSettings"].as_object().unwrap();
-        assert_eq!(ds["protocolName"].as_str(), Some("tcp"), "{ds:?}");
+        assert_eq!(ds["protocolName"].as_str(), Some("raw"), "{ds:?}");
         assert!(!ds.contains_key("network"), "内层不应写 network 键: {ds:?}");
     }
 
@@ -32066,13 +32230,14 @@ mod vless_vnext_users_type_tests {
     use super::*;
 
     #[test]
-    fn non_object_users_member_reports_type_error() {
+    fn vnext_outranks_users_type_error() {
+        // `LegacyVnext != nil` 的迁移检查在 `Build()` 第一行，旧写法的成员类型错根本没机会报。
         let cfg = json!({
             "vnext": [{"address": "127.0.0.1", "port": 443, "USERS": [[]]}]
         });
         let err = build_vless_outbound(&cfg).unwrap_err();
         assert!(
-            err.contains("VLESS users: invalid user > json: cannot unmarshal array into Go value of type protocol.User"),
+            err.contains("The feature VLESS outbound \"settings.vnext\" has been removed"),
             "{err}"
         );
     }

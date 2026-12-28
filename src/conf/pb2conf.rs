@@ -6396,7 +6396,10 @@ mod pb2conf_accounts_endpoints_gap_tests {
             with_user,
             json!({
                 "address": "1.2.3.4",
-                "users": [{"level": 1, "email": "a@b.c", "user": "u", "pass": "p"}]
+                "level": 1,
+                "email": "a@b.c",
+                "user": "u",
+                "pass": "p"
             })
         );
     }
