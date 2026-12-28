@@ -164,7 +164,7 @@ SOCKS 入站，VLESS + REALITY 出站：
 | xudp 载波池归属对拍（`xudpConcurrency>0` 时 UDP 走独立的 xudp 载波池、上限用原值；顺序与并发两种节奏下 mux 池与 xudp 池各自的载波条数与官方一致，6 条） | `python3 testenv/tools/xudp_pool_diff.py --rxray target/devthin/rxray` |
 | mux 载波建立的客户端两行对拍（vless/vmess/ss/ss2022/trojan：`transport/internet/tcp: dialing TCP to tcp:<server>` 与 `<pkg>: tunneling request to tcp:v1.mux.cool:9527 via <server>`，不带 session id；ss 的 via 带 `TCP:` 前缀、ss2022 的先后顺序相反。五协议数据面/载波数/日志一致，5 条） | `python3 testenv/tools/mux_carrier_log_diff.py --rxray target/devthin/rxray` |
 | mux 出站子流半关对拍（客户端 `shutdown(SHUT_WR)` 后官方子流发 END 帧、服务端打 `session N ends.`；本仓原先 shutdown 是空实现，缺这一行。vless/vmess/ss/trojan 出站，4 条） | `python3 testenv/tools/mux_halfclose_log_diff.py --rxray target/devthin/rxray` |
-| mux 载波被掐断后残留子流的收尾对拍（vless / vmess / shadowsocks / trojan 四协议：3 条存活子流各一行 `failed to fetch all input > ...` 全部一致；`failed to handler mux client connection` 那一行 vless 与 ss 逐字一致，vmess 与 trojan 因载波帧先进内部写队列而缺失，登记为已知差异） |
+| mux 载波被掐断后残留子流的收尾对拍（vless / vmess / ss / ss2022 / trojan 五协议：3 条存活子流各一行 `failed to fetch all input > ...` 全部一致；`failed to handler mux client connection` 那一行 vless / ss / ss2022 逐字一致，vmess 与 trojan 因载波帧先进内部写队列而缺失，登记为已知差异） |
 | mux 子流的大流量与分帧边界对拍（vless/vmess/ss/trojan × 1MB 与 8192 字节跨帧体上限，回显完整一致，8 条） | `python3 testenv/tools/mux_large_stream_diff.py --rxray target/devthin/rxray` |
 | xudp 同一 socks 关联多目标对拍（5 个目标全部回显；数据面一致，但官方「首目标一条会话多目标复用」vs 本仓按 (host, port) 拆子流：服务端 received 1/5、new 1/1、hit 0/4，登记为已知差异） | `python3 testenv/tools/xudp_multi_target_diff.py --rxray target/devthin/rxray` |
 | mux 载波跑在 ws / httpupgrade / grpc 传输上的对拍（各 3 条请求全回显、载波 1 条、两端日志 4 行一致；非裸 TCP 传输上官方不打 `dialing TCP` 行，本仓同样不打，3 条） | `python3 testenv/tools/mux_ws_transport_diff.py --rxray target/devthin/rxray` |

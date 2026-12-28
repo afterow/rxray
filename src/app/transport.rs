@@ -1591,11 +1591,17 @@ pub(crate) async fn mux_acquire_ss(
     let (host, port) = split_host_port(server)?;
     let tcp = crate::sockopt::dial_tcp(host, port, &ss, via).await?;
     tcp.set_nodelay(true).ok();
-    // 经典 ss 的载波是裸 TCP：这里取本端/对端地址供写失败时补官方那行。
-    // ss2022 的客户端文案未实测，先不打（传 None）避免出错。
+    // ss 的载波是裸 TCP：这里取本端/对端地址供写失败时补官方那行。两种实现文案不同：
+    // 经典是 `proxy/shadowsocks: connection ends > write tcp ...`（不带 payload 段），
+    // 2022 是 `proxy/shadowsocks_2022: connection ends > write tcp ...`（同样不带，实测）。
     let carrier_ss = match (tcp.local_addr(), tcp.peer_addr()) {
-        (Ok(l), Ok(p)) if !v2022 => Some(mux::CarrierFail {
-            pkg: "proxy/shadowsocks".to_string(),
+        (Ok(l), Ok(p)) => Some(mux::CarrierFail {
+            pkg: if v2022 {
+                "proxy/shadowsocks_2022"
+            } else {
+                "proxy/shadowsocks"
+            }
+            .to_string(),
             local: l.to_string(),
             peer: p.to_string(),
             nested: false,

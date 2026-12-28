@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mux 载波被掐断后，客户端残留子流的收尾日志对拍（vless / vmess / shadowsocks / trojan）。
+"""mux 载波被掐断后，客户端残留子流的收尾日志对拍（vless / vmess / ss / ss2022 / trojan）。
 
 场景：出站开 mux，先顺序开 3 条子流（3 个 socks 长连到同一个 TCP 后端，都保持不关），
 再直接把服务端进程停掉，让载波 socket 断掉。随后观察客户端日志。
@@ -10,8 +10,8 @@
   common/mux: failed to handler mux client connection > <pkg>: connection ends >
   [<pkg>: failed to transfer request payload >] write tcp <local>-><carrier_peer>: write: broken pipe
 
-注意四个协议分两型文案：vless 与 trojan 带 `<pkg>: failed to transfer request payload`
-这一段，vmess 与 shadowsocks 不带（均实测）。这一行需要载波 socket 的本端地址：裸 TCP
+注意分两型文案：vless 与 trojan 带 `<pkg>: failed to transfer request payload` 这一段，
+vmess / shadowsocks / shadowsocks_2022 不带（均实测；ss2022 的包名是 `proxy/shadowsocks_2022`）。这一行需要载波 socket 的本端地址：裸 TCP
 载波直接问 socket；trojan 是 TLS 封装，官方打的同样是**底层** socket 地址，本仓在 TLS
 握手前把地址存进流。ws / httpupgrade / grpc 这类再往上封装的传输取不到地址，不打。
 
@@ -31,6 +31,7 @@ import vmess_tcp_interop as V  # noqa: E402
 import xudp_diff as XU  # noqa: E402
 import ss_tcp_interop as ST  # noqa: E402
 import trojan_tcp_interop as TT  # noqa: E402
+import ss2022_tcp_interop as S22  # noqa: E402
 
 SUBS = 3
 MUX = {"enabled": True, "concurrency": 8}
@@ -77,6 +78,16 @@ def cfg_ss(server_port, socks_port, tmp):
     return _info((ST.server_config(case, server_port), ST.client_config(case, socks_port, server_port)))
 
 
+def cfg_ss2022(server_port, socks_port, tmp):
+    crt, key = V.make_cert(tmp)
+    case = {
+        "method": "2022-blake3-aes-128-gcm",
+        "final_rules": V.ALLOW_LOCAL,
+        "mux": dict(MUX),
+    }
+    return _info((S22.server_config(case, server_port, crt, key), S22.client_config(case, socks_port, server_port)))
+
+
 def cfg_trojan(server_port, socks_port, tmp):
     crt, key = V.make_cert(tmp)
     case = {"final_rules": V.ALLOW_LOCAL, "mux": dict(MUX)}
@@ -91,6 +102,7 @@ CASES = [
     ("vless", cfg_vless, False),
     ("vmess", cfg_vmess, True),
     ("ss", cfg_ss, False),
+    ("ss2022", cfg_ss2022, False),
     ("trojan", cfg_trojan, True),
 ]
 
