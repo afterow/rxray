@@ -201,7 +201,8 @@ def probe_multi(port, backend, silent, case):
             su.send("127.0.0.1", backend.port, ("m%d" % i).encode())
         for _ in range(3):
             out.append(su.recv())
-        return {"replies": out}
+        # UDP 不保证顺序（尤其是不同服务端实现的上报路径），比内容集合而不是到达顺序。
+        return {"replies": sorted(out)}
     except OSError as e:
         return {"up": False, "err": f"{e}"}
     finally:
