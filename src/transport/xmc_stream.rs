@@ -37,6 +37,9 @@ pub struct XmcConfig {
     pub hostname: String,
     pub profiles: Vec<LoginProfile>,
     pub key: Arc<RsaKey>,
+    /// `protocolVersion` 解析出的行（0/缺省 = 最新）。握手声明、Login Finished 的
+    /// session id 与 status 回显都按它走，对齐官方 `protocol_table.go`。
+    pub protocol: crate::xmc_protocol::ProtocolVersion,
 }
 
 impl std::fmt::Debug for XmcConfig {
@@ -204,7 +207,7 @@ impl XmcConfig {
         io: &mut XmcIo<S>,
         remote_port: u16,
     ) -> Result<(), String> {
-        let protocol_version = 775i32;
+        let protocol_version = self.protocol.number;
         let server_address = self.hostname.clone();
         let mut server_port = 25565u16;
         if remote_port != 0 {
@@ -307,8 +310,8 @@ impl XmcConfig {
         if packet.id != 0x02 {
             return Err(format!("bad login finished packet id: {}", packet.id));
         }
-        let received =
-            read_login_success(&packet).map_err(|e| format!("read login finished fields: {e}"))?;
+        let received = read_login_success(&packet, self.protocol.login_finished_session_id)
+            .map_err(|e| format!("read login finished fields: {e}"))?;
         if received != selected {
             return Err("login profile mismatch".into());
         }
@@ -362,9 +365,12 @@ impl XmcConfig {
                         .map_err(|e| format!("read packet: {e}"))?;
                     match pkt.id {
                         0 => {
-                            io.write_packet(0, &[xmc_protocol::field_string(STATUS_RESPONSE)])
-                                .await
-                                .map_err(|e| format!("write status response: {e}"))?;
+                            io.write_packet(
+                                0,
+                                &[xmc_protocol::field_string(&status_response(self.protocol))],
+                            )
+                            .await
+                            .map_err(|e| format!("write status response: {e}"))?;
                         }
                         1 => {
                             let mut fr = FieldReader::new(&pkt.data);
@@ -483,20 +489,22 @@ impl XmcConfig {
             }
         };
 
-        io.write_packet(
-            0x02,
-            &[
-                xmc_protocol::field_uuid(&profile.uuid),
-                xmc_protocol::field_string(&profile.username),
-                xmc_protocol::write_varint_field(1),
-                xmc_protocol::field_string("textures"),
-                xmc_protocol::field_string(&profile.textures_value),
-                xmc_protocol::field_boolean(true),
-                xmc_protocol::field_string(&profile.textures_signature),
-            ],
-        )
-        .await
-        .map_err(|e| format!("write login finished: {e}"))?;
+        let mut fields = vec![
+            xmc_protocol::field_uuid(&profile.uuid),
+            xmc_protocol::field_string(&profile.username),
+            xmc_protocol::write_varint_field(1),
+            xmc_protocol::field_string("textures"),
+            xmc_protocol::field_string(&profile.textures_value),
+            xmc_protocol::field_boolean(true),
+            xmc_protocol::field_string(&profile.textures_signature),
+        ];
+        // 26.2（776）起 Login Finished 末尾带 connection session id（官方每进程一个）。
+        if self.protocol.login_finished_session_id {
+            fields.push(xmc_protocol::field_uuid(&server_session_id()));
+        }
+        io.write_packet(0x02, &fields)
+            .await
+            .map_err(|e| format!("write login finished: {e}"))?;
 
         let (pkt, ack_len) = io
             .read_packet_with_length()
@@ -531,7 +539,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn read_login_success(packet: &McPacket) -> Result<LoginProfile, String> {
+fn read_login_success(packet: &McPacket, session_id: bool) -> Result<LoginProfile, String> {
     let mut r = FieldReader::new(&packet.data);
     let uuid = r.uuid().map_err(|e| format!("read packet field: {e}"))?;
     let username = r.string().map_err(|e| format!("read packet field: {e}"))?;
@@ -543,6 +551,10 @@ fn read_login_success(packet: &McPacket) -> Result<LoginProfile, String> {
     if property_count != 1 || property_name != "textures" || !signed {
         return Err("invalid login profile properties".into());
     }
+    // 26.2（776）起末尾多一个 connection session id，客户端只是读掉它。
+    if session_id {
+        r.uuid().map_err(|e| format!("read packet field: {e}"))?;
+    }
     Ok(LoginProfile {
         username,
         uuid,
@@ -551,7 +563,19 @@ fn read_login_success(packet: &McPacket) -> Result<LoginProfile, String> {
     })
 }
 
-pub const STATUS_RESPONSE: &str = r#"{"description":"A Minecraft Server","players":{"max":20,"online":0},"version":{"name":"26.1.2","protocol":775},"enforcesSecureChat":true}"#;
+/// 官方 `serverSessionID`：一个进程只生成一次，客户端只用于自己的遥测。
+fn server_session_id() -> [u8; 16] {
+    static ID: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+    *ID.get_or_init(rand::random::<[u8; 16]>)
+}
+
+/// 官方 `statusResponse`：描述折叠成字面量、无 sample 列表（空数组会露馅）。
+pub fn status_response(version: crate::xmc_protocol::ProtocolVersion) -> String {
+    format!(
+        r#"{{"description":"A Minecraft Server","players":{{"max":20,"online":0}},"version":{{"name":"{}","protocol":{}}},"enforcesSecureChat":true}}"#,
+        version.name, version.number
+    )
+}
 
 /// 继承 CFB8 解密状态的读半流（每字节推进一次密钥流）。
 pub struct CryptoReader<R> {
@@ -938,7 +962,7 @@ mod extra_tests {
             id: 0x02,
             data: login_success_data(1, "textures", true),
         };
-        let p = read_login_success(&pkt).unwrap();
+        let p = read_login_success(&pkt, false).unwrap();
         assert_eq!(p.uuid, [0xAB; 16]);
         assert_eq!(p.username, "Steve");
         assert_eq!(p.textures_value, "dGV4dHVyZXM=");
@@ -958,7 +982,7 @@ mod extra_tests {
                 data: login_success_data(count, name, signed),
             };
             assert_eq!(
-                read_login_success(&pkt).unwrap_err(),
+                read_login_success(&pkt, false).unwrap_err(),
                 "invalid login profile properties",
                 "count={count} name={name} signed={signed}"
             );
@@ -968,15 +992,17 @@ mod extra_tests {
             id: 0x02,
             data: vec![0x01],
         };
-        assert!(read_login_success(&pkt)
+        assert!(read_login_success(&pkt, false)
             .unwrap_err()
             .starts_with("read packet field"));
     }
 
     #[test]
     fn status_response_is_valid_json() {
-        let v: serde_json::Value = serde_json::from_str(STATUS_RESPONSE).unwrap();
-        assert_eq!(v["version"]["protocol"], 775);
+        let body = status_response(crate::xmc_protocol::latest_protocol_version());
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["version"]["protocol"], 777);
+        assert_eq!(v["version"]["name"], "26.3");
         assert_eq!(v["players"]["max"], 20);
         assert_eq!(v["enforcesSecureChat"], true);
     }
@@ -1066,6 +1092,7 @@ mod tests {
             hostname: "localhost".into(),
             profiles: vec![test_profile("test_user")],
             key: Arc::new(key),
+            protocol: crate::xmc_protocol::latest_protocol_version(),
         }
     }
 

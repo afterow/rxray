@@ -195,11 +195,32 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XmcConfig, 
         });
     }
 
+    // `protocolVersion`：0 / 缺省 = 最新一行；类型错按 `encoding/json` 报；未知值构建期拒绝。
+    let protocol_number = match settings.get("protocolVersion") {
+        None | Some(serde_json::Value::Null) => 0u32,
+        Some(serde_json::Value::Number(n)) => {
+            let raw = n.as_u64().filter(|v| *v <= u32::MAX as u64).ok_or_else(|| {
+                format!(
+                    "json: cannot unmarshal number {n} into Go struct field XMC.protocolVersion of type uint32"
+                )
+            })?;
+            raw as u32
+        }
+        Some(other) => {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go struct field XMC.protocolVersion of type uint32",
+                json_kind_word(other)
+            ));
+        }
+    };
+    crate::xmc_protocol::validate_protocol_version(protocol_number)?;
+
     Ok(XmcConfig {
         password,
         hostname: get_str(settings, "hostname"),
         profiles: parsed,
         key,
+        protocol: crate::xmc_protocol::resolve_protocol_version(protocol_number),
     })
 }
 
@@ -219,6 +240,41 @@ mod tests {
         assert_eq!(
             parse_uuid("00000000x0000-4000-8000-000000000001").unwrap_err(),
             "invalid UUID format"
+        );
+    }
+
+    #[test]
+    fn protocol_version_validation_matches_official() {
+        let base = r#""password":"x","profiles":[{"username":"steve","uuid":"123e4567-e89b-12d3-a456-426614174000","texturesValue":"a","texturesSignature":"b"}]"#;
+        // 0 / 缺省 = 最新一行（777，26.3）。
+        for extra in ["", r#","protocolVersion":0"#, r#","protocolVersion":777"#] {
+            let body = format!("{{{base}{extra}}}");
+            let cfg = from_settings(Some(&settings(&body))).unwrap();
+            assert_eq!(cfg.protocol.number, 777, "extra={extra}");
+            assert!(cfg.protocol.login_finished_session_id);
+        }
+        // 775（26.1）没有 session id。
+        let cfg = from_settings(Some(&settings(&format!(
+            "{{{base},\"protocolVersion\":775}}"
+        ))))
+        .unwrap();
+        assert_eq!(cfg.protocol.number, 775);
+        assert!(!cfg.protocol.login_finished_session_id);
+        // 表外版本在构建期拒绝。
+        assert_eq!(
+            from_settings(Some(&settings(&format!(
+                "{{{base},\"protocolVersion\":700}}"
+            ))))
+            .unwrap_err(),
+            "unsupported protocol version 700 (supported: 767 (1.21.1) to 777 (26.3))"
+        );
+        // 类型错走 encoding/json 文案。
+        assert_eq!(
+            from_settings(Some(&settings(&format!(
+                "{{{base},\"protocolVersion\":\"777\"}}"
+            ))))
+            .unwrap_err(),
+            "json: cannot unmarshal string into Go struct field XMC.protocolVersion of type uint32"
         );
     }
 

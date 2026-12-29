@@ -580,3 +580,122 @@ mod tests {
         assert_eq!(r.remaining(), 0);
     }
 }
+
+// ---------------------------------------------------------------- 协议版本表
+//
+// 照抄官方 `xmc/protocol_table.go`：握手声明的版本决定服务端的登录包 ID、
+// 是否在 Login Finished 末尾带 connection session id，以及 status 回显的版本。
+
+/// 协议版本表的一行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProtocolVersion {
+    pub number: i32,
+    pub name: &'static str,
+    /// 26.2（776）起 Login Finished 在 properties 之后多一个 session id。
+    pub login_finished_session_id: bool,
+}
+
+/// 767（1.21.1）到 777（26.3）；顺序与官方一致，末项即「最新」。
+pub const PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
+    ProtocolVersion {
+        number: 767,
+        name: "1.21.1",
+        login_finished_session_id: false,
+    },
+    ProtocolVersion {
+        number: 768,
+        name: "1.21.3",
+        login_finished_session_id: false,
+    },
+    ProtocolVersion {
+        number: 769,
+        name: "1.21.4",
+        login_finished_session_id: false,
+    },
+    ProtocolVersion {
+        number: 770,
+        name: "1.21.5",
+        login_finished_session_id: false,
+    },
+    ProtocolVersion {
+        number: 771,
+        name: "1.21.6",
+        login_finished_session_id: false,
+    },
+    ProtocolVersion {
+        number: 772,
+        name: "1.21.8",
+        login_finished_session_id: false,
+    },
+    ProtocolVersion {
+        number: 773,
+        name: "1.21.9",
+        login_finished_session_id: false,
+    },
+    ProtocolVersion {
+        number: 774,
+        name: "1.21.11",
+        login_finished_session_id: false,
+    },
+    ProtocolVersion {
+        number: 775,
+        name: "26.1",
+        login_finished_session_id: false,
+    },
+    ProtocolVersion {
+        number: 776,
+        name: "26.2",
+        login_finished_session_id: true,
+    },
+    ProtocolVersion {
+        number: 777,
+        name: "26.3",
+        login_finished_session_id: true,
+    },
+];
+
+/// 最新一行：客户端未配置 `protocolVersion` 时声明它，服务端 status 也回显它。
+pub fn latest_protocol_version() -> ProtocolVersion {
+    *PROTOCOL_VERSIONS
+        .last()
+        .expect("protocol table is not empty")
+}
+
+pub fn protocol_version_by_number(number: i32) -> Option<ProtocolVersion> {
+    PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|v| v.number == number)
+}
+
+/// 官方 `protocolVersionRange()`：`767 (1.21.1) to 777 (26.3)`。
+pub fn protocol_version_range() -> String {
+    let first = PROTOCOL_VERSIONS[0];
+    let last = PROTOCOL_VERSIONS[PROTOCOL_VERSIONS.len() - 1];
+    format!(
+        "{} ({}) to {} ({})",
+        first.number, first.name, last.number, last.name
+    )
+}
+
+/// 官方 `ValidateProtocolVersion`：0 表示「用最新」，不在表里直接报错。
+pub fn validate_protocol_version(number: u32) -> Result<(), String> {
+    if number == 0 {
+        return Ok(());
+    }
+    if protocol_version_by_number(number as i32).is_none() {
+        return Err(format!(
+            "unsupported protocol version {number} (supported: {})",
+            protocol_version_range()
+        ));
+    }
+    Ok(())
+}
+
+/// 配置值 → 表里的一行（0 取最新）。调用前必须已通过 `validate_protocol_version`。
+pub fn resolve_protocol_version(number: u32) -> ProtocolVersion {
+    if number == 0 {
+        return latest_protocol_version();
+    }
+    protocol_version_by_number(number as i32).unwrap_or_else(latest_protocol_version)
+}
