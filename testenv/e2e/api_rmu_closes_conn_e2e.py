@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """`rmu` 之后该用户**正在跑**的连接要被断掉（官方 master 的 #7545）。
 
-注意：`v26.11.9` 这个基线**还没有**这条 —— #7545「API: Close connections after removing
-user or inbound」是 2026-12-08 才进 master 的，官方 26.11.9 二进制实测 `rmu` 之后老连接照样
-能通。rxray 这里跟的是 master 的行为，属于有意前移，所以本用例把两边都钉住：
+#7545「API: Close connections after removing user or inbound」是 2026-12-08 进 master 的，
+26.11.9 那个基线还没有（`rmu` 之后老连接照样能通），到 26.12.22 官方也已带上。当前基线
+对齐 26.12.22，因此两侧都要求：
 
-  official（26.11.9）：`rmu` 之后老连接**仍然通**（基线口径，断言它没变）
-  rxray：`rmu` 之后老连接**立刻不通**，新连接也被拒
+  official / rxray：`rmu` 之后老连接**立刻不通**，新连接也被拒
 
 步骤：socks 进、vless 出穿到本地 echo，先确认能通；`api rmu -tag=v a@x`；再沿老连接发数据
 看还能不能拿到回声。不看 FIN：官方客户端在自己的 vless 连接被取消后不一定会立刻关 socks 侧。
@@ -260,9 +259,9 @@ def scenario(binary, tag, expect_close):
             check(f"{tag}: rmu 之后已有连接被断开", dead, "再发数据仍能收到回声，连接没被断")
         else:
             check(
-                f"{tag}: 26.11.9 基线还没这条 —— 老连接照旧能通",
+                f"{tag}: rmu 之后老连接没被断开（本该断开）",
                 not dead,
-                "官方 26.11.9 也断了？那基线变了，得重新核对",
+                "老连接仍能收到回声",
             )
         try:
             sock.close()
@@ -302,7 +301,8 @@ def main():
     if not os.path.exists(RXRAY):
         print(f"缺 rxray 二进制：{RXRAY}")
         return 1
-    scenario(OFFICIAL, "official", expect_close=False)
+    # 基线已升到 26.12.22，官方也带 #7545 了：official 侧同样要求老连接被断开。
+    scenario(OFFICIAL, "official", expect_close=True)
     scenario(RXRAY, "rxray", expect_close=True)
     print(f"\n{ok} passed / {fail} failed / {ok + fail} total")
     return 0 if fail == 0 else 1
