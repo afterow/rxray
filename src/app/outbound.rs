@@ -656,6 +656,11 @@ pub(crate) fn balancer_pick_index_with(
             .map(|(i, (_, r))| (i, *r))
             .collect();
         if alive.is_empty() {
+            // 有成员被观测过、但全被 `maxRTT` 淘汰：官方返回空集合交给 fallbackTag，
+            // 不能退回 inflight 口径硬挑一个。
+            if cands.iter().any(|(_, r)| *r != u32::MAX) {
+                return None;
+            }
             return Some(
                 cands
                     .iter()
@@ -667,7 +672,8 @@ pub(crate) fn balancer_pick_index_with(
         }
         // `RTTDeviationCost` = `costs[0] * delay^0.5`（无 HealthPing 时官方用同一个
         // `Delay` 兜底平均与偏差），并列再按 tag 字典序，本仓只有下标可比 → 稳定排序。
-        let cost = |r: u32| settings.cost(0) * (r as f64).sqrt();
+        // 官方 `RTTDeviationCost` 在纳秒量级上开方（`baselines` 也是纳秒），保持同口径。
+        let cost = |r: u32| settings.cost(0) * (r as f64 * 1_000_000.0).sqrt();
         alive.sort_by(|a, b| {
             cost(a.1)
                 .partial_cmp(&cost(b.1))

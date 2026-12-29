@@ -337,14 +337,23 @@ impl LeastLoadSettings {
                 s.costs = v;
             }
         }
+        // 官方 `baselines` 是 `[]duration.Duration`（字符串 duration），单位纳秒。
         if let Some(serde_json::Value::Array(a)) = m.get("baselines") {
-            s.baselines = a.iter().filter_map(as_f64).collect();
+            s.baselines = a
+                .iter()
+                .filter_map(|x| x.as_str())
+                .filter_map(|t| crate::godur::parse_duration(t).ok())
+                .map(|ns| ns as f64)
+                .collect();
         }
         if let Some(x) = num("expected") {
             s.expected = x as i64;
         }
-        if let Some(x) = num("maxRTT") {
-            s.max_rtt = x as u32;
+        // 官方 `maxRTT` 是 `time.Duration`（毫秒比较口径），配置里必须是 duration 字符串。
+        if let Some(t) = m.get("maxRTT").and_then(|v| v.as_str()) {
+            if let Ok(ns) = crate::godur::parse_duration(t) {
+                s.max_rtt = (ns / 1_000_000).max(0) as u32;
+            }
         }
         if let Some(x) = num("tolerance") {
             s.tolerance = x;
@@ -1065,6 +1074,7 @@ mod tests {
     fn leastload_settings_defaults_and_overrides() {
         // 未配置：官方默认 costs=[1, 0.5, 1]、expected=0（按 1 处理）、不设上限。
         let d = LeastLoadSettings::from_value(None);
+        let _ = d.costs.clone();
         assert_eq!(d, LeastLoadSettings::default());
         assert_eq!(d.costs, vec![1.0, 0.5, 1.0]);
         assert_eq!((d.expected, d.max_rtt, d.tolerance), (0, 0, 0.0));
@@ -1076,15 +1086,17 @@ mod tests {
         // 逐字段覆盖；数字按字符串写也接受（官方 yaml 里常见）。
         let v = serde_json::json!({
             "costs": [2, 0.25],
-            "baselines": [0.5, 1],
+            "baselines": ["500ms", "1s"],
             "expected": 3,
-            "maxRTT": 800,
+            "maxRTT": "800ms",
             "tolerance": "0.2"
         });
         let s = LeastLoadSettings::from_value(Some(&v));
         assert_eq!(s.costs, vec![2.0, 0.25]);
         assert_eq!(s.baselines, vec![0.5, 1.0]);
         assert_eq!((s.expected, s.max_rtt), (3, 800));
+        // `baselines` 是 duration 字符串，按纳秒存。
+        assert_eq!(s.baselines, vec![500_000_000.0, 1_000_000_000.0]);
         assert!((s.tolerance - 0.2).abs() < 1e-9);
         // costs 越界段仍回 1.0。
         assert_eq!(s.cost(2), 1.0);
