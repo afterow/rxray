@@ -219,9 +219,10 @@ def main():
     os.unlink(f.name)
     out = (r.stdout + r.stderr).decode(errors="replace")
     check("servers-two-members-exit", r.returncode != 0, r.returncode)
+    # v26.12.22：`settings.servers` 整体被移除，文案换成迁移提示（不再是成员数校验）。
     check("servers-two-members-text",
-          'SOCKS settings: "servers" should have one and only one member. Multiple endpoints in '
-          '"servers" should use multiple SOCKS outbounds and routing balancer instead' in out,
+          'common/errors: The feature SOCKS outbound "settings.servers" has been removed and '
+          'migrated to flat "settings" ("address", "port", ... directly in "settings")' in out,
           out[-300:])
     # 7) http 出站同样的 `servers` 校验（错误文案用 HTTP 标签）。
     bad["outbounds"][0]["protocol"] = "http"
@@ -232,8 +233,8 @@ def main():
     os.unlink(f.name)
     out = (r.stdout + r.stderr).decode(errors="replace")
     check("http-servers-two-members-text",
-          'HTTP settings: "servers" should have one and only one member. Multiple endpoints in '
-          '"servers" should use multiple HTTP outbounds and routing balancer instead' in out,
+          'common/errors: The feature HTTP outbound "settings.servers" has been removed and '
+          'migrated to flat "settings" ("address", "port", ... directly in "settings")' in out,
           out[-300:])
     try:
         os.unlink(err)
