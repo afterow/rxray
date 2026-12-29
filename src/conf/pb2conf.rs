@@ -2561,7 +2561,58 @@ fn from_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     if !profiles.is_empty() {
         s.insert("profiles".into(), Value::Array(profiles));
     }
+    // paddings：proto 里是 `lengthMin/lengthMax/direction/delayMin/delayMax`，
+    // JSON 侧是 `length`/`delay` 区间串 + `direction` 文本，反向往回拼。
+    if let Some(arr) = obj.get("paddings").and_then(|x| x.as_array()) {
+        let mut turns = Vec::new();
+        for (idx, turn) in arr.iter().enumerate() {
+            let tobj = body(turn, "xmc padding")?;
+            let tv = Value::Object(tobj.clone());
+            let len_min = i64_of(&tv, "lengthMin").unwrap_or(0);
+            let len_max = i64_of(&tv, "lengthMax").unwrap_or(len_min);
+            let delay_min = i64_of(&tv, "delayMin").unwrap_or(0);
+            let delay_max = i64_of(&tv, "delayMax").unwrap_or(delay_min);
+            let direction = match i64_of(&tv, "direction").unwrap_or(0) {
+                1 => "c2s",
+                2 => "s2c",
+                other => {
+                    return Err(format!(
+                        "xmc padding turn {idx}: invalid direction {other} (must be 1 or 2)"
+                    ))
+                }
+            };
+            let mut t = Map::new();
+            t.insert("length".into(), json!(xmc_range_string(len_min, len_max)));
+            t.insert("direction".into(), json!(direction));
+            if delay_min != 0 || delay_max != 0 {
+                t.insert(
+                    "delay".into(),
+                    json!(xmc_range_string(delay_min, delay_max)),
+                );
+            }
+            turns.push(Value::Object(t));
+        }
+        if !turns.is_empty() {
+            s.insert("paddings".into(), Value::Array(turns));
+        }
+    }
+    if bool_of(&all, "noPadding") {
+        s.insert("noPadding".into(), json!(true));
+    }
+    if let Some(v) = i64_of(&all, "protocolVersion").filter(|v| *v != 0) {
+        s.insert("protocolVersion".into(), json!(v));
+    }
     Ok(mask_json("xmc", s))
+}
+
+/// `conf.ParseRangeString` 的反向写法：两端相同写单个数字，否则 `min-max`。
+/// xmc 的 `length` / `delay` 在 JSON 侧必须是字符串，所以不能复用 `range_text`。
+fn xmc_range_string(min: i64, max: i64) -> String {
+    if min == max {
+        min.to_string()
+    } else {
+        format!("{min}-{max}")
+    }
 }
 
 /// `xray.transport.internet.QuicParams`：JSON 侧挂在 `finalmask.quicParams` 下。
@@ -8907,6 +8958,42 @@ mod pb2conf_finalmask_ext_gap_tests {
             from_final_mask_list(&json!({}), true).unwrap_err(),
             "finalmask 的 mask 列表必须是数组"
         );
+    }
+
+    #[test]
+    fn xmc_mask_paddings_and_protocol_version() {
+        // proto 里是区间数字，JSON 侧要还原成 `"100"` / `"200-300"` + `direction` 文本，
+        // 否则 `convert pb` 往返会丢掉这几段（CI 的 roundtrip_corpus 就是钉这个）。
+        let v = from_xmc_mask(&map(json!({
+            "password": "pa",
+            "profiles": [{"uuid": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}],
+            "paddings": [
+                {"lengthMin": 100, "lengthMax": 100, "direction": 1},
+                {"lengthMin": 200, "lengthMax": 300, "direction": 2, "delayMin": 10, "delayMax": 20}
+            ],
+            "noPadding": false,
+            "protocolVersion": 777
+        })))
+        .unwrap();
+        assert_eq!(
+            v["settings"]["paddings"],
+            json!([
+                {"length": "100", "direction": "c2s"},
+                {"length": "200-300", "direction": "s2c", "delay": "10-20"}
+            ])
+        );
+        assert_eq!(v["settings"]["protocolVersion"], json!(777));
+        assert!(v["settings"].get("noPadding").is_none(), "false 不写出");
+        assert_eq!(xmc_range_string(5, 5), "5");
+        assert_eq!(xmc_range_string(-3, 9), "-3-9");
+        // 方向只认 1 / 2，其他值按官方解码报错而不是猜一个。
+        let err = from_xmc_mask(&map(json!({
+            "password": "pa",
+            "profiles": [{"uuid": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}],
+            "paddings": [{"lengthMin": 1, "lengthMax": 1, "direction": 3}]
+        })))
+        .unwrap_err();
+        assert!(err.contains("invalid direction 3"), "{err}");
     }
 
     #[test]
