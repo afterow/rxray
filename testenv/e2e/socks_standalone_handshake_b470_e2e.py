@@ -644,8 +644,11 @@ def run_side(which, binpath, outdir, socks_port, echo_port):
         check_cat("缺行", f"{which} T8 TCP Connect 行恰好一条", len(conn) == 1, str(conn))
         check_cat("缺行", f"{which} T8 accepted 行恰好一条", len(acc) == 1, str(acc))
         if conn and acc:
-            check_cat("文案不符", f"{which} T8 accepted 形态 tcp: 前缀 + 入站 tag",
-                      re.search(r"^from tcp:IP:PORT accepted tcp:IP:PORT \[socks-standalone-b470 >> direct\]$",
+            # 26.12.22 起 socks 账密认证的用户名以 `email: <user>` 收尾（官方与 rxray 同形，
+            # 双方实测：`from tcp:… accepted tcp:… [socks-standalone-b470 >> direct] email: b470user`）。
+            check_cat("文案不符", f"{which} T8 accepted 形态 tcp: 前缀 + 入站 tag + email 尾巴",
+                      re.search(r"^from tcp:IP:PORT accepted tcp:IP:PORT \[socks-standalone-b470 >> direct\]"
+                                r" email: b470user$",
                                 norm(acc[0])) is not None, norm(acc[0]))
         # sid 同源：TCP Connect / default route / freedom 三条 Info 行同 sid（accepted access 行无 sid 括号）
         sids = {sid_of(l) for l in conn + disp if sid_of(l)}
