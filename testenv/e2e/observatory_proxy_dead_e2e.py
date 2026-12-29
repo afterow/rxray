@@ -278,9 +278,11 @@ def main():
 
             check(f"{kind} 整行逐字一致", norm(odead[-1]) == norm(rdead[-1]),
                   f"\noff={odead[-1][:400]}\nrx ={rdead[-1][:400]}")
-            # hysteria 的 dead 是 HTTP 客户端 5s 超时（官方同样没有 outbound 包名前缀）。
+            # hysteria/wireguard 的 dead 是探活 context 的 5s 超时（官方同样没有 outbound 包名前缀）。
             if kind in ("hysteria", "wireguard"):
-                check(f"{kind} 超时文案", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)" in rdead[-1])
+                # v26.12.22：探活的 context 截止先触发，文案是裸的 `context deadline exceeded`。
+                check(f"{kind} 超时文案", "context deadline exceeded" in rdead[-1]
+                      and "Client.Timeout exceeded" not in rdead[-1])
             elif kind == "hysteria_badsni":
                 check("hysteria_badsni x509 文案",
                       "INTERNAL_ERROR (local): tls: failed to verify certificate: x509: certificate is valid for localhost, not wronghost" in rdead[-1],

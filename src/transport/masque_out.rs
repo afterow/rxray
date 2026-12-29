@@ -275,9 +275,12 @@ pub struct MasqueOutbound {
 }
 
 impl MasqueOutbound {
-    /// 官方 masque 出站建隧道失败的错误链（批次 455）：
-    /// `proxy/masque: failed to establish CONNECT-IP tunnel > transport/internet/masque: failed to dial to dest
-    ///  > dial tcp <addr>: connect: connection refused`。
+    /// 官方 masque 出站建隧道失败的错误链（批次 455、v26.12.22 补 retry 层）：
+    /// `proxy/masque: failed to establish CONNECT-IP tunnel > common/retry: [transport/internet/masque:
+    ///  failed to dial to dest > dial tcp <addr>: connect: connection refused] > common/retry:
+    ///  all retry attempts failed`。
+    /// 官方 `common/retry.retryer.On` 把多次尝试的错误去重收进 `[...]` 再 `.Base(ErrRetryFailed)`，
+    /// 所以即使重试了多次，括号里也只出现一条。
     /// `proxy/masque` 前缀由调用方 (`app/proxyman/outbound`) 补，这里只拼内层。
     fn go_dial_chain(&self, e: std::io::Error) -> std::io::Error {
         use std::io::ErrorKind as K;
@@ -291,7 +294,7 @@ impl MasqueOutbound {
         std::io::Error::new(
             e.kind(),
             format!(
-                "failed to establish CONNECT-IP tunnel > transport/internet/masque: failed to dial to dest > dial tcp {}:{}: {go}",
+                "failed to establish CONNECT-IP tunnel > common/retry: [transport/internet/masque: failed to dial to dest > dial tcp {}:{}: {go}] > common/retry: all retry attempts failed",
                 self.settings.address, self.settings.port
             ),
         )
@@ -921,7 +924,7 @@ mod ip_tests {
             assert_eq!(
                 wrapped.to_string(),
                 format!(
-                    "failed to establish CONNECT-IP tunnel > transport/internet/masque: failed to dial to dest > dial tcp example.com:443: {go}"
+                    "failed to establish CONNECT-IP tunnel > common/retry: [transport/internet/masque: failed to dial to dest > dial tcp example.com:443: {go}] > common/retry: all retry attempts failed"
                 )
             );
         }

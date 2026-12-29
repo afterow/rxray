@@ -486,8 +486,12 @@ pub(crate) fn observatory_url_parts(url: &str) -> Option<(String, String, String
 pub(crate) const HTTPS_FAIL: &str = "with outbound handler report underlying connection failed > app/observatory: failed to produce report";
 
 /// 官方 `http.Client` 的 5s 超时文案（hysteria 等慢出站的 dead 行就是它）。
-pub(crate) const GO_CLIENT_TIMEOUT: &str =
-    "context deadline exceeded (Client.Timeout exceeded while awaiting headers)";
+///
+/// v26.12.22 起官方 probe 先建 `context.WithTimeout(ctx, 5s)` 再用
+/// `http.NewRequestWithContext`，context 的截止先于 `Client.Timeout` 触发，
+/// 于是错误文本是裸的 `context deadline exceeded`，不再带
+/// `(Client.Timeout exceeded while awaiting headers)` 后半段。
+pub(crate) const GO_CLIENT_TIMEOUT: &str = "context deadline exceeded";
 
 pub(crate) fn observatory_tls_err_text(e: &std::io::Error) -> String {
     let s = e.to_string();
