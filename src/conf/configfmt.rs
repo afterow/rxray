@@ -6182,6 +6182,31 @@ pub fn json_non_utf8_error(raw: &[u8], fmt: &str) -> Option<String> {
     Some(format!("{} {msg}", json_error_prefix()))
 }
 
+/// `xray convert json` 那条路：官方 `json.Unmarshal` 直接吃文件字节，
+/// 非 UTF-8 时文案**不带** `at line … char … > ` 位置前缀，只有
+/// `invalid character '\xNN' <限定语>`。
+///
+/// 与本仓配置读取路径（`json_non_utf8_error`）的分工：字符串字面量内的非法字节两边
+/// 都放行；前缀已是完整值时报 `after top-level value`；其余按 scanner 状态给限定语。
+pub fn json_unmarshal_non_utf8_error(raw: &[u8]) -> Option<String> {
+    let err = std::str::from_utf8(raw).err()?;
+    let pos = err.valid_up_to();
+    if json_string_open(&raw[..pos]) {
+        return None;
+    }
+    let byte = raw[pos];
+    match serde_json::from_slice::<serde_json::Value>(&raw[..pos]) {
+        Ok(_) => Some(format!(
+            "invalid character '\\x{byte:02x}' after top-level value"
+        )),
+        Err(e) if e.classify() != serde_json::error::Category::Eof => None,
+        Err(_) => Some(format!(
+            "invalid character '\\x{byte:02x}' {}",
+            json_state_phrase(&raw[..pos])
+        )),
+    }
+}
+
 /// 前缀末尾的解析状态（Go `encoding/json` scanner 的 state 分支），决定
 /// `invalid character '\xNN' <限定语>` 里的限定语。
 fn json_state_phrase(b: &[u8]) -> &'static str {

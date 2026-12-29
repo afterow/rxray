@@ -10510,7 +10510,7 @@
     }
    ]
   },
-  "xray.transport.internet.tcp.Config": {
+  "xray.transport.internet.raw.Config": {
    "fields": [
     {
      "num": 2,

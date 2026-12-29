@@ -14,11 +14,12 @@ use crate::util::go_rand::GoRand;
 
 /// curl 8.0.0 发布日（2023-03-20）的 unix day。
 const CURL_START_DAY: i64 = 19436;
-/// Firefox 起始基准日（2024-07-29）的 unix day。
-const FIREFOX_START_DAY: i64 = 19933;
-/// Chrome 144 发布日（2026-01-13）的 unix day。
-const CHROME_START_DAY: i64 = 20466;
-const CHROME_START_VERSION: i64 = 144;
+/// Firefox 155 发布日（2026-09-01）的 unix day。
+const FIREFOX_START_DAY: i64 = 20697;
+const FIREFOX_START_VERSION: i64 = 155;
+/// Chrome 153 发布日（2026-09-08）的 unix day。
+const CHROME_START_DAY: i64 = 20704;
+const CHROME_START_VERSION: i64 = 153;
 
 /// 官方 `safariMinorMap`：按 15 天一段映射 Safari 次版本号。
 const SAFARI_MINOR_MAP: [i64; 25] = [
@@ -93,11 +94,18 @@ fn curl_version(day: i64, r: f64) -> String {
     format!("8.{}.0", time_diff / 57)
 }
 
-/// 官方 `FirefoxVersion()`：`128 + timeDiff/30`。
+/// 官方 `twoWeekVersion`（26.12.22 起）：Chrome / Firefox 自 2026 年 9 月起两周发一版。
+///
+/// `days = 今天-发布日 - 7 天灰度 - late^2*42 天（用户更新滞后）`，再按 16 天一代折算；
+/// 时钟早于发布日时按 0 算（`max(days, 0)`）。
+fn two_week_version(anchor: i64, released_day: i64, day: i64, late: f64) -> i64 {
+    let days = (day - released_day) - 7 - (late * late * 42.0).floor() as i64;
+    anchor + days.max(0) / 16
+}
+
+/// 官方 `FirefoxVersion()`：`twoWeekVersion(155, 2026-09-01)`。
 fn firefox_version(day: i64, r: f64) -> i64 {
-    // 官方 `int(timeDiff/30) + 128`：漏掉这两步会得到天数（800 多）而不是版本号，
-    // 2026-12-25 的 CI 就是这么炸出来的。
-    (day - FIREFOX_START_DAY - 25 - (r * r * 50.0).floor() as i64) / 30 + 128
+    two_week_version(FIREFOX_START_VERSION, FIREFOX_START_DAY, day, r)
 }
 
 /// 官方 `SafariVersion()`：年份锚在 9 月 23 日再加 0~74 天的延迟，次版本号按 15 天一段查表。
@@ -114,10 +122,9 @@ fn safari_version(now_day: i64, r: f64) -> String {
     format!("{}.{}", release_year - 1999, SAFARI_MINOR_MAP[index])
 }
 
-/// 官方 `ChromeVersion()`：`144 + ((今天 - 基准 - 35) - 随机 0~104) / 35`。
+/// 官方 `ChromeVersion()`：`twoWeekVersion(153, 2026-09-08)`。
 fn chrome_version(day: i64, r: f64) -> i64 {
-    let time_diff = (day - CHROME_START_DAY - 35) - (r * r * 105.0).floor() as i64;
-    CHROME_START_VERSION + time_diff / 35
+    two_week_version(CHROME_START_VERSION, CHROME_START_DAY, day, r)
 }
 
 /// 官方 `getGreasedChInvalidBrand`：`"Not<na>A<na>Brand";v="<8|99|24>"`。
@@ -681,22 +688,22 @@ mod tests {
 
     #[test]
     fn defaults_match_official_at_fixed_day() {
-        // 2026-12-25 = unix day 20812，官方二进制在这天给出的正是这套值。
+        // 2026-12-25 = unix day 20812，按官方 `twoWeekVersion` 公式推得这套值。
         let d = defaults_at(SEED, 20812);
-        assert_eq!(d.chrome_version, 150);
+        assert_eq!(d.chrome_version, 157);
         assert_eq!(
             d.chrome_ua,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like \
-Gecko) Chrome/150.0.0.0 Safari/537.36"
+Gecko) Chrome/157.0.0.0 Safari/537.36"
         );
         assert_eq!(
             d.chrome_uach,
-            "\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"150\", \"Google Chrome\";v=\"150\""
+            "\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"157\", \"Google Chrome\";v=\"157\""
         );
         assert_eq!(d.curl_ua, "curl/8.20.0");
         assert_eq!(
             d.firefox_ua,
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:156.0) Gecko/20100101 Firefox/156.0"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0"
         );
         assert_eq!(
             d.safari_ua,
@@ -708,8 +715,9 @@ Gecko) Version/27.1 Safari/605.1.15"
     #[test]
     fn civil_days_roundtrip() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(2026, 1, 13), CHROME_START_DAY);
-        assert_eq!(civil_from_days(CHROME_START_DAY), (2026, 1, 13));
+        assert_eq!(days_from_civil(2026, 9, 8), CHROME_START_DAY);
+        assert_eq!(civil_from_days(CHROME_START_DAY), (2026, 9, 8));
+        assert_eq!(civil_from_days(FIREFOX_START_DAY), (2026, 9, 1));
         assert_eq!(
             days_from_civil(2024, 2, 29),
             days_from_civil(2024, 3, 1) - 1

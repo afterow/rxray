@@ -1297,6 +1297,11 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
         return Err("empty input list".to_string());
     }
     let raw = read_input(&positional[0])?;
+    // 官方 `json.Unmarshal` 读的是原始字节：非 UTF-8 时先报 scanner 的
+    // `invalid character '\xNN' …`，不能被 `from_utf8_lossy` 替换成 U+FFFD。
+    if let Some(msg) = crate::conf::configfmt::json_unmarshal_non_utf8_error(&raw) {
+        return Err(format!("failed to unmarshal config: {msg}"));
+    }
     let text = String::from_utf8_lossy(&raw).to_string();
     let (type_name, value) = unmarshal_typed_message(&text)?;
     match dump_typed_message(&type_name, &value, inject) {

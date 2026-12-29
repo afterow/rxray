@@ -1452,11 +1452,26 @@ mod tests {
             let mut buf = vec![0u8; 2048];
             let n = srv.read(&mut buf).await.unwrap();
             let head = String::from_utf8_lossy(&buf[..n]).to_string();
-            srv.write_all(
-                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-            )
-            .await
-            .unwrap();
+            // 客户端会校验 `Sec-WebSocket-Accept`（RFC 6455），假服务端必须按请求里的
+            // key 回出正确的值，否则握手直接报 `ws: missing accept key`。
+            let key = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("Sec-WebSocket-Key") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .expect("客户端握手应带 Sec-WebSocket-Key");
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {}\r\n\r\n",
+                accept_key(&key)
+            );
+            srv.write_all(resp.as_bytes()).await.unwrap();
             head
         });
         let cfg = WsConfig {

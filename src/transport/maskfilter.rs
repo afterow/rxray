@@ -356,11 +356,25 @@ mod tests {
         "geoip:cn"
     }
 
+    /// 从规则展开出的 CIDR 里取一个确定的 IPv4 命中样本。
+    ///
+    /// `geoip.dat` 随官方发版更新（26.12.22 的 CN 段已不含旧的 `1.0.1.0/24` 之类），
+    /// 所以测试不能写死具体网段，只能拿「数据自己给的地址」验证命中语义。
+    fn first_v4_in(rules: &[IpRule]) -> IpAddr {
+        rules
+            .iter()
+            .flat_map(|r| r.cidrs.iter())
+            .find(|(ip, _)| ip.is_ipv4())
+            .map(|(ip, _)| *ip)
+            .expect("geoip:cn 应展开出 IPv4 段")
+    }
+
     /// `geoip:` / `ext:` 展开为整张 CIDR 列表：CN 段放行、非 CN 拒绝。
     #[test]
     fn geoip_rules_expand_and_match() {
         let f = settings(serde_json::json!({"allowedSourceIPs": [geoip_ref()]})).unwrap();
-        assert!(!f.rejects("1.0.1.1".parse().unwrap()), "1.0.1.0/24 属于 CN");
+        let cn = first_v4_in(&f.layers[0].allowed);
+        assert!(!f.rejects(cn), "{cn} 来自 geoip:cn 展开列表");
         assert!(f.rejects(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(f.rejects("8.8.8.8".parse().unwrap()));
     }
@@ -370,8 +384,9 @@ mod tests {
     fn bang_prefix_reverses_rule() {
         let f = settings(serde_json::json!({"blockedSourceIPs": [format!("!{}", geoip_ref())]}))
             .unwrap();
+        let cn = first_v4_in(&f.layers[0].blocked);
         assert!(f.rejects("8.8.8.8".parse().unwrap()), "非 CN 命中反向规则");
-        assert!(!f.rejects("1.0.1.1".parse().unwrap()));
+        assert!(!f.rejects(cn), "{cn} 在反向规则里应被放行");
     }
 
     /// 一条链里多条 `filter` 是逻辑与：任一层拒绝就拒。

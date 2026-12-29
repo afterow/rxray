@@ -4616,7 +4616,7 @@ fn build_tcp_settings(raw: &Value) -> Result<Value, String> {
     {
         out.insert("acceptProxyProtocol".into(), json!(true));
     }
-    Ok(typed("xray.transport.internet.tcp.Config", out))
+    Ok(typed("xray.transport.internet.raw.Config", out))
 }
 
 fn string_map(raw: Option<&Value>, ctx: &str) -> Result<Map<String, Value>, String> {
@@ -15589,19 +15589,20 @@ mod chrome_major_version_gap_tests {
     #[test]
     fn cmv_never_below_floor_and_matches_day_formula() {
         let version = chrome_major_version();
-        // 任何时间都不应低于硬下限 144。
-        assert!(version >= 144, "Chrome 主版本号不应低于 144: {version}");
+        // 任何时间都不应低于硬下限 153（26.12.22 的锚点版本）。
+        assert!(version >= 153, "Chrome 主版本号不应低于 153: {version}");
 
-        // 官方 `ChromeVersion()`：`144 + (nowDay - 20466 - 35 - floor(r^2*105)) / 35`，
+        // 官方 `ChromeVersion()`：`twoWeekVersion(153, 2026-09-08, now, r)`，即
+        // `153 + max(nowDay - 20704 - 7 - floor(r^2*42), 0) / 16`，
         // 其中 r 是包初始化第 4 次 `Float64()`，取值恒在 [0,1)，所以结果只能落在这个区间里。
-        // 不写死具体版本号：它随日期每 35 天涨 1，写死只会在 CI 上过期。
+        // 不写死具体版本号：它随日期每 16 天涨 1，写死只会在 CI 上过期。
         let days = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| (d.as_secs() / 86400) as i64)
             .unwrap_or(0);
-        let base = days - 20466 - 35;
-        let low = 144 + (base - 105).div_euclid(35);
-        let high = 144 + base.div_euclid(35);
+        let base = days - 20704 - 7;
+        let low = 153 + (base - 42).max(0).div_euclid(16);
+        let high = 153 + base.max(0).div_euclid(16);
         assert!(
             (low..=high).contains(&version),
             "Chrome 主版本号 {version} 不在 [{low}, {high}] 区间内"
@@ -21896,7 +21897,7 @@ mod kcp_settings_build_gap_tests {
 mod tcp_settings_build_gap_tests {
     use super::*;
 
-    const TCP_MARKER: &str = "xray.transport.internet.tcp.Config";
+    const TCP_MARKER: &str = "xray.transport.internet.raw.Config";
     const NOOP_MARKER: &str = "xray.transport.internet.headers.noop.ConnectionConfig";
     const HTTP_HEADER_MARKER: &str = "xray.transport.internet.headers.http.Config";
 
@@ -31868,10 +31869,10 @@ mod transport_config_small_helpers_gap_tests {
 
     #[test]
     fn tc_wraps_protocol_and_settings() {
-        let v = transport_config("xray.transport.internet.tcp.Config", json!({"a": 1}));
+        let v = transport_config("xray.transport.internet.raw.Config", json!({"a": 1}));
         assert_eq!(
             v["protocolName"].as_str(),
-            Some("xray.transport.internet.tcp.Config")
+            Some("xray.transport.internet.raw.Config")
         );
         assert_eq!(v["settings"]["a"].as_u64(), Some(1));
         assert_eq!(v.as_object().unwrap().len(), 2);

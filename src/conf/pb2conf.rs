@@ -2809,7 +2809,7 @@ fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String
     let name = typed_name(inner).unwrap_or("");
     let obj = body(inner, "transportSettings.settings")?;
     match name {
-        "xray.transport.internet.tcp.Config" => {
+        "xray.transport.internet.raw.Config" => {
             let mut m = Map::new();
             if let Some(header) = obj.get("headerSettings") {
                 let kind = typed_name(header).unwrap_or("");
@@ -5625,7 +5625,7 @@ mod pb2conf_stream_transport_gap_tests {
         let mut out = Map::new();
         apply_transport(
             &json!({"settings": {
-                "_TypedMessage_": "xray.transport.internet.tcp.Config",
+                "_TypedMessage_": "xray.transport.internet.raw.Config",
                 "acceptProxyProtocol": true
             }}),
             &mut out,
@@ -5652,7 +5652,7 @@ mod pb2conf_stream_transport_gap_tests {
         let mut out = Map::new();
         apply_transport(
             &json!({"settings": {
-                "_TypedMessage_": "xray.transport.internet.tcp.Config",
+                "_TypedMessage_": "xray.transport.internet.raw.Config",
                 "headerSettings": {"_TypedMessage_": "xray.transport.internet.headers.noop.ConnectionConfig"}
             }}),
             &mut out,
@@ -5663,7 +5663,7 @@ mod pb2conf_stream_transport_gap_tests {
         let mut bad = Map::new();
         let e = apply_transport(
             &json!({"settings": {
-                "_TypedMessage_": "xray.transport.internet.tcp.Config",
+                "_TypedMessage_": "xray.transport.internet.raw.Config",
                 "headerSettings": {"_TypedMessage_": "xray.transport.internet.headers.srtp.Config"}
             }}),
             &mut bad,

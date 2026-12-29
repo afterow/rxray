@@ -72,8 +72,16 @@ pub fn head_from_request(req: Option<&serde_json::Value>) -> Vec<u8> {
                 _ => "no-cors",
             };
             s.push_str(&format!("Host: {host}\r\n"));
-            s.push_str("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36\r\n");
-            s.push_str("Sec-CH-UA: \"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\"\r\n");
+            // 官方默认模板直接取 `utils.ChromeUA` / `utils.ChromeUACH`（CPU 指纹播种的动态版本），
+            // 写死版本号会在官方每两周升一版后与线上样本脱节。
+            s.push_str(&format!(
+                "User-Agent: {}\r\n",
+                crate::util::browser::default_chrome_ua()
+            ));
+            s.push_str(&format!(
+                "Sec-CH-UA: {}\r\n",
+                crate::util::browser::default_chrome_uach()
+            ));
             s.push_str("Sec-CH-UA-Mobile: ?0\r\n");
             s.push_str("Sec-CH-UA-Platform: Windows\r\n");
             s.push_str(&format!("Sec-Fetch-Mode: {mode}\r\n"));

@@ -913,7 +913,7 @@ mod pbconfig_stream_check_tests {
     #[test]
     fn known_transport_and_security_pass() {
         assert!(
-            crate::pbjson::schema_has("xray.transport.internet.tcp.Config"),
+            crate::pbjson::schema_has("xray.transport.internet.raw.Config"),
             "tcp 传输必须在内嵌 schema 里"
         );
         assert!(crate::pbjson::schema_has(
@@ -921,7 +921,7 @@ mod pbconfig_stream_check_tests {
         ));
         assert!(check_stream(
             &handler(
-                vec![typed("xray.transport.internet.tcp.Config")],
+                vec![typed("xray.transport.internet.raw.Config")],
                 "xray.transport.internet.tls.Config"
             ),
             "inbound[0]"
@@ -946,7 +946,7 @@ mod pbconfig_stream_check_tests {
         let msg = create_msg(
             check_stream(
                 &handler(
-                    vec![typed("xray.transport.internet.tcp.Config")],
+                    vec![typed("xray.transport.internet.raw.Config")],
                     "xray.transport.internet.bogus.Security",
                 ),
                 "outbound[1]",
