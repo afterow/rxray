@@ -220,13 +220,9 @@ pub(crate) async fn run_trojan_server(
         None
     };
     let up_path = if network == "httpupgrade" {
-        Some(
-            ss.httpupgrade_settings
-                .as_ref()
-                .and_then(|w| w.path.clone())
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| "/".to_string()),
-        )
+        Some(crate::app::transport::httpupgrade_path(
+            ss.httpupgrade_settings.as_ref(),
+        ))
     } else {
         None
     };

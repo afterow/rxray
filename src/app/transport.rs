@@ -83,7 +83,15 @@ pub(crate) fn ws_cfg_from(w: Option<&config::WsSettings>) -> ws::WsConfig {
     let mut cfg = ws::WsConfig::default();
     if let Some(w) = w {
         if let Some(p) = &w.path {
-            cfg.path = p.clone();
+            // 官方 `WebSocketConfig.Build`：`?ed=N` 从 path 里剥到 `Ed` 字段，
+            // 握手用的 path 不带 query。
+            match crate::conf::confpb::extract_ed_from_path(p) {
+                Some((ed, rebuilt)) => {
+                    cfg.path = rebuilt;
+                    cfg.ed = ed;
+                }
+                None => cfg.path = p.clone(),
+            }
         }
         cfg.host = w.host.clone();
         for (k, v) in &w.headers {
@@ -91,6 +99,22 @@ pub(crate) fn ws_cfg_from(w: Option<&config::WsSettings>) -> ws::WsConfig {
         }
     }
     cfg
+}
+
+/// 官方 `httpupgrade.Config.GetNormalizedPath`：空串当 `"/"`、不以 `"/"` 开头补 `"/"`；
+/// 配置里的 `?ed=N` 与 ws 一样先剥到 `Ed`（这里只关心握手用的 path）。
+pub(crate) fn httpupgrade_path(w: Option<&config::WsSettings>) -> String {
+    let mut path = w.and_then(|w| w.path.clone()).unwrap_or_default();
+    if let Some((_ed, rebuilt)) = crate::conf::confpb::extract_ed_from_path(&path) {
+        path = rebuilt;
+    }
+    if path.is_empty() {
+        return "/".to_string();
+    }
+    if !path.starts_with('/') {
+        return format!("/{path}");
+    }
+    path
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,6 +1077,7 @@ pub(crate) async fn open_transport_inner(
             stream = Transport::Ws(Box::new(ws::connect(stream, &wcfg).await?));
         } else if network == "httpupgrade" {
             let mut wcfg = ws_cfg_from(ss.httpupgrade_settings.as_ref());
+            wcfg.path = httpupgrade_path(ss.httpupgrade_settings.as_ref());
             if wcfg.host.is_none() {
                 wcfg.host = Some(if server_name.is_empty() {
                     host_part.to_string()

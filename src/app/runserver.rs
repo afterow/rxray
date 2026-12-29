@@ -256,13 +256,9 @@ pub(crate) async fn run_server_dyn(
             _ => None,
         },
         httpupgrade: if ss.network.as_deref() == Some("httpupgrade") {
-            Some(
-                ss.httpupgrade_settings
-                    .as_ref()
-                    .and_then(|w| w.path.clone())
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or_else(|| "/".to_string()),
-            )
+            Some(crate::app::transport::httpupgrade_path(
+                ss.httpupgrade_settings.as_ref(),
+            ))
         } else {
             None
         },

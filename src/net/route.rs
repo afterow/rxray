@@ -983,7 +983,10 @@ mod tests {
         assert!(m.folders.contains(&"/usr/bin/".to_string()));
         assert!(m.abs_paths.contains(&"/usr/bin/curl".to_string()));
         // `xray/` 换成自身可执行文件路径（官方 `os.Executable()`）。
-        let exe = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         assert!(m.abs_paths.contains(&exe), "xray/ 应展开成 {exe}");
         // 反斜杠按官方 `filepath.ToSlash` 归一，归一后含 `/` 就进绝对路径桶。
         assert!(m.abs_paths.contains(&"extra/tools/curl".to_string()));

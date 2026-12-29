@@ -4668,7 +4668,7 @@ fn go_atoi(text: &str) -> Option<i64> {
 
 /// 复刻 ws/httpupgrade 的 `path` 预处理：抽出 `ed` 查询参数（Go `url.Parse` +
 /// `q.Del("ed")` + `q.Encode()` + `u.String()`），返回 `(ed 值, 新 path)`。
-fn extract_ed_from_path(text: &str) -> Option<(u64, String)> {
+pub(crate) fn extract_ed_from_path(text: &str) -> Option<(u64, String)> {
     let (before_frag, frag) = match text.find('#') {
         Some(i) => (&text[..i], Some(&text[i + 1..])),
         None => (text, None),

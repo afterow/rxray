@@ -77,6 +77,9 @@ pub struct WsConfig {
     pub path: String,
     pub host: Option<String>,
     pub headers: Vec<(String, String)>,
+    /// `path` 里 `?ed=N` 剥离出来的值（官方 `websocket.Config.Ed`）。服务端不用它，
+    /// 客户端用它界定「首包可当早期数据」的长度上限。
+    pub ed: u64,
 }
 
 impl WsConfig {
@@ -291,20 +294,31 @@ pub async fn accept_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
     let key = header_value(&head, "sec-websocket-key")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ws: request without key"))?;
     let want = cfg.path_or_default();
-    let got = request_path(&head).unwrap_or_default();
+    // 官方拿 `request.URL.Path` 比（不含 query/fragment），配置侧的 `ed` 已在
+    // `WsConfig` 里剥离，两边都不该出现 query。
+    let got = url_path_of(request_path(&head).unwrap_or_default());
     if got != want {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("ws: path mismatch, request:{got}, config:{want}"),
         ));
     }
-    let resp = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+    let early = early_data_of(&head);
+    let mut resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n",
         accept_key(&key)
     );
+    if let Some((raw, _)) = &early {
+        resp.push_str(&format!("Sec-WebSocket-Protocol: {raw}\r\n"));
+    }
+    resp.push_str("\r\n");
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
-    Ok((WsStream::new_with_leftover(stream, false, leftover), peer))
+    let early_bytes = early.map(|(_, bytes)| bytes).unwrap_or_default();
+    Ok((
+        WsStream::new_with_early(stream, false, leftover, early_bytes),
+        peer,
+    ))
 }
 
 /// `accept_httpupgrade` + `sockopt.trustedXForwardedFor`。
@@ -334,7 +348,8 @@ pub async fn accept_httpupgrade_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
             "unrecognized request",
         ));
     }
-    let got = request_path(&head).unwrap_or_default();
+    // 官方比的是 `req.URL.Path`（不含 query），错误文案里也打这个值。
+    let got = url_path_of(request_path(&head).unwrap_or_default());
     if got != path {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -403,8 +418,18 @@ pub fn write_sorted_headers(
 
 /// 在已建立（可能已过 TLS）的流上完成客户端侧 Upgrade。
 pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    cfg: &WsConfig,
+) -> io::Result<WsStream<S>> {
+    connect_with_early(stream, cfg, None).await
+}
+
+/// `early_data` 非空时把首包塞进 `Sec-WebSocket-Protocol`（官方
+/// `dialer.go` 的 `header.Set(...)`），握手完成即视为该段已写过。
+pub async fn connect_with_early<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     cfg: &WsConfig,
+    early_data: Option<&[u8]>,
 ) -> io::Result<WsStream<S>> {
     let key = rand_key();
     // 官方 httpupgrade/websocket 拨号的顺序：先铺配置里的头 → `TryDefaultHeadersWith("ws")`
@@ -427,6 +452,10 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     headers
         .entry("Sec-WebSocket-Version".to_string())
         .or_insert_with(|| "13".to_string());
+    if let Some(ed) = early_data.filter(|d| !d.is_empty()) {
+        // 官方 `dialWebSocket`：`header.Set` 语义是覆盖，配置里写的同名头会被顶掉。
+        headers.insert("Sec-WebSocket-Protocol".into(), base64url(ed));
+    }
     // Go `Request.Write` 的固定顺序：请求行、Host、User-Agent，其余按字典序。
     let ua = headers.remove("User-Agent");
     let mut req = String::new();
@@ -488,13 +517,24 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
             "ws: not an upgrade request",
         ));
     }
-    let resp = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+    let early = early_data_of(&head);
+    let mut resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n",
         accept_key(&key)
     );
+    if let Some((raw, _)) = &early {
+        resp.push_str(&format!("Sec-WebSocket-Protocol: {raw}\r\n"));
+    }
+    resp.push_str("\r\n");
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
-    Ok(WsStream::new_with_leftover(stream, false, leftover))
+    let early_bytes = early.map(|(_, bytes)| bytes).unwrap_or_default();
+    Ok(WsStream::new_with_early(
+        stream,
+        false,
+        leftover,
+        early_bytes,
+    ))
 }
 
 /// `network: "httpupgrade"`：Upgrade 握手与 ws 相同，但之后是
@@ -601,6 +641,56 @@ fn base64url(data: &[u8]) -> String {
         .to_string()
 }
 
+/// base64url 解码（无填充宽容：官方解码前先把 `+`→`-`、`/`→`_`、删掉 `=`，
+/// 再走 `RawURLEncoding`，所以标准字母表和标准填充也都能解出来）。
+fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let bytes: Vec<u8> = text
+        .bytes()
+        .filter(|b| *b != b'=')
+        .map(|b| match b {
+            b'+' => b'-',
+            b'/' => b'_',
+            other => other,
+        })
+        .collect();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for b in bytes {
+        let v = ALPHA.iter().position(|a| *a == b)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// 请求行里的 target → `url.URL.Path`（去掉 `?query` 与 `#fragment`）。
+fn url_path_of(target: &str) -> &str {
+    let end = target.find(['?', '#']).unwrap_or(target.len());
+    &target[..end]
+}
+
+/// 官方 `hub.go`：`Sec-WebSocket-Protocol` 是 base64url 的早期数据；解码失败或
+/// 解出空串就当作没带（不回显、不回放），解码成功才回显原值并挂到读侧最前面。
+fn early_data_of(head: &str) -> Option<(String, Vec<u8>)> {
+    let raw = header_value(head, "sec-websocket-protocol")?;
+    if raw.is_empty() {
+        return None;
+    }
+    match base64url_decode(&raw) {
+        Some(bytes) if !bytes.is_empty() => Some((raw, bytes)),
+        _ => None,
+    }
+}
+
 struct FrameState {
     opcode: u8,
     masked: bool,
@@ -634,12 +724,18 @@ impl<S> WsStream<S> {
     /// 握手阶段多读出来的字节（101 响应后紧跟的首个帧）必须回灌到读缓冲，
     /// 否则隧道会卡在等一个已经被丢掉的帧上。
     fn new_with_leftover(inner: S, mask_writes: bool, leftover: Vec<u8>) -> Self {
+        Self::new_with_early(inner, mask_writes, leftover, Vec::new())
+    }
+
+    /// `early` 是官方握手头 `Sec-WebSocket-Protocol` 回放出来的**已解帧**字节，
+    /// 语义是「对端在握手阶段就已经说完的前缀」，必须先于任何帧数据交付。
+    fn new_with_early(inner: S, mask_writes: bool, leftover: Vec<u8>, early: Vec<u8>) -> Self {
         Self {
             inner,
             mask_writes,
             inbuf: leftover,
             frame: None,
-            pending: VecDeque::new(),
+            pending: early.into(),
             partial: Vec::new(),
             pong: None,
             outbuf: Vec::new(),
@@ -1064,8 +1160,7 @@ mod tests {
         });
         let cfg = WsConfig {
             path: "/up".to_string(),
-            host: None,
-            headers: Vec::new(),
+            ..Default::default()
         };
         let mut c = connect_httpupgrade(cli, &cfg, None).await.expect("connect");
         let mut got = vec![0u8; 10];
@@ -1218,5 +1313,160 @@ mod tests {
         let p = Prefixed::new(7u8, vec![1u8, 2, 3]);
         assert_eq!(p.prefix(), &[1u8, 2, 3]);
         assert_eq!(p.into_inner(), 7u8);
+    }
+
+    #[test]
+    fn base64url_decode_roundtrips_and_tolerates_std_alphabet() {
+        for data in [
+            b"hello".as_slice(),
+            b"\x00\x01\x02",
+            b"GET / HTTP/1.1\r\n\r\n",
+            &[0xfb, 0xff, 0xbf, 0x00],
+        ] {
+            assert_eq!(base64url_decode(&base64url(data)).as_deref(), Some(data));
+            // 官方解码前先 `replacer.Replace`（+→-、/→_、删 =），标准字母表也能解。
+            let std = base64(data);
+            assert_eq!(base64url_decode(&std).as_deref(), Some(data));
+        }
+        // 长度模 4 余 1 不可能是合法 base64。
+        assert_eq!(base64url_decode("A"), None);
+        assert_eq!(base64url_decode("!!!!"), None);
+        assert_eq!(base64url_decode(""), Some(Vec::new()));
+    }
+
+    #[test]
+    fn url_path_of_drops_query_and_fragment() {
+        assert_eq!(url_path_of("/ws"), "/ws");
+        assert_eq!(url_path_of("/ws?ed=2048"), "/ws");
+        assert_eq!(url_path_of("/ws?a=1#frag"), "/ws");
+        assert_eq!(url_path_of("/ws#frag"), "/ws");
+        assert_eq!(url_path_of("/"), "/");
+    }
+
+    #[test]
+    fn early_data_of_parses_only_valid_non_empty_payloads() {
+        let head = |v: &str| format!("GET /ws HTTP/1.1\r\nSec-WebSocket-Protocol: {v}\r\n\r\n");
+        // 官方只认「解码成功且非空」，其余一律当没带（不回显、不回放）。
+        assert!(early_data_of(&head("")).is_none());
+        assert!(early_data_of(&head("!!!")).is_none());
+        assert!(early_data_of(&head("AA")).is_some()); // 解出 1 个 0 字节
+        assert!(early_data_of(&head("")).is_none());
+        // 解出空串的头（例如只填了填充符）也要忽略。
+        assert!(early_data_of(&head("====")).is_none());
+        let (raw, bytes) = early_data_of(&head(&base64url(b"EARLY"))).unwrap();
+        assert_eq!(raw, base64url(b"EARLY"));
+        assert_eq!(bytes, b"EARLY");
+    }
+
+    #[tokio::test]
+    async fn ws_server_replays_early_data_from_protocol_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut cli, srv) = tokio::io::duplex(64 * 1024);
+        let srv_task = tokio::spawn(async move {
+            let cfg = WsConfig {
+                path: "/ws".into(),
+                ..Default::default()
+            };
+            let remote: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+            let (mut s, _peer) = accept_with_xff(srv, &cfg, &[], remote)
+                .await
+                .expect("accept");
+            let mut got = vec![0u8; 5];
+            s.read_exact(&mut got).await.expect("read early data");
+            got
+        });
+        let ed = base64url(b"EARLY");
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Protocol: {ed}\r\n\r\n"
+        );
+        cli.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = vec![0u8; 512];
+        let n = cli.read(&mut resp).await.unwrap();
+        let resp = String::from_utf8_lossy(&resp[..n]).to_string();
+        // 官方 `hub.go`：解码成功才回显同名头。
+        assert!(resp.contains(&format!("Sec-WebSocket-Protocol: {ed}")));
+        assert_eq!(srv_task.await.unwrap(), b"EARLY");
+    }
+
+    #[tokio::test]
+    async fn ws_server_ignores_bad_early_data_without_echo() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut cli, srv) = tokio::io::duplex(64 * 1024);
+        let srv_task = tokio::spawn(async move {
+            let cfg = WsConfig {
+                path: "/ws".into(),
+                ..Default::default()
+            };
+            let remote: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+            let (mut s, _peer) = accept_with_xff(srv, &cfg, &[], remote)
+                .await
+                .expect("accept");
+            let mut got = vec![0u8; 3];
+            s.read_exact(&mut got).await.expect("read frame body");
+            got
+        });
+        let req = "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: !!!\r\n\r\n";
+        cli.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = vec![0u8; 512];
+        let n = cli.read(&mut resp).await.unwrap();
+        let resp = String::from_utf8_lossy(&resp[..n]).to_string();
+        assert!(!resp.to_ascii_lowercase().contains("sec-websocket-protocol"));
+        // 头部无效时读侧只从真正的帧里取数据。
+        cli.write_all(&frame_bytes(true, 0x2, b"abc"))
+            .await
+            .unwrap();
+        assert_eq!(srv_task.await.unwrap(), b"abc");
+    }
+
+    #[tokio::test]
+    async fn ws_server_path_comparison_ignores_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut cli, srv) = tokio::io::duplex(64 * 1024);
+        let srv_task = tokio::spawn(async move {
+            let cfg = WsConfig {
+                path: "/ws".into(),
+                ..Default::default()
+            };
+            let remote: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+            accept_with_xff(srv, &cfg, &[], remote).await.is_ok()
+        });
+        // 官方比较 `request.URL.Path`，query 不参与匹配。
+        let req =
+            "GET /ws?a=1 HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        cli.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = vec![0u8; 512];
+        let n = cli.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("101"));
+        assert!(srv_task.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn ws_client_puts_early_data_in_protocol_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (cli, mut srv) = tokio::io::duplex(64 * 1024);
+        let head_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let n = srv.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            srv.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            head
+        });
+        let cfg = WsConfig {
+            path: "/ws".into(),
+            ..Default::default()
+        };
+        let _stream = connect_with_early(cli, &cfg, Some(b"EARLY"))
+            .await
+            .expect("connect");
+        let head = head_task.await.unwrap();
+        assert!(head.contains(&format!("Sec-WebSocket-Protocol: {}", base64url(b"EARLY"))));
     }
 }
