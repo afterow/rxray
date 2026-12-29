@@ -628,16 +628,18 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     accept_with_addrs(stream, params, MaskAddrs::default()).await
 }
 
-pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+/// `finalmask.tcp` 服务端链：官方在 TCP 层包好整条链（`WrapConnServer`），
+/// 裸 TCP 入站（`security: none`）同样生效——官方 xmc/sudoku/fragment 都能在
+/// 不带 TLS 的入站上互通，所以链的施加点必须独立于 TLS 握手。
+/// 服务端的 `fragment` 同样是**写侧分片**（`Splice()` 只关掉 splice 优化，Write 逻辑一致），
+/// `sudoku` 则是 classic 读 / packed 写。
+pub async fn apply_in_tcp_masks<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
-    params: &RealityServerParams,
+    steps: &[InMaskStep],
     addrs: MaskAddrs,
-) -> io::Result<Accepted> {
-    // `finalmask.tcp`：官方在 TCP 层包好整条链（`WrapConnServer`）。服务端的
-    // `fragment` 同样是**写侧分片**（`Splice()` 只关掉 splice 优化，Write 逻辑一致），
-    // `sudoku` 则是 classic 读 / packed 写。
+) -> io::Result<MaskedStream> {
     let mut stream: MaskedStream = Box::new(stream);
-    for step in params.tcp_masks.iter() {
+    for step in steps.iter() {
         stream = match step {
             InMaskStep::Fragment(cfg) => Box::new(crate::fragment_stream::FragStream::new(
                 stream,
@@ -682,6 +684,15 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             }
         };
     }
+    Ok(stream)
+}
+
+pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    params: &RealityServerParams,
+    addrs: MaskAddrs,
+) -> io::Result<Accepted> {
+    let mut stream = apply_in_tcp_masks(stream, &params.tcp_masks, addrs).await?;
     // ---- 记录 1：ClientHello（明文握手）---------------------------
     // 任何不是 TLS 握手的内容（比如扫描器发来的普通 HTTP 请求）
     // 都原样转发给 `dest`，端口因此保持伪装行为。

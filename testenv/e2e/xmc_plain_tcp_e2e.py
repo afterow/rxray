@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """`finalmask.tcp` 的 `xmc` 数据面端到端。
 
-链路：rxray socks 客户端 → xmc 隧道 → 服务端 vless 入站 → socks 出站 →
+两组交叉，都是裸 TCP 入站（`security: none`）上的 xmc：
+
+A. 官方 xray 服务端 + rxray 客户端
+B. rxray 服务端 + 官方 xray 客户端
+
+链路：socks 客户端 → xmc 隧道 → 服务端 vless 入站 → socks 出站 →
 rxray socks 中转 → echo 目标。
 
 为什么中间要挂一个 socks 中转：官方 `freedom` 默认拦私网/环回目标
@@ -221,6 +226,7 @@ def run_side(server_bin, client_bin, label):
 
 def main():
     run_side(OFFICIAL, BIN, "rxray-client")
+    run_side(BIN, OFFICIAL, "rxray-server")
     print(f"ok={ok} fail={fail} soft={soft}")
     return 0 if fail == 0 else 1
 

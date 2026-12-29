@@ -1317,10 +1317,9 @@ mod xmc_padding_framing_tests {
         assert_eq!(plan_frames(2).unwrap(), vec![frame_overhead()]);
         for target in [3usize, 26, 21, 25, 44, 861, 4941, 48000] {
             let frames = plan_frames(target).unwrap();
-            let total: usize = frames
-                .iter()
-                .map(|f| frame_data_length(*f).unwrap() + frame_overhead())
-                .sum();
+            // `plan_frames` 的长度口径是**帧长**（含 varint 长度头 + overhead），
+            // 写入端按帧长逐帧落盘，所以这里直接求和帧长。
+            let total: usize = frames.iter().sum();
             assert!(
                 total == target || frames == vec![frame_overhead()],
                 "target={target} frames={frames:?} total={total}"

@@ -853,8 +853,11 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                     return;
                 }
                 let wcfg = params.ws.clone();
+                let plain_tcp_masks = params.tcp_masks.clone();
                 let upgrade = params.httpupgrade.clone();
-                let serve_raw = |socket: TcpStream, wcfg: Option<ws::WsConfig>| async move {
+                // `finalmask.tcp` 在这条裸 TCP 路径上也要生效（官方在 transport/internet
+                // 层包 conn，裸入站与 TLS 入站同等对待），先过链再做 ws/httpupgrade。
+                let serve_raw = |socket: tls13_server::MaskedStream, wcfg: Option<ws::WsConfig>| async move {
                     match wcfg {
                         Some(_cfg) if upgrade.is_some() => {
                             let hu_path = upgrade.clone().unwrap_or_else(|| "/".to_string());
@@ -927,7 +930,14 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         }
                     }
                 };
-                serve_raw(socket, wcfg).await;
+                let mask_addrs = tls13_server::MaskAddrs {
+                    local: socket.local_addr().ok(),
+                    remote: socket.peer_addr().ok(),
+                };
+                match tls13_server::apply_in_tcp_masks(socket, &plain_tcp_masks, mask_addrs).await {
+                    Ok(s) => serve_raw(s, wcfg).await,
+                    Err(e) => eprintln!("rxray: finalmask tcp error from {peer}: {e}"),
+                }
                 return;
             }
             let addrs = tls13_server::MaskAddrs {
