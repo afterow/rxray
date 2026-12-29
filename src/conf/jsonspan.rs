@@ -10529,7 +10529,7 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
         ("geodata", "conf.GeodataConfig"),
         ("metrics", "conf.MetricsConfig"),
         ("version", "conf.VersionConfig"),
-        ("reverse", "conf.ReverseConfig"),
+        // `reverse` 是 `*json.RawMessage`（v26.12.22），非对象也放行。
         ("stats", "conf.StatsConfig"),
         ("log", "conf.LogConfig"),
     ] {
@@ -10789,63 +10789,9 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
             }
         }
     }
-    if let Some(r) = field(&root, "reverse").filter(|n| matches!(n.kind, Kind::Object(_))) {
-        for (key, gotype) in [
-            ("bridges", "[]conf.BridgeConfig"),
-            ("portals", "[]conf.PortalConfig"),
-        ] {
-            let Some(list) = field(r, key).filter(|f| !is_null(f)) else {
-                continue;
-            };
-            let Kind::Array(items) = &list.kind else {
-                out.push((
-                    err_offset(list),
-                    true,
-                    simple_type_err(raw, list, &format!("Config.reverse.{key}"), gotype),
-                ));
-                continue;
-            };
-            for (i, it) in items.iter().enumerate() {
-                if is_null(it) {
-                    continue;
-                }
-                let Kind::Object(rf) = &it.kind else {
-                    out.push((
-                        err_offset(it),
-                        true,
-                        format!(
-                            "json: cannot unmarshal {} into Config.reverse.{key}.{i} of type conf.{}",
-                            kind_name(&it.kind),
-                            if key == "bridges" {
-                                "BridgeConfig"
-                            } else {
-                                "PortalConfig"
-                            }
-                        ),
-                    ));
-                    continue;
-                };
-                for k in ["tag", "domain"] {
-                    let Some(f) = rf.iter().find(|f| f.key.eq_ignore_ascii_case(k)) else {
-                        continue;
-                    };
-                    if is_null(&f.value) || matches!(f.value.kind, Kind::Leaf("string")) {
-                        continue;
-                    }
-                    out.push((
-                        err_offset(&f.value),
-                        true,
-                        simple_type_err(
-                            raw,
-                            &f.value,
-                            &format!("Config.reverse.{key}.{i}.{k}"),
-                            "string",
-                        ),
-                    ));
-                }
-            }
-        }
-    }
+    // `reverse` 在 v26.12.22 是 `Config.Reverse *json.RawMessage`：解码期不做任何
+    // 类型校验（字符串、数字、null 元素全放行），dump 原样回显；要到 Build 期才
+    // 以 `"legacy reverse" has been removed` 报错。
 
     out
 }
@@ -12140,9 +12086,8 @@ mod batch321_tests {
         assert!(msgs(r#"{"geodata":[]}"#)
             .iter()
             .any(|m| m.ends_with("Config.geodata of type conf.GeodataConfig")));
-        assert!(msgs(r#"{"reverse":1.5}"#)
-            .iter()
-            .any(|m| m.ends_with("Config.reverse of type conf.ReverseConfig")));
+        // `reverse` 是 `*json.RawMessage`：数值也放行（Build 期才报 legacy reverse）。
+        assert!(msgs(r#"{"reverse":1.5}"#).is_empty());
         // `null` 一律放行
         assert!(msgs(r#"{"api":null,"geodata":null}"#).is_empty());
     }

@@ -399,6 +399,8 @@ fn sort_for_dump(v: &Value, raw: bool) -> Value {
                         // `mux` 是 `OutboundDetourConfig.LegacyMux`（`json.RawMessage`），
                         // 键序同样原样回显。
                         | "mux"
+                        // `reverse` 是 `*json.RawMessage`，同样原样回显。
+                        | "reverse"
                 );
                 out.insert(k.clone(), sort_for_dump(&m[k], child_raw));
             }
@@ -478,6 +480,8 @@ pub fn dump_text(v: &Value, rules_raw: Option<&[String]>) -> String {
             for k in keys {
                 let val = match k.as_str() {
                     "log" => normalize_log(&m[k]),
+                    // 顶层 `reverse` 整段是 `*json.RawMessage`：整棵子树保序。
+                    "reverse" => sort_for_dump(&m[k], true),
                     _ => sort_for_dump(&m[k], false),
                 };
                 out.insert(k.clone(), val);

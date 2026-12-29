@@ -1661,28 +1661,6 @@ pub static API: &[Field] = &[
     },
 ];
 
-static REVERSE_ITEM: &[Field] = &[
-    Field {
-        name: "tag",
-        kind: Kind::Str,
-    },
-    Field {
-        name: "domain",
-        kind: Kind::Str,
-    },
-];
-
-pub static REVERSE: &[Field] = &[
-    Field {
-        name: "bridges",
-        kind: Kind::ObjValList(REVERSE_ITEM),
-    },
-    Field {
-        name: "portals",
-        kind: Kind::ObjValList(REVERSE_ITEM),
-    },
-];
-
 pub static VERSION: &[Field] = &[
     Field {
         name: "min",
@@ -1986,7 +1964,8 @@ pub fn normalize(v: &Value) -> Value {
             "metrics" => apply_schema(val, METRICS),
             "geodata" => apply_schema(val, GEODATA),
             "api" => apply_schema(val, API),
-            "reverse" => apply_schema(val, REVERSE),
+            // 官方 `Config.Reverse` 是 `*json.RawMessage`：dump 原样回显（`null` 元素也不补零值）。
+            "reverse" => val.clone(),
             "version" => apply_schema(val, VERSION),
             "fakeDns" => Value::Object(Map::new()),
             "env" => val.clone(),
@@ -2271,12 +2250,12 @@ mod tests {
         assert_eq!(a["listen"], Value::Null);
         assert!(a.get("listen").is_none());
 
-        let r = apply_schema(
-            &json!({"bridges": [{"tag": "b1", "domain": "a.com"}], "portals": []}),
-            REVERSE,
+        // `reverse` 是 RawMessage：dump 不补零值、不排序、不校验。
+        let r = normalize(&json!({"reverse": {"portals": [], "bridges": [{"tag": "b"}]}}));
+        assert_eq!(
+            r["reverse"],
+            json!({"portals": [], "bridges": [{"tag": "b"}]})
         );
-        assert_eq!(r["bridges"][0]["domain"], "a.com");
-        assert_eq!(r["portals"], json!([]));
 
         let v = apply_schema(&json!({"min": "26.0", "max": ""}), VERSION);
         assert_eq!(v["min"], "26.0");
@@ -2375,7 +2354,8 @@ mod batch321_tests {
             "log": {"logLevel": "warning", "dnsLog": null}
         }));
         assert_eq!(out["dns"]["servers"], json!([null]));
-        assert_eq!(out["reverse"]["bridges"], json!([{}]));
+        // `reverse` 是 RawMessage，`null` 元素原样保留。
+        assert_eq!(out["reverse"]["bridges"], json!([null]));
         assert_eq!(out["policy"]["levels"], json!({}));
         assert!(out["policy"].get("system").is_none());
         assert_eq!(out["log"]["dnsLog"], json!(false));
