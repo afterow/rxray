@@ -179,9 +179,10 @@ SOCKS 入站，VLESS + REALITY 出站：
 | socks/http 出站 + `mux.enabled` 的 UDP 对拍（官方把 UDP 也交给 `mux.Dispatch`：载波是到 `v1.mux.cool:9527` 的 socks/http CONNECT 隧道、xudp 子流跑在上面；mux 关闭时 socks 出站走独立 UDP ASSOCIATE、http 出站报 `UDP is not supported by HTTP outbound`。四组数据面/载波数/服务端与客户端日志一致，4 条） | `python3 testenv/tools/mux_udp_outbound_diff.py --rxray target/devthin/rxray` |
 | mux 入站日志对拍（官方客户端开 `mux.concurrency=8` 打两条请求，官方服务端与本仓服务端各跑一遍：socks/ss/trojan/vless/vmess 五种入站的服务端 mux 日志内容与条数一致，含 `session N ends.` 行，5 条） | `python3 testenv/tools/mux_inbound_log_diff.py --rxray target/devthin/rxray` |
 | 运行期非正常路径对拍（socks 方法协商/口令错/BIND/未知命令/非法 ATYP/版本号异常/UDP 未启用、`freedom` 拨号失败、域名解析失败、http 垃圾字节与 407、trojan 垃圾字节、`blackhole`，18 条） | `python3 testenv/tools/runtime_diff.py --rxray target/debug/rxray` |
+| routing 规则 `process` / `localOS` e2e（26.12.22 新增的两个匹配字段：本仓此前完全没建模，写了就报 `this rule has no effective fields`。`process` 按 `sys.executable` 的真实路径/文件夹前缀/basename/`self/`/混合列表五种写法验证命中与不命中，`localOS` 验大小写不敏感的 GOOS 命中与永不命中，再加两者与逻辑共 11 条数据面；另有空列表与类型错 4 条报错面，两端逐字一致） | `python3 testenv/e2e/route_process_e2e.py` |
 | 单例 CLI 返回码 e2e | `python3 testenv/e2e/cli_rc_e2e.py` |
 
-前四项提交前在本机跑一遍。端到端 280 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
+前四项提交前在本机跑一遍。端到端 295 条用例，`run_e2e.py` 按 `testenv/e2e_timings.json` 里的历史耗时从长到短派活，CI 上 24 路并行约 3 分钟（实测 135～181 秒，偶发单条并行抖动会 RETRY-PASS 把总时长拉长），串行要四十多分钟，日常只跑跟改动相关的那几条。
 
 CI 只在打 `v*` tag 或手动触发时跑，push 不触发——私有仓库按分钟计费，一次全量十几分钟，每个提交都跑扛不住。要全量回归就去 Actions 里手动起一次。
 

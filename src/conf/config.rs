@@ -423,6 +423,13 @@ pub struct RoutingRule {
     /// 官方 `RawFieldRule.Protocol`：string list（入站协议名匹配）。
     #[serde(default, deserialize_with = "de_string_list")]
     pub protocol: Vec<String>,
+    /// 官方 `RawFieldRule.Process`：string list，按「来源地址:端口」查到的进程匹配
+    /// （`app/router/condition.go` 的 `ProcessNameMatcher`）。
+    #[serde(default, deserialize_with = "de_string_list")]
+    pub process: Vec<String>,
+    /// 官方 `RawFieldRule.LocalOS`：string list，比较 `runtime.GOOS`（大小写不敏感）。
+    #[serde(default, rename = "localOS", deserialize_with = "de_string_list")]
+    pub local_os: Vec<String>,
     /// 非字符串的 tag 由 `rules_build_error` 在解码前按官方 `invalid router rule` 报；
     /// 走到 serde 时一律当缺省（避免 Rust 侧文案泄漏）。
     #[serde(

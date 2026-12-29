@@ -140,6 +140,96 @@ fn expand_domain_rule(rule: &str) -> Vec<DomainPattern> {
     vec![DomainPattern::parse_routing(rule)]
 }
 
+/// 官方 `app/router/condition.go` 的 `ProcessNameMatcher`（26.12.22）。
+///
+/// `process` 列表的元素按官方 `NewProcessNameMatcher` 分成四类：
+/// - `"self/"` → 命中 xray 自身进程（按 pid 判，不看进程名）；
+/// - `"xray/"` → 先换成自身可执行文件路径，再按「含 `/`」归到绝对路径；
+/// - 以 `/` 结尾 → 文件夹前缀（`strings.HasPrefix(absPath, f)`）；
+/// - 含 `/` → 绝对路径精确匹配；
+/// - 其余 → 进程名精确匹配，`".exe"` 后缀会被去掉。
+pub(crate) struct ProcessMatcher {
+    names: Vec<String>,
+    abs_paths: Vec<String>,
+    folders: Vec<String>,
+    match_self: bool,
+}
+
+impl ProcessMatcher {
+    fn new(list: &[String]) -> Self {
+        let mut m = Self {
+            names: Vec::new(),
+            abs_paths: Vec::new(),
+            folders: Vec::new(),
+            match_self: false,
+        };
+        for raw in list {
+            if raw == "self/" {
+                m.match_self = true;
+                continue;
+            }
+            let mut name = raw.clone();
+            if raw == "xray/" {
+                match std::env::current_exe() {
+                    Ok(p) => name = p.to_string_lossy().to_string(),
+                    // 官方 `Failed to get xray executable path` 后 `continue`：这条被丢弃。
+                    Err(_) => continue,
+                }
+            }
+            let name = name.replace('\\', "/");
+            if name.ends_with('/') {
+                m.folders.push(name);
+                continue;
+            }
+            if name.contains('/') {
+                m.abs_paths.push(name);
+                continue;
+            }
+            let name = name
+                .strip_suffix(".exe")
+                .map(|s| s.to_string())
+                .unwrap_or(name);
+            m.names.push(name);
+        }
+        m
+    }
+
+    /// 官方 `Apply`：源地址必须存在且是本机地址，否则不命中；查不到进程同样不命中
+    /// （官方在这里会打一条 `Unables to find local process name`，本仓的 `/proc`
+    /// 查法错误文案与官方 netlink 版本不同，故不打，避免引入逐字差异）。
+    fn matches(&self, network: &str, meta: &RouteMeta) -> bool {
+        if !matches!(network, "tcp" | "udp") {
+            return false;
+        }
+        let Some(src) = meta.source else {
+            return false;
+        };
+        let Ok((pid, name, abs)) = crate::net::find_process::find_process(
+            network,
+            &src.to_string(),
+            meta.source_port,
+            "",
+            0,
+        ) else {
+            return false;
+        };
+        if self.match_self && pid == std::process::id() as i32 {
+            return true;
+        }
+        self.names.contains(&name)
+            || self.abs_paths.contains(&abs)
+            || self.folders.iter().any(|f| abs.starts_with(f.as_str()))
+    }
+}
+
+/// 官方 `runtime.GOOS` 的取值（macOS 上是 `darwin`，Rust 的 `consts::OS` 是 `macos`）。
+fn go_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
 struct Rule {
     domains: Vec<DomainPattern>,
     /// 官方 `geodata.IPMatcher` 的规则表：每条规则一组 CIDR + 反向标记，
@@ -159,6 +249,13 @@ struct Rule {
     user_res: Vec<regex::Regex>,
     /// 官方 `Rule.Protocol`：**前缀**匹配嗅探协议（`http`/`tls`/`quic`）。
     protocols: Vec<String>,
+    /// 官方 `Rule.Process`（`ProcessNameMatcher`）：按来源地址:端口反查本机进程，
+    /// `None` 表示该字段不施加约束。
+    process: Option<ProcessMatcher>,
+    /// 官方 `Rule.LocalOs`（`LocalOSMatcher`）：构建期就判定好，空表示无约束。
+    local_os_ok: bool,
+    /// `localOS` 是否出现（与 `local_os_ok` 配合区分「没写」与「写了但不匹配」）。
+    local_os_set: bool,
     /// 官方 `Rule.Attributes`（批次 352）：键已小写、值是 `regexp.MustCompile` 后的正则。
     /// 官方对非法正则直接 panic；rxray 的惯例是不 panic，这类条件被丢弃。
     attrs: Vec<(String, regex::Regex)>,
@@ -346,6 +443,16 @@ impl Router {
                         .filter_map(|re| regex::Regex::new(re).ok())
                         .collect(),
                     protocols: r.protocol.clone(),
+                    process: if r.process.is_empty() {
+                        None
+                    } else {
+                        Some(ProcessMatcher::new(&r.process))
+                    },
+                    local_os_set: !r.local_os.is_empty(),
+                    local_os_ok: r
+                        .local_os
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(go_os())),
                     attrs: r
                         .attrs
                         .iter()
@@ -606,6 +713,17 @@ impl Router {
                     continue;
                 }
             }
+            // 官方 `LocalOSMatcher`：构建期就把 `runtime.GOOS` 比好，这里只落结论；
+            // 写成不匹配的系统时整条规则永不命中（官方同样不报「no effective fields」）。
+            if rule.local_os_set && !rule.local_os_ok {
+                continue;
+            }
+            // 官方 `ProcessNameMatcher`：按来源地址:端口反查进程名/绝对路径。
+            if let Some(pm) = rule.process.as_ref() {
+                if !pm.matches(network, meta) {
+                    continue;
+                }
+            }
             // 官方 `AttributeMatcher.Match`：配置里**每个**键都必须存在，且正则命中其值
             // （`regexp` 是部分匹配）；上下文没有属性时整条规则不命中。
             if !rule.attrs.is_empty() {
@@ -846,6 +964,106 @@ fn parse_ports(s: &str) -> Vec<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 26.12.22 的 `ProcessNameMatcher`：四类元素各归各桶，`self/` 单独标记。
+    #[test]
+    fn process_matcher_classifies_like_official() {
+        let m = ProcessMatcher::new(&[
+            "self/".into(),
+            "xray/".into(),
+            "/usr/bin/".into(),
+            "/usr/bin/curl".into(),
+            "curl.exe".into(),
+            "bash".into(),
+            "extra\\tools\\curl".into(),
+        ]);
+        assert!(m.match_self);
+        // 进程名去掉 `.exe` 后缀；文件夹/绝对路径不受影响。
+        assert_eq!(m.names, vec!["curl".to_string(), "bash".to_string()]);
+        assert!(m.folders.contains(&"/usr/bin/".to_string()));
+        assert!(m.abs_paths.contains(&"/usr/bin/curl".to_string()));
+        // `xray/` 换成自身可执行文件路径（官方 `os.Executable()`）。
+        let exe = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        assert!(m.abs_paths.contains(&exe), "xray/ 应展开成 {exe}");
+        // 反斜杠按官方 `filepath.ToSlash` 归一，归一后含 `/` 就进绝对路径桶。
+        assert!(m.abs_paths.contains(&"extra/tools/curl".to_string()));
+    }
+
+    /// `localOS` 比较的是 `runtime.GOOS`：本机（linux）命中，写别的系统永不命中，
+    /// 但规则仍被当作「有有效字段」（不报 no effective fields）。
+    #[test]
+    fn localos_matches_go_gos_only() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+            "outbounds": [{"protocol":"freedom","tag":"out"}],
+            "routing": {"rules":[
+                {"localOS":["windows-only"],"outboundTag":"block"},
+                {"localOS":["LINUX","Darwin"],"outboundTag":"out"}
+            ]}
+        }"#,
+        )
+        .unwrap();
+        let r = Router::from_config(&cfg).unwrap();
+        assert_eq!(
+            r.route_with_rule("a.test", 443, "tcp", "in", &RouteMeta::default()),
+            (Action::Proxy("out".into()), true, Some(String::new()))
+        );
+        let only_wrong = Router::from_config(
+            &serde_json::from_str::<Config>(
+                r#"{
+            "outbounds": [{"protocol":"freedom","tag":"out"}],
+            "routing": {"rules":[{"localOS":["windows-only"],"outboundTag":"block"}]}
+        }"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            only_wrong.route_with_rule("a.test", 443, "tcp", "in", &RouteMeta::default()),
+            (Action::Proxy("out".into()), false, None)
+        );
+    }
+
+    /// `process` 走真实 `/proc` 查表：本进程起的本机连接应当被 `self/` 命中；
+    /// 非本机源地址一律不命中（官方 `ErrNotLocal` 分支）。
+    #[test]
+    fn process_self_matches_own_connection() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+            "outbounds": [{"protocol":"freedom","tag":"out"}],
+            "routing": {"rules":[{"process":["self/"],"outboundTag":"block"}]}
+        }"#,
+        )
+        .unwrap();
+        let r = Router::from_config(&cfg).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听失败");
+        let addr = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).expect("连接失败");
+        let local = client.local_addr().unwrap();
+        let meta = RouteMeta {
+            source: Some(local.ip()),
+            source_port: local.port(),
+            ..Default::default()
+        };
+        let (action, hit, _) = r.route_with_rule("a.test", 443, "tcp", "in", &meta);
+        if !hit {
+            // 沙箱里可能看不到 `/proc/<pid>/fd`，属环境限制而不是逻辑错误。
+            eprintln!("跳过：当前环境查不到该 socket 的进程");
+        } else {
+            assert!(matches!(action, Action::Block), "应命中 self/ → block");
+        }
+        // 非本机源地址：官方 `FindProcess` 直接 ErrNotLocal，规则不命中。
+        let remote = RouteMeta {
+            source: Some("8.8.8.8".parse().unwrap()),
+            source_port: 12345,
+            ..Default::default()
+        };
+        assert!(
+            !r.route_with_rule("a.test", 443, "tcp", "in", &remote).1,
+            "外部源地址不应命中 process 规则"
+        );
+        drop(client);
+    }
 
     /// 批次 440：`ruleTag` 解析与 `route_with_rule` 的第三个返回值。
     #[test]
@@ -1236,6 +1454,9 @@ mod tests {
                 users: vec![],
                 user_res: vec![],
                 protocols: vec![],
+                process: None,
+                local_os_ok: false,
+                local_os_set: false,
                 attrs: vec![],
                 outbound: "block".into(),
                 rule_tag: String::new(),

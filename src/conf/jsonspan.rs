@@ -9340,7 +9340,15 @@ infra/conf: invalid field rule > {m}"
         for f in fields {
             if matches!(
                 f.key.as_str(),
-                "domain" | "ip" | "network" | "inboundTag" | "source" | "user" | "protocol"
+                "domain"
+                    | "ip"
+                    | "network"
+                    | "inboundTag"
+                    | "source"
+                    | "user"
+                    | "protocol"
+                    | "process"
+                    | "localOS"
             ) && !is_null(&f.value)
             {
                 let ok = match &f.value.kind {

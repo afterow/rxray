@@ -2216,6 +2216,8 @@ pub(crate) fn router_create_error(cfg: &Config) -> Option<String> {
             || rule.local_port.is_some()
             || !rule.user.is_empty()
             || !rule.protocol.is_empty()
+            || !rule.process.is_empty()
+            || !rule.local_os.is_empty()
             || rule
                 .inbound_tag
                 .as_ref()
