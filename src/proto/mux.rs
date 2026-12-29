@@ -517,23 +517,10 @@ where
                             crate::logsink::fmt_host(&target.host, target.port)
                         ),
                     );
-                    // 官方 `common/mux/server.go:200-260`：GlobalID 非零才进 XUDP 分支，
-                    // 复用已存在的 full-cone 会话打 `XUDP hit`，新会话打 `XUDP new`，
-                    // 两者都带 8 字节 ID（`[a b c …]`，空格分隔）。
-                    if let Some(gid) = frame.global_id.filter(|g| *g != [0u8; 8]) {
-                        let hit = cones.contains_key(&gid);
-                        crate::session::log_info(
-                            sid,
-                            &format!(
-                                "proxy/vless/multiplex: XUDP {} [{}]",
-                                if hit { "hit" } else { "new" },
-                                gid.iter()
-                                    .map(|b| b.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                            ),
-                        );
-                    }
+                    // v26.12.22 重写了 mux 服务端（`proxy/vless/multiplex/xudp.go` 的
+                    // `bindXUDP`）：GlobalID 非零只用于会话复用，建会话不再打 `XUDP new`，
+                    // 只有并发冲突时才有 Warning `XUDP hit <globalID>`。本机实测官方
+                    // 服务端在同场景只有 `received request for udp:…` 与 `default route`。
                     // 官方 xudp 子流也走 `routing`（`app/dispatcher` 的 UDP 分支）：
                     // block 直接 END，判给 proxy 出站则按出站转发，其余仍直连。
                     let verdict = match udp.as_ref() {

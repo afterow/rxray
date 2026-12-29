@@ -9,7 +9,8 @@
 
 本脚本每个用例跑两个方向（本仓客户端 / 本仓服务端各顶一边），验证：
 1. 数据面：UDP 回显正确、载波条数与官方一致；
-2. 服务端日志：`received request for udp:` / `XUDP new|hit` / `default route for udp:`
+2. 服务端日志：`received request for udp:` / `default route for udp:`（26.12.22 起
+   官方不再打 `XUDP new/hit`，只在并发冲突时 Warning）
    / `freedom: connection opened to udp:` 与官方逐行一致（端口、GlobalID 归一化）；
 3. `xudpProxyUDP443` 三态：`reject` 不发包、`skip` 不起载波、`allow` 与默认同路。
 

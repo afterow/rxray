@@ -8,9 +8,9 @@
 
 已知差异（登记，不判失败）：
   官方服务端只对**首个目标**打 `proxy/vless/multiplex: received request for udp:<目标>` 与
-  `proxy/vless/multiplex: XUDP new [...]`，后续目标复用同一 XUDP 会话（数据报自带头，目标在包里），
-  不再打 `received request` / `XUDP hit`。本仓按 (host, port) 拆子流，于是每个目标各一条
-  `received request for udp:`，以及 `XUDP new` 之后的若干 `XUDP hit`。
+  （26.12.22 起官方不再打 `XUDP new`），后续目标复用同一 XUDP 会话（数据报自带头，目标在包里），
+  不再打 `received request`。本仓按 (host, port) 拆子流，于是每个目标各一条
+  `received request for udp:`。
   端到端行为等价（N 个目标全通），但子流/target 计数不同。脚本把两侧条数单列出来。
 
 用法：python3 testenv/tools/xudp_multi_target_diff.py --rxray /abs/path/rxray
@@ -81,9 +81,8 @@ def run(server_bin, client_bin):
             if "received request for udp" in l or "XUDP" in l
         ]
         recv = sum(1 for l in lines if "received request for udp" in l)
-        new = sum(1 for l in lines if "XUDP new" in l)
-        hit = sum(1 for l in lines if "XUDP hit" in l)
-        return sum(ok), recv, new, hit
+        # 26.12.22 起官方 mux 服务端不再打 `XUDP new/hit`，这里只统计 received。
+        return sum(ok), recv
     finally:
         cli.stop()
         srv.stop()
@@ -96,8 +95,8 @@ def main():
     mine = os.path.abspath(a.rxray)
     b = run(V.OFFICIAL, V.OFFICIAL)
     g = run(V.OFFICIAL, mine)
-    print(f"官方：{b[0]}/{TARGETS} 回显，服务端 received={b[1]} new={b[2]} hit={b[3]}")
-    print(f"本仓：{g[0]}/{TARGETS} 回显，服务端 received={g[1]} new={g[2]} hit={g[3]}")
+    print(f"官方：{b[0]}/{TARGETS} 回显，服务端 received={b[1]}")
+    print(f"本仓：{g[0]}/{TARGETS} 回显，服务端 received={g[1]}")
     if b[0] == g[0] == TARGETS:
         print("OK   数据面一致（全部目标回显正确）")
         code = 0

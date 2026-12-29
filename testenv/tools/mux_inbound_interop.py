@@ -107,7 +107,7 @@ def run_udp(case, server_bin, tmp):
             pass
         c.close()
         udp_new = sum(1 for l in open(srv.log_path, errors="replace").read().splitlines()
-                      if "XUDP new" in l)
+                      if "received request for udp:" in l)
         return [ok], udp_new
     finally:
         cli.stop()
@@ -168,7 +168,7 @@ def main():
             base = run_udp(case, V.OFFICIAL, tmp)
             got = run_udp(case, mine, tmp)
             if got[0] == [True] and base == got:
-                print(f"OK   {case} 入站接官方 xudp：回显正确，服务端 XUDP new {got[1]} 条")
+                print(f"OK   {case} 入站接官方 xudp：回显正确，服务端 multiplex received request {got[1]} 条")
                 ok += 1
             else:
                 print(f"DIFF {case} 入站接官方 xudp：本仓={got} 官方={base}")

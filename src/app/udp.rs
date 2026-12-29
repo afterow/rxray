@@ -156,13 +156,61 @@ pub(crate) async fn handle_udp(
                 // 分支（`XRAY_CONE` 未显式设为 `true` 时开启）：UDP 目标（53/443 端口除外）
                 // 改写成到 `v1.mux.cool:666` 的 mux 请求，一条专用连接承载一个 xudp 会话。
                 // mux 打开时走上面的 mux 管理器，不会到这里。
+                // 官方 `singleXUDP`：vmess 只看端口（53/443 除外），vless 另外在
+                // Vision（`xtls-rprx-vision`）下所有端口都走载波。
+                let vision = flow == "xtls-rprx-vision";
+                let single_xudp = if vmess_security.is_some() {
+                    port != 53 && port != 443
+                } else {
+                    vision || (port != 53 && port != 443)
+                };
                 if !mux_enabled
                     && cone_enabled()
                     && (vmess_security.is_some() || (trojan_password.is_none() && ss_server.is_none()))
-                    && port != 53
-                    && port != 443
+                    && single_xudp
                 {
                     if !xudp.contains_key(&key) {
+                        // 官方这条路径与普通 UDP 出站共用 dispatcher：一样先落
+                        // `establishing new connection`、dispatcher 行、access 行，
+                        // 再由 vless/vmess 出站打拨号与 `tunneling request`。
+                        crate::session::log_info(
+                            sid,
+                            &format!(
+                                "app/routing: establishing new connection for udp:{}",
+                                crate::logsink::fmt_host(&host, port)
+                            ),
+                        );
+                        let rule_tag = ctx.route_hit_rule(
+                            &host,
+                            port,
+                            "udp",
+                            inbound_tag,
+                            &crate::route::RouteMeta::default(),
+                        );
+                        let hit = rule_tag.is_some();
+                        crate::session::log_info(
+                            sid,
+                            &udp_dispatcher_line(
+                                &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
+                                outbound_tag,
+                                rule_tag.as_deref(),
+                            ),
+                        );
+                        crate::logsink::write_access_detour(
+                            &log_timestamp(),
+                            &format!("udp:{peer}"),
+                            &format!("udp:{}", crate::logsink::fmt_host(&host, port)),
+                            Some(&udp_access_detour(inbound_tag, outbound_tag, hit)),
+                            None,
+                        );
+                        crate::session::log_info(
+                            sid,
+                            &format!("transport/internet/raw: dialing TCP to tcp:{server}"),
+                        );
+                        crate::log_line(
+                            crate::LogLevel::Debug,
+                            &format!("[{sid}] transport/internet: dialing to tcp:{server}"),
+                        );
                         let worker = if let Some(security) = vmess_security {
                             crate::mux_dedicated_vmess(
                                 server,
@@ -185,13 +233,29 @@ pub(crate) async fn handle_udp(
                             .await?
                         };
                         let gid = xudp_global_id(&format!("udp:{peer}"));
+                        crate::session::log_info(
+                            sid,
+                            &format!(
+                                "proxy/{}: tunneling request to udp:{} via {server}",
+                                if vmess_security.is_some() { "vmess/outbound" } else { "vless/outbound" },
+                                crate::logsink::fmt_host(&host, port)
+                            ),
+                        );
                         let mut sess = worker.open_udp_session(mux::Target::new(&host, port), gid, sid)?;
                         let handle = sess.handle();
                         xudp.insert(key.clone(), handle);
                         let up = socket.clone();
                         let hdr = socks::udp_header(&host, port);
+                        let sid_back = sid;
                         tokio::spawn(async move {
                             while let Some(data) = sess.recv_packet().await {
+                                crate::log_line(
+                                    crate::LogLevel::Debug,
+                                    &format!(
+                                        "[{sid_back}] proxy/socks: writing back UDP response with {} bytes",
+                                        data.len()
+                                    ),
+                                );
                                 let mut out = Vec::with_capacity(hdr.len() + data.len());
                                 out.extend_from_slice(&hdr);
                                 out.extend_from_slice(&data);
@@ -753,10 +817,13 @@ pub(crate) async fn open_tunnel_udp(
 /// 不建 mux 载波。所以这里默认关闭，只有显式把 `xray.cone.disabled` 设为 `false`
 /// 才启用，避免缺省状态劫走普通出站路径的日志与数据面。
 pub(crate) fn cone_enabled() -> bool {
-    match std::env::var("xray.cone.disabled") {
-        Ok(v) => v == "false",
-        Err(_) => false,
-    }
+    // v26.12.22 起官方删掉了这条开关：`common/platform.UseCone` 与
+    // `XRAY_CONE_DISABLED` 都不再存在，`proxy/vless/outbound` 里直接
+    // `singleXUDP := UDP && (flow == XRV || (port != 53 && port != 443))`。
+    // 本机实测（26.12.22 客户端 + 26.12.22 服务端，socks UDP → vless 出站
+    // 到 udp:127.0.0.1:26702）服务端打印 `received request for tcp:v1.mux.cool:0`
+    // 与 `proxy/vless/multiplex: received request for udp:…`，即无条件走载波。
+    true
 }
 
 /// 官方 `common/xudp.GetGlobalID`：cone UDP 入站的 8 字节 global id 是
