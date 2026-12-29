@@ -425,7 +425,8 @@ impl Ctx {
             route::Action::Balancer(name) => {
                 let (selector, strategy) = r.balancer_candidates(&name);
                 let seq = r.balancer_round_robin_seq(&name).unwrap_or(0);
-                match self.balancer_tag(&selector, &strategy, seq) {
+                let settings = r.balancer_settings(&name);
+                match self.balancer_tag_sized(&selector, &strategy, seq, &settings) {
                     Some(tag) => Some(tag),
                     // 策略返回空 tag：有 `fallbackTag` 用它，否则走默认出站。
                     None => Some(
@@ -541,7 +542,8 @@ impl Ctx {
                     }
                     let (selector, strategy) = r.balancer_candidates(&name);
                     let seq = r.balancer_round_robin_seq(&name).unwrap_or(0);
-                    match self.balancer_tag(&selector, &strategy, seq) {
+                    let settings = r.balancer_settings(&name);
+                    match self.balancer_tag_sized(&selector, &strategy, seq, &settings) {
                         Some(tag) => {
                             let target = self
                                 .target_for_tag(tag, req, network, inbound_tag, meta, depth)
@@ -598,7 +600,19 @@ impl Ctx {
     /// 在 manager 的 handler 列表里按 selector 过滤，freedom / blackhole / dokodemo
     /// 同样是候选，因此只看 `self.proxies` 会让指向 freedom 的 selector 永远选不到人。
     /// 候选顺序按 selector 顺序，与实际选路共用 `balancer_pick_index`。
+    #[cfg(test)]
     fn balancer_tag(&self, selector: &[String], strategy: &str, seq: usize) -> Option<String> {
+        self.balancer_tag_sized(selector, strategy, seq, &Default::default())
+    }
+
+    /// 带 `leastLoad` 参数（`strategy.settings`）的选成员；未配置时调用方传默认值。
+    fn balancer_tag_sized(
+        &self,
+        selector: &[String],
+        strategy: &str,
+        seq: usize,
+        settings: &crate::route::LeastLoadSettings,
+    ) -> Option<String> {
         let mut tags: Vec<(&str, u64, u32)> = Vec::new();
         for sel in selector {
             if let Some(p) = self.proxies.iter().find(|p| &p.tag == sel) {
@@ -620,7 +634,8 @@ impl Ctx {
         let picks: Vec<(u64, u32)> = tags.iter().map(|(_, l, r)| (*l, *r)).collect();
         // `None` = 官方 `Balancer.PickOutbound` 的「空 tag」：交给调用方走
         // fallbackTag / 默认出站，而不是随机挑一个死成员。
-        balancer_pick_index(strategy, &picks, seq).map(|idx| tags[idx].0.to_string())
+        crate::balancer_pick_index_with(strategy, &picks, seq, settings)
+            .map(|idx| tags[idx].0.to_string())
     }
 
     /// `xray.router.PickOutbound`：与规则里的 balancer 走同一套候选与统计。
@@ -633,9 +648,10 @@ impl Ctx {
         }
         let (selector, strategy) = router.balancer_candidates(tag);
         let seq = router.balancer_round_robin_seq(tag).unwrap_or(0);
+        let settings = router.balancer_settings(tag);
         // 官方 `PickOutbound`：空 tag 且配置了 `fallbackTag` 时回落并打 Info 行
         // （`context.Background()`，不带 session id），否则报 `balancing strategy returns empty tag`。
-        match self.balancer_tag(&selector, &strategy, seq) {
+        match self.balancer_tag_sized(&selector, &strategy, seq, &settings) {
             Some(out) => Ok(out),
             None => match router.balancer_fallback(tag) {
                 Some(fb) => {
