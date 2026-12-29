@@ -19258,7 +19258,11 @@ mod freedom_final_rule_gap_tests {
 
     #[test]
     fn bffr_block_delay_zero_omitted() {
+        // `delay: 0` 仍会写出一个空 `{}`（官方 `freedom.Range` 是指针，非 nil 就编码）；
+        // 只有完全不给 `delay` / `blockDelay` 时才是「没有这个字段」。
         let out = build_freedom_final_rule(&json!({"action": "block", "delay": 0})).unwrap();
+        assert!(out["delay"].as_object().unwrap().is_empty());
+        let out = build_freedom_final_rule(&json!({"action": "block"})).unwrap();
         assert!(!out.as_object().unwrap().contains_key("delay"));
     }
 

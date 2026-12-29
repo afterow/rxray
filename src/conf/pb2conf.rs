@@ -6601,8 +6601,9 @@ mod pb2conf_freedom_parts_gap_tests {
         let same = from_freedom_final_rule(&json!({"delay": {"min": 5, "max": 5}})).unwrap();
         assert_eq!(same["delay"], json!(5));
 
+        // 空 `{}` 回写成 `0`，保证再编码时这个 message 不会丢。
         let all_zero = from_freedom_final_rule(&json!({"delay": {"min": 0, "max": 0}})).unwrap();
-        assert!(all_zero.get("delay").is_none());
+        assert_eq!(all_zero["delay"], json!(0));
         assert!(all_zero.get("network").is_none());
         assert!(all_zero.get("ip").is_none());
     }
