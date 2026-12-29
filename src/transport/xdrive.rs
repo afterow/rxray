@@ -1130,7 +1130,7 @@ mod tests {
         assert!(!valid_wal_commit(&commit[..47], data)); // 长度不对
         assert!(!valid_wal_commit(&commit, b"")); // 空分片不合法
         let mut bad = commit.clone();
-        bad[0] = b'X';
+        bad[1] = b'Z'; // magic 原本是 XDWALC01，改第二个字节
         assert!(!valid_wal_commit(&bad, data)); // magic 不对
     }
 
