@@ -1,20 +1,34 @@
 #!/usr/bin/env python3
-"""9-312 observatory + balancer `leastPing`（批次 296）。
+"""9-312 observatory + balancer `leastPing` / `fallbackTag`（对齐 Xray 26.12.22）。
 
-官方 `strategyLeastPing` 取 observatory 探测到的成员时延最小值。rxray 用 TCP
-connect 时延近似 ping，启动后立刻观测一轮，`leastPing` 据此择小。
+官方 `Balancer.PickOutbound`（`app/router/balancing.go`）：
 
-链路：socks(官方客户端) → 中游 vless(12700) → balancer(leastPing) →
-p1(vless 12696 可用) / p2(vless 10.255.255.1:12708 不可达) → echo(12683)。
+- `strategy.PickOutbound(candidates)` 返回空串时只有两条出路：
+  - 配了 `fallbackTag` → `errors.LogInfo(context.Background(), "fallback to [<tag>], due to
+    empty tag returned")`（**不带** session id），随后照常算「命中规则」→ access 尾巴 `->`；
+  - 没配 → `errors.New("balancing strategy returns empty tag")`，dispatcher 先打
+    `failed to pick route for <dest> > app/router: balancing strategy returns empty tag`（Error），
+    再打 `default route for <dest>`（Info），改用**默认出站**（`outbounds[0]`），access 尾巴 `>>`。
+- `leastPing` 只从 `Alive && Delay < 99999999` 的成员里挑最小；一个都没有就是空串
+  （本仓用 `rtt_ms == u32::MAX` 表示「未观测 / 已死」，探活失败会把 rtt 写成 MAX）。
 
-可用的 p1 时延毫秒级，p2 直接超时（记为 u32::MAX），所以 5 次请求应全部走 p1。
-A. 中游 rxray；B. 中游官方二进制（对照）。
+四个场景，rxray 与官方二进制各跑一遍做对照：
 
-端口：中游 vless 12700、下游 vless 12696、socks 12701、TCP echo 12683。
+A 不可达 probeURL（`http://127.0.0.1:1/`，两成员都 dead）→ 空 tag → 默认出站，
+  access `[vin >> p1]`，`failed to pick route` 与 `default route` 两行齐全。
+B 可达 probeURL（本地 HTTP 200）+ p2 不可达 → `leastPing` 选 p1，access `[vin -> p1]`，
+  没有 `failed to pick route`。
+C 同 B 但出站顺序对调（默认出站变成不可达的 p2）→ 仍按 alive 选 p1（证明不是靠默认出站兜底）。
+D 不可达 probeURL + `fallbackTag: direct` → 回落 direct，`[vin -> direct]`，
+  日志 `app/router: fallback to [direct], due to empty tag returned`。
+
+# E2E_PORTS: 12673-12677
+
+端口：中游 vless 12673、下游 vless 12674、客户端 socks 12675、TCP echo 12676、
+探活 HTTP 200 后端 12677。
 """
 import json
 import os
-import re
 import socket
 import subprocess
 import tempfile
@@ -26,7 +40,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-MID_PORT, DOWN_PORT, SOCKS_PORT, ECHO_PORT = 12700, 12696, 12701, 12683
+MID_PORT, DOWN_PORT, SOCKS_PORT, ECHO_PORT, PROBE_PORT = 12673, 12674, 12675, 12676, 12677
 
 ok = 0
 fail = 0
@@ -75,6 +89,40 @@ def tcp_echo(port):
     return srv
 
 
+def http_ok(port):
+    """探活用的 HTTP 200 后端（官方 observatory 的 GET 只关心状态码与耗时）。"""
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", port))
+    srv.listen(20)
+
+    def loop():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+
+            def h(c=c):
+                try:
+                    c.recv(4096)
+                    c.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+
+            threading.Thread(target=h, daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv
+
+
 def vless_out(port, addr="127.0.0.1"):
     return {"protocol": "vless", "settings": {
     "address": addr,
@@ -85,22 +133,30 @@ def vless_out(port, addr="127.0.0.1"):
         "streamSettings": {"network": "tcp"}}
 
 
-MID = {
-    "log": {"loglevel": "warning"},
-    "observatory": {"subjectSelector": ["p1", "p2"], "probeURL": "http://127.0.0.1:1/",
-                    "probeInterval": "2s"},
-    "inbounds": [{"protocol": "vless", "port": MID_PORT, "listen": "0.0.0.0", "tag": "vin",
-                  "settings": {"clients": [{"id": UUID, "email": "a@b"}], "decryption": "none"}}],
-    "outbounds": [
-        dict(vless_out(DOWN_PORT), tag="p1"),
-        dict(vless_out(12708, "10.255.255.1"), tag="p2"),
-        {"protocol": "freedom", "tag": "direct", "settings": {"finalRules": [{"action": "allow"}]}},
-    ],
-    "routing": {
-        "balancers": [{"tag": "b1", "selector": ["p1", "p2"], "strategy": {"type": "leastPing"}}],
-        "rules": [{"type": "field", "inboundTag": ["vin"], "balancerTag": "b1"}],
-    },
-}
+def mid_cfg(probe_url, swap=False, fallback=None):
+    p1 = dict(vless_out(DOWN_PORT), tag="p1")
+    p2 = dict(vless_out(12708, "10.255.255.1"), tag="p2")
+    outs = [p2, p1] if swap else [p1, p2]
+    balancer = {"tag": "b1", "selector": ["p1", "p2"], "strategy": {"type": "leastPing"}}
+    if fallback:
+        balancer["fallbackTag"] = fallback
+    return {
+        "log": {"loglevel": "debug"},
+        "observatory": {"subjectSelector": ["p1", "p2"], "probeURL": probe_url,
+                        "probeInterval": "2s"},
+        "inbounds": [{"protocol": "vless", "port": MID_PORT, "listen": "0.0.0.0", "tag": "vin",
+                      "settings": {"clients": [{"id": UUID, "email": "a@b"}],
+                                   "decryption": "none"}}],
+        "outbounds": outs + [
+            {"protocol": "freedom", "tag": "direct",
+             "settings": {"finalRules": [{"action": "allow"}]}},
+        ],
+        "routing": {
+            "balancers": [balancer],
+            "rules": [{"type": "field", "inboundTag": ["vin"], "balancerTag": "b1"}],
+        },
+    }
+
 
 DOWN = {
     "log": {"loglevel": "warning"},
@@ -116,6 +172,10 @@ CLI = {
     "inbounds": [{"protocol": "socks", "port": SOCKS_PORT, "listen": "127.0.0.1"}],
     "outbounds": [dict(vless_out(MID_PORT))],
 }
+
+DEAD_PROBE = "http://127.0.0.1:1/"
+LIVE_PROBE = f"http://127.0.0.1:{PROBE_PORT}/"
+DEST = f"tcp:{IP}:{ECHO_PORT}"
 
 
 def write_cfg(obj):
@@ -174,49 +234,88 @@ def trial(timeout=8):
         s.close()
 
 
-def run_case(name, mid_bin, mid_cfg=None):
+def run_case(tag, name, mid_bin, mid_cfg_obj):
+    """起三进程跑 5 次请求，断言 5/5 通过，返回中游日志文本。"""
+    log_path = tempfile.mktemp(prefix="leastping-", suffix=".log")
     env = {**os.environ, "XRAY_LOCATION_ASSET": ASSET}
-    for cfg, binary in ((DOWN, OFFICIAL), (mid_cfg or MID, mid_bin), (CLI, OFFICIAL)):
-        procs.append(subprocess.Popen([binary, "run", "-c", write_cfg(cfg)], env=env,
+    procs.append(subprocess.Popen([OFFICIAL, "run", "-c", write_cfg(DOWN)], env=env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    with open(log_path, "w") as mid_log:
+        procs.append(subprocess.Popen([mid_bin, "run", "-c", write_cfg(mid_cfg_obj)], env=env,
+                                      stdout=mid_log, stderr=subprocess.STDOUT))
+        procs.append(subprocess.Popen([OFFICIAL, "run", "-c", write_cfg(CLI)], env=env,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-    up = wait_port(SOCKS_PORT) and wait_port(MID_PORT) and wait_port(DOWN_PORT)
-    # 首轮观测在启动时立刻跑，p2 会等 2s 超时；留足时间让 leastPing 拿到数据。
-    time.sleep(3)
-    hits = 0
-    detail = ""
-    if up:
-        for _ in range(5):
-            data, err = trial()
-            if b"echo:" in data:
-                hits += 1
-            else:
-                detail = f"data={data[:32]!r} {err}"
-    else:
-        detail = "port not up"
-    killall()
-    check(name, hits == 5, f"hits={hits}/5 {detail}")
+        up = wait_port(SOCKS_PORT) and wait_port(MID_PORT) and wait_port(DOWN_PORT)
+        # 首轮探活：p2 要等 3s 超时才判死，留足时间让 leastPing 拿到健康数据。
+        time.sleep(5)
+        hits = 0
+        detail = ""
+        if up:
+            for _ in range(5):
+                data, err = trial()
+                if b"echo:" in data:
+                    hits += 1
+                else:
+                    detail = f"data={data[:32]!r} {err}"
+        else:
+            detail = "port not up"
+        killall()
+    log = open(log_path, encoding="utf-8", errors="replace").read()
+    os.unlink(log_path)
+    check(f"[{tag}] {name}", hits == 5, f"hits={hits}/5 {detail}")
+    return log
 
 
-def swapped_mid():
-    """把可用/不可达对调：p1 不可达、p2 可用。若 leastPing 真按 RTT 选，5 次仍全通。"""
-    c = json.loads(json.dumps(MID))
-    c["outbounds"][0] = dict(vless_out(12708, "10.255.255.1"), tag="p1")
-    c["outbounds"][1] = dict(vless_out(DOWN_PORT), tag="p2")
-    return c
+def contains(log, needle):
+    return needle in log
 
 
 def main():
     echo = tcp_echo(ECHO_PORT)
+    probe_srv = http_ok(PROBE_PORT)
     try:
-        print("== A. 中游 rxray + leastPing ==")
-        run_case("[mid-rxray] 5 次全走可用成员", BIN)
-        print("== B. 官方中游对照 ==")
-        run_case("[mid-official] 5 次全走可用成员", OFFICIAL)
-        print("== C. 可用性对调（验证确实按时延选，而不是固定选第一个）==")
-        run_case("[mid-rxray-swapped] 5 次全走可用成员", BIN, swapped_mid())
+        # ---------------- A：两成员全 dead → 空 tag → 默认出站 ----------------
+        for tag, binary in (("rxray", BIN), ("official", OFFICIAL)):
+            log = run_case(tag, "A 全 dead：空 tag 落默认出站 5/5", binary, mid_cfg(DEAD_PROBE))
+            check(f"[{tag}] A 打 failed to pick route 行",
+                  contains(log, f"failed to pick route for {DEST} > "
+                                "app/router: balancing strategy returns empty tag"), log[-800:])
+            check(f"[{tag}] A 打 default route 行",
+                  contains(log, f"app/dispatcher: default route for {DEST}"))
+            check(f"[{tag}] A access 尾巴是 >>", contains(log, "[vin >> p1]"))
+            check(f"[{tag}] A 没有把流量投给死成员 p2",
+                  not contains(log, "taking detour [p2] for ["))
+
+        # ---------------- B：可达 probeURL → leastPing 选 p1 ----------------
+        for tag, binary in (("rxray", BIN), ("official", OFFICIAL)):
+            log = run_case(tag, "B 探活可达：leastPing 选 p1 5/5", binary, mid_cfg(LIVE_PROBE))
+            check(f"[{tag}] B p1 探活 alive",
+                  contains(log, "app/observatory: the outbound p1 is alive:"))
+            check(f"[{tag}] B access 尾巴是 -> 且走 p1", contains(log, "[vin -> p1]"))
+            check(f"[{tag}] B 没有选路失败", not contains(log, "failed to pick route"))
+
+        # ---------------- C：出站顺序对调，默认出站是死成员 ----------------
+        for tag, binary in (("rxray", BIN), ("official", OFFICIAL)):
+            log = run_case(tag, "C 默认出站不可达：仍按 alive 选 p1 5/5", binary,
+                           mid_cfg(LIVE_PROBE, swap=True))
+            check(f"[{tag}] C access 走 p1 而不是默认出站 p2", contains(log, "[vin -> p1]"))
+            check(f"[{tag}] C 没有把流量投给死成员 p2",
+                  not contains(log, "taking detour [p2] for ["))
+
+        # ---------------- D：fallbackTag 回落 ----------------
+        for tag, binary in (("rxray", BIN), ("official", OFFICIAL)):
+            log = run_case(tag, "D 空 tag 回落 fallbackTag=direct 5/5", binary,
+                           mid_cfg(DEAD_PROBE, fallback="direct"))
+            check(f"[{tag}] D 打 fallback Info 行（无 session id）",
+                  contains(log, "app/router: fallback to [direct], due to empty tag returned"))
+            check(f"[{tag}] D 打 taking detour [direct]",
+                  contains(log, f"app/dispatcher: taking detour [direct] for [{DEST}]"))
+            check(f"[{tag}] D access 尾巴是 ->", contains(log, "[vin -> direct]"))
+            check(f"[{tag}] D 没有选路失败", not contains(log, "failed to pick route"))
     finally:
         killall()
         echo.close()
+        probe_srv.close()
     print(f"\nALLDONE total={ok + fail} fail={fail}")
     return 0 if fail == 0 else 1
 

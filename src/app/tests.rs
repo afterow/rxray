@@ -2648,26 +2648,43 @@ http2: frame too large, note that the frame header looked like an HTTP/1.1 heade
     fn batch442_balancer_pick_index_is_deterministic_for_load_and_ping() {
         assert_eq!(
             balancer_pick_index("leastLoad", &[(3, 9), (1, 8), (2, 7)], 0),
-            1
+            Some(1)
         );
         assert_eq!(
             balancer_pick_index("leastPing", &[(3, 9), (1, u32::MAX), (2, 7)], 0),
-            2
+            Some(2)
         );
-        assert_eq!(balancer_pick_index("leastLoad", &[], 0), 0);
+        // 空候选：官方策略返回空串，交给 fallbackTag / 默认出站。
+        assert_eq!(balancer_pick_index("leastLoad", &[], 0), None);
+        // 全部不可观测：`leastPing` 也返回空串（不再随机挑死成员）。
+        assert_eq!(
+            balancer_pick_index("leastPing", &[(1, u32::MAX), (2, u32::MAX)], 0),
+            None
+        );
     }
 
     /// `roundRobin` 按调用序号循环选中 selector 里出场的出站。
     #[test]
     fn balancer_round_robin_cycles_in_order() {
         let cands = [(0, 0), (0, 0), (0, 0)];
-        let picked: Vec<usize> = (0..7)
+        let picked: Vec<Option<usize>> = (0..7)
             .map(|seq| balancer_pick_index("roundRobin", &cands, seq))
             .collect();
-        assert_eq!(picked, vec![0, 1, 2, 0, 1, 2, 0]);
+        assert_eq!(
+            picked,
+            vec![
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(0)
+            ]
+        );
         // 官方策略名按大小写不敏感比较，`roundrobin` 也要走轮转。
-        assert_eq!(balancer_pick_index("roundrobin", &cands, 4), 1);
-        assert_eq!(balancer_pick_index("roundRobin", &[], 3), 0);
+        assert_eq!(balancer_pick_index("roundrobin", &cands, 4), Some(1));
+        assert_eq!(balancer_pick_index("roundRobin", &[], 3), None);
     }
 
     #[test]
@@ -3124,7 +3141,7 @@ end
             socks4: false,
             user: None,
         };
-        let (target, (hit, rule_tag, out_tag)) = ctx
+        let (target, (hit, rule_tag, out_tag, _pick_err)) = ctx
             .resolve_meta_summary(&mut req, "socks-in", "tcp", &Default::default())
             .await;
         assert!(hit, "脚本返回了出站，应算命中规则");
@@ -3148,7 +3165,7 @@ end
             socks4: false,
             user: None,
         };
-        let (target2, (hit2, rule_tag2, out_tag2)) = ctx
+        let (target2, (hit2, rule_tag2, out_tag2, _pick_err2)) = ctx
             .resolve_meta_summary(&mut req2, "socks-in", "tcp", &Default::default())
             .await;
         assert!(hit2);

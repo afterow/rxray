@@ -116,6 +116,11 @@ pub(crate) struct Ctx {
 /// `PickOutbound` 会推进 roundRobin，二次执行会让日志 outTag 与实际拨号成员不一致）。
 pub(crate) type RouteDecision = (crate::route::Action, bool, Option<String>);
 
+/// access / dispatcher 日志摘要：`(命中?, ruleTag, outTag, 选路失败原因)`。
+/// 第 4 项只在 balancer 策略返回空 tag 且没有 `fallbackTag` 时有值（官方
+/// `failed to pick route for <dest> > balancing strategy returns empty tag`）。
+pub(crate) type RouteSummary = (bool, Option<String>, Option<String>, Option<String>);
+
 /// 把 misc 出站映射为分发目标。Loopback 会以另一个入站 tag
 /// 重新进入路由，而不是去拨号；深度上限用于打断
 /// `outbound -> loopback -> 同一 outbound` 的环。
@@ -278,7 +283,7 @@ impl Ctx {
         inbound_tag: &str,
         network: &str,
         meta: &crate::route::RouteMeta,
-    ) -> (Target, (bool, Option<String>, Option<String>)) {
+    ) -> (Target, RouteSummary) {
         // `resolve_inner` 已经完成唯一一次路由判定（含 routing.script 的一次执行），
         // 摘要直接复用其判定结果，不再二次 `route_with_rule`。脚本里 `PickOutbound`
         // 会推进 roundRobin，二次执行会让日志 outTag 与数据面实际拨号成员不一致。
@@ -295,10 +300,21 @@ impl Ctx {
         &self,
         target: &Target,
         decision: (route::Action, bool, Option<String>),
-    ) -> (bool, Option<String>, Option<String>) {
+    ) -> RouteSummary {
         let (action, hit, rule_tag) = decision;
         if !hit {
-            return (false, None, None);
+            // 唯一会以「未命中」形态回来的 balancer 路径是策略返回空 tag 且没有
+            // `fallbackTag`：官方 `PickOutbound` 报错、dispatcher 打
+            // `failed to pick route for <dest> > ...` 后回落默认出站（access 尾巴 `>>`）。
+            let pick_err = match &action {
+                route::Action::Balancer(_) => Some(
+                    // 官方这条 err 出自 `app/router` 包，dispatcher 用 `> ` 拼接后
+                    // 打印成 `failed to pick route for <dest> > app/router: ...`。
+                    "app/router: balancing strategy returns empty tag".to_string(),
+                ),
+                _ => None,
+            };
+            return (false, None, None, pick_err);
         }
         // 非 Balancer 分支严格沿用旧 `route_summary` 的 action 派生，避免改动 Direct/Proxy/Block
         // 的既有日志文案；唯独 Balancer 不再独立 `PickOutbound`，而是复用 `resolve_meta` 已选出的
@@ -328,7 +344,7 @@ impl Ctx {
             },
             route::Action::Block => None,
         };
-        (true, rule_tag, out)
+        (true, rule_tag, out, None)
     }
 
     /// 目标是否来自「命中的路由规则」（官方 `isPickRoute`）。dokodemo 的 access 行
@@ -411,7 +427,11 @@ impl Ctx {
                 let seq = r.balancer_round_robin_seq(&name).unwrap_or(0);
                 match self.balancer_tag(&selector, &strategy, seq) {
                     Some(tag) => Some(tag),
-                    None => Some(self.default_tag.clone()),
+                    // 策略返回空 tag：有 `fallbackTag` 用它，否则走默认出站。
+                    None => Some(
+                        r.balancer_fallback(&name)
+                            .unwrap_or_else(|| self.default_tag.clone()),
+                    ),
                 }
             }
             route::Action::Block => None,
@@ -511,6 +531,7 @@ impl Ctx {
                     (target, decision)
                 }
                 route::Action::Balancer(name) => {
+                    // `name` 后面还要回传给 dispatcher 摘要（`action` 已被 match 消耗）。
                     // `xray api router bo` 的 override 优先于 selector/strategy（官方
                     // `balancer.override` 在 `SelectOutbound` 里最先被检查）。
                     if let Some(forced) = route::balancer_override(&name) {
@@ -527,12 +548,40 @@ impl Ctx {
                                 .await;
                             (target, decision)
                         }
-                        None => {
-                            let (h, p) = (req.host.clone(), req.port);
-                            let target =
-                                self.direct_target(&h, p, network, inbound_tag, None).await;
-                            (target, decision)
-                        }
+                        None => match r.balancer_fallback(&name) {
+                            // 官方 `Balancer.PickOutbound`：空 tag 且配了 `fallbackTag`
+                            // 就回落并打 Info 行（`context.Background()`，不带 session id），
+                            // 之后照常算命中规则（access `->`）。
+                            Some(fb) => {
+                                crate::log_line(
+                                    crate::LogLevel::Info,
+                                    &format!(
+                                        "app/router: fallback to [{fb}], due to empty tag returned"
+                                    ),
+                                );
+                                let target = self
+                                    .target_for_tag(fb, req, network, inbound_tag, meta, depth)
+                                    .await;
+                                (target, decision)
+                            }
+                            // 没有回落目标：官方报 `balancing strategy returns empty tag`，
+                            // dispatcher 打 Error 行后改用默认出站（`outbounds[0]`），
+                            // access 尾巴是 `>>` 而不是 `->`。
+                            None => {
+                                let default_tag = self.default_tag.clone();
+                                let target = self
+                                    .target_for_tag(
+                                        default_tag,
+                                        req,
+                                        network,
+                                        inbound_tag,
+                                        meta,
+                                        depth,
+                                    )
+                                    .await;
+                                (target, (route::Action::Balancer(name.clone()), false, None))
+                            }
+                        },
                     }
                 }
                 route::Action::Proxy(tag) => {
@@ -569,8 +618,9 @@ impl Ctx {
             return None;
         }
         let picks: Vec<(u64, u32)> = tags.iter().map(|(_, l, r)| (*l, *r)).collect();
-        let idx = balancer_pick_index(strategy, &picks, seq);
-        Some(tags[idx].0.to_string())
+        // `None` = 官方 `Balancer.PickOutbound` 的「空 tag」：交给调用方走
+        // fallbackTag / 默认出站，而不是随机挑一个死成员。
+        balancer_pick_index(strategy, &picks, seq).map(|idx| tags[idx].0.to_string())
     }
 
     /// `xray.router.PickOutbound`：与规则里的 balancer 走同一套候选与统计。
@@ -583,8 +633,21 @@ impl Ctx {
         }
         let (selector, strategy) = router.balancer_candidates(tag);
         let seq = router.balancer_round_robin_seq(tag).unwrap_or(0);
-        self.balancer_tag(&selector, &strategy, seq)
-            .ok_or_else(|| format!("balancer {tag} has no available outbound"))
+        // 官方 `PickOutbound`：空 tag 且配置了 `fallbackTag` 时回落并打 Info 行
+        // （`context.Background()`，不带 session id），否则报 `balancing strategy returns empty tag`。
+        match self.balancer_tag(&selector, &strategy, seq) {
+            Some(out) => Ok(out),
+            None => match router.balancer_fallback(tag) {
+                Some(fb) => {
+                    crate::log_line(
+                        crate::LogLevel::Info,
+                        &format!("app/router: fallback to [{fb}], due to empty tag returned"),
+                    );
+                    Ok(fb)
+                }
+                None => Err("balancing strategy returns empty tag".to_string()),
+            },
+        }
     }
 
     /// 按出站 tag 得到实际目标：dokodemo / freedom 这类非代理出站要落到各自的
@@ -960,7 +1023,15 @@ impl Ctx {
                 // 官方 `outTag := route.GetOutboundTag()`：命中规则时取规则目标（balancer 取
                 // 成员、freedom 取自身 tag）；handler 不存在时只报 `non existing outTag`（批次 442）。
                 // 批次 465：与上面 `resolve_meta_summary` 同一次选择，不再二次 PickOutbound。
-                let (_, rule_tag, rule_out) = &route_summary;
+                let (_, rule_tag, rule_out, pick_err) = &route_summary;
+                if let Some(err) = pick_err.as_deref() {
+                    crate::log_line(
+                        crate::LogLevel::Error,
+                        &format!(
+                            "[{conn_sid}] app/dispatcher: failed to pick route for {dest} > {err}"
+                        ),
+                    );
+                }
                 match (rule_tag.as_deref(), rule_out.as_deref()) {
                     (None, _) => crate::session::log_info(
                         conn_sid,
@@ -2058,10 +2129,33 @@ mod tests {
         }
     }
 
+    /// balancer 策略返回空 tag 且没有 `fallbackTag`：摘要第 4 项要带上官方那句
+    /// `app/router: balancing strategy returns empty tag`，dispatcher 才好拼
+    /// `failed to pick route for <dest> > ...`。
+    #[test]
+    fn summary_balancer_empty_tag_reports_pick_error() {
+        let ctx = minimal_ctx();
+        let (hit, rule, out, err) = ctx.summary_from_decision(
+            &Target::Direct,
+            (route::Action::Balancer("b1".to_string()), false, None),
+        );
+        assert!(!hit);
+        assert_eq!(rule, None);
+        assert_eq!(out, None);
+        assert_eq!(
+            err.as_deref(),
+            Some("app/router: balancing strategy returns empty tag")
+        );
+        // 别的动作不产生这条错误。
+        let (_, _, _, err2) =
+            ctx.summary_from_decision(&Target::Direct, (route::Action::Direct, false, None));
+        assert_eq!(err2, None);
+    }
+
     #[test]
     fn summary_not_hit_returns_all_none() {
         let ctx = minimal_ctx();
-        let (hit, rule, out) = ctx.summary_from_decision(
+        let (hit, rule, out, _) = ctx.summary_from_decision(
             &Target::Direct,
             (route::Action::Direct, false, Some("r".to_string())),
         );
@@ -2073,7 +2167,7 @@ mod tests {
     #[test]
     fn summary_direct_action_uses_direct_tag() {
         let ctx = minimal_ctx();
-        let (hit, rule, out) = ctx.summary_from_decision(
+        let (hit, rule, out, _) = ctx.summary_from_decision(
             &Target::Direct,
             (route::Action::Direct, true, Some("rule-1".to_string())),
         );
@@ -2091,21 +2185,21 @@ mod tests {
         ));
 
         // freedom_tags 里的成员算已知出站
-        let (_, _, out) = ctx.summary_from_decision(
+        let (_, _, out, _) = ctx.summary_from_decision(
             &Target::Direct,
             (route::Action::Proxy("member1".to_string()), true, None),
         );
         assert_eq!(out.as_deref(), Some("member1"));
 
         // misc 出站也算已知
-        let (_, _, out) = ctx.summary_from_decision(
+        let (_, _, out, _) = ctx.summary_from_decision(
             &Target::Direct,
             (route::Action::Proxy("misc1".to_string()), true, None),
         );
         assert_eq!(out.as_deref(), Some("misc1"));
 
         // 不在任何 handler 列表里的 tag 不产出 outTag（官方 non existing outTag 口径）
-        let (_, _, out) = ctx.summary_from_decision(
+        let (_, _, out, _) = ctx.summary_from_decision(
             &Target::Direct,
             (route::Action::Proxy("ghost".to_string()), true, None),
         );
@@ -2118,18 +2212,18 @@ mod tests {
         let bal = route::Action::Balancer("b1".to_string());
 
         // freedom 成员目标：直接取 tag
-        let (_, _, out) = ctx.summary_from_decision(
+        let (_, _, out, _) = ctx.summary_from_decision(
             &Target::DirectTag("member2".to_string()),
             (bal.clone(), true, None),
         );
         assert_eq!(out.as_deref(), Some("member2"));
 
         // 回落 direct 目标：取 default_tag
-        let (_, _, out) = ctx.summary_from_decision(&Target::Direct, (bal.clone(), true, None));
+        let (_, _, out, _) = ctx.summary_from_decision(&Target::Direct, (bal.clone(), true, None));
         assert_eq!(out.as_deref(), Some("direct"));
 
         // misc 目标：取它自己的 tag
-        let (_, _, out) = ctx.summary_from_decision(
+        let (_, _, out, _) = ctx.summary_from_decision(
             &Target::Misc(
                 MiscOutbound::Blackhole { response: None },
                 "misc1".to_string(),
@@ -2152,7 +2246,7 @@ mod tests {
             ),
             ("missing", Target::MissingTag("gone".to_string())),
         ] {
-            let (_, _, out) = ctx.summary_from_decision(&target, (bal.clone(), true, None));
+            let (_, _, out, _) = ctx.summary_from_decision(&target, (bal.clone(), true, None));
             assert_eq!(out, None, "{label} 不应产出 outTag");
         }
     }
@@ -2160,7 +2254,7 @@ mod tests {
     #[test]
     fn summary_block_action_returns_none_out_but_keeps_rule() {
         let ctx = minimal_ctx();
-        let (hit, rule, out) = ctx.summary_from_decision(
+        let (hit, rule, out, _) = ctx.summary_from_decision(
             &Target::Block,
             (route::Action::Block, true, Some("block-rule".to_string())),
         );

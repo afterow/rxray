@@ -1596,7 +1596,7 @@ pub(crate) fn spawn_dokodemo_udp(
                 };
                 // 批次 465：resolve 与日志摘要复用同一次 balancer 选择，random 下日志成员
                 // 与实际拨号成员必然一致（原先 resolve_meta 与 route_summary 各 PickOutbound 一次）。
-                let (target, (_, rule_tag, rule_out)) = ctx
+                let (target, (_, rule_tag, rule_out, _)) = ctx
                     .resolve_meta_summary(&mut req, &inbound_tag, "udp", &doko_meta)
                     .await;
                 if matches!(

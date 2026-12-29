@@ -437,9 +437,9 @@ pub(crate) async fn dispatch_stream_resolved<C>(
     mut client: C,
     mut req: socks::Request,
     target: Target,
-    // 批次 465：与 `target` 同一次路由判定产出的日志摘要 `(命中?, ruleTag, outTag)`。
+    // 批次 465：与 `target` 同一次路由判定产出的日志摘要 `(命中?, ruleTag, outTag, pickErr)`。
     // 绝不能再在这里独立 `PickOutbound`，否则 `random` 策略下日志成员与拨号成员可能不同。
-    summary: (bool, Option<String>, Option<String>),
+    summary: crate::app::router::RouteSummary,
     inbound_tag: String,
     conn_ips: (Option<std::net::IpAddr>, Option<std::net::IpAddr>),
     access: Option<AccessCtx>,
@@ -472,7 +472,16 @@ pub(crate) async fn dispatch_stream_resolved<C>(
         // 官方 `outTag := route.GetOutboundTag()`：命中规则时取规则目标（balancer 取成员、
         // freedom 取自身 tag），handler 不存在时只告警、不打 detour 行（批次 442）。
         // 批次 465：摘要由调用方在同一次路由判定里一并给出，这里不再二次选择 balancer。
-        let (_, rule_tag, rule_out) = summary;
+        let (_, rule_tag, rule_out, pick_err) = summary;
+        // 官方 `default.go`：`PickRoute` 出错时先打
+        // `failed to pick route for <dest> > <err>`（Error），再打 `default route for <dest>`，
+        // 然后改用默认出站 handler（access 尾巴 `>>`）。
+        if let Some(err) = pick_err.as_deref() {
+            crate::log_line(
+                crate::LogLevel::Error,
+                &format!("[{sid}] app/dispatcher: failed to pick route for {dest} > {err}"),
+            );
+        }
         match (rule_tag.as_deref(), rule_out.as_deref()) {
             (None, _) => {
                 crate::session::log_info(sid, &format!("app/dispatcher: default route for {dest}"))

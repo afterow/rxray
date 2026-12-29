@@ -336,7 +336,10 @@ pub trait BalancerPicker: Send + Sync {
 pub struct Router {
     rules: Vec<Rule>,
     default: String,
-    balancers: Vec<(String, Vec<String>, String)>,
+    /// `(tag, selector, strategy, fallbackTag)`：`fallbackTag` 是官方
+    /// `Balancer.fallbackTag`，策略返回空 tag（含无 alive 候选）时先回落到它，
+    /// 没有回落目标才报错并落默认出站。
+    balancers: Vec<(String, Vec<String>, String, Option<String>)>,
     /// `roundRobin` 策略的轮转计数，按 balancer tag 分开记。
     rr_seq: std::collections::HashMap<String, std::sync::atomic::AtomicUsize>,
     /// 全部出站 tag（`xray.router.PickOutbound` 过滤 balancer 候选用）。
@@ -391,6 +394,7 @@ impl Router {
                         .as_ref()
                         .and_then(|s| s.kind.clone())
                         .unwrap_or_else(|| "random".to_string()),
+                    b.fallback_tag.clone().filter(|t| !t.is_empty()),
                 )
             })
             .collect();
@@ -795,17 +799,25 @@ impl Router {
     /// 配置里是否真有这个 balancer（`PickOutbound` 报错要区分「没这个 balancer」
     /// 与「balancer 没有可用出站」）。
     pub fn has_balancer(&self, tag: &str) -> bool {
-        self.balancers.iter().any(|(t, _, _)| t == tag)
+        self.balancers.iter().any(|(t, _, _, _)| t == tag)
     }
 
     /// 某个 balancer 的候选出站 tag，按 selector 顺序。
     pub fn balancer_candidates(&self, tag: &str) -> (Vec<String>, String) {
-        for (t, sel, strategy) in &self.balancers {
+        for (t, sel, strategy, _) in &self.balancers {
             if t == tag {
                 return (sel.clone(), strategy.clone());
             }
         }
         (Vec::new(), "random".into())
+    }
+
+    /// 官方 `Balancer.fallbackTag`：策略返回空 tag 时的回落目标（空字符串视作未配置）。
+    pub fn balancer_fallback(&self, tag: &str) -> Option<String> {
+        self.balancers
+            .iter()
+            .find(|(t, _, _, _)| t == tag)
+            .and_then(|(_, _, _, f)| f.clone())
     }
 }
 
@@ -964,6 +976,39 @@ fn parse_ports(s: &str) -> Vec<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fallbackTag` 是官方 `Balancer.fallbackTag`：空字符串视作未配置（官方按 `!= ""` 判断）。
+    #[test]
+    fn balancer_fallback_tag_parsed_and_empty_ignored() {
+        let r = Router {
+            rules: vec![],
+            default: "direct".into(),
+            balancers: vec![
+                (
+                    "b1".into(),
+                    vec!["p1".into(), "p2".into()],
+                    "leastPing".into(),
+                    Some("direct".into()),
+                ),
+                ("b2".into(), vec!["p1".into()], "random".into(), None),
+            ],
+            rr_seq: Default::default(),
+            outbound_tags: vec!["direct".into()],
+            picker: std::sync::Mutex::new(std::sync::Weak::<CtxPickerStub>::new()),
+            script: None,
+        };
+        assert_eq!(r.balancer_fallback("b1"), Some("direct".to_string()));
+        assert_eq!(r.balancer_fallback("b2"), None);
+        assert_eq!(r.balancer_fallback("nope"), None);
+        // 候选仍然按 selector 顺序返回。
+        assert_eq!(
+            r.balancer_candidates("b1"),
+            (
+                vec!["p1".to_string(), "p2".to_string()],
+                "leastPing".to_string()
+            )
+        );
+    }
 
     /// 26.12.22 的 `ProcessNameMatcher`：四类元素各归各桶，`self/` 单独标记。
     #[test]

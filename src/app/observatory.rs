@@ -24,27 +24,11 @@ pub(crate) async fn observatory_loop(
     use std::sync::atomic::Ordering;
     let url = probe_url.unwrap_or_else(|| "https://www.google.com/generate_204".to_string());
     loop {
-        // 代理出站仍用 TCP 连接近似测 RTT（`leastPing` 依赖 `rtt_ms`）。
-        for p in ctx.proxies.iter() {
-            if !selector.is_empty() && !selector.iter().any(|s| s == &p.tag) {
-                continue;
-            }
-            let Some(addr) = p.vnexts.first().map(|v| v.server.clone()) else {
-                continue;
-            };
-            let started = std::time::Instant::now();
-            let ok = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                tokio::net::TcpStream::connect(&addr),
-            )
-            .await;
-            let ms = if ok.is_ok() {
-                started.elapsed().as_millis().min(u32::MAX as u128 - 1) as u32
-            } else {
-                u32::MAX
-            };
-            p.rtt_ms.store(ms, Ordering::Relaxed);
-        }
+        // 官方 `observer.go` 的 `Delay` 只来自 `probeURL` 的 GET 结果（成功写耗时、
+        // 失败写 `99999999` 且 `Alive=false`）。这里曾用「TCP connect 到服务器地址」的
+        // 时延近似 ping，会让 GET 已判死的成员重新获得一个很小的 rtt（沙箱里连不上
+        // 的地址也可能 TCP 半开成功），于是 `leastPing` 选中死成员、隧道挂死。
+        // 已删除：rtt 只由下面的真实 GET 探测写入。
 
         // 按 `subjectSelector` 选出全部待探成员（freedom / 代理 / misc 三类）。官方
         // `HandlerSelector.Select` 不区分出站类型，串行时统一按 tag 字典序调度（批次 463）。
@@ -175,6 +159,11 @@ pub(crate) async fn observatory_probe_one(t: &ObsTarget, url: &str) {
             );
         }
         Err(e) => {
+            // 官方 `updateStatusForResult`：失败时 `Alive=false` 且把 `Delay` 置为
+            // `99999999`（`< 99999999` 才算可观测），`leastPing` 因此不会选中它。
+            if let ObsTarget::Proxy(p) = &t {
+                p.rtt_ms.store(u32::MAX, Ordering::Relaxed);
+            }
             crate::log_line(
                 LogLevel::Info,
                 &format!(

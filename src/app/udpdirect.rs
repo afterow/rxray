@@ -338,7 +338,7 @@ pub(crate) async fn handle_udp_direct(
                     let mut probe = socks::Request { host: route_host.clone(), port, cmd: 3, socks4: false, user: None };
                     // 批次 465：resolve 与日志摘要复用同一次 balancer 选择，random 下日志成员
                     // 与实际出站成员必然一致（原先 resolve_meta 与 route_summary 各 PickOutbound 一次）。
-                    let (udp_target, (_, rule_tag, rule_out)) =
+                    let (udp_target, (_, rule_tag, rule_out, _)) =
                         ctx.resolve_meta_summary(&mut probe, inbound_tag, "udp", &udp_meta).await;
                     if let Some(in_tag) = access {
                         // 官方 `isPickRoute`：命中规则 `->`、默认出站 `>>`。

@@ -605,34 +605,40 @@ pub(crate) fn udp_access_detour(in_tag: &str, out_tag: &str, hit: bool) -> Strin
 /// balancer 选成员的下标（官方 `leastLoad` 取在途最少、`leastPing` 取时延最小、
 /// `roundRobin` 按调用顺序轮转、其余按随机）。`inflight` / `rtt_ms` 是每个候选的瞬时值；
 /// 抽取成纯函数方便单测，并保证 dispatcher 文案与实际选路用同一套规则（批次 442）。
-pub(crate) fn balancer_pick_index(strategy: &str, cands: &[(u64, u32)], seq: usize) -> usize {
+pub(crate) fn balancer_pick_index(
+    strategy: &str,
+    cands: &[(u64, u32)],
+    seq: usize,
+) -> Option<usize> {
+    // 官方各策略对空候选都返回空串（`// goes to fallbackTag`），`Balancer.PickOutbound`
+    // 再落到 fallbackTag 或 `balancing strategy returns empty tag`。
     if cands.is_empty() {
-        return 0;
+        return None;
     }
     if strategy.eq_ignore_ascii_case("roundRobin") {
-        return seq % cands.len();
+        return Some(seq % cands.len());
     }
     if strategy == "leastLoad" {
+        return Some(
+            cands
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (l, _))| *l)
+                .map(|(i, _)| i)
+                .unwrap_or(0),
+        );
+    }
+    if strategy == "leastPing" {
+        // 官方 `leastPing`：只从 `Alive && Delay < 99999999` 的成员里挑最小，
+        // 一个都没有就返回空串（`rxray` 用 `rtt == u32::MAX` 表示「未观测/已死」）。
         return cands
             .iter()
             .enumerate()
-            .min_by_key(|(_, (l, _))| *l)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-    }
-    if strategy == "leastPing" {
-        let best = cands
-            .iter()
-            .enumerate()
+            .filter(|(_, (_, r))| *r != u32::MAX)
             .min_by_key(|(_, (_, r))| *r)
-            .map(|(i, (_, r))| (i, *r));
-        if let Some((i, r)) = best {
-            if r != u32::MAX {
-                return i;
-            }
-        }
+            .map(|(i, _)| i);
     }
-    rand::random::<usize>() % cands.len()
+    Some(rand::random::<usize>() % cands.len())
 }
 
 /// 官方 UDP 派发的三态文案（`app/dispatcher/default.go:455-475`）：
@@ -753,47 +759,53 @@ mod tests {
     }
 
     #[test]
-    fn balancer_empty_returns_zero() {
-        assert_eq!(balancer_pick_index("roundRobin", &[], 0), 0);
-        assert_eq!(balancer_pick_index("leastLoad", &[], 5), 0);
+    fn balancer_empty_returns_none() {
+        // 官方各策略对空候选都返回空串（`// goes to fallbackTag`）。
+        assert_eq!(balancer_pick_index("roundRobin", &[], 0), None);
+        assert_eq!(balancer_pick_index("leastLoad", &[], 5), None);
+        assert_eq!(balancer_pick_index("leastPing", &[], 5), None);
+        assert_eq!(balancer_pick_index("random", &[], 5), None);
     }
 
     #[test]
     fn balancer_round_robin() {
         let c = [(0u64, 0u32), (0, 0), (0, 0)];
-        assert_eq!(balancer_pick_index("roundRobin", &c, 0), 0);
-        assert_eq!(balancer_pick_index("roundRobin", &c, 1), 1);
-        assert_eq!(balancer_pick_index("roundRobin", &c, 2), 2);
-        assert_eq!(balancer_pick_index("roundRobin", &c, 3), 0);
-        assert_eq!(balancer_pick_index("ROUNDROBIN", &c, 5), 2); // 大小写不敏感
+        assert_eq!(balancer_pick_index("roundRobin", &c, 0), Some(0));
+        assert_eq!(balancer_pick_index("roundRobin", &c, 1), Some(1));
+        assert_eq!(balancer_pick_index("roundRobin", &c, 2), Some(2));
+        assert_eq!(balancer_pick_index("roundRobin", &c, 3), Some(0));
+        assert_eq!(balancer_pick_index("ROUNDROBIN", &c, 5), Some(2)); // 大小写不敏感
     }
 
     #[test]
     fn balancer_least_load() {
         let c = [(5u64, 100u32), (1, 200), (3, 50)];
-        assert_eq!(balancer_pick_index("leastLoad", &c, 0), 1);
+        assert_eq!(balancer_pick_index("leastLoad", &c, 0), Some(1));
         // 最小 inflight 在 index2。
         let tie = [(2u64, 0u32), (2, 0), (1, 0)];
-        assert_eq!(balancer_pick_index("leastLoad", &tie, 0), 2);
+        assert_eq!(balancer_pick_index("leastLoad", &tie, 0), Some(2));
         // 并列时取首个。
         let tie2 = [(2u64, 0u32), (2, 0)];
-        assert_eq!(balancer_pick_index("leastLoad", &tie2, 0), 0);
+        assert_eq!(balancer_pick_index("leastLoad", &tie2, 0), Some(0));
     }
 
     #[test]
     fn balancer_least_ping() {
         let c = [(0u64, 100u32), (0, 50), (0, 200)];
-        assert_eq!(balancer_pick_index("leastPing", &c, 0), 1);
-        // 全部 rtt=MAX 时落到随机，结果仍在候选范围内。
+        assert_eq!(balancer_pick_index("leastPing", &c, 0), Some(1));
+        // 全部 rtt=MAX（未观测 / 已死）：官方 `leastPing` 返回空串，落到 fallbackTag。
         let max = [(0u64, u32::MAX), (0, u32::MAX), (0, u32::MAX)];
-        assert!(balancer_pick_index("leastPing", &max, 0) < 3);
+        assert_eq!(balancer_pick_index("leastPing", &max, 0), None);
+        // 只要有一个可观测就选它。
+        let half = [(0u64, u32::MAX), (0, 800), (0, u32::MAX)];
+        assert_eq!(balancer_pick_index("leastPing", &half, 0), Some(1));
     }
 
     #[test]
     fn balancer_unknown_strategy_random_in_range() {
         let c = [(0u64, 1u32), (0, 2), (0, 3)];
         for _ in 0..20 {
-            assert!(balancer_pick_index("random", &c, 0) < 3);
+            assert!(balancer_pick_index("random", &c, 0).unwrap_or(usize::MAX) < 3);
         }
     }
 
