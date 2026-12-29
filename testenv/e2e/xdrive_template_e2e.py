@@ -235,7 +235,7 @@ def cli_cfg(enc, folder, socks_port):
             "protocol": "vless",
             "settings": {
     "address": "127.0.0.1",
-    "port": 1,
+    "port": API_PORT,
     "id": UUID,
     "encryption": enc,
     "multiplex": {"maxInnerConns": 8}

@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::config::XdriveSettings;
+use sha2::{Digest, Sha256};
 
 pub(crate) const SESSIONS_DIR: &str = "sessions";
 pub(crate) const STREAMS_DIR: &str = "streams";
@@ -38,6 +39,10 @@ pub(crate) const DOWNLINK_DIR: &str = "s2c";
 const SEG_SUFFIX: &str = ".seg";
 const END_SUFFIX: &str = ".end";
 const ERR_SUFFIX: &str = ".err";
+/// 官方 `commitSuffix`：只有 `template` 后端要写这个副文件。
+const COMMIT_SUFFIX: &str = ".commit";
+const WAL_COMMIT_MAGIC: &[u8; 8] = b"XDWALC01";
+const WAL_COMMIT_BYTES: usize = 8 + 8 + 32;
 const MAX_COALESCED_TICKS: u32 = 8;
 const TEMP_PREFIX: &str = ".xdrive-tmp-";
 
@@ -180,6 +185,40 @@ fn parse_entry(name: &str) -> Option<(i64, &'static str)> {
     Some((seq, suffix))
 }
 
+/// 官方 `parseCommitEntry` 的等价物：`<seq>.commit` 只用来判断「更后面是否已有分片」。
+fn parse_commit_seq(name: &str) -> Option<i64> {
+    let seq: i64 = name.strip_suffix(COMMIT_SUFFIX)?.parse().ok()?;
+    if seq < 0 {
+        return None;
+    }
+    Some(seq)
+}
+
+/// 官方 `encodeWALCommit`：8 字节 magic + 大端长度 + 分片 sha256。
+fn encode_wal_commit(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(WAL_COMMIT_BYTES);
+    out.extend_from_slice(WAL_COMMIT_MAGIC);
+    out.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    out.extend_from_slice(&Sha256::digest(data));
+    out
+}
+
+/// 官方 `validWALCommit`：长度、magic、分片长度上限、长度与 sha256 都要对得上。
+fn valid_wal_commit(commit: &[u8], data: &[u8]) -> bool {
+    if commit.len() != WAL_COMMIT_BYTES || &commit[..8] != WAL_COMMIT_MAGIC {
+        return false;
+    }
+    if data.is_empty() || data.len() > MAX_SEGMENT_BYTES {
+        return false;
+    }
+    let mut len = [0u8; 8];
+    len.copy_from_slice(&commit[8..16]);
+    if u64::from_be_bytes(len) != data.len() as u64 {
+        return false;
+    }
+    commit[16..] == Sha256::digest(data)[..]
+}
+
 // ---------------------------------------------------------------- local storage
 
 /// 官方 `localStorage`：一个目录就是一块对象存储，`Put` 用临时文件 + rename
@@ -309,6 +348,12 @@ pub enum Storage {
 }
 
 impl Storage {
+    /// 官方 `requiresWALCommit`：只有 `template` 后端要在分片旁边再写一个
+    /// `<seq>.commit`，其他后端靠 ETag / rename 保证分片完整。
+    pub fn requires_wal_commit(&self) -> bool {
+        matches!(self, Storage::Template(_))
+    }
+
     /// 官方 `newStorage` 的 service 分派：`local` / `template` / `s3` / `google-drive` 四个后端
     /// 都已实现；未知 service 按官方报错，不会静默退化成 `local`。
     pub fn build(x: Option<&XdriveSettings>) -> Result<Storage, String> {
@@ -514,12 +559,9 @@ async fn wal_writer_loop(
                         while buf.len() >= p.segment_bytes {
                             let n = p.segment_bytes;
                             let chunk: Vec<u8> = buf.drain(..n).collect();
-                            let name = object_name(&prefix, seq, SEG_SUFFIX);
+                            let cur = seq;
                             seq += 1;
-                            if let Err(e) = storage.put(&name, &chunk).await {
-                                record_failure(&storage, &prefix, seq - 1, &e, &failed).await;
-                                return Err(e);
-                            }
+                            upload_segment(&storage, &prefix, cur, &chunk, &failed).await?;
                         }
                         last_size = buf.len();
                         held = 0;
@@ -541,12 +583,9 @@ async fn wal_writer_loop(
                 held = 0;
                 let n = buf.len().min(p.segment_bytes);
                 let chunk: Vec<u8> = buf.drain(..n).collect();
-                let name = object_name(&prefix, seq, SEG_SUFFIX);
+                let cur = seq;
                 seq += 1;
-                if let Err(e) = storage.put(&name, &chunk).await {
-                    record_failure(&storage, &prefix, seq - 1, &e, &failed).await;
-                    return Err(e);
-                }
+                upload_segment(&storage, &prefix, cur, &chunk, &failed).await?;
             }
             else => break,
         }
@@ -555,16 +594,40 @@ async fn wal_writer_loop(
     while !buf.is_empty() {
         let n = buf.len().min(p.segment_bytes);
         let chunk: Vec<u8> = buf.drain(..n).collect();
-        let name = object_name(&prefix, seq, SEG_SUFFIX);
+        let cur = seq;
         seq += 1;
-        if let Err(e) = storage.put(&name, &chunk).await {
-            record_failure(&storage, &prefix, seq - 1, &e, &failed).await;
-            return Err(e);
-        }
+        upload_segment(&storage, &prefix, cur, &chunk, &failed).await?;
     }
     storage
         .put(&object_name(&prefix, seq, END_SUFFIX), &[])
         .await
+}
+
+/// 官方 `walWriter.upload`：先写分片，`template` 后端再写 `<seq>.commit`；
+/// 任一步失败都写 `<seq>.err` 让对端立刻知道。
+async fn upload_segment(
+    storage: &Storage,
+    prefix: &str,
+    seq: i64,
+    chunk: &[u8],
+    failed: &Arc<Mutex<Option<String>>>,
+) -> Result<(), String> {
+    let mut res = storage
+        .put(&object_name(prefix, seq, SEG_SUFFIX), chunk)
+        .await;
+    if res.is_ok() && storage.requires_wal_commit() {
+        res = storage
+            .put(
+                &object_name(prefix, seq, COMMIT_SUFFIX),
+                &encode_wal_commit(chunk),
+            )
+            .await;
+    }
+    if let Err(e) = res {
+        record_failure(storage, prefix, seq, &e, failed).await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 async fn record_failure(
@@ -651,6 +714,7 @@ async fn wal_reader_loop(
             }
             Ok(listed) => {
                 if !listed.is_empty() {
+                    let need_commit = storage.requires_wal_commit();
                     let mut pending: HashMap<i64, (&'static str, String)> = HashMap::new();
                     let mut ahead = false;
                     for name in &listed {
@@ -658,6 +722,13 @@ async fn wal_reader_loop(
                             pending.insert(sq, (suffix, name.clone()));
                             if sq > seq {
                                 ahead = true;
+                            }
+                        } else if need_commit {
+                            // 官方把 `<seq>.commit` 也算进「已经看到更后面」的观察窗口。
+                            if let Some(sq) = parse_commit_seq(name) {
+                                if sq > seq {
+                                    ahead = true;
+                                }
                             }
                         }
                     }
@@ -696,6 +767,19 @@ async fn wal_reader_loop(
                         let full = format!("{prefix}/{name}");
                         match storage.get(&full).await {
                             Ok(data) => {
+                                if need_commit {
+                                    // 官方 `walReader.fetch`：没有合法 `<seq>.commit` 就当作
+                                    // 这块还没写完，留在下一轮再取。
+                                    let commit_name = object_name(&prefix, seq, COMMIT_SUFFIX);
+                                    let committed = match storage.get(&commit_name).await {
+                                        Ok(commit) => valid_wal_commit(&commit, &data),
+                                        Err(_) => false,
+                                    };
+                                    if !committed {
+                                        break;
+                                    }
+                                    let _ = storage.delete(&commit_name).await;
+                                }
                                 if tx.send(data).await.is_err() {
                                     return;
                                 }
@@ -1029,6 +1113,38 @@ mod tests {
         assert!(reader.take_err().is_none());
         // 读完即删
         assert!(storage.list("streams/s1/c2s").await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_commit_codec_matches_official() {
+        let data = b"0123456789abcdef";
+        let commit = encode_wal_commit(data);
+        // 官方 `walCommitBytes` = magic(8) + 长度(8) + sha256(32)
+        assert_eq!(commit.len(), WAL_COMMIT_BYTES);
+        assert_eq!(&commit[..8], b"XDWALC01");
+        assert_eq!(u64::from_be_bytes(commit[8..16].try_into().unwrap()), 16);
+        assert!(valid_wal_commit(&commit, data));
+        assert!(!valid_wal_commit(&commit, b"0123456789abcde")); // 长度不符
+        assert!(!valid_wal_commit(&commit, b"0123456789abcdeX")); // sha 不符
+        assert!(!valid_wal_commit(&commit[..47], data)); // 长度不对
+        assert!(!valid_wal_commit(&commit, b"")); // 空分片不合法
+        let mut bad = commit.clone();
+        bad[0] = b'X';
+        assert!(!valid_wal_commit(&bad, data)); // magic 不对
+    }
+
+    #[test]
+    fn commit_names_only_from_template_side() {
+        assert_eq!(parse_commit_seq("000000007.commit"), Some(7));
+        assert_eq!(parse_commit_seq("7.commit"), Some(7));
+        assert_eq!(parse_commit_seq("-1.commit"), None);
+        assert_eq!(parse_commit_seq("x.commit"), None);
+        assert_eq!(parse_commit_seq("000000007.seg"), None);
+        // 只有 template 后端需要 commit 副文件
+        let dir = std::env::temp_dir().join(format!("rxray-xdrive-c-{}", new_session_id()));
+        let local = Storage::Local(LocalStorage::new(dir.to_str().unwrap()).unwrap());
+        assert!(!local.requires_wal_commit());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

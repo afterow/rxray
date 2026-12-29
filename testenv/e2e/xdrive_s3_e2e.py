@@ -11,6 +11,9 @@ A. rxray 服务端 + rxray 客户端（小载荷 + 32 KiB 多分片）
 B. 官方服务端 + rxray 客户端
 C. rxray 服务端 + 官方客户端
 D. 官方 + 官方（基准）
+
+客户端出站的 address/port 要指向 S3 端点：官方 xdrive 客户端会把存储 HTTP 请求
+打到出站目标（streamSettings.Destination）上，只有目标就是端点时两者才一致。
 """
 
 import hashlib
@@ -311,7 +314,7 @@ def cli_cfg(enc, folder, socks_port):
             "protocol": "vless",
             "settings": {
     "address": "127.0.0.1",
-    "port": 1,
+    "port": API_PORT,
     "id": UUID,
     "encryption": enc,
     "multiplex": {"maxInnerConns": 8}
