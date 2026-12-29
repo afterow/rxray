@@ -298,6 +298,71 @@ static BALANCER_OVERRIDES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, String>>,
 > = std::sync::OnceLock::new();
 
+/// `leastLoad` 的 `strategy.settings`（官方 `strategyLeastLoadConfig`）。
+/// 官方默认：`costs = [1.0, 0.5, 1.0]`（`RTTDeviationCost` / `Delay` 各段权重）、
+/// `expected = 1`、`maxRTT = 0`（不设上限）、`tolerance = 0`（不按失败率过滤）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeastLoadSettings {
+    pub costs: Vec<f64>,
+    pub baselines: Vec<f64>,
+    /// `0` 表示未设置（官方 `expected <= 0` 时按 1 处理）。
+    pub expected: i64,
+    /// 毫秒，`0` 表示不设上限。
+    pub max_rtt: u32,
+    pub tolerance: f64,
+}
+
+impl Default for LeastLoadSettings {
+    fn default() -> Self {
+        Self {
+            costs: vec![1.0, 0.5, 1.0],
+            baselines: Vec::new(),
+            expected: 0,
+            max_rtt: 0,
+            tolerance: 0.0,
+        }
+    }
+}
+
+impl LeastLoadSettings {
+    pub fn from_value(v: Option<&serde_json::Value>) -> Self {
+        let mut s = Self::default();
+        let Some(serde_json::Value::Object(m)) = v else {
+            return s;
+        };
+        let num = |k: &str| m.get(k).and_then(as_f64);
+        if let Some(serde_json::Value::Array(a)) = m.get("costs") {
+            let v: Vec<f64> = a.iter().filter_map(as_f64).collect();
+            if !v.is_empty() {
+                s.costs = v;
+            }
+        }
+        if let Some(serde_json::Value::Array(a)) = m.get("baselines") {
+            s.baselines = a.iter().filter_map(as_f64).collect();
+        }
+        if let Some(x) = num("expected") {
+            s.expected = x as i64;
+        }
+        if let Some(x) = num("maxRTT") {
+            s.max_rtt = x as u32;
+        }
+        if let Some(x) = num("tolerance") {
+            s.tolerance = x;
+        }
+        s
+    }
+
+    /// 第 `i` 段权重，越界时按官方 `WeightManager` 的口径取 `1.0`。
+    pub fn cost(&self, i: usize) -> f64 {
+        self.costs.get(i).copied().unwrap_or(1.0)
+    }
+}
+
+fn as_f64(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
 fn override_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
     BALANCER_OVERRIDES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -339,7 +404,13 @@ pub struct Router {
     /// `(tag, selector, strategy, fallbackTag)`：`fallbackTag` 是官方
     /// `Balancer.fallbackTag`，策略返回空 tag（含无 alive 候选）时先回落到它，
     /// 没有回落目标才报错并落默认出站。
-    balancers: Vec<(String, Vec<String>, String, Option<String>)>,
+    balancers: Vec<(
+        String,
+        Vec<String>,
+        String,
+        Option<String>,
+        LeastLoadSettings,
+    )>,
     /// `roundRobin` 策略的轮转计数，按 balancer tag 分开记。
     rr_seq: std::collections::HashMap<String, std::sync::atomic::AtomicUsize>,
     /// 全部出站 tag（`xray.router.PickOutbound` 过滤 balancer 候选用）。
@@ -395,6 +466,9 @@ impl Router {
                         .and_then(|s| s.kind.clone())
                         .unwrap_or_else(|| "random".to_string()),
                     b.fallback_tag.clone().filter(|t| !t.is_empty()),
+                    LeastLoadSettings::from_value(
+                        b.strategy.as_ref().and_then(|s| s.settings.as_ref()),
+                    ),
                 )
             })
             .collect();
@@ -799,12 +873,12 @@ impl Router {
     /// 配置里是否真有这个 balancer（`PickOutbound` 报错要区分「没这个 balancer」
     /// 与「balancer 没有可用出站」）。
     pub fn has_balancer(&self, tag: &str) -> bool {
-        self.balancers.iter().any(|(t, _, _, _)| t == tag)
+        self.balancers.iter().any(|(t, ..)| t == tag)
     }
 
     /// 某个 balancer 的候选出站 tag，按 selector 顺序。
     pub fn balancer_candidates(&self, tag: &str) -> (Vec<String>, String) {
-        for (t, sel, strategy, _) in &self.balancers {
+        for (t, sel, strategy, ..) in &self.balancers {
             if t == tag {
                 return (sel.clone(), strategy.clone());
             }
@@ -812,12 +886,21 @@ impl Router {
         (Vec::new(), "random".into())
     }
 
+    /// 某个 balancer 的 `leastLoad` 参数（未配置时取官方默认）。
+    pub fn balancer_settings(&self, tag: &str) -> LeastLoadSettings {
+        self.balancers
+            .iter()
+            .find(|(t, ..)| t == tag)
+            .map(|(.., s)| s.clone())
+            .unwrap_or_default()
+    }
+
     /// 官方 `Balancer.fallbackTag`：策略返回空 tag 时的回落目标（空字符串视作未配置）。
     pub fn balancer_fallback(&self, tag: &str) -> Option<String> {
         self.balancers
             .iter()
-            .find(|(t, _, _, _)| t == tag)
-            .and_then(|(_, _, _, f)| f.clone())
+            .find(|(t, ..)| t == tag)
+            .and_then(|(.., f, _)| f.clone())
     }
 }
 
@@ -979,6 +1062,39 @@ mod tests {
 
     /// `fallbackTag` 是官方 `Balancer.fallbackTag`：空字符串视作未配置（官方按 `!= ""` 判断）。
     #[test]
+    #[test]
+    fn leastload_settings_defaults_and_overrides() {
+        // 未配置：官方默认 costs=[1, 0.5, 1]、expected=0（按 1 处理）、不设上限。
+        let d = LeastLoadSettings::from_value(None);
+        assert_eq!(d, LeastLoadSettings::default());
+        assert_eq!(d.costs, vec![1.0, 0.5, 1.0]);
+        assert_eq!((d.expected, d.max_rtt, d.tolerance), (0, 0, 0.0));
+        assert_eq!(d.cost(0), 1.0);
+        assert_eq!(d.cost(1), 0.5);
+        // 越界按 1.0。
+        assert_eq!(d.cost(9), 1.0);
+
+        // 逐字段覆盖；数字按字符串写也接受（官方 yaml 里常见）。
+        let v = serde_json::json!({
+            "costs": [2, 0.25],
+            "baselines": [0.5, 1],
+            "expected": 3,
+            "maxRTT": 800,
+            "tolerance": "0.2"
+        });
+        let s = LeastLoadSettings::from_value(Some(&v));
+        assert_eq!(s.costs, vec![2.0, 0.25]);
+        assert_eq!(s.baselines, vec![0.5, 1.0]);
+        assert_eq!((s.expected, s.max_rtt), (3, 800));
+        assert!((s.tolerance - 0.2).abs() < 1e-9);
+        // costs 越界段仍回 1.0。
+        assert_eq!(s.cost(2), 1.0);
+        // 空 costs 数组不覆盖默认。
+        let e = LeastLoadSettings::from_value(Some(&serde_json::json!({"costs": []})));
+        assert_eq!(e.costs, vec![1.0, 0.5, 1.0]);
+    }
+
+    #[test]
     fn balancer_fallback_tag_parsed_and_empty_ignored() {
         let r = Router {
             rules: vec![],
@@ -989,8 +1105,15 @@ mod tests {
                     vec!["p1".into(), "p2".into()],
                     "leastPing".into(),
                     Some("direct".into()),
+                    LeastLoadSettings::default(),
                 ),
-                ("b2".into(), vec!["p1".into()], "random".into(), None),
+                (
+                    "b2".into(),
+                    vec!["p1".into()],
+                    "random".into(),
+                    None,
+                    LeastLoadSettings::default(),
+                ),
             ],
             rr_seq: Default::default(),
             outbound_tags: vec!["direct".into()],
