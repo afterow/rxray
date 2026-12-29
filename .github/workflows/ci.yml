@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  # 统一 Xray 版本，避免多处硬编码不一致
-  XRAY_VERSION: v26.11.9
+  # 统一 Xray 版本，避免多处硬编码不一致（对照基线已升到 26.12.22 / go1.27.5）
+  XRAY_VERSION: v26.12.22
 
 jobs:
   # ── 快速门禁（约 3-4 min）────────────────────────────────────────────
