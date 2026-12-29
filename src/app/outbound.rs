@@ -610,6 +610,25 @@ pub(crate) fn balancer_pick_index(
     cands: &[(u64, u32)],
     seq: usize,
 ) -> Option<usize> {
+    balancer_pick_index_with(strategy, cands, seq, &Default::default())
+}
+
+/// 官方在选中集合里 `dice.Roll` 随机；单个候选时直接返回它。
+fn pick_random(picked: &[usize]) -> usize {
+    if picked.len() == 1 {
+        picked[0]
+    } else {
+        picked[rand::random::<usize>() % picked.len()]
+    }
+}
+
+/// 与 [`balancer_pick_index`] 相同，但带上 `strategy.settings`（`leastLoad` 用）。
+pub(crate) fn balancer_pick_index_with(
+    strategy: &str,
+    cands: &[(u64, u32)],
+    seq: usize,
+    settings: &crate::route::LeastLoadSettings,
+) -> Option<usize> {
     // 官方各策略对空候选都返回空串（`// goes to fallbackTag`），`Balancer.PickOutbound`
     // 再落到 fallbackTag 或 `balancing strategy returns empty tag`。
     if cands.is_empty() {
@@ -627,10 +646,13 @@ pub(crate) fn balancer_pick_index(
         // 一个存活成员都没有时退回旧口径（按 inflight 取最小）：本仓用同一个
         // `u32::MAX` 表示「已死」与「从未观测」，而 freedom/dokodemo 这类非代理
         // 出站永远不会被观测，直接判空会让纯 freedom 的 balancer 全组失效。
-        let alive: Vec<(usize, &(u64, u32))> = cands
+        // 官方 `shouldSelectNode`：`maxRTT > 0` 且时延超限的成员直接排除。
+        let mut alive: Vec<(usize, u32)> = cands
             .iter()
             .enumerate()
             .filter(|(_, (_, r))| *r != u32::MAX)
+            .filter(|(_, (_, r))| settings.max_rtt == 0 || *r <= settings.max_rtt)
+            .map(|(i, (_, r))| (i, *r))
             .collect();
         if alive.is_empty() {
             return Some(
@@ -642,10 +664,54 @@ pub(crate) fn balancer_pick_index(
                     .unwrap_or(0),
             );
         }
-        return alive
-            .into_iter()
-            .min_by_key(|(_, (_, r))| *r)
-            .map(|(i, _)| i);
+        // `RTTDeviationCost` = `costs[0] * delay^0.5`（无 HealthPing 时官方用同一个
+        // `Delay` 兜底平均与偏差），并列再按 tag 字典序，本仓只有下标可比 → 稳定排序。
+        let cost = |r: u32| settings.cost(0) * (r as f64).sqrt();
+        alive.sort_by(|a, b| {
+            cost(a.1)
+                .partial_cmp(&cost(b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        // 官方 `selectLeastLoad`（`strategy_leastload.go`）：`baselines` 是**绝对代价阈值**
+        // （`time.Duration`），从已累加的 `count` 往后扫，只要 `RTTDeviationCost < baseline`
+        // 就把 `count` 推进一步；推到 `expected` 就停。全部档位扫完仍不够、且
+        // `expected > 0` 时强制补足到 `expected`；`expected <= 0`（速度优先）时一个都没
+        // 够格就返回空集合，交给 `fallbackTag`。
+        let expected = if settings.expected <= 0 {
+            1
+        } else {
+            settings.expected as usize
+        };
+        if expected >= alive.len() {
+            return Some(pick_random(
+                &alive.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            ));
+        }
+        let mut count = 0usize;
+        if settings.baselines.is_empty() {
+            count = expected;
+        } else {
+            for b in &settings.baselines {
+                while count < alive.len() {
+                    if cost(alive[count].1) >= *b {
+                        break;
+                    }
+                    count += 1;
+                }
+                if count >= expected {
+                    break;
+                }
+            }
+            if settings.expected > 0 && count < expected {
+                count = expected;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let picked: Vec<usize> = alive.iter().take(count).map(|(i, _)| *i).collect();
+        return Some(pick_random(&picked));
     }
     if strategy == "leastPing" {
         // 官方 `leastPing`：只从 `Alive && Delay < 99999999` 的成员里挑最小，
@@ -673,6 +739,58 @@ pub(crate) fn udp_dispatcher_line(dest: &str, out_tag: &str, rule_tag: Option<&s
     }
 }
 
+#[test]
+fn leastload_settings_filter_expected_and_baselines() {
+    use crate::route::LeastLoadSettings;
+    let cands = [(9u64, 100u32), (1, 400), (4, 250)];
+    // maxRTT 只留 ≤300ms 的成员 → index 0 与 2 里取代价最小的 0。
+    let s = LeastLoadSettings {
+        max_rtt: 300,
+        ..Default::default()
+    };
+    assert_eq!(
+        balancer_pick_index_with("leastLoad", &cands, 0, &s),
+        Some(0)
+    );
+
+    // expected = 2 且无 baselines：取代价最小的两个（0 与 2），随机落在其一。
+    let s = LeastLoadSettings {
+        expected: 2,
+        ..Default::default()
+    };
+    for _ in 0..50 {
+        let got = balancer_pick_index_with("leastLoad", &cands, 0, &s).unwrap();
+        assert!(got == 0 || got == 2, "got {got}");
+    }
+
+    // expected > 候选数：官方直接返回全部候选。
+    let s = LeastLoadSettings {
+        expected: 9,
+        ..Default::default()
+    };
+    for _ in 0..50 {
+        let got = balancer_pick_index_with("leastLoad", &cands, 0, &s).unwrap();
+        assert!(got <= 2, "got {got}");
+    }
+
+    // 速度优先（expected ≤ 0）+ baselines 一个都不够格：返回空集合交给 fallbackTag。
+    let s = LeastLoadSettings {
+        expected: 0,
+        baselines: vec![1.0],
+        ..Default::default()
+    };
+    assert_eq!(balancer_pick_index_with("leastLoad", &cands, 0, &s), None);
+    // 同条件但 expected > 0：强制补足到 1。
+    let s = LeastLoadSettings {
+        expected: 1,
+        baselines: vec![1.0],
+        ..Default::default()
+    };
+    assert_eq!(
+        balancer_pick_index_with("leastLoad", &cands, 0, &s),
+        Some(0)
+    );
+}
 #[cfg(test)]
 mod tests {
     use super::*;

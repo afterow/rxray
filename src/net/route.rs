@@ -1062,7 +1062,6 @@ mod tests {
 
     /// `fallbackTag` 是官方 `Balancer.fallbackTag`：空字符串视作未配置（官方按 `!= ""` 判断）。
     #[test]
-    #[test]
     fn leastload_settings_defaults_and_overrides() {
         // 未配置：官方默认 costs=[1, 0.5, 1]、expected=0（按 1 处理）、不设上限。
         let d = LeastLoadSettings::from_value(None);
