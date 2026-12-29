@@ -80,6 +80,8 @@ pub struct PaddingTurn {
     pub min_length: usize,
     pub max_length: usize,
     pub variants: Vec<PaddingVariant>,
+    /// 进入本轮的轮间延迟：发送方按区间采样，对端只花下界（官方 `paddingTurn.delay`）。
+    pub delay: DelayRange,
     pub start_delay: DelayRange,
     pub chunk_delay: DelayRange,
     pub write_chunk_min_length: usize,
@@ -96,6 +98,7 @@ impl Default for PaddingTurn {
             min_length: 0,
             max_length: 0,
             variants: Vec::new(),
+            delay: DelayRange::ZERO,
             start_delay: DelayRange::ZERO,
             chunk_delay: DelayRange::ZERO,
             write_chunk_min_length: 0,
@@ -524,6 +527,9 @@ fn validate_schedule(
         if turn.start_delay.max_ms < turn.start_delay.min_ms {
             return Err(format!("padding turn {i} has an invalid start delay"));
         }
+        if turn.delay.max_ms < turn.delay.min_ms {
+            return Err(format!("padding turn {i} has an invalid inter-turn delay"));
+        }
         if turn.chunk_delay.max_ms < turn.chunk_delay.min_ms {
             return Err(format!("padding turn {i} has an invalid chunk delay"));
         }
@@ -792,9 +798,16 @@ pub async fn run_schedule<S: PaddingIo + Unpin>(
         // 官方 `runPaddingSchedule`：对方方向的轮次只按该轮 delay 下界睡一下，从不读；
         // 读取靠「按通道丢弃」而不是按 schedule 校验（见 `padding_reader.go`）。
         let result = if local_sends {
+            let turn_delay = turn.delay.pick()?;
+            if !turn_delay.is_zero() {
+                tokio::time::sleep(turn_delay).await;
+            }
             write_turn(stream, turn, is_client).await
         } else {
-            tokio::time::sleep(std::time::Duration::from_millis(turn.start_delay.min_ms)).await;
+            let turn_delay = std::time::Duration::from_millis(turn.delay.min_ms);
+            if !turn_delay.is_zero() {
+                tokio::time::sleep(turn_delay).await;
+            }
             Ok(())
         };
         result.map_err(|e| {
