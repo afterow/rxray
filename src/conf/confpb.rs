@@ -410,9 +410,9 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
         if max != 0 {
             range.insert("max".into(), json!(max));
         }
-        if !range.is_empty() {
-            out.insert("delay".into(), Value::Object(range));
-        }
+        // 只要 JSON 给了 `delay` 就写 message，`0` 也要写成空 `{}`：
+        // 官方 `freedom.Range` 是指针，`delay: 0` 也会产出一个非 nil 的空 message。
+        out.insert("delay".into(), Value::Object(range));
     }
     // block 规则可带 `reply`：`none` / `http` / `custom`（base64 解码，失败文案同官方）。
     if let Some(rep) = obj.get_ci("reply").filter(|v| !v.is_null()) {
@@ -11136,7 +11136,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
             serde_json::from_str(include_str!("../../testenv/convert_pb/routing.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("CmcKCHNvY2tzLWluEjYKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEhIKCAoGCLgIELgIEgYKBH8AAAEaIwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSAiABEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZxJICgVibG9jaxIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaHQobeHJheS5wcm94eS5ibGFja2hvbGUuQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyL4BAoWeHJheS5hcHAucm91dGVyLkNvbmZpZxLdBAgCEmsSERIPCAISC2V4YW1wbGUuY29tEhISEAgDEgxmdWxsLmV4YW1wbGUSDBIKCAESBl5hLipiJBIGEgQSAmt3EhUSEwgBEg9eW14uXSphYmNbXi5dKiQSDRILEglwbGFpbi5jb20KBmRpcmVjdBKGAVIMEgoKCAoECgAAABAIUhkSFwoVChAAAAAAAAAAAAAAAAAAAAABEIABUgwSCgoICgTAqAEFECBSDhIMCggKBKwQAAAQDBABUhoSGAoUChAgAQ24AAAAAAAAAAAAAAAAECAQAWoCAgNyFgoECFAQUAoGCLsDELsDCgYI6AcQ0A8KBWJsb2NrEoUBOgNhQGJCCHNvY2tzLWluSgRodHRwWgwSCgoICgQBAgMEECB6BgoBaxIBdoIBCAoGCLsDELsDigEMEgoKCAoEfwAAARAgkgEICgYIiCcQ8C6aAQJyMaoBBGN1cmyyARYKCmh0dHA6Ly94L3kQAxoGCgFoEgExugEFbGludXgKBmRpcmVjdBIScgwKBAgBEAEKBAgCEAJiAmxiEhOiAQgKBgjoBxDQDwoGZGlyZWN0EhhaDBIKCggKBAgICAgQIGoBAwoFYmxvY2saIwoCbGISBmRpcmVjdBIFYmxvY2saBnJhbmRvbSoGZGlyZWN0GnMKA2xiMhIGZGlyZWN0EgVibG9jaxoJbGVhc3Rsb2FkIlIKJ3hyYXkuYXBwLnJvdXRlci5TdHJhdGVneUxlYXN0TG9hZENvbmZpZxInEgwIARIDYS4qHQAAwD8aCoDIr6AlgMq17gEgAiiAlOvcAzUAAAA/IiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .decode("CmcKCHNvY2tzLWluEjYKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEhIKCAoGCLgIELgIEgYKBH8AAAEaIwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSAiABEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZxJQCgVibG9jaxIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaJQoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZxIIQgYIASoAMAAiHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIvgEChZ4cmF5LmFwcC5yb3V0ZXIuQ29uZmlnEt0ECAISaxIREg8IAhILZXhhbXBsZS5jb20SEhIQCAMSDGZ1bGwuZXhhbXBsZRIMEgoIARIGXmEuKmIkEgYSBBICa3cSFRITCAESD15bXi5dKmFiY1teLl0qJBINEgsSCXBsYWluLmNvbQoGZGlyZWN0EoYBUgwSCgoICgQKAAAAEAhSGRIXChUKEAAAAAAAAAAAAAAAAAAAAAEQgAFSDBIKCggKBMCoAQUQIFIOEgwKCAoErBAAABAMEAFSGhIYChQKECABDbgAAAAAAAAAAAAAAAAQIBABagICA3IWCgQIUBBQCgYIuwMQuwMKBgjoBxDQDwoFYmxvY2sShQE6A2FAYkIIc29ja3MtaW5KBGh0dHBaDBIKCggKBAECAwQQIHoGCgFrEgF2ggEICgYIuwMQuwOKAQwSCgoICgR/AAABECCSAQgKBgiIJxDwLpoBAnIxqgEEY3VybLIBFgoKaHR0cDovL3gveRADGgYKAWgSATG6AQVsaW51eAoGZGlyZWN0EhJyDAoECAEQAQoECAIQAmICbGISE6IBCAoGCOgHENAPCgZkaXJlY3QSGFoMEgoKCAoECAgICBAgagEDCgVibG9jaxojCgJsYhIGZGlyZWN0EgVibG9jaxoGcmFuZG9tKgZkaXJlY3QacwoDbGIyEgZkaXJlY3QSBWJsb2NrGglsZWFzdGxvYWQiUgoneHJheS5hcHAucm91dGVyLlN0cmF0ZWd5TGVhc3RMb2FkQ29uZmlnEicSDAgBEgNhLiodAADAPxoKgMivoCWAyrXuASACKICU69wDNQAAAD8iIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -11167,7 +11167,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
         crate::configfmt::override_config(&mut merged, &tail, "multi-tail-extra.json");
         let bytes = build_config(&merged).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("ClQKAWESLgogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSCgoICgYI6QcQ6QcaHwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcKXQoBYhIuCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxIKCggKBgjSDxDSDxooChx4cmF5LnByb3h5Lmh0dHAuU2VydmVyQ29uZmlnEggSBgoBdRIBcBJCCgF6EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnEk4KAXgSKAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnEgYSBDICQAEaHwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZxICCAESRAoBeRIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaHQobeHJheS5wcm94eS5ibGFja2hvbGUuQ29uZmlnEkQKAXcSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGh0KG3hyYXkucHJveHkuYmxhY2tob2xlLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciHwoWeHJheS5hcHAucm91dGVyLkNvbmZpZxIFEgMKAXgiIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
+            .decode("ClQKAWESLgogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSCgoICgYI6QcQ6QcaHwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcKXQoBYhIuCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxIKCggKBgjSDxDSDxooChx4cmF5LnByb3h5Lmh0dHAuU2VydmVyQ29uZmlnEggSBgoBdRIBcBJCCgF6EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnEk4KAXgSKAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnEgYSBDICQAEaHwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZxICCAESTAoBeRIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaJQoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZxIIQgYIASoAMAASTAoBdxIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaJQoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZxIIQgYIASoAMAAiHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIh8KFnhyYXkuYXBwLnJvdXRlci5Db25maWcSBRIDCgF4IiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -11451,7 +11451,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
                 .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("Cp4BCgFpEnQKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnElAKCAoGCLgIELgIGkQqA3Jhd2I9CgNiYnISCmFnZ3Jlc3NpdmUYgICgBiCAgJADKAEwgIAEOICAQECAgAhIgICAAVAeWApgAWgBcAF4ZIABARojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .decode("Cp4BCgFpEnQKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnElAKCAoGCLgIELgIGkQqA3Jhd2I9CgNiYnISCmFnZ3Jlc3NpdmUYoPj6BSCQvP0CKAEwgIAEOICAQECAgAhIgICAAVAeWApgAWgBcAF4ZIABARojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -11463,7 +11463,7 @@ infra/conf: failed to build outbound handler for protocol freedom > ",
                 .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
-            .decode("CtAHCgFpEqkHCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKEBwoICgYIuAgQuAga9wYqA3Jhd1rvBgoseHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnhtYy5Db25maWcSvgYKAnBhQt8EMIICWwIBAAKBgQCtynyKzpWGfxBx/ytcW1U0w4QBED5WhKT5bdu3Jrzn+vXbidpFXDlW0lx3Jjm8lWyHa9Wt8I3N0d5mCEkWSYqh2ASgATRlb1m09F5c9/5tMsw2jw/w5PQGaW+eSxOKSQEwPAUFrwfo3uFV9TBNAqEblSEb36ob84VfvpmP3drzmQIDAQABAoGAa1r9/DEJJQAxBHqAKpkw1VtBm/aQy5k83+gBJe6EGzlnzqolb1s9AGkKPYAbgmc7l5wBb2V983qFS7oqi936CGJp2IuGpnHui+c+RGDEi3YxFebcUBksmWdF0sbcpz2cUOlNpuy+6e4AZEfy4BCwtXCaPM3E6sx30+Wh5BHaZkECQQDmpNWXI3B2xtFQagnEyHAIbCbGRMLgi1Kek1L4o839x21jDVZlDnvIG46YvGO5dD0H8y1O8NxdldW0TP23IF41AkEAwOWaK4txadvtMLOTLK3hegW8hFwLdM+U70NuElHmki2NsdjMo9t8iasURyKkSWXkynGCJ8sgqvA4R+3cD9J8VQJAX/iav8cJVwMnubRF2FIm+/o0sC+Qf2q5uC5JShiu8Dh5dcvo9SfvrbZ5wWgyfsq1UoeHhN+IcpCUWe/narnXOQJAeK9uPK46n/ucM6s2em6zsm9iWgFonYW+bc/nTwj01CIyE8JLjn0lNtDVmAgBd3aLpWlNAG6jGq++1qnn0/JiHQJAD5QlQTU5yzPDgJSXL2L+W1N1Qqj822hgHc1ubj6BhNnREypQvwE4Cm6yieR7d/sCnZ4eWD/gsbLPxGrQh1IbeEqiATCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArcp8is6Vhn8Qcf8rXFtVNMOEARA+VoSk+W3btya85/r124naRVw5VtJcdyY5vJVsh2vVrfCNzdHeZghJFkmKodgEoAE0ZW9ZtPReXPf+bTLMNo8P8OT0BmlvnksTikkBMDwFBa8H6N7hVfUwTQKhG5UhG9+qG/OFX76Zj93a85kCAwEAAVIObWMuZXhhbXBsZS5jb21aIQoFU3RldmUSEFUOhADim0HUpxZEZlVEAAAaAnR2IgJ0cxofCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .decode("CuQHCgFpEr0HCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKYBwoICgYIuAgQuAgaiwcqA3Jhd1qDBwoseHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnhtYy5Db25maWcS0gYKAnBhQt8EMIICWwIBAAKBgQCtynyKzpWGfxBx/ytcW1U0w4QBED5WhKT5bdu3Jrzn+vXbidpFXDlW0lx3Jjm8lWyHa9Wt8I3N0d5mCEkWSYqh2ASgATRlb1m09F5c9/5tMsw2jw/w5PQGaW+eSxOKSQEwPAUFrwfo3uFV9TBNAqEblSEb36ob84VfvpmP3drzmQIDAQABAoGAa1r9/DEJJQAxBHqAKpkw1VtBm/aQy5k83+gBJe6EGzlnzqolb1s9AGkKPYAbgmc7l5wBb2V983qFS7oqi936CGJp2IuGpnHui+c+RGDEi3YxFebcUBksmWdF0sbcpz2cUOlNpuy+6e4AZEfy4BCwtXCaPM3E6sx30+Wh5BHaZkECQQDmpNWXI3B2xtFQagnEyHAIbCbGRMLgi1Kek1L4o839x21jDVZlDnvIG46YvGO5dD0H8y1O8NxdldW0TP23IF41AkEAwOWaK4txadvtMLOTLK3hegW8hFwLdM+U70NuElHmki2NsdjMo9t8iasURyKkSWXkynGCJ8sgqvA4R+3cD9J8VQJAX/iav8cJVwMnubRF2FIm+/o0sC+Qf2q5uC5JShiu8Dh5dcvo9SfvrbZ5wWgyfsq1UoeHhN+IcpCUWe/narnXOQJAeK9uPK46n/ucM6s2em6zsm9iWgFonYW+bc/nTwj01CIyE8JLjn0lNtDVmAgBd3aLpWlNAG6jGq++1qnn0/JiHQJAD5QlQTU5yzPDgJSXL2L+W1N1Qqj822hgHc1ubj6BhNnREypQvwE4Cm6yieR7d/sCnZ4eWD/gsbLPxGrQh1IbeEqiATCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArcp8is6Vhn8Qcf8rXFtVNMOEARA+VoSk+W3btya85/r124naRVw5VtJcdyY5vJVsh2vVrfCNzdHeZghJFkmKodgEoAE0ZW9ZtPReXPf+bTLMNo8P8OT0BmlvnksTikkBMDwFBa8H6N7hVfUwTQKhG5UhG9+qG/OFX76Zj93a85kCAwEAAVIObWMuZXhhbXBsZS5jb21aIQoFU3RldmUSEFUOhADim0HUpxZEZlVEAAAaAnR2IgJ0c3oIeG1jOmRhdGGCAQd4bWM6cGFkGh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
             .unwrap();
         assert_eq!(bytes, expected);
     }
@@ -18646,15 +18646,24 @@ mod domain_rules_build_gap_tests {
 mod blackhole_build_gap_tests {
     use super::*;
 
-    #[test]
-    fn bbh_empty_object_no_response() {
-        let out = build_blackhole(&json!({})).unwrap();
+    /// 26.12.22 起 `blackhole` 出站编译成 freedom + `firewall` block 规则。
+    fn block_rule(out: &Value) -> &Value {
         let o = out.as_object().unwrap();
         assert_eq!(
             o["_TypedMessage_"].as_str(),
-            Some("xray.proxy.blackhole.Config")
+            Some("xray.proxy.freedom.Config")
         );
-        assert!(!o.contains_key("response"));
+        &o["firewall"].as_array().unwrap()[0]
+    }
+
+    #[test]
+    fn bbh_empty_object_no_response() {
+        let out = build_blackhole(&json!({})).unwrap();
+        let rule = block_rule(&out);
+        assert_eq!(rule["action"].as_str(), Some("Block"));
+        assert_eq!(rule["logLevel"].as_str(), Some("Unknown"));
+        assert!(rule["delay"].as_object().unwrap().is_empty());
+        assert!(!rule.as_object().unwrap().contains_key("reply"));
     }
 
     #[test]
@@ -18662,7 +18671,10 @@ mod blackhole_build_gap_tests {
         // 与多数 build_* 不同：非对象输入经 unwrap_or_default 当空 Map，静默成功。
         for v in [json!([]), json!("x"), json!(123), Value::Null] {
             let out = build_blackhole(&v).unwrap();
-            assert!(!out.as_object().unwrap().contains_key("response"), "v={v}");
+            assert!(
+                !block_rule(&out).as_object().unwrap().contains_key("reply"),
+                "v={v}"
+            );
         }
     }
 
@@ -18674,22 +18686,22 @@ mod blackhole_build_gap_tests {
     #[test]
     fn bbh_response_none_default_and_case_insensitive() {
         let empty = build_blackhole(&json!({"response": {}})).unwrap();
-        assert_eq!(empty["response"]["type"].as_str(), Some("none"));
+        assert_eq!(block_rule(&empty)["reply"]["type"].as_str(), Some("none"));
 
         let none = build_blackhole(&json!({"response": {"type": "none"}})).unwrap();
-        assert_eq!(none["response"]["type"].as_str(), Some("none"));
+        assert_eq!(block_rule(&none)["reply"]["type"].as_str(), Some("none"));
 
         let upper = build_blackhole(&json!({"response": {"type": "NONE"}})).unwrap();
-        assert_eq!(upper["response"]["type"].as_str(), Some("none"));
+        assert_eq!(block_rule(&upper)["reply"]["type"].as_str(), Some("none"));
     }
 
     #[test]
     fn bbh_response_http_case_insensitive() {
         let out = build_blackhole(&json!({"response": {"type": "http"}})).unwrap();
-        assert_eq!(out["response"]["type"].as_str(), Some("http"));
+        assert_eq!(block_rule(&out)["reply"]["type"].as_str(), Some("http"));
 
         let upper = build_blackhole(&json!({"response": {"type": "HTTP"}})).unwrap();
-        assert_eq!(upper["response"]["type"].as_str(), Some("http"));
+        assert_eq!(block_rule(&upper)["reply"]["type"].as_str(), Some("http"));
     }
 
     #[test]
@@ -18705,8 +18717,9 @@ mod blackhole_build_gap_tests {
             "response": {"type": "custom", "customResponseData": "aGVsbG8="}
         }))
         .unwrap();
-        assert_eq!(out["response"]["type"].as_str(), Some("custom"));
-        let data = out["response"]["customResponseData"].as_array().unwrap();
+        let reply = &block_rule(&out)["reply"];
+        assert_eq!(reply["type"].as_str(), Some("custom"));
+        let data = reply["customResponseData"].as_array().unwrap();
         assert_eq!(
             data,
             &vec![json!(104), json!(101), json!(108), json!(108), json!(111)]
@@ -18718,15 +18731,16 @@ mod blackhole_build_gap_tests {
         let out =
             build_blackhole(&json!({"response": {"type": "custom", "customResponseData": ""}}))
                 .unwrap();
-        assert_eq!(out["response"]["type"].as_str(), Some("custom"));
-        assert!(!out["response"]
+        let reply = &block_rule(&out)["reply"];
+        assert_eq!(reply["type"].as_str(), Some("custom"));
+        assert!(!reply
             .as_object()
             .unwrap()
             .contains_key("customResponseData"));
 
         // 缺省 customResponseData 同样按空串处理。
         let missing = build_blackhole(&json!({"response": {"type": "custom"}})).unwrap();
-        assert!(!missing["response"]
+        assert!(!block_rule(&missing)["reply"]
             .as_object()
             .unwrap()
             .contains_key("customResponseData"));
@@ -19138,8 +19152,21 @@ mod freedom_final_rule_gap_tests {
     fn bffr_non_object_errors() {
         for v in [json!([]), json!("x"), json!(123), Value::Null] {
             let err = build_freedom_final_rule(&v).unwrap_err();
-            assert!(err.contains("finalRules 元素必须是对象"), "{err}");
+            assert!(err.contains("firewall 元素必须是对象"), "{err}");
         }
+    }
+
+    #[test]
+    fn bffr_delay_zero_writes_empty_message() {
+        // `delay` 在 pb 里是 message，JSON 侧写 `0` 也会产出非 nil 的空 `{}`。
+        let out = build_freedom_final_rule(&json!({"action": "block", "delay": 0})).unwrap();
+        assert!(out["delay"].as_object().unwrap().is_empty());
+        let out = build_freedom_final_rule(&json!({"action": "block", "blockDelay": 0})).unwrap();
+        assert!(out["delay"].as_object().unwrap().is_empty());
+        // 非空区间照旧写出 min / max。
+        let out = build_freedom_final_rule(&json!({"action": "block", "delay": "10-20"})).unwrap();
+        assert_eq!(out["delay"]["min"].as_i64(), Some(10));
+        assert_eq!(out["delay"]["max"].as_i64(), Some(20));
     }
 
     #[test]
@@ -19607,7 +19634,8 @@ mod freedom_build_gap_tests {
             "finalRules": [{"action": "block"}]
         }))
         .unwrap();
-        let rules = out["finalRules"].as_array().unwrap();
+        // `finalRules` 是旧键，构建后统一写成 `firewall`（唯一的 proto 字段名）。
+        let rules = out["firewall"].as_array().unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0]["action"].as_str(), Some("Block"));
         assert_eq!(rules[0]["logLevel"].as_str(), Some("Info"));
@@ -19616,9 +19644,9 @@ mod freedom_build_gap_tests {
     #[test]
     fn bf_final_rules_non_array_or_empty_ignored() {
         let out = build_freedom(&json!({"finalRules": "x"})).unwrap();
-        assert!(!out.as_object().unwrap().contains_key("finalRules"));
+        assert!(!out.as_object().unwrap().contains_key("firewall"));
         let out = build_freedom(&json!({"finalRules": []})).unwrap();
-        assert!(!out.as_object().unwrap().contains_key("finalRules"));
+        assert!(!out.as_object().unwrap().contains_key("firewall"));
     }
 
     #[test]
@@ -19656,7 +19684,7 @@ mod freedom_build_gap_tests {
             out["destinationOverride"]["server"]["port"].as_u64(),
             Some(80)
         );
-        assert_eq!(out["finalRules"].as_array().unwrap().len(), 1);
+        assert_eq!(out["firewall"].as_array().unwrap().len(), 1);
     }
 }
 
@@ -22653,14 +22681,14 @@ mod quic_params_build_gap_tests {
     fn bqp_force_brutal_requires_up() {
         let err = build_quic_params(&json!({"congestion": "force-brutal"})).unwrap_err();
         assert!(err.contains("force-brutal requires up"), "{err}");
-        // 带合法 brutalUp（512kbps 经 /8 换算为 65536 字节/秒）后通过。
+        // 带合法 brutalUp（525kbps 按十进制 /8 换算为 65625 字节/秒）后通过。
         let out = build_quic_params(&json!({
             "congestion": "force-brutal",
-            "brutalUp": "512kbps"
+            "brutalUp": "525kbps"
         }))
         .unwrap();
         assert_eq!(out["congestion"].as_str(), Some("force-brutal"));
-        assert_eq!(out["brutalUp"].as_u64(), Some(65536));
+        assert_eq!(out["brutalUp"].as_u64(), Some(65_625));
     }
 
     #[test]
@@ -22676,11 +22704,11 @@ mod quic_params_build_gap_tests {
             zero.insert(key.into(), json!("0"));
             let out = build_quic_params(&Value::Object(zero)).unwrap();
             assert!(!out.as_object().unwrap().contains_key(key));
-            // 512kbps 经 /8 换算恰为 65536 字节/秒，边界合法。
+            // 525kbps 按十进制 /8 换算为 65625 字节/秒，刚好越过下限。
             let mut ok = Map::new();
-            ok.insert(key.into(), json!("512kbps"));
+            ok.insert(key.into(), json!("525kbps"));
             let out = build_quic_params(&Value::Object(ok)).unwrap();
-            assert_eq!(out[key].as_u64(), Some(65536));
+            assert_eq!(out[key].as_u64(), Some(65_625));
         }
         // 数字类型不被 bandwidth_bps 接受。
         let err = build_quic_params(&json!({"brutalUp": 65536})).unwrap_err();
@@ -25273,8 +25301,9 @@ mod stream_settings_build_gap_tests {
             ("raw", "raw"),
             ("tcp", "raw"),
             ("TCP", "raw"),
-            ("xhttp", "splithttp"),
-            ("splithttp", "splithttp"),
+            // 26.12.22 起 `splithttp` 也归一成 `xhttp`。
+            ("xhttp", "xhttp"),
+            ("splithttp", "xhttp"),
             ("kcp", "mkcp"),
             ("mkcp", "mkcp"),
             ("grpc", "grpc"),
@@ -25394,7 +25423,7 @@ mod stream_settings_build_gap_tests {
             ("grpcSettings", "grpc"),
             ("kcpSettings", "mkcp"),
             ("httpupgradeSettings", "httpupgrade"),
-            ("xhttpSettings", "splithttp"),
+            ("xhttpSettings", "xhttp"),
             ("hysteriaSettings", "hysteria"),
             ("masqueSettings", "masque"),
             ("xdriveSettings", "xdrive"),

@@ -1204,11 +1204,10 @@ fn from_freedom_final_rule(v: &Value) -> Result<Value, String> {
         }
     }
     if let Some(delay) = obj.get("delay") {
+        // 空 `{}` 也要回写成 `0`，否则重编码时这个 message 会被整个丢掉（少 2 字节）。
         let min = u64_of(delay, "min").unwrap_or(0);
         let max = u64_of(delay, "max").unwrap_or(0);
-        if min > 0 || max > 0 {
-            out.insert("delay".into(), range_text(min, max));
-        }
+        out.insert("delay".into(), range_text(min, max));
     }
     if let Some(rep) = obj.get("reply").filter(|x| !x.is_null()) {
         let kind = str_of(rep, "type").unwrap_or_default();

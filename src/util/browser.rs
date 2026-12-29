@@ -698,7 +698,7 @@ Gecko) Chrome/157.0.0.0 Safari/537.36"
         );
         assert_eq!(
             d.chrome_uach,
-            "\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"157\", \"Google Chrome\";v=\"157\""
+            "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"157\", \"Chromium\";v=\"157\""
         );
         assert_eq!(d.curl_ua, "curl/8.20.0");
         assert_eq!(
