@@ -14,8 +14,8 @@ use crate::xmc_crypto::{Cfb8, RsaKey};
 use crate::xmc_padding::{self};
 use crate::xmc_protocol::{self, FieldReader, McPacket};
 
-const CUSTOM_PAYLOAD_CLIENTBOUND: i32 = 0x01;
-const CUSTOM_PAYLOAD_SERVERBOUND: i32 = 0x02;
+pub(crate) const CUSTOM_PAYLOAD_CLIENTBOUND: i32 = 0x01;
+pub(crate) const CUSTOM_PAYLOAD_SERVERBOUND: i32 = 0x02;
 const CONFIGURATION_KEEPALIVE: i32 = 0x04;
 const PACKET_CHANNEL: &str = "xmc:data";
 const MAX_PACKET_DATA: usize = 24 * 1024;

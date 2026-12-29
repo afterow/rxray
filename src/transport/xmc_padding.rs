@@ -14,6 +14,10 @@ pub trait PaddingIo {
 }
 
 pub const PADDING_BUFFER_LENGTH: usize = 16 * 1024;
+/// 官方 `DefaultPaddingChannel`：padding 帧走自己的通道，业务数据走 `xmc:data`。
+pub const PADDING_CHANNEL: &str = "xmc:pad";
+/// 单个 padding 帧最大数据体（官方 `maxPaddingFrameDataLength`）。
+pub const MAX_PADDING_FRAME_DATA_LENGTH: usize = 32 * 1024;
 pub const MAX_PADDING_CHUNK_LENGTH: usize = 48 * 1024;
 pub const MAX_PADDING_TURN_LENGTH: usize = 8 * 1024 * 1024;
 
@@ -652,26 +656,77 @@ fn default_chunks(record_length: usize, write_chunk_length: usize) -> Vec<usize>
     chunks
 }
 
+/// 官方 `paddingFraming`：只有帧化是「原生」的，载荷仍是零字节。
+fn frame_overhead() -> usize {
+    1 + 1 + 1 + PADDING_CHANNEL.len()
+}
+
+/// 官方 `frameLength`：载荷体 `data_length` 字节时整帧的线宽。
+fn frame_length(data_length: usize) -> usize {
+    let body = 1 + 1 + PADDING_CHANNEL.len() + data_length;
+    crate::xmc_protocol::varint_size(body as i32) + body
+}
+
+/// 官方 `frameDataLength`：找出让整帧恰好 `frame_length` 字节的载荷体长度。
+/// 长度 varint 跨档会造成一些帧长不可达，所以要试三个 overhead 候选。
+fn frame_data_length(frame_len: usize) -> Option<usize> {
+    let overhead = frame_overhead();
+    for extra in 0..=2 {
+        let candidate = frame_len.checked_sub(overhead + extra)?;
+        if candidate <= MAX_PADDING_FRAME_DATA_LENGTH && frame_length(candidate) == frame_len {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 官方 `plan`：把 `length` 字节切成可达的帧长；小于最小帧（2 字节轮次）时向上取整。
+fn plan_frames(length: usize) -> Result<Vec<usize>, String> {
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    let overhead = frame_overhead();
+    if length < overhead {
+        return Ok(vec![overhead]);
+    }
+    let max_frame_length = frame_length(MAX_PADDING_FRAME_DATA_LENGTH);
+    let mut frames = Vec::new();
+    let mut remaining = length;
+    while remaining > 0 {
+        let mut candidate = remaining.min(max_frame_length);
+        let mut picked = 0usize;
+        while candidate >= overhead {
+            if frame_data_length(candidate).is_none() {
+                candidate -= 1;
+                continue;
+            }
+            let rest = remaining - candidate;
+            if rest > 0 && rest < overhead {
+                candidate -= 1;
+                continue;
+            }
+            picked = candidate;
+            break;
+        }
+        if picked == 0 {
+            return Err(format!("cannot frame {length} padding bytes"));
+        }
+        frames.push(picked);
+        remaining -= picked;
+    }
+    Ok(frames)
+}
+
 async fn write_turn<W: PaddingIo + Unpin>(
     w: &mut W,
     turn: &PaddingTurn,
-    prefix_length: usize,
+    is_client: bool,
 ) -> Result<(), String> {
     let start_delay = turn.start_delay.pick()?;
     if !start_delay.is_zero() {
         tokio::time::sleep(start_delay).await;
     }
-    let (target_length, mut chunks, mut delays) = select_variant(turn, prefix_length)?;
-    let record_length = target_length
-        .checked_sub(prefix_length)
-        .ok_or_else(|| format!("target length {target_length} leaves an invalid record length"))?;
-    if record_length < 1 {
-        return Err(format!(
-            "target length {target_length} leaves an invalid record length {record_length}"
-        ));
-    }
-    let mut header = Vec::new();
-    crate::xmc_protocol::write_varint(&mut header, record_length as i32);
+    let (target_length, mut chunks, mut delays) = select_variant(turn, 0)?;
     if chunks.is_empty() {
         let mut write_chunk_length = turn.write_chunk_length;
         if write_chunk_length == 0 {
@@ -679,26 +734,17 @@ async fn write_turn<W: PaddingIo + Unpin>(
         } else if turn.write_chunk_min_length > 0 {
             write_chunk_length = random_target(turn.write_chunk_min_length, write_chunk_length)?;
         }
-        chunks = default_chunks(record_length, write_chunk_length);
+        chunks = default_chunks(target_length, write_chunk_length);
         delays = vec![DelayRange::ZERO; chunks.len()];
         for d in delays.iter_mut().skip(1) {
             *d = turn.chunk_delay;
         }
     }
-    if chunks[0] < header.len() {
-        return Err(format!(
-            "first padding chunk {} is shorter than header {}",
-            chunks[0],
-            header.len()
-        ));
-    }
-    for chunk in &chunks {
-        if *chunk < 1 || *chunk > MAX_PADDING_CHUNK_LENGTH {
-            return Err(format!("invalid padding chunk length: {chunk}"));
-        }
-    }
-    let mut written = 0usize;
-    let mut header_written = false;
+    let packet_id = if is_client {
+        crate::xmc_stream::CUSTOM_PAYLOAD_SERVERBOUND
+    } else {
+        crate::xmc_stream::CUSTOM_PAYLOAD_CLIENTBOUND
+    };
     for (i, chunk_length) in chunks.iter().enumerate() {
         if i < delays.len() {
             let delay = delays[i].pick()?;
@@ -706,79 +752,29 @@ async fn write_turn<W: PaddingIo + Unpin>(
                 tokio::time::sleep(delay).await;
             }
         }
-        // 第一块带上长度头，其余块是纯随机字节；内容本身对端只按长度消费。
-        let mut buf = vec![0u8; *chunk_length];
-        if !header_written {
-            buf[..header.len()].copy_from_slice(&header);
-            header_written = true;
+        if *chunk_length < 1 || *chunk_length > MAX_PADDING_CHUNK_LENGTH {
+            return Err(format!("invalid padding chunk length: {chunk_length}"));
         }
-        w.pad_write_all(&buf)
-            .await
-            .map_err(|e| format!("write padding chunk {i}: {e}"))?;
-        written += chunk_length;
-    }
-    if written != record_length {
-        return Err(format!(
-            "padding chunks total {written}, want {record_length}"
-        ));
-    }
-    Ok(())
-}
-
-fn accepts_length(turn: &PaddingTurn, length: usize) -> bool {
-    if turn.variants.is_empty() {
-        return length >= turn.min_length && length <= turn.max_length;
-    }
-    turn.variants.iter().any(|v| v.total() == length)
-}
-
-async fn read_turn<R: PaddingIo + Unpin>(
-    r: &mut R,
-    turn: &PaddingTurn,
-    prefix_length: usize,
-) -> Result<(), String> {
-    // 长度头逐字节读（检查非规范编码），与官方 `readVarintWithLength` 一致。
-    let mut head = Vec::new();
-    let (encoded, header_length) = loop {
-        let mut byte = [0u8; 1];
-        r.pad_read_exact(&mut byte)
-            .await
-            .map_err(|e| format!("read padding header: read varint: {e}"))?;
-        head.push(byte[0]);
-        if head.len() > 5 {
-            return Err("read padding header: read varint: too large".into());
+        // 官方 `plan` 把一块切成合法的 custom payload 帧；载荷仍是零字节。
+        let frames = plan_frames(*chunk_length)?;
+        for frame_len in frames {
+            let data_length = frame_data_length(frame_len)
+                .ok_or_else(|| format!("unframed padding length {frame_len}"))?;
+            // 通道是带长度前缀的字符串，载荷体是**裸** RestBytes（不加长度前缀）。
+            let mut rest = crate::xmc_protocol::field_string(PADDING_CHANNEL);
+            rest.extend_from_slice(&vec![0u8; data_length]);
+            let frame = crate::xmc_protocol::encode_packet(packet_id, &[rest])
+                .map_err(|e| format!("encode padding frame: {e}"))?;
+            if frame.len() != frame_len {
+                return Err(format!(
+                    "padding frame length {} != planned {frame_len}",
+                    frame.len()
+                ));
+            }
+            w.pad_write_all(&frame)
+                .await
+                .map_err(|e| format!("write padding frame {i}: {e}"))?;
         }
-        if let Ok((value, _)) = crate::xmc_protocol::read_varint_bytes(&head) {
-            break (value, head.len());
-        }
-        if byte[0] & 0x80 == 0 {
-            return Err("read padding header: read varint: non-canonical encoding".into());
-        }
-    };
-    let record_length = encoded as isize;
-    if record_length < header_length as isize || record_length as usize > MAX_PADDING_TURN_LENGTH {
-        return Err(format!("invalid padding record length: {record_length}"));
-    }
-    let total_length = prefix_length + record_length as usize;
-    if !accepts_length(turn, total_length) {
-        if !turn.variants.is_empty() {
-            return Err(format!(
-                "padding turn length {total_length} is not an allowed variant"
-            ));
-        }
-        return Err(format!(
-            "padding turn length {total_length} is outside {}-{}",
-            turn.min_length, turn.max_length
-        ));
-    }
-    let mut remaining = record_length as usize - header_length;
-    let mut buf = vec![0u8; PADDING_BUFFER_LENGTH.min(remaining.max(1))];
-    while remaining > 0 {
-        let chunk = remaining.min(buf.len());
-        r.pad_read_exact(&mut buf[..chunk])
-            .await
-            .map_err(|e| format!("read padding body: {e}"))?;
-        remaining -= chunk;
     }
     Ok(())
 }
@@ -792,12 +788,14 @@ pub async fn run_schedule<S: PaddingIo + Unpin>(
 ) -> Result<(), String> {
     validate_schedule(schedule, first_turn_prefix_length)?;
     for (i, turn) in schedule.iter().enumerate() {
-        let prefix_length = if i == 0 { first_turn_prefix_length } else { 0 };
         let local_sends = is_client == (turn.direction == Direction::ClientToServer);
+        // 官方 `runPaddingSchedule`：对方方向的轮次只按该轮 delay 下界睡一下，从不读；
+        // 读取靠「按通道丢弃」而不是按 schedule 校验（见 `padding_reader.go`）。
         let result = if local_sends {
-            write_turn(stream, turn, prefix_length).await
+            write_turn(stream, turn, is_client).await
         } else {
-            read_turn(stream, turn, prefix_length).await
+            tokio::time::sleep(std::time::Duration::from_millis(turn.start_delay.min_ms)).await;
+            Ok(())
         };
         result.map_err(|e| {
             if local_sends {
@@ -1288,24 +1286,49 @@ mod tests {
             assert!(chunks.iter().all(|c| *c <= chunk));
         }
     }
+}
+
+#[cfg(test)]
+mod xmc_padding_framing_tests {
+    use super::*;
 
     #[test]
-    fn accepts_length_plain_and_variants() {
-        let t = turn_with(vec![], 10, 20);
-        assert!(accepts_length(&t, 10));
-        assert!(accepts_length(&t, 20));
-        assert!(!accepts_length(&t, 9));
-        assert!(!accepts_length(&t, 21));
+    fn frame_length_and_data_length_are_inverse() {
+        for data in [
+            0usize,
+            1,
+            10,
+            127,
+            128,
+            200,
+            1024,
+            MAX_PADDING_FRAME_DATA_LENGTH,
+        ] {
+            let len = frame_length(data);
+            assert_eq!(frame_data_length(len), Some(data), "data={data}");
+        }
+        // 小于 overhead 的帧长无人可达。
+        assert_eq!(frame_data_length(frame_overhead() - 1), None);
+    }
 
-        let t = turn_with(
-            vec![variant_from_chunks(&[10, 20]), variant_from_chunks(&[44])],
-            0,
-            0,
-        );
-        assert!(accepts_length(&t, 30));
-        assert!(accepts_length(&t, 44));
-        assert!(!accepts_length(&t, 31));
-        assert!(!accepts_length(&t, 10));
+    #[test]
+    fn plan_splits_exactly_and_rounds_tiny_turns() {
+        // 官方注释里的 2 字节轮次会被抬到最小帧。
+        assert_eq!(plan_frames(2).unwrap(), vec![frame_overhead()]);
+        for target in [3usize, 26, 21, 25, 44, 861, 4941, 48000] {
+            let frames = plan_frames(target).unwrap();
+            let total: usize = frames
+                .iter()
+                .map(|f| frame_data_length(*f).unwrap() + frame_overhead())
+                .sum();
+            assert!(
+                total == target || frames == vec![frame_overhead()],
+                "target={target} frames={frames:?} total={total}"
+            );
+            for f in frames {
+                assert!(frame_data_length(f).is_some(), "unreachable frame {f}");
+            }
+        }
     }
 }
 
