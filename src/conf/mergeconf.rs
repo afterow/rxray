@@ -396,6 +396,9 @@ fn sort_for_dump(v: &Value, raw: bool) -> Value {
                     // 官方这几个字段是 `json.RawMessage`：原样回显，键序就是配置里的顺序。
                     // `header` 是 `TCPConfig.HeaderConfig`（`acceptProxyProtocol` 才走 struct）。
                     "settings" | "proxySettings" | "rules" | "transport" | "header" | "h2Params"
+                        // `mux` 是 `OutboundDetourConfig.LegacyMux`（`json.RawMessage`），
+                        // 键序同样原样回显。
+                        | "mux"
                 );
                 out.insert(k.clone(), sort_for_dump(&m[k], child_raw));
             }
@@ -867,6 +870,32 @@ mod mergeconf_gap_tests {
         let o2 = Map::from_iter([("env".to_string(), json!("not-an-object"))]);
         override_into(&mut acc2, &o2, "b.json", &mut logs);
         assert!(acc2.get("env").is_none());
+    }
+
+    #[test]
+    fn sort_for_dump_keeps_legacy_mux_raw() {
+        // `mux` 是 `OutboundDetourConfig.LegacyMux`（`json.RawMessage`）：dump 原样回显，
+        // 于是 `enabled` 不会因为字母序被挪到 `concurrency` 之后。
+        let v = json!({"outbounds": [{"mux": {"enabled": true, "concurrency": 8}, "protocol": "vless"}]});
+        let sorted = sort_for_dump(&v, false);
+        let keys: Vec<&str> = sorted["outbounds"][0]["mux"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["enabled", "concurrency"]);
+
+        // `settings.multiplex` 在 raw 的 `settings` 子树里，本来就不排序。
+        let v = json!({"outbounds": [{"settings": {"multiplex": {"enabled": true, "concurrency": 8}}}]});
+        let sorted = sort_for_dump(&v, false);
+        let keys: Vec<&str> = sorted["outbounds"][0]["settings"]["multiplex"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["enabled", "concurrency"]);
     }
 
     #[test]

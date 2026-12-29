@@ -411,20 +411,22 @@ def main():
               f"rc={rc} {out[-300:]}（配置期不得新增官方没有的缺地址报错）")
 
         # s1/s2/s4 的 -dump 形态：缺键 / null / 空串（-dump 不跑 Build）。
+        # v26.12.22 起出站 settings 扁平化，socks 的地址直接躺在 `settings.address`，
+        # 不再有 `servers` 数组。
         dump_shapes = True
         shape_detail = []
         _, _, dj1 = d("s1")
-        s1srv = dig(dj1, "outbounds", 0, "settings", "servers", 0) if dj1 else None
+        s1srv = dig(dj1, "outbounds", 0, "settings") if dj1 else None
         cond1 = isinstance(s1srv, dict) and "address" not in s1srv and s1srv.get("port") == 1080
         dump_shapes = dump_shapes and cond1
         shape_detail.append(f"s1:{cond1}")
         _, _, dj2 = d("s2")
-        s2addr = dig(dj2, "outbounds", 0, "settings", "servers", 0, "address") if dj2 else None
+        s2addr = dig(dj2, "outbounds", 0, "settings", "address") if dj2 else None
         cond2 = s2addr is None
         dump_shapes = dump_shapes and cond2
         shape_detail.append(f"s2:{cond2}")
         _, _, dj4 = d("s4")
-        s4addr = dig(dj4, "outbounds", 0, "settings", "servers", 0, "address") if dj4 else None
+        s4addr = dig(dj4, "outbounds", 0, "settings", "address") if dj4 else None
         cond4 = s4addr == ""
         dump_shapes = dump_shapes and cond4
         shape_detail.append(f"s4:{cond4}")
@@ -440,7 +442,7 @@ def main():
 
         # s3 的 -dump 不跑 Build：rc0 且原样保留数字 123（dump/test rc 差异本身是断言维度）。
         drc, _, dj3 = d("s3")
-        s3addr = dig(dj3, "outbounds", 0, "settings", "servers", 0, "address") if dj3 else None
+        s3addr = dig(dj3, "outbounds", 0, "settings", "address") if dj3 else None
         check("[b471-c4-s3-dump-preserves-number]",
               drc == 0 and s3addr == 123, f"drc={drc} address={s3addr}")
 
