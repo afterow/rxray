@@ -9,6 +9,9 @@ pub(crate) enum Transport {
     Tls(tls13::Tls13Stream),
     Vision(Box<vision::UnpadReader<Transport>>),
     Ws(Box<ws::WsStream<Transport>>),
+    /// `wsSettings.ed > 0`：握手推迟到首包，首包塞进 `Sec-WebSocket-Protocol`
+    /// （官方 `delayDialConn`）。这里持有桥接出来的明文 duplex，握手在后台 pump 里做。
+    WsEd(Box<tokio::io::DuplexStream>),
     /// `network: "httpupgrade"`：纯字节流。`Prefixed` 承载握手时多读进来的残留
     /// （官方 #7511，`connection.go` 的 `remainData`）。
     Hung(Box<ws::Prefixed<Transport>>),
@@ -49,6 +52,7 @@ impl AsyncRead for Transport {
             Transport::Tls(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Vision(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Ws(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::WsEd(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Hung(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
             Transport::Browser(s) => Pin::new(s).poll_read(cx, buf),
             Transport::H2(s) => Pin::new(s).poll_read(cx, buf),
@@ -77,6 +81,7 @@ impl AsyncWrite for Transport {
             Transport::Tls(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Vision(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Ws(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::WsEd(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Hung(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
             Transport::Browser(s) => Pin::new(s).poll_write(cx, buf),
             Transport::H2(s) => Pin::new(s).poll_write(cx, buf),
@@ -99,6 +104,7 @@ impl AsyncWrite for Transport {
             Transport::Tls(s) => Pin::new(s).poll_flush(cx),
             Transport::Vision(s) => Pin::new(s).poll_flush(cx),
             Transport::Ws(s) => Pin::new(s).poll_flush(cx),
+            Transport::WsEd(s) => Pin::new(s).poll_flush(cx),
             Transport::Hung(s) => Pin::new(s.as_mut()).poll_flush(cx),
             Transport::Browser(s) => Pin::new(s).poll_flush(cx),
             Transport::H2(s) => Pin::new(s).poll_flush(cx),
@@ -121,6 +127,7 @@ impl AsyncWrite for Transport {
             Transport::Tls(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Vision(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Ws(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::WsEd(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Hung(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
             Transport::Browser(s) => Pin::new(s).poll_shutdown(cx),
             Transport::H2(s) => Pin::new(s).poll_shutdown(cx),

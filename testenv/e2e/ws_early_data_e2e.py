@@ -307,6 +307,71 @@ def interop(server_bin, client_bin):
         backend.close()
 
 
+CAP_PORT = 12704
+
+
+def client_early_header(client_bin):
+    """客户端侧 `ed`：握手必须推迟到首包，并把首包塞进 `Sec-WebSocket-Protocol`。"""
+    cap = {}
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", CAP_PORT))
+    srv.listen(2)
+
+    def acc():
+        c, _ = srv.accept()
+        c.settimeout(6)
+        buf = b""
+        try:
+            while b"\r\n\r\n" not in buf:
+                data = c.recv(4096)
+                if not data:
+                    break
+                buf += data
+        except OSError:
+            pass
+        cap["head"] = buf
+        c.close()
+
+    threading.Thread(target=acc, daemon=True).start()
+    cfg = client_cfg("/ws?ed=4096")
+    cfg["outbounds"][0]["settings"]["port"] = CAP_PORT
+    c = subprocess.Popen([client_bin, "run", "-c", write_cfg(cfg)],
+                         env={**os.environ, "XRAY_LOCATION_ASSET": ASSET},
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    procs.append(c)
+    try:
+        if not wait_port(SOCKS_PORT):
+            return None
+        time.sleep(0.4)
+        s = socket.create_connection(("127.0.0.1", SOCKS_PORT), timeout=8)
+        s.sendall(b"\x05\x01\x00")
+        if s.recv(2) != b"\x05\x00":
+            s.close()
+            return None
+        s.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + HTTP_PORT.to_bytes(2, "big"))
+        time.sleep(1.0)
+        s.close()
+    except OSError:
+        return None
+    finally:
+        try:
+            c.kill()
+        except OSError:
+            pass
+        srv.close()
+    head = cap.get("head", b"").decode("latin1")
+    for line in head.split("\r\n"):
+        if line.lower().startswith("sec-websocket-protocol:"):
+            raw = line.split(":", 1)[1].strip()
+            pad = "=" * (-len(raw) % 4)
+            try:
+                return base64.urlsafe_b64decode(raw.replace("-", "+").replace("_", "/") + pad)
+            except Exception:
+                return b""
+    return b""
+
+
 def main():
     print("[1] 服务端回放握手头里的早期数据（不发帧）")
     off = early_replay(OFFICIAL)
@@ -337,6 +402,14 @@ def main():
     for name, res in cases:
         check(name, res is not None and res[0] == "HTTP/1.1 200 OK" and res[1] == b"EARLY-OK",
               f"结果={res!r}")
+
+    print("[5] 客户端 `ed`：握手推迟到首包，首包进 `Sec-WebSocket-Protocol`")
+    off = client_early_header(OFFICIAL)
+    our = client_early_header(RXRAY)
+    check("官方：头里有非空早期数据", bool(off), f"官方={off!r}")
+    # 首包是 vless 请求头（版本 0 + uuid + 附加长度 …），两边前 17 字节应完全一致。
+    check("本仓：头里有非空早期数据且与官方同前缀",
+          bool(our) and our[:17] == off[:17], f"本仓={our[:32]!r} 官方={off[:32]!r}")
 
     print(f"\n{ok} 通过 / {fail} 失败")
     return 1 if fail else 0

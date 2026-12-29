@@ -1074,7 +1074,33 @@ pub(crate) async fn open_transport_inner(
                     server_name.clone()
                 });
             }
-            stream = Transport::Ws(Box::new(ws::connect(stream, &wcfg).await?));
+            if wcfg.ed > 0 {
+                // 官方 `dialer.go` 的 `delayDialConn`：`ed > 0` 时**先不建 ws**，
+                // 等上层第一次 Write，把那一段（≤ `ed` 字节）塞进
+                // `Sec-WebSocket-Protocol` 当作 0-RTT 早期数据，握手才真正发出。
+                // 这里用 duplex 桥接：后台任务等首段字节 → 带早期数据握手 → 双向搬运。
+                // 首段取一次 `read` 的结果（官方也只取首个 Write 的缓冲），不攒满 `ed`。
+                let ed = wcfg.ed as usize;
+                let (client_side, mut bridge) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut first = vec![0u8; ed];
+                    let n = match bridge.read(&mut first).await {
+                        Ok(n) => n,
+                        Err(_) => return,
+                    };
+                    let early = first.get(..n).filter(|s| !s.is_empty());
+                    let mut inner = match ws::connect_with_early(stream, &wcfg, early).await {
+                        Ok(s) => s,
+                        // 握手失败：直接收掉 duplex，上层读写看到 EOF（官方由 Write 上报错）。
+                        Err(_) => return,
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut bridge, &mut inner).await;
+                });
+                stream = Transport::WsEd(Box::new(client_side));
+            } else {
+                stream = Transport::Ws(Box::new(ws::connect(stream, &wcfg).await?));
+            }
         } else if network == "httpupgrade" {
             let mut wcfg = ws_cfg_from(ss.httpupgrade_settings.as_ref());
             wcfg.path = httpupgrade_path(ss.httpupgrade_settings.as_ref());
