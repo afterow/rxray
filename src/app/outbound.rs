@@ -619,14 +619,33 @@ pub(crate) fn balancer_pick_index(
         return Some(seq % cands.len());
     }
     if strategy == "leastLoad" {
-        return Some(
-            cands
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (l, _))| *l)
-                .map(|(i, _)| i)
-                .unwrap_or(0),
-        );
+        // 官方 `strategy_leastload.go`：先按 `shouldSelectNode` 只留存活成员
+        // （`rtt == u32::MAX` 表示未观测/已死），再按 `RTTDeviationCost` 排序取前
+        // `expected` 个（默认 1）。没有 HealthPing 时官方把 `Delay` 同时当
+        // 平均与偏差，cost 权重默认 1，于是排序键退化成时延 → 时延 → tag。
+        // 这里候选只有 `(inflight, rtt)`，tag 并列时保持 selector 顺序。
+        // 一个存活成员都没有时退回旧口径（按 inflight 取最小）：本仓用同一个
+        // `u32::MAX` 表示「已死」与「从未观测」，而 freedom/dokodemo 这类非代理
+        // 出站永远不会被观测，直接判空会让纯 freedom 的 balancer 全组失效。
+        let alive: Vec<(usize, &(u64, u32))> = cands
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, r))| *r != u32::MAX)
+            .collect();
+        if alive.is_empty() {
+            return Some(
+                cands
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (l, _))| *l)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0),
+            );
+        }
+        return alive
+            .into_iter()
+            .min_by_key(|(_, (_, r))| *r)
+            .map(|(i, _)| i);
     }
     if strategy == "leastPing" {
         // 官方 `leastPing`：只从 `Alive && Delay < 99999999` 的成员里挑最小，
@@ -779,14 +798,19 @@ mod tests {
 
     #[test]
     fn balancer_least_load() {
-        let c = [(5u64, 100u32), (1, 200), (3, 50)];
-        assert_eq!(balancer_pick_index("leastLoad", &c, 0), Some(1));
-        // 最小 inflight 在 index2。
-        let tie = [(2u64, 0u32), (2, 0), (1, 0)];
-        assert_eq!(balancer_pick_index("leastLoad", &tie, 0), Some(2));
-        // 并列时取首个。
-        let tie2 = [(2u64, 0u32), (2, 0)];
+        // 官方按 `RTTDeviationCost`（无 HealthPing 时就是 Delay）排序取最小，
+        // 与 inflight 无关：这里 inflight 最大的 index2 时延最小，必须选它。
+        let c = [(5u64, 100u32), (1, 200), (9, 50)];
+        assert_eq!(balancer_pick_index("leastLoad", &c, 0), Some(2));
+        // 并列时保持 selector 顺序（官方最后以 tag 字典序决胜）。
+        let tie2 = [(2u64, 0u32), (7, 0)];
         assert_eq!(balancer_pick_index("leastLoad", &tie2, 0), Some(0));
+        // 死成员（rtt = MAX）不参与：只有 index1 存活就选它。
+        let dead = [(0u64, u32::MAX), (3, 60), (0, u32::MAX)];
+        assert_eq!(balancer_pick_index("leastLoad", &dead, 0), Some(1));
+        // 全部未观测（freedom 这类永远观测不到）时退回 inflight 口径，不判空。
+        let all_unknown = [(4u64, u32::MAX), (1, u32::MAX)];
+        assert_eq!(balancer_pick_index("leastLoad", &all_unknown, 0), Some(1));
     }
 
     #[test]
