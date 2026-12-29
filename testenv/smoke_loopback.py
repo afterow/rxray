@@ -130,19 +130,20 @@ def server_cfg(proto: str, port: int, tls: bool = False, stream: dict = None,
 
 def client_cfg(proto: str, in_port: int, out_port: int, tls: bool = False,
                udp: bool = False, stream: dict = None, flow: str = "") -> dict:
+    # 26.12.22 起出站只剩扁平写法：`settings.vnext` / `settings.servers` 已被移除。
     if proto == "vless":
-        user = {"id": UUID, "encryption": "none"}
+        settings = {"address": "127.0.0.1", "port": out_port, "id": UUID,
+                    "encryption": "none"}
         if flow:
-            user["flow"] = flow
-        outbound = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": out_port, "users": [user]}]}}
+            settings["flow"] = flow
+        outbound = {"protocol": "vless", "settings": settings}
     elif proto == "vmess":
-        outbound = {"protocol": "vmess", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": out_port,
-             "users": [{"id": UUID, "security": "auto", "alterId": 0}]}]}}
+        outbound = {"protocol": "vmess", "settings": {
+            "address": "127.0.0.1", "port": out_port, "id": UUID,
+            "security": "auto"}}
     elif proto == "trojan":
-        outbound = {"protocol": "trojan", "settings": {"servers": [
-            {"address": "127.0.0.1", "port": out_port, "password": PASSWORD}]}}
+        outbound = {"protocol": "trojan", "settings": {
+            "address": "127.0.0.1", "port": out_port, "password": PASSWORD}}
     else:
         raise ValueError(proto)
     outbound["tag"] = f"{proto}-out"
@@ -363,7 +364,7 @@ def main() -> int:
             "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": hop2,
                           "protocol": "socks", "settings": {"auth": "noauth", "udp": False}}],
             "outbounds": [{"tag": "socks-out", "protocol": "socks",
-                           "settings": {"servers": [{"address": "127.0.0.1", "port": hop1}]}}],
+                           "settings": {"address": "127.0.0.1", "port": hop1}}],
         })
         add_http("socks-out", [up, mid], hop2)
 
@@ -380,7 +381,7 @@ def main() -> int:
             "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": php2,
                           "protocol": "socks", "settings": {"auth": "noauth", "udp": False}}],
             "outbounds": [{"tag": "http-out", "protocol": "http",
-                           "settings": {"servers": [{"address": "127.0.0.1", "port": php1}]}}],
+                           "settings": {"address": "127.0.0.1", "port": php1}}],
         })
         add_http("http-out", [http_up, http_cli], php2)
 
