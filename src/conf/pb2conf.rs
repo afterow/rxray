@@ -1135,12 +1135,17 @@ fn from_freedom(obj: &Map<String, Value>) -> Result<Value, String> {
             settings.insert("redirect".into(), json!(text));
         }
     }
-    if let Some(rules) = obj.get("finalRules").and_then(|x| x.as_array()) {
+    // `firewall` 是 26.12.22 的规范键，旧 pb 里叫 `finalRules`；输出统一用新名字。
+    if let Some(rules) = obj
+        .get("firewall")
+        .or_else(|| obj.get("finalRules"))
+        .and_then(|x| x.as_array())
+    {
         let mut list = Vec::new();
         for r in rules {
             list.push(from_freedom_final_rule(r)?);
         }
-        settings.insert("finalRules".into(), Value::Array(list));
+        settings.insert("firewall".into(), Value::Array(list));
     }
     if let Some(frag) = obj.get("fragment").filter(|x| !x.is_null()) {
         settings.insert("fragment".into(), from_freedom_fragment(frag)?);
@@ -1165,7 +1170,8 @@ fn range_text(min: u64, max: u64) -> Value {
 }
 
 fn from_freedom_final_rule(v: &Value) -> Result<Value, String> {
-    let obj = body(v, "freedom.finalRules")?;
+    use base64::Engine as _;
+    let obj = body(v, "freedom.firewall")?;
     let mut out = Map::new();
     // pb 侧只有 `Block` 才写 `action`；JSON 侧 `action` 必填（缺省会报 unknown action）。
     let block = str_of(v, "action").is_some_and(|a| a.eq_ignore_ascii_case("Block"));
@@ -1203,6 +1209,36 @@ fn from_freedom_final_rule(v: &Value) -> Result<Value, String> {
         if min > 0 || max > 0 {
             out.insert("delay".into(), range_text(min, max));
         }
+    }
+    if let Some(rep) = obj.get("reply").filter(|x| !x.is_null()) {
+        let kind = str_of(rep, "type").unwrap_or_default();
+        let mut r = Map::new();
+        match kind.as_str() {
+            // 官方 `Reply.Build` 里 `none` / `""` 都归一成 `none`。
+            "" | "none" => {
+                r.insert("type".into(), json!("none"));
+            }
+            "http" => {
+                r.insert("type".into(), json!("http"));
+            }
+            "custom" => {
+                r.insert("type".into(), json!("custom"));
+                if let Some(arr) = rep.get("customResponseData").and_then(|x| x.as_array()) {
+                    let bytes: Vec<u8> =
+                        arr.iter().map(|x| x.as_u64().unwrap_or(0) as u8).collect();
+                    if !bytes.is_empty() {
+                        r.insert(
+                            "customResponseData".into(),
+                            json!(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+                        );
+                    }
+                }
+            }
+            other => {
+                r.insert("type".into(), json!(other));
+            }
+        }
+        out.insert("reply".into(), Value::Object(r));
     }
     if let Some(level) = str_of(v, "logLevel") {
         let text = match level.as_str() {
@@ -5544,6 +5580,7 @@ mod pb2conf_stream_transport_gap_tests {
             ("tcp", "raw"),
             ("", "raw"),
             ("websocket", "ws"),
+            ("xhttp", "xhttp"),
             ("splithttp", "xhttp"),
             ("mkcp", "kcp"),
             ("grpc", "grpc"),

@@ -26,6 +26,8 @@ struct FieldDef {
     map_value: String,
     map_type: Option<String>,
     oneof_group: Option<String>,
+    /// proto3 `optional`（Go 侧是指针字段）：零值也要显式写到 wire 上。
+    optional: bool,
     go_name: String,
     wrap_name: String,
 }
@@ -91,6 +93,10 @@ impl Schema {
                                     .get("oneofGroup")
                                     .and_then(|v| v.as_str())
                                     .map(|s| s.to_string()),
+                                optional: f
+                                    .get("optional")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
                                 go_name: f
                                     .get("goName")
                                     .and_then(|v| v.as_str())
@@ -714,7 +720,9 @@ fn encode_scalar(out: &mut Vec<u8>, num: i32, def: &FieldDef, v: &Value) -> Resu
         "enum" => {
             let ty = def.ty.as_deref().unwrap_or("");
             let n = enum_number(ty, v).unwrap_or(0);
-            if n == 0 {
+            // proto3 `optional` 是有无字段语义：显式写了零值（如 blackhole 的
+            // `logLevel: Unknown`）官方也会编码出 `varint 0`。
+            if n == 0 && !def.optional {
                 return Ok(false);
             }
             put_varint_field(out, num, n as u64);
@@ -817,6 +825,7 @@ fn encode_map(out: &mut Vec<u8>, num: i32, def: &FieldDef, v: &Value) -> Result<
             map_value: String::new(),
             map_type: None,
             oneof_group: None,
+            optional: false,
             go_name: String::new(),
             wrap_name: String::new(),
         };

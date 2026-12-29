@@ -6320,12 +6320,12 @@
     },
     {
      "num": 8,
-     "name": "final_rules",
-     "json": "finalRules",
+     "name": "firewall",
+     "json": "firewall",
      "kind": "message",
      "repeated": true,
-     "type": "xray.proxy.freedom.FinalRuleConfig",
-     "goName": "FinalRules"
+     "type": "xray.proxy.freedom.FirewallConfig",
+     "goName": "Firewall"
     }
    ]
   },
@@ -6342,7 +6342,7 @@
     }
    ]
   },
-  "xray.proxy.freedom.FinalRuleConfig": {
+  "xray.proxy.freedom.FirewallConfig": {
    "fields": [
     {
      "num": 1,
@@ -6396,7 +6396,37 @@
      "kind": "enum",
      "repeated": false,
      "type": "xray.common.log.Severity",
+     "optional": true,
      "goName": "LogLevel"
+    },
+    {
+     "num": 7,
+     "name": "reply",
+     "json": "reply",
+     "kind": "message",
+     "repeated": false,
+     "type": "xray.proxy.freedom.Reply",
+     "goName": "Reply"
+    }
+   ]
+  },
+  "xray.proxy.freedom.Reply": {
+   "fields": [
+    {
+     "num": 1,
+     "name": "type",
+     "json": "type",
+     "kind": "string",
+     "repeated": false,
+     "goName": "Type"
+    },
+    {
+     "num": 2,
+     "name": "custom_response_data",
+     "json": "customResponseData",
+     "kind": "bytes",
+     "repeated": false,
+     "goName": "CustomResponseData"
     }
    ]
   },
@@ -9328,6 +9358,22 @@
      "repeated": true,
      "type": "xray.transport.internet.finalmask.xmc.Profile",
      "goName": "Profiles"
+    },
+    {
+     "num": 15,
+     "name": "data_channel",
+     "json": "dataChannel",
+     "kind": "string",
+     "repeated": false,
+     "goName": "DataChannel"
+    },
+    {
+     "num": 16,
+     "name": "padding_channel",
+     "json": "paddingChannel",
+     "kind": "string",
+     "repeated": false,
+     "goName": "PaddingChannel"
     }
    ]
   },

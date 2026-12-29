@@ -339,7 +339,7 @@ fn int32_range(v: &Value) -> Result<(i64, i64), String> {
 }
 
 fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
-    let obj = raw.as_object().ok_or("finalRules 元素必须是对象")?;
+    let obj = raw.as_object().ok_or("firewall 元素必须是对象")?;
     strict_keys(
         obj,
         &[
@@ -349,9 +349,10 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
             "ip",
             "delay",
             "logLevel",
+            "reply",
             "blockDelay",
         ],
-        "finalRules",
+        "firewall",
     )?;
     let mut out = Map::new();
     let action = obj
@@ -392,6 +393,7 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
                 .get_ci("logLevel")
                 .and_then(|x| x.as_str())
                 .is_some_and(|s| !s.is_empty())
+            || obj.get_ci("reply").is_some_and(|v| !v.is_null())
         {
             return Err(
                 "delay, logLevel and reply are only supported for firewall action block".into(),
@@ -411,6 +413,46 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
         if !range.is_empty() {
             out.insert("delay".into(), Value::Object(range));
         }
+    }
+    // block 规则可带 `reply`：`none` / `http` / `custom`（base64 解码，失败文案同官方）。
+    if let Some(rep) = obj.get_ci("reply").filter(|v| !v.is_null()) {
+        let robj = rep.as_object().ok_or("firewall.reply 必须是对象")?;
+        strict_keys(robj, &["type", "customResponseData"], "firewall.reply")?;
+        let kind = robj
+            .get_ci("type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let mut r = Map::new();
+        match kind.as_str() {
+            "" | "none" => {
+                r.insert("type".into(), json!("none"));
+            }
+            "http" => {
+                r.insert("type".into(), json!("http"));
+            }
+            "custom" => {
+                let data = robj
+                    .get_ci("customResponseData")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                use base64::Engine as _;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|e| {
+                        format!(
+                            "failed to decode custom reply data: {}",
+                            go_base64_error(&e)
+                        )
+                    })?;
+                r.insert("type".into(), json!("custom"));
+                if !decoded.is_empty() {
+                    r.insert("customResponseData".into(), json!(decoded));
+                }
+            }
+            other => return Err(format!("unknown firewall reply: {other}")),
+        }
+        out.insert("reply".into(), Value::Object(r));
     }
     // block 规则总会写出 logLevel：空值等价 "info"。
     let level = obj
@@ -440,6 +482,7 @@ fn build_freedom(settings: &Value) -> Result<Value, String> {
             "userLevel",
             "proxyProtocol",
             "redirect",
+            "firewall",
             "finalRules",
             "ipsBlocked",
             "fragment",
@@ -502,13 +545,20 @@ fn build_freedom(settings: &Value) -> Result<Value, String> {
             out.insert("destinationOverride".into(), json!({ "server": server }));
         }
     }
-    if let Some(rules) = obj.get_ci("finalRules").and_then(|x| x.as_array()) {
+    // 官方 `FreedomConfig.Build`：`firewall` 是 `finalRules` 的新名字，
+    // 两者都给时只用 `firewall`（`finalRules` 只留一条弃用告警）。
+    let fw_rules = obj
+        .get_ci("firewall")
+        .filter(|v| !v.is_null())
+        .and_then(|x| x.as_array())
+        .or_else(|| obj.get_ci("finalRules").and_then(|x| x.as_array()));
+    if let Some(rules) = fw_rules {
         let mut list = Vec::new();
         for r in rules {
             list.push(build_freedom_final_rule(r)?);
         }
         if !list.is_empty() {
-            out.insert("finalRules".into(), Value::Array(list));
+            out.insert("firewall".into(), Value::Array(list));
         }
     }
     if let Some(frag) = obj.get_ci("fragment").filter(|v| !v.is_null()) {
@@ -676,10 +726,22 @@ fn split_host_port(text: &str) -> Option<(String, String)> {
     Some((host.to_string(), port.to_string()))
 }
 
+/// 26.12.22 起官方 `conf.BlackholeConfig.Build` 不再产出 `blackhole.Config`，
+/// 而是产出一条 freedom 的 `firewall` block 规则（并打 `"blackhole" outbound` 弃用警告）：
+///
+/// ```go
+/// rule := &freedom.FirewallConfig{Action: Block, Delay: &freedom.Range{},
+///     LogLevel: log.Severity_Unknown.Enum()}
+/// ```
+///
+/// 所以 `delay` 是显式空 message（wire 上 `2a 00`）、`logLevel` 是显式零值。
 fn build_blackhole(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
     strict_keys(&obj, &["response"], "blackhole settings")?;
-    let mut out = Map::new();
+    let mut rule = Map::new();
+    rule.insert("action".into(), json!("Block"));
+    rule.insert("delay".into(), json!({}));
+    rule.insert("logLevel".into(), json!("Unknown"));
     if let Some(response) = obj.get_ci("response").and_then(|x| x.as_object()) {
         strict_keys(
             response,
@@ -707,7 +769,12 @@ fn build_blackhole(settings: &Value) -> Result<Value, String> {
                 use base64::Engine as _;
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(data)
-                    .map_err(|e| format!("failed to decode custom response data: {e}"))?;
+                    .map_err(|e| {
+                        format!(
+                            "failed to decode custom response data: {}",
+                            go_base64_error(&e)
+                        )
+                    })?;
                 r.insert("type".into(), json!("custom"));
                 if !decoded.is_empty() {
                     r.insert("customResponseData".into(), json!(decoded));
@@ -715,9 +782,11 @@ fn build_blackhole(settings: &Value) -> Result<Value, String> {
             }
             other => return Err(format!("unknown blackhole response: {other}")),
         }
-        out.insert("response".into(), Value::Object(r));
+        rule.insert("reply".into(), Value::Object(r));
     }
-    Ok(typed("xray.proxy.blackhole.Config", out))
+    let mut out = Map::new();
+    out.insert("firewall".into(), json!([Value::Object(rule)]));
+    Ok(typed("xray.proxy.freedom.Config", out))
 }
 
 fn build_http_server(settings: &Value) -> Result<Value, String> {
@@ -6420,12 +6489,14 @@ fn bandwidth_bps(v: Option<&Value>) -> Result<u64, String> {
     let val: f64 = num_str
         .parse()
         .map_err(|e: std::num::ParseFloatError| e.to_string())?;
+    // 官方 `Bandwidth.Bps` 的单位是十进制（`Megabyte = 1000 * Kilobyte`），
+    // 不是 1024 进制：`100 mbps` 换算成 12_500_000 B/s。
     let mul: u64 = match unit.as_str() {
         "" | "b" | "bps" => 1,
-        "k" | "kb" | "kbps" => 1024,
-        "m" | "mb" | "mbps" => 1024 * 1024,
-        "g" | "gb" | "gbps" => 1024 * 1024 * 1024,
-        "t" | "tb" | "tbps" => 1024u64 * 1024 * 1024 * 1024,
+        "k" | "kb" | "kbps" => 1000,
+        "m" | "mb" | "mbps" => 1000 * 1000,
+        "g" | "gb" | "gbps" => 1000 * 1000 * 1000,
+        "t" | "tb" | "tbps" => 1000u64 * 1000 * 1000 * 1000,
         other => return Err(format!("unsupported unit: {other}")),
     };
     Ok((val * mul as f64) as u64 / 8)
@@ -8164,6 +8235,49 @@ fn parse_uuid(text: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// `xmc.ValidateChannelID`：`namespace:path` 形式，字符集照原版资源位置规则。
+fn validate_xmc_channel_id(id: &str) -> Result<(), String> {
+    const MAX_LEN: usize = 128;
+    if id.is_empty() {
+        return Err("empty channel id".into());
+    }
+    if id.len() > MAX_LEN {
+        return Err(format!("channel id {id:?} is longer than {MAX_LEN} bytes"));
+    }
+    let (namespace, path) = match id.split_once(':') {
+        Some((n, p)) => (n, p),
+        None => return Err(format!("channel id {id:?} is not namespace:path")),
+    };
+    if path.contains(':') {
+        return Err(format!("channel id {id:?} is not namespace:path"));
+    }
+    let ok_ns = !namespace.is_empty()
+        && namespace != ".."
+        && namespace
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c));
+    if !ok_ns {
+        return Err(format!(
+            "channel id {id:?} has an invalid namespace: only a-z, 0-9, '_', '.' and '-' are allowed, and it cannot be \"..\""
+        ));
+    }
+    if namespace == "minecraft" {
+        return Err(format!(
+            "channel id {id:?} uses the vanilla \"minecraft\" namespace; vanilla custom payload ids belong to the game"
+        ));
+    }
+    let ok_path = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "/._-".contains(c));
+    if !ok_path {
+        return Err(format!(
+            "channel id {id:?} has an invalid path: only a-z, 0-9, '_', '-', '.' and '/' are allowed"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let profiles = match obj.get_ci("profiles") {
         Some(Value::Array(a)) => a.clone(),
@@ -8183,6 +8297,35 @@ pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> 
         .unwrap_or("");
     if password.is_empty() {
         return Err("empty password".into());
+    }
+    // 自定义 payload 通道：空值回落到内置默认 `xmc:data` / `xmc:pad`，
+    // 但 `minecraft` 命名空间被拒（那是原版游戏的 id 空间）。
+    let data_channel = obj
+        .get_ci("dataChannel")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let padding_channel = obj
+        .get_ci("paddingChannel")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let data_channel = if data_channel.is_empty() {
+        "xmc:data"
+    } else {
+        data_channel
+    };
+    let padding_channel = if padding_channel.is_empty() {
+        "xmc:pad"
+    } else {
+        padding_channel
+    };
+    validate_xmc_channel_id(data_channel)
+        .map_err(|e| format!("minecraft channels: data channel: {e}"))?;
+    validate_xmc_channel_id(padding_channel)
+        .map_err(|e| format!("minecraft channels: padding channel: {e}"))?;
+    if data_channel == padding_channel {
+        return Err(format!(
+            "minecraft channels: data and padding channels must differ: {data_channel:?}"
+        ));
     }
     let key = derive_xmc_rsa(password)?;
     let private = pkcs1_der(&key);
@@ -8248,6 +8391,8 @@ pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> 
         out.insert("hostname".into(), json!(hostname));
     }
     out.insert("profiles".into(), Value::Array(profiles_out));
+    out.insert("dataChannel".into(), json!(data_channel));
+    out.insert("paddingChannel".into(), json!(padding_channel));
     Ok(typed("xray.transport.internet.finalmask.xmc.Config", out))
 }
 
@@ -8374,7 +8519,8 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
         None => "raw".to_string(),
         Some(x) => match x.to_lowercase().as_str() {
             "raw" | "tcp" => "raw".to_string(),
-            "xhttp" | "splithttp" => "splithttp".to_string(),
+            // 官方 `TransportProtocol.Build` 把 `xhttp` / `splithttp` 都归一到 `xhttp`。
+            "xhttp" | "splithttp" => "xhttp".to_string(),
             "kcp" | "mkcp" => "mkcp".to_string(),
             "grpc" => "grpc".to_string(),
             "ws" | "websocket" => "websocket".to_string(),
@@ -8408,7 +8554,7 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
             security_type = Some("xray.transport.internet.tls.Config");
         }
         "reality" => {
-            if proto != "raw" && proto != "splithttp" && proto != "grpc" {
+            if proto != "raw" && proto != "xhttp" && proto != "grpc" {
                 return Err("REALITY only supports RAW, XHTTP and gRPC for now.".into());
             }
             let settings = obj
@@ -8437,7 +8583,7 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
         xhttp = Some(t);
     }
     if let Some(t) = xhttp {
-        transports.push(transport_config("splithttp", build_xhttp_settings(t)?));
+        transports.push(transport_config("xhttp", build_xhttp_settings(t)?));
     }
     if let Some(t) = obj.get_ci("kcpSettings").filter(|v| !v.is_null()) {
         transports.push(transport_config("mkcp", build_kcp_settings(t)?));
@@ -11840,24 +11986,24 @@ mod bandwidth_bps_gap_tests {
         assert_eq!(bandwidth_bps(Some(&serde_json::json!("8"))), Ok(1));
         assert_eq!(bandwidth_bps(Some(&serde_json::json!("100"))), Ok(12)); // 100/8 整数截断
         assert_eq!(bandwidth_bps(Some(&serde_json::json!("8bps"))), Ok(1));
-        assert_eq!(bandwidth_bps(Some(&serde_json::json!("1kbps"))), Ok(128));
-        assert_eq!(bandwidth_bps(Some(&serde_json::json!("1kb"))), Ok(128));
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("1kbps"))), Ok(125));
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("1kb"))), Ok(125));
         assert_eq!(
             bandwidth_bps(Some(&serde_json::json!("1mbps"))),
-            Ok(131_072)
+            Ok(125_000)
         );
-        assert_eq!(bandwidth_bps(Some(&serde_json::json!("1m"))), Ok(131_072));
+        assert_eq!(bandwidth_bps(Some(&serde_json::json!("1m"))), Ok(125_000));
         assert_eq!(
             bandwidth_bps(Some(&serde_json::json!("1gbps"))),
-            Ok(134_217_728)
+            Ok(125_000_000)
         );
         assert_eq!(
             bandwidth_bps(Some(&serde_json::json!("1g"))),
-            Ok(134_217_728)
+            Ok(125_000_000)
         );
         assert_eq!(
             bandwidth_bps(Some(&serde_json::json!("1tbps"))),
-            Ok(137_438_953_472)
+            Ok(125_000_000_000)
         );
     }
 
@@ -11865,11 +12011,11 @@ mod bandwidth_bps_gap_tests {
     fn bb_decimal_whitespace_and_case() {
         assert_eq!(
             bandwidth_bps(Some(&serde_json::json!("1.5mbps"))),
-            Ok(196_608)
+            Ok(187_500)
         );
         assert_eq!(
             bandwidth_bps(Some(&serde_json::json!(" 100 Mbps "))),
-            Ok(13_107_200)
+            Ok(12_500_000)
         );
         assert_eq!(bandwidth_bps(Some(&serde_json::json!("100 bps"))), Ok(12));
         assert_eq!(bandwidth_bps(Some(&serde_json::json!("0mbps"))), Ok(0));
@@ -22671,9 +22817,9 @@ mod quic_params_build_gap_tests {
         assert_eq!(out["_TypedMessage_"].as_str(), Some(QUIC_MARKER));
         assert_eq!(out["bbrProfile"].as_str(), Some("aggressive"));
         assert_eq!(out["congestion"].as_str(), Some("brutal"));
-        // bandwidth_bps 按 bit/s 输入并 /8 换算为字节/秒：1mbps=131072，2mbps=262144。
-        assert_eq!(out["brutalUp"].as_u64(), Some(131072));
-        assert_eq!(out["brutalDown"].as_u64(), Some(262144));
+        // bandwidth_bps 按 bit/s 输入并 /8 换算为字节/秒（十进制单位）：1mbps=125000，2mbps=250000。
+        assert_eq!(out["brutalUp"].as_u64(), Some(125_000));
+        assert_eq!(out["brutalDown"].as_u64(), Some(250_000));
         assert_eq!(out["initStreamReceiveWindow"].as_u64(), Some(32768));
         assert_eq!(out["maxStreamReceiveWindow"].as_u64(), Some(65536));
         assert_eq!(out["initConnReceiveWindow"].as_u64(), Some(32768));
