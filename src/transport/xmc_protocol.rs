@@ -3,7 +3,9 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const MAX_PACKET_DATA_LENGTH: usize = 32 * 1024;
+/// 官方 `maxPacketDataLength` = 1 MiB：vanilla 允许 clientbound custom payload 到 1 MiB
+/// （配置态的 registry 数据包就很大），XMC 只是把它当解码上限，自己发得更小。
+pub const MAX_PACKET_DATA_LENGTH: usize = 1024 * 1024;
 pub const MAX_PACKET_BODY_LENGTH: usize = MAX_PACKET_DATA_LENGTH + 5;
 
 pub const SEGMENT_BITS: i32 = 0x7F;
