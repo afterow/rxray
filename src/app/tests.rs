@@ -2646,9 +2646,11 @@ http2: frame too large, note that the frame header looked like an HTTP/1.1 heade
 
     #[test]
     fn batch442_balancer_pick_index_is_deterministic_for_load_and_ping() {
+        // leastLoad 按官方 `RTTDeviationCost` 排序（无 HealthPing 时等价于时延），
+        // 不看 inflight：时延最小的 index 2 即便在途最多也要选中。
         assert_eq!(
             balancer_pick_index("leastLoad", &[(3, 9), (1, 8), (2, 7)], 0),
-            Some(1)
+            Some(2)
         );
         assert_eq!(
             balancer_pick_index("leastPing", &[(3, 9), (1, u32::MAX), (2, 7)], 0),
