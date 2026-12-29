@@ -604,6 +604,23 @@ mod tests {
         assert_eq!(out, b"abcdef");
     }
 
+    /// mux 载波下行顺序：2 字节 VLESS 响应头在前，带 uuid 的填充块紧随其后。
+    /// 客户端读侧必须先吞掉这 2 字节再解填充，否则 uuid 会被当成 ack 消化掉、
+    /// 块头被当成裸流（`socks_udp` + vision 的 xudp 子流会整条读不出来）。
+    #[tokio::test]
+    async fn mux_carrier_downlink_ack_then_padding() {
+        use tokio::io::AsyncReadExt as _;
+        let mut once = Some(uuid());
+        let block = pad_block(&mut once, CMD_END, b"mux-frame", 3);
+        let mut wire = vec![0x00u8, 0x00u8];
+        wire.extend_from_slice(&block);
+        let mut rd = &wire[..];
+        let mut r = UnpadReader::new(&mut rd, uuid());
+        let mut out = vec![0u8; 64];
+        let n = r.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"mux-frame");
+    }
+
     #[test]
     fn server_reader_does_not_consume_ack_bytes() {
         // `UnpadReader::new` 是客户端读侧：先吞掉服务端响应头的 2 字节；

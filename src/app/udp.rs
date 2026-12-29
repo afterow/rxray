@@ -26,12 +26,9 @@ pub(crate) async fn handle_udp(
     // `h.proxy.Process`），需要整条出站对象来按协议开 UDP 通道。
     out: Option<&std::sync::Arc<crate::app::outbound::ProxyOut>>,
 ) -> io::Result<()> {
-    if !flow.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "vision does not support UDP",
-        ));
-    }
+    // 官方 26.12.22 已允许 Vision（`xtls-rprx-vision`）承载 UDP：`singleXUDP` 把 Vision
+    // 纳入「走载波」判定，只有 UDP/443 目标在 `proxy/vless/outbound:186` 被
+    // `proxy.DropUDP` + `XTLS rejected UDP/443 traffic` 拒绝。
     let ss = ss.unwrap_or(StreamSettings {
         quic_params: None,
         network: Some("tcp".into()),
@@ -100,6 +97,11 @@ pub(crate) async fn handle_udp(
     // 官方 socks UDP associate 的整个 socket 共用一个 ctx/logger：整条会话同一个 id。
     let sid = crate::session::new_id();
     let mut client_peer: Option<std::net::SocketAddr> = None;
+    // 官方 `proxy.DropUDP` 状态：Vision 下 udp/443 目标不拨号，只在读端排空数据报，
+    // 直到入站关闭（或 30+rand(60)s 无活动）后向上抛 `XTLS rejected UDP/443 traffic`。
+    let drop443_dur = std::time::Duration::from_secs(30 + rand::random::<u64>() % 60);
+    let mut drop443 = false;
+    let mut drop443_deadline: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             // 控制用的 TCP 连接决定该关联的生命周期。
@@ -121,13 +123,35 @@ pub(crate) async fn handle_udp(
                         "[{sid}] app/routing: UDP input closed locally > io: read/write on closed pipe"
                     ),
                 );
+                if drop443 {
+                    crate::app::dispatch::log_outbound_failure_with_sid(
+                        Some(sid),
+                        Some("proxy/vless/outbound"),
+                        &io::Error::other("XTLS rejected UDP/443 traffic"),
+                    );
+                }
                 return Ok(());
+            }
+            // 官方 `signal.CancelAfterInactivity` 到期：读端 interrupt，Process 返回错误。
+            _ = async { tokio::time::sleep_until(drop443_deadline.unwrap_or_else(|| tokio::time::Instant::now() + drop443_dur)).await }, if drop443_deadline.is_some() => {
+                drop443 = false;
+                drop443_deadline = None;
+                crate::app::dispatch::log_outbound_failure_with_sid(
+                    Some(sid),
+                    Some("proxy/vless/outbound"),
+                    &io::Error::other("XTLS rejected UDP/443 traffic"),
+                );
             }
             r = socket.recv_from(&mut buf) => {
                 let (n, peer) = r?;
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 // 官方 `proxy/socks/server.go`：空载荷直接丢弃。
                 if payload.is_empty() {
+                    continue;
+                }
+                if drop443 {
+                    // 官方 DropUDP 的 `buf.UpdateActivity(timer)`：每个数据报刷新静默计时。
+                    drop443_deadline = Some(tokio::time::Instant::now() + drop443_dur);
                     continue;
                 }
                 let key = (host.clone(), port);
@@ -203,6 +227,14 @@ pub(crate) async fn handle_udp(
                             Some(&udp_access_detour(inbound_tag, outbound_tag, hit)),
                             None,
                         );
+                        // 官方 `proxy/vless/outbound:186-188`：非 native 的 Vision + UDP/443
+                        // 不建连，`proxy.DropUDP` 排空入站数据报后抛
+                        // `XTLS rejected UDP/443 traffic`（`drop443` 状态在收尾/超时处落日志）。
+                        if vision && port == 443 {
+                            drop443 = true;
+                            drop443_deadline = Some(tokio::time::Instant::now() + drop443_dur);
+                            continue;
+                        }
                         crate::session::log_info(
                             sid,
                             &format!("transport/internet/raw: dialing TCP to tcp:{server}"),

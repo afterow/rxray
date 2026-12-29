@@ -1348,7 +1348,13 @@ pub(crate) async fn mux_acquire(
     let carrier = carrier_fail(&stream, "proxy/vless/outbound", true);
     vless::write_mux_request(&mut stream, uuid, flow).await?;
     log_mux_carrier_tunnel("proxy/vless/outbound", server, server);
-    let worker = mux::Worker::new_with_carrier(stream, 2, carrier).await?;
+    let skip = if flow == Some("xtls-rprx-vision") {
+        0
+    } else {
+        2
+    };
+    let stream = wrap_vision_mux_carrier(stream, uuid, flow);
+    let worker = mux::Worker::new_with_carrier(stream, skip, carrier).await?;
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
     list.retain(|e| e.worker.is_alive());
@@ -1449,6 +1455,35 @@ pub(crate) async fn mux_acquire_vmess(
     Ok(worker)
 }
 
+/// Vision（`xtls-rprx-vision`）载波的读侧包装：官方两端各自在**首次写出**时把
+/// 用户 uuid 写在块头前面（`proxy/proxy.go` 的 `XtlsPadding(..., &writeOnceUserUUID, ...)`），
+/// 之后是 `cmd|contentLen|paddingLen|content|padding` 的块流，直到 `CommandPaddingDirect`
+/// 或 `CommandPaddingEnd` 转裸流。mux 载波（cone 专用连接 / `settings.multiplex`）与 TCP
+/// 出站共用同一套剥填充逻辑，这里照搬 `serve.rs` 的处理。
+pub(crate) fn wrap_vision_mux_carrier(
+    stream: Transport,
+    uuid: &[u8; 16],
+    flow: Option<&str>,
+) -> Transport {
+    if flow != Some("xtls-rprx-vision") {
+        return stream;
+    }
+    let flag = match &stream {
+        Transport::Tls(t) => {
+            t.set_vision_uuid(*uuid);
+            Some(t.raw_downlink_flag())
+        }
+        _ => None,
+    };
+    // 官方下行顺序：先是 VLESS 响应头那 2 字节，再是带 uuid 的填充块；所以 ack 的 2
+    // 字节必须由本层先剥，`mux::Worker` 的 skip 对 Vision 载波要置 0。
+    let mut reader = crate::vision::UnpadReader::new(stream, *uuid);
+    if let Some(flag) = flag {
+        reader = reader.with_raw_downlink(flag);
+    }
+    Transport::Vision(Box::new(reader))
+}
+
 /// 官方 `proxy/vless/outbound` 的默认 cone 行为（`XRAY_CONE != "true"` 时开启）：
 /// UDP 请求（53/443 端口除外）会被改写成到 `v1.mux.cool:666` 的 mux 请求，
 /// 连接**不复用**——每个 UDP 目标一条专用连接，承载一帧一个数据报的 xudp 会话。
@@ -1477,7 +1512,13 @@ pub(crate) async fn mux_dedicated_vless(
         stream = Transport::Enc(plain);
     }
     vless::write_mux_request(&mut stream, uuid, flow).await?;
-    mux::Worker::new(stream, 2).await
+    let skip = if flow == Some("xtls-rprx-vision") {
+        0
+    } else {
+        2
+    };
+    let stream = wrap_vision_mux_carrier(stream, uuid, flow);
+    mux::Worker::new(stream, skip).await
 }
 
 /// 同 [`mux_dedicated_vless`]，但载波是 VMess 的（`CMD_MUX` + `v1.mux.cool`），
