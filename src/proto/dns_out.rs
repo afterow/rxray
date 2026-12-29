@@ -293,15 +293,11 @@ impl DnsOutbound {
                     crate::dns::Lookup::Empty => Verdict::Reply(build_response(&q, 0, &[])),
                     crate::dns::Lookup::Rcode(rc) => Verdict::Reply(build_response(&q, rc, &[])),
                     crate::dns::Lookup::Fail => {
-                        // 官方 `proxy/dns` 的 `handleIPQuery` 失败链：
-                        // `proxy/dns: ip query > app/dns: returning nil for domain X > app/dns: record not found`。
-                        crate::log_line(
-                            crate::LogLevel::Info,
-                            &format!(
-                                "proxy/dns: ip query > app/dns: returning nil for domain {} > app/dns: record not found",
-                                q.name.trim_end_matches('.')
-                            ),
-                        );
+                        // 官方 `handleIPQuery`：`rCode := dns.RCodeFromError(err)`，只有
+                        // `rCode == 0 && len(ips) == 0 && !Is(err, ErrEmptyResponse)` 才走
+                        // `LogInfoInner(ctx, err, "ip query")` 且静默不回包。上游彻底问不到时
+                        // `RCodeFromError` 给的是 ServerFailure，官方**不**打那条 ip query 行，
+                        // 而是照常回一个带 rCode 的应答；本仓保持不回包（Drop）。
                         Verdict::Drop
                     }
                 }

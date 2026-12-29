@@ -315,9 +315,15 @@ def main():
             f"app/dns: domain b.test will use DNS in order: [{server}]",
             f"app/dns: {server} querying: b.test.",
             f"failed to lookup ip for domain b.test at server {server} in serial query mode > app/dns: record not found",
-            "proxy/dns: ip query > app/dns: returning nil for domain b.test > app/dns: record not found",
         ]:
             check(f"{label}: 有日志 {want[:40]}…", want.lower() in text, text[-300:])
+        # 证书不信任时上游彻底问不到 → `RCodeFromError` 给 ServerFailure，
+        # 官方**不**走 `LogInfoInner(err, "ip query")` 那条静默分支，两侧都不该有这行。
+        check(
+            f"{label}: 失败时没有 ip query 静默行",
+            "proxy/dns: ip query" not in text,
+            text[-300:],
+        )
 
     srv.close()
     loop.call_soon_threadsafe(loop.stop)
