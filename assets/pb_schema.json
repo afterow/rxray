@@ -9360,6 +9360,23 @@
      "goName": "Profiles"
     },
     {
+     "num": 12,
+     "name": "paddings",
+     "json": "paddings",
+     "kind": "message",
+     "repeated": true,
+     "type": "xray.transport.internet.finalmask.xmc.Padding",
+     "goName": "Paddings"
+    },
+    {
+     "num": 14,
+     "name": "no_padding",
+     "json": "noPadding",
+     "kind": "bool",
+     "repeated": false,
+     "goName": "NoPadding"
+    },
+    {
      "num": 15,
      "name": "data_channel",
      "json": "dataChannel",
@@ -9374,6 +9391,58 @@
      "kind": "string",
      "repeated": false,
      "goName": "PaddingChannel"
+    },
+    {
+     "num": 17,
+     "name": "protocol_version",
+     "json": "protocolVersion",
+     "kind": "uint32",
+     "repeated": false,
+     "goName": "ProtocolVersion"
+    }
+   ]
+  },
+  "xray.transport.internet.finalmask.xmc.Padding": {
+   "fields": [
+    {
+     "num": 1,
+     "name": "length_min",
+     "json": "lengthMin",
+     "kind": "int64",
+     "repeated": false,
+     "goName": "LengthMin"
+    },
+    {
+     "num": 2,
+     "name": "length_max",
+     "json": "lengthMax",
+     "kind": "int64",
+     "repeated": false,
+     "goName": "LengthMax"
+    },
+    {
+     "num": 3,
+     "name": "direction",
+     "json": "direction",
+     "kind": "int32",
+     "repeated": false,
+     "goName": "Direction"
+    },
+    {
+     "num": 4,
+     "name": "delay_min",
+     "json": "delayMin",
+     "kind": "int64",
+     "repeated": false,
+     "goName": "DelayMin"
+    },
+    {
+     "num": 5,
+     "name": "delay_max",
+     "json": "delayMax",
+     "kind": "int64",
+     "repeated": false,
+     "goName": "DelayMax"
     }
    ]
   },

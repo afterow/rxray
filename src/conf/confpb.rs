@@ -8278,6 +8278,32 @@ fn validate_xmc_channel_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `conf.ParseRangeString`：`"114"` / `"114-514"` / `"0"`，空串当 0。
+fn parse_xmc_range_pair(text: &str) -> Result<(i64, i64), ()> {
+    if text.is_empty() {
+        return Ok((0, 0));
+    }
+    if let Ok(v) = text.parse::<i64>() {
+        return Ok((v, v));
+    }
+    let (l, r) = if let Some(rest) = text.strip_prefix('-') {
+        // `-1919--810` 这类负起点：从第二个 '-' 处切。
+        match rest.find('-') {
+            Some(i) => (format!("-{}", &rest[..i]), rest[i + 1..].to_string()),
+            None => return Err(()),
+        }
+    } else {
+        match text.split_once('-') {
+            Some((a, b)) => (a.to_string(), b.to_string()),
+            None => return Err(()),
+        }
+    };
+    match (l.parse::<i64>(), r.parse::<i64>()) {
+        (Ok(a), Ok(b)) => Ok((a, b)),
+        _ => Err(()),
+    }
+}
+
 pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let profiles = match obj.get_ci("profiles") {
         Some(Value::Array(a)) => a.clone(),
@@ -8288,6 +8314,38 @@ pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> 
             )
         }
     };
+    // `noPadding` 与显式空 `paddings` 都表示关掉启动填充；两者与「有 turn 的列表」互斥。
+    let paddings_value = obj.get_ci("paddings");
+    let paddings_explicit_empty = matches!(paddings_value, Some(Value::Array(a)) if a.is_empty());
+    let no_padding = obj
+        .get_ci("noPadding")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let padding_turns = match paddings_value {
+        Some(Value::Array(a)) => a,
+        None | Some(Value::Null) => &Vec::new(),
+        Some(_) => {
+            return Err(
+                "json: cannot unmarshal value into Go value of type []conf.XMCPaddingTurn".into(),
+            )
+        }
+    };
+    if no_padding && !padding_turns.is_empty() {
+        return Err("minecraft padding: noPadding and paddings are exclusive".into());
+    }
+    let no_padding = no_padding || paddings_explicit_empty;
+
+    let protocol_version = obj
+        .get_ci("protocolVersion")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if protocol_version != 0 && !(767..=777).contains(&protocol_version) {
+        return Err(format!(
+            "minecraft protocolVersion: unsupported protocol version {protocol_version} (supported: 767 (1.21.1) to 777 (26.3))"
+        ));
+    }
+
+    // 通道先校验（官方顺序：padding 冲突 → protocolVersion → 通道 → 派生密钥）。
     if profiles.is_empty() {
         return Err("minecraft profiles are required".into());
     }
@@ -8297,6 +8355,10 @@ pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> 
         .unwrap_or("");
     if password.is_empty() {
         return Err("empty password".into());
+    }
+    // `MaxLegacyPasswordLength = 128 - 11 - 4`：登录包留出 128 字节内的余量。
+    if password.len() > 113 {
+        return Err("minecraft password is longer than 113 bytes".into());
     }
     // 自定义 payload 通道：空值回落到内置默认 `xmc:data` / `xmc:pad`，
     // 但 `minecraft` 命名空间被拒（那是原版游戏的 id 空间）。
@@ -8327,6 +8389,7 @@ pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> 
             "minecraft channels: data and padding channels must differ: {data_channel:?}"
         ));
     }
+    let mut padding_out: Vec<Value> = Vec::new();
     let key = derive_xmc_rsa(password)?;
     let private = pkcs1_der(&key);
     let public = pkix_public_der(&key);
@@ -8391,6 +8454,84 @@ pub(crate) fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> 
         out.insert("hostname".into(), json!(hostname));
     }
     out.insert("profiles".into(), Value::Array(profiles_out));
+    for (idx, turn) in padding_turns.iter().enumerate() {
+        let tobj = turn
+            .as_object()
+            .ok_or("json: cannot unmarshal value into Go value of type conf.XMCPaddingTurn")?;
+        let length = tobj.get_ci("length").and_then(|v| v.as_str()).unwrap_or("");
+        let delay = tobj.get_ci("delay").and_then(|v| v.as_str()).unwrap_or("");
+        let (len_min, len_max) = parse_xmc_range_pair(length).map_err(|_| {
+            format!("minecraft padding turn {idx} length: invalid range string: {length}")
+        })?;
+        let (delay_min, delay_max) = parse_xmc_range_pair(delay).map_err(|_| {
+            format!("minecraft padding turn {idx} delay: invalid range string: {delay}")
+        })?;
+        // 官方把方向字符串写在 JSON 侧，构建时归一成 proto 里的 1 / 2。
+        let direction = match tobj.get_ci("direction").and_then(|v| v.as_str()).unwrap_or("") {
+            "c2s" | "client-to-server" => 1,
+            "s2c" | "server-to-client" => 2,
+            other => {
+                return Err(format!(
+                    "minecraft padding turn {idx}: invalid direction {other:?} (must be \"c2s\" or \"s2c\")"
+                ))
+            }
+        };
+        if len_min < 1 || len_max < len_min || len_max > 8 * 1024 * 1024 {
+            return Err(format!(
+                "minecraft padding: invalid padding length range at turn {idx}"
+            ));
+        }
+        if delay_min < 0 || delay_max < delay_min {
+            return Err(format!(
+                "minecraft padding: invalid padding delay range {delay_min}-{delay_max} at turn {idx} (must be non-negative and ordered)"
+            ));
+        }
+        let mut p = Map::new();
+        p.insert("lengthMin".into(), json!(len_min));
+        p.insert("lengthMax".into(), json!(len_max));
+        p.insert("direction".into(), json!(direction));
+        p.insert("delayMin".into(), json!(delay_min));
+        p.insert("delayMax".into(), json!(delay_max));
+        padding_out.push(typed("xray.transport.internet.finalmask.xmc.Padding", p));
+    }
+    if padding_turns.len() > 256 {
+        return Err(format!(
+            "minecraft padding: too many padding turns: {} (at most 256)",
+            padding_turns.len()
+        ));
+    }
+    if !padding_out.is_empty() {
+        if padding_out[0]["direction"].as_i64() != Some(1) {
+            return Err(
+                "minecraft padding: first prefixed padding turn is not client-to-server".into(),
+            );
+        }
+        let total: i64 = padding_out
+            .iter()
+            .map(|p| p["lengthMax"].as_i64().unwrap_or(0))
+            .sum();
+        if total > 64 << 20 {
+            return Err(
+                "minecraft padding: padding turns are longer than 67108864 bytes in total".into(),
+            );
+        }
+        let total_delay: i64 = padding_out
+            .iter()
+            .map(|p| p["delayMax"].as_i64().unwrap_or(0))
+            .sum();
+        if total_delay > 110_000 {
+            return Err("minecraft padding: padding pauses are longer than 1m50s in total".into());
+        }
+    }
+    if !padding_out.is_empty() {
+        out.insert("paddings".into(), Value::Array(padding_out));
+    }
+    if no_padding {
+        out.insert("noPadding".into(), json!(true));
+    }
+    if protocol_version != 0 {
+        out.insert("protocolVersion".into(), json!(protocol_version));
+    }
     out.insert("dataChannel".into(), json!(data_channel));
     out.insert("paddingChannel".into(), json!(padding_channel));
     Ok(typed("xray.transport.internet.finalmask.xmc.Config", out))
@@ -30682,6 +30823,91 @@ mod xmc_mask_build_gap_tests {
             "texturesValue": "dGV4dHVyZXM=",
             "texturesSignature": "c2ln"
         })
+    }
+
+    #[test]
+    fn xmc_padding_and_version_rules() {
+        // `noPadding` 与显式空 `paddings` 都表示关掉启动填充，构建后都写 `noPadding`。
+        let base = json!({"password": "pw", "profiles": [profile()]});
+        let mut m = base.as_object().unwrap().clone();
+        m.insert("noPadding".into(), json!(true));
+        let out = build_xmc_mask(&m).unwrap();
+        assert_eq!(out["noPadding"], json!(true));
+        assert!(out.get("paddings").is_none());
+
+        let mut m = base.as_object().unwrap().clone();
+        m.insert("paddings".into(), json!([]));
+        let out = build_xmc_mask(&m).unwrap();
+        assert_eq!(out["noPadding"], json!(true));
+
+        // 有 turn 时与 `noPadding` 互斥。
+        let mut m = base.as_object().unwrap().clone();
+        m.insert("noPadding".into(), json!(true));
+        m.insert(
+            "paddings".into(),
+            json!([{"length": "10", "direction": "c2s"}]),
+        );
+        let err = build_xmc_mask(&m).unwrap_err();
+        assert!(
+            err.contains("noPadding and paddings are exclusive"),
+            "{err}"
+        );
+
+        // 首 turn 必须是 c2s（它带着 Login Acknowledged 的 2 字节前缀）。
+        let mut m = base.as_object().unwrap().clone();
+        m.insert(
+            "paddings".into(),
+            json!([{"length": "10", "direction": "s2c"}]),
+        );
+        let err = build_xmc_mask(&m).unwrap_err();
+        assert!(
+            err.contains("first prefixed padding turn is not client-to-server"),
+            "{err}"
+        );
+
+        // 正常两 turn：区间、方向、可选延迟都落进 proto 字段名。
+        let mut m = base.as_object().unwrap().clone();
+        m.insert(
+            "paddings".into(),
+            json!([
+                {"length": "100", "direction": "c2s"},
+                {"length": "200-300", "direction": "s2c", "delay": "10-20"}
+            ]),
+        );
+        let out = build_xmc_mask(&m).unwrap();
+        let list = out["paddings"].as_array().unwrap();
+        assert_eq!(list[0]["lengthMin"].as_i64(), Some(100));
+        assert_eq!(list[0]["lengthMax"].as_i64(), Some(100));
+        assert_eq!(list[0]["direction"].as_i64(), Some(1));
+        assert_eq!(list[1]["lengthMin"].as_i64(), Some(200));
+        assert_eq!(list[1]["lengthMax"].as_i64(), Some(300));
+        assert_eq!(list[1]["direction"].as_i64(), Some(2));
+        assert_eq!(list[1]["delayMin"].as_i64(), Some(10));
+        assert_eq!(list[1]["delayMax"].as_i64(), Some(20));
+
+        // 协议版本：0 与表内值放行，表外报错并给出支持区间。
+        let mut m = base.as_object().unwrap().clone();
+        m.insert("protocolVersion".into(), json!(777));
+        assert_eq!(build_xmc_mask(&m).unwrap()["protocolVersion"], json!(777));
+        m.insert("protocolVersion".into(), json!(0));
+        assert!(build_xmc_mask(&m).unwrap().get("protocolVersion").is_none());
+        m.insert("protocolVersion".into(), json!(999));
+        let err = build_xmc_mask(&m).unwrap_err();
+        assert!(
+            err.contains(
+                "unsupported protocol version 999 (supported: 767 (1.21.1) to 777 (26.3))"
+            ),
+            "{err}"
+        );
+
+        // 口令上限 113 字节（128 - 11 - 4），超了直接拒绝。
+        let mut m = base.as_object().unwrap().clone();
+        m.insert("password".into(), json!("p".repeat(114)));
+        let err = build_xmc_mask(&m).unwrap_err();
+        assert!(
+            err.contains("minecraft password is longer than 113 bytes"),
+            "{err}"
+        );
     }
 
     #[test]
