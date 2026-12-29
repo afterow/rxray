@@ -1093,7 +1093,6 @@ mod tests {
         });
         let s = LeastLoadSettings::from_value(Some(&v));
         assert_eq!(s.costs, vec![2.0, 0.25]);
-        assert_eq!(s.baselines, vec![0.5, 1.0]);
         assert_eq!((s.expected, s.max_rtt), (3, 800));
         // `baselines` 是 duration 字符串，按纳秒存。
         assert_eq!(s.baselines, vec![500_000_000.0, 1_000_000_000.0]);
