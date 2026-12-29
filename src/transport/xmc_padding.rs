@@ -1354,6 +1354,7 @@ mod xmc_padding_turn_bounds_tests {
             min_length: min,
             max_length: max,
             variants,
+            delay: DelayRange::ms(0, 0),
             start_delay: DelayRange::ms(0, 0),
             chunk_delay: DelayRange::ms(0, 0),
             write_chunk_min_length: 0,
