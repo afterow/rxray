@@ -4,7 +4,6 @@
 use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::vmess::{self, BodyReader, BodyWriter};
 
@@ -68,7 +67,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             // 只有底层是明文 TCP/Unix 才 drain（`proxy/vmess/inbound/inbound.go` 的 `isDrain`），
             // TLS 之上不 drain。
             const INNER: &str = "proxy/vmess/encoding: invalid user > user do not exist";
-            let msg = if std::any::TypeId::of::<S>() == std::any::TypeId::of::<TcpStream>() {
+            let msg = if crate::drain::plain_tcp::<S>() {
                 let mut d = crate::drain::Drainer::new(auth.len());
                 let res = d.drain(&mut stream).await;
                 crate::drain::with_error(res, INNER)
@@ -119,7 +118,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 // 其它错误（长度字段非法 / 明文头解析失败）保持原样，交给 proxy_serve_error_line。
                 return Err(e);
             };
-            let msg = if std::any::TypeId::of::<S>() == std::any::TypeId::of::<TcpStream>() {
+            let msg = if crate::drain::plain_tcp::<S>() {
                 let mut d = crate::drain::Drainer::new(already);
                 let res = d.drain(&mut stream).await;
                 crate::drain::with_error(res, &inner)

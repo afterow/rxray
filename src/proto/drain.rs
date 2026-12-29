@@ -44,6 +44,21 @@ fn roll(n: i64) -> i64 {
     (behavior_seed() % n as u64) as i64
 }
 
+tokio::task_local! {
+    /// 当前入站连接是否是「未被 finalmask 包裹的明文 TCP」。
+    /// 官方 `isDrain` 判的是交给 vmess 处理器的 conn 类型（`*net.TCPConn`），
+    /// 一旦被 `finalmask.tcp` 包过就不再是它，于是不 drain；
+    /// 包一层之后再靠 `TypeId` 对比 `TcpStream` 就会误判，所以在入站入口把结论传进来。
+    pub static PLAIN_TCP: bool;
+}
+
+/// 是否明文 TCP：优先看入站入口登记的结论，没有（单测、TLS 路径）则退回按类型比较。
+pub fn plain_tcp<S: 'static>() -> bool {
+    PLAIN_TCP.try_with(|v| *v).unwrap_or_else(|_| {
+        std::any::TypeId::of::<S>() == std::any::TypeId::of::<std::net::TcpStream>()
+    })
+}
+
 /// 官方 `NewBehaviorSeedLimitedDrainer(seed, foundation, maxBaseDrainSize, maxRandDrain)` 的 DrainSize。
 pub fn drain_size(foundation: i64, max_base: i64, max_rand: i64) -> i64 {
     let base = det_roll(max_base);

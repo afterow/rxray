@@ -61,6 +61,9 @@ def norm(text, rc):
     # `prepend outbound with tag` 同样是异步 `errors.LogInfo`（confdir 合并时打），
     # 官方在成功路径上也可能在退出前丢掉这一行（批次 341 的 cp-env-confdir 抖动）。
     text = re.sub(r"^<TS> \[Info\] infra/conf: \[.*\] prepend outbound with tag: .*$", "", text, flags=re.M)
+    # `blackhole` 弃用告警走异步 logger：官方高负载退出时可能整行丢掉（config_diff 已登记），
+    # 两边都抹掉这条再比，避免把日志竞态判成行为差异。
+    text = re.sub(r"^<TS> \[Warning\] common/errors: This feature \"blackhole\".*$", "", text, flags=re.M)
     return [ln for ln in text.splitlines() if ln.strip() != ""]
 
 

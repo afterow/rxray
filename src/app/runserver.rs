@@ -854,6 +854,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                 }
                 let wcfg = params.ws.clone();
                 let plain_tcp_masks = params.tcp_masks.clone();
+                let plain_ws = params.ws.is_none() && params.httpupgrade.is_none();
                 let upgrade = params.httpupgrade.clone();
                 // `finalmask.tcp` 在这条裸 TCP 路径上也要生效（官方在 transport/internet
                 // 层包 conn，裸入站与 TLS 入站同等对待），先过链再做 ws/httpupgrade。
@@ -934,8 +935,15 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                     local: socket.local_addr().ok(),
                     remote: socket.peer_addr().ok(),
                 };
+                // 官方 `isDrain` 判的是交给协议层的 conn 类型：被 finalmask 或 ws 包过
+                // 就不再是 `*net.TCPConn`，vmess 的认证失败 drain 不生效。
+                let is_plain_tcp = plain_tcp_masks.is_empty() && plain_ws;
                 match tls13_server::apply_in_tcp_masks(socket, &plain_tcp_masks, mask_addrs).await {
-                    Ok(s) => serve_raw(s, wcfg).await,
+                    Ok(s) => {
+                        crate::drain::PLAIN_TCP
+                            .scope(is_plain_tcp, serve_raw(s, wcfg))
+                            .await
+                    }
                     Err(e) => eprintln!("rxray: finalmask tcp error from {peer}: {e}"),
                 }
                 return;
