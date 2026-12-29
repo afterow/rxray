@@ -283,7 +283,8 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         match crate::fakedns::FakeDnsPools::from_config(v) {
             Ok(pools) => dns_resolver.set_fake_pools(std::sync::Arc::new(pools)),
             Err(e) => {
-                println!("Failed to start: app/dns/fakedns: {e}");
+                // 同上：`app/dns` 的 `Start()` 失败，官方渲染成单项 multierr。
+                println!("Failed to start: multierr: app/dns/fakedns: {e} | ");
                 std::process::exit(255);
             }
         }
@@ -292,7 +293,10 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     // 官方 `DNS.Start`：建状态池时执行脚本顶层并校验 `HandleDNSQuery`，失败即启动失败。
     if let Some(engine) = dns_script {
         if let Err(e) = engine.init(resolver.script_servers()) {
-            println!("Failed to start: app/dns: failed to initialize DNS script > app/dns: {e}");
+            // 官方 `xruntime.Instance.Start`：组件 `Start()` 失败时用
+            // `errors.Combine(err, closeLocked())` 包裹，单个错误也渲染成
+            // `multierr: <err> | `（末尾带分隔符）。
+            println!("Failed to start: multierr: app/dns: failed to initialize DNS script > app/dns: {e} | ");
             std::process::exit(255);
         }
         resolver.set_script(engine);

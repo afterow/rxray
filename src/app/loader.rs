@@ -38,14 +38,15 @@ pub(crate) fn compare_versions(v1: &str, v2: &str) -> Result<i32, String> {
 /// 单文件加载：json/jsonc 走原文（保留字节级错误位置），yaml/toml 先转 JSON 文本再走同一套检查。
 pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
     let fmt = crate::configfmt::config_format(p);
-    // 官方 `main/confloader/external`：`http(s)://`、`@abstract[:/api]`、`/path.sock[:/api]`
+    // 官方 `main/confloader`（v26.12.22 起错误前缀不再带 `/external`）：
+    // `http(s)://`、`@abstract[:/api]`、`/path.sock[:/api]`
     // 先按 URL 发 GET 拿内容，再走同一个 `Decode*Config`。错误链是
-    // `infra/conf/serial: failed to read config: &{Name:…} > main/confloader/external: …`。
+    // `infra/conf/serial: failed to read config: &{Name:…} > main/confloader: …`。
     if crate::configfetch::is_remote_source(p) {
         let target = crate::configfetch::canonical_target(p);
         let raw = crate::configfetch::fetch_http_content(&target).map_err(|e| {
             format!(
-                "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > main/confloader/external: {e}"
+                "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > main/confloader: {e}"
             )
         })?;
         let text = String::from_utf8_lossy(&raw).to_string();

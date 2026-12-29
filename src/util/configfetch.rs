@@ -3,7 +3,7 @@
 //! 官方 `main/confloader/external/external.go` 用一个默认参数的 `http.Client`
 //! （30 s 超时、跟随最多 10 次重定向、`Connection: close`）发 GET；Unix socket
 //! 目标把 `DialContext` 换成 `unix` 拨号。这里用阻塞 `std` + `rustls` 复刻同一条
-//! 行为，错误文案对齐官方（`main/confloader/external:` 前缀由调用方加）。
+//! 行为，错误文案对齐官方（`main/confloader:` 前缀由调用方加）。
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -575,7 +575,7 @@ pub(crate) fn fetch_api_arg(target: &str) -> Result<Vec<u8>, String> {
 }
 
 /// 官方 `FetchHTTPContent`：返回响应体，错误文本为官方链的内层
-/// （不含 `main/confloader/external:` 前缀，由调用方补）。
+/// （不含 `main/confloader:` 前缀，由调用方补）。
 pub(crate) fn fetch_http_content(target: &str) -> Result<Vec<u8>, String> {
     let (http_url, socket_path) = split_http_unix(target);
     let mut url = Url::parse(&http_url).map_err(|e| format!("invalid URL: {target} > {e}"))?;
