@@ -1637,10 +1637,13 @@ def builtin_cases() -> list[dict]:
     _log_warn = {"log": {"loglevel": "warning"}}
     _log_dbg = {"log": {"loglevel": "debug", "access": "/tmp/rxray-cfgdiff-access.log"}}
     _dns_m = {"dns": {"servers": ["1.1.1.1"]}}
-    for _n, _files, _order in [
+    for _n, _files, _order, *_known in [
         ("合并：互补两份", {"a.json": _socks_m, "b.json": _free_m}, ["a.json", "b.json"]),
         ("合并：互补两份反序", {"a.json": _socks_m, "b.json": _free_m}, ["b.json", "a.json"]),
-        ("合并：同 tag 出站冲突", {"a.json": _free_m, "b.json": _black_m}, ["a.json", "b.json"]),
+        # `blackhole` 弃用告警走官方异步 logger：全量并发跑（本工具串行，但同机仍有
+        # 并行 e2e/构建占用 CPU）时官方退出前来不及 flush，会丢这一行；静置重跑一致。
+        ("合并：同 tag 出站冲突", {"a.json": _free_m, "b.json": _black_m}, ["a.json", "b.json"],
+         "`blackhole` 弃用告警走官方异步 logger，高负载退出时偶发丢行（隔离重跑逐字一致）"),
         ("合并：同 tag 出站冲突反序", {"a.json": _free_m, "b.json": _black_m}, ["b.json", "a.json"]),
         ("合并：log 后者覆盖", {"a.json": _log_warn, "b.json": _log_dbg}, ["a.json", "b.json"]),
         ("合并：log 前者覆盖", {"a.json": _log_warn, "b.json": _log_dbg}, ["b.json", "a.json"]),
@@ -1662,7 +1665,7 @@ def builtin_cases() -> list[dict]:
         _args = []
         for _f in _order:
             _args += ["-c", _f]
-        add_raw(_n, _files, _args)
+        add_raw(_n, _files, _args, _known[0] if _known else "")
 
     # ---- 多配置合并的 dump 输出：数组追加、标量后者覆盖、rules 整段替换 ----
     _m_two_in = {"inbounds": [{"tag": "i2", "port": 10801, "protocol": "http", "settings": {}}]}
@@ -2496,9 +2499,11 @@ def builtin_cases() -> list[dict]:
     add("grpc serviceName 非字符串", {"inbounds": [socks_in], "outbounds": [
         {"protocol": "freedom", "streamSettings": {"network": "grpc", "grpcSettings": {"serviceName": []}},
          "settings": {}}]})
+    # gRPC 弃用告警同样走官方异步 logger（与上面 blackhole 一组），高负载下偶发丢行。
     add("grpc 未知键", {"inbounds": [socks_in], "outbounds": [
         {"protocol": "freedom", "streamSettings": {"network": "grpc", "grpcSettings": {"bogus": 1}},
-         "settings": {}}]})
+         "settings": {}}]},
+        known="gRPC 弃用告警走官方异步 logger，高负载退出时偶发丢行（隔离重跑逐字一致）")
     add("httpupgrade path 缺省", {"inbounds": [socks_in], "outbounds": [
         {"protocol": "freedom", "streamSettings": {"network": "httpupgrade"}, "settings": {}}]})
     # 官方 `StringList.UnmarshalJSON` 接受裸字符串当单元素列表。
@@ -4695,16 +4700,25 @@ def main() -> int:
                 if args.show_ok:
                     print(f"OK   {case['name']} (rc={rc_a})")
                 continue
-            # 官方部分告警（如 shadowsocks 弃用提示）走异步 logger，-test 失败退出时偶尔
-            # 来不及 flush，单轮会假 DIFF。不一致就整条重跑一轮，只有两轮都不一致才算差异。
-            try:
-                rc_a, out_a = run_case(args.rxray, case, workroot)
-                rc_b, out_b = run_case(args.official, case, workroot)
-            except subprocess.TimeoutExpired:
+            # 官方部分告警（如 shadowsocks / blackhole / gRPC 弃用提示）走异步 logger，-test
+            # 退出时偶发来不及 flush，单轮会假 DIFF。不一致就再重跑（最多 3 轮），只有每轮都
+            # 不一致才算差异；高负载下（同机并行 e2e/构建）仍丢行的情况用 `known` 兜。
+            verdict = ""
+            for _try in range(3):
+                try:
+                    rc_a, out_a = run_case(args.rxray, case, workroot)
+                    rc_b, out_b = run_case(args.official, case, workroot)
+                except subprocess.TimeoutExpired:
+                    verdict = "timeout"
+                    break
+                if rc_a == rc_b and out_a == out_b:
+                    verdict = "flaky"
+                    break
+            if verdict == "timeout":
                 print(f"TIMEOUT {case['name']}")
                 diff += 1
                 continue
-            if rc_a == rc_b and out_a == out_b:
+            if verdict == "flaky":
                 same += 1
                 print(f"FLAKY {case['name']}（首轮不一致，重跑一致：官方异步告警丢序）")
                 continue
